@@ -90,6 +90,28 @@ sysctl -w net.ipv4.tcp_max_syn_backlog=65535
 # Increase the maximum number of memory map areas
 sysctl -w vm.max_map_count=1048576
 
+# Sandbox traffic is forwarded by the host (veth -> uplink with MASQUERADE),
+# and new sandbox network namespaces copy the host's IPv4 forwarding value
+# when they are created, so host forwarding must stay on. Docker or KubeKey
+# usually turn it on, but a baseline /etc/sysctl.conf setting
+# net.ipv4.ip_forward=0 is reapplied on reboot and by `sysctl -p` or
+# `sysctl --system` (e.g. run by package scriptlets). Set the runtime value
+# and warn about such a baseline; this does not survive a later replay, and
+# the file belongs to the host's security baseline, so it is not edited.
+sysctl -w net.ipv4.ip_forward=1
+if grep -sE '^\s*net\.ipv4\.ip_forward\s*=' /etc/sysctl.conf | tail -n 1 | grep -qE '=\s*0'; then
+    cat >&2 <<'EOW'
+==================================================================
+[E2B WARNING] /etc/sysctl.conf sets net.ipv4.ip_forward = 0
+  Forwarding has been turned on for now, but a reboot, 'sysctl -p'
+  or 'sysctl --system' turns it off again. Running sandboxes then
+  lose outbound network, and sandboxes on network slots created
+  after that fail to start (envd init timeout).
+  Change that line to net.ipv4.ip_forward = 1, or accept this risk.
+==================================================================
+EOW
+fi
+
 echo "Disabling inotify for NBD devices"
 # https://lore.kernel.org/lkml/20220422054224.19527-1-matthew.ruffell@canonical.com/
 cat <<EOH >/etc/udev/rules.d/97-nbd-device.rules
