@@ -10,6 +10,11 @@ import (
 const (
 	DefaultKernelVersion = "vmlinux-6.1.158"
 
+	// DefaultSandboxAccessTokenHashSeed 是未配置 SANDBOX_ACCESS_TOKEN_HASH_SEED
+	// 时的 HMAC 种子。固定默认值对多实例一致（令牌可确定性派生），但持有源码
+	// 即可伪造任意沙箱令牌——仅适用于开发/内网环境，生产仍应显式配置。
+	DefaultSandboxAccessTokenHashSeed = "kasandbox-default-access-token-hash-seed-3f9a7c1e"
+
 	// SandboxStorageBackendMemory will use memory backend as a primary storage for sandbox data.
 	// It will also keep redis populated to allow for seamless migration to redis.
 	SandboxStorageBackendMemory = "memory"
@@ -25,8 +30,9 @@ type Config struct {
 	ClickhouseConnectionString string `env:"CLICKHOUSE_CONNECTION_STRING"`
 
 	LokiPassword string `env:"LOKI_PASSWORD"`
-	LokiURL      string `env:"LOKI_URL,required"`
-	LokiUser     string `env:"LOKI_USER"`
+	// LokiURL 是可选的：未配置时 build logs 查询接口不可用，其余功能不受影响。
+	LokiURL  string `env:"LOKI_URL"`
+	LokiUser string `env:"LOKI_USER"`
 
 	NomadAddress string `env:"NOMAD_ADDRESS" envDefault:"http://localhost:4646"`
 	NomadToken   string `env:"NOMAD_TOKEN"`
@@ -46,7 +52,9 @@ type Config struct {
 
 	APIGrpcPort uint16 `env:"API_GRPC_PORT" envDefault:"5009"`
 
-	SandboxAccessTokenHashSeed string `env:"SANDBOX_ACCESS_TOKEN_HASH_SEED"`
+	// SandboxAccessTokenHashSeed 用于派生 envd/traffic 沙箱令牌的 HMAC 种子；
+	// 未配置时回落到 DefaultSandboxAccessTokenHashSeed。
+	SandboxAccessTokenHashSeed string `env:"SANDBOX_ACCESS_TOKEN_HASH_SEED" envDefault:"kasandbox-default-access-token-hash-seed-3f9a7c1e"`
 
 	// SupabaseJWTSecrets is a list of secrets used to verify the Supabase JWT.
 	// More secrets are possible in the case of JWT secret rotation where we need to accept

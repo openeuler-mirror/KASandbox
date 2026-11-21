@@ -29,10 +29,14 @@ type Client struct {
 }
 
 func NewClientWithDatasource(source *ldtestdata.TestDataSource) (*Client, error) {
+	// 离线数据源场景（未配置 LAUNCH_DARKLY_API_KEY）必须显式关闭事件发送：
+	// SDK 默认会把事件批量投递到 events.launchdarkly.com，在出网受限的
+	// 环境里每次 flush 都因 TLS 校验失败而无限重试，刷屏 WARN 日志。
 	ldClient, err := ldclient.MakeCustomClient(
 		"",
 		ldclient.Config{
 			DataSource: source,
+			Events:     ldcomponents.NoEvents(),
 		},
 		0)
 	if err != nil {
@@ -64,6 +68,8 @@ func NewClientWithLogLevel(logLevel ldlog.LogLevel) (*Client, error) {
 
 	if launchDarklyApiKey == "" {
 		cfg.DataSource = launchDarklyOfflineStore
+		// 离线数据源：关闭事件发送，避免向 events.launchdarkly.com 无限重试
+		cfg.Events = ldcomponents.NoEvents()
 		ldClient, err := ldclient.MakeCustomClient("", cfg, 0)
 		if err != nil {
 			return nil, err

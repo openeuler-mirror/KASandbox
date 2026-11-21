@@ -16,6 +16,7 @@ import (
 
 	"github.com/e2b-dev/infra/packages/api/internal/sandbox"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
+	noopMetric "go.opentelemetry.io/otel/metric/noop"
 )
 
 const ExportPeriod = 5 * time.Second
@@ -34,14 +35,24 @@ func NewTeamObserver(ctx context.Context, sandboxStore *sandbox.Store) (*TeamObs
 		return metricdata.DeltaTemporality
 	})
 
-	externalMeterExporter, err := telemetry.NewMeterExporter(ctx, deltaTemporality)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create external meter exporter: %w", err)
-	}
+	// 未配置 OTLP collector（OTEL_COLLECTOR_GRPC_ENDPOINT 为空）时使用 noop
+	// provider：真实 exporter 的 PeriodicReader 会周期性导出到空地址并刷
+	// "failed to upload metrics" 错误日志。与 telemetry.New 的降级约定一致。
+	var externalMeterExporter sdkmetric.Exporter
+	var meterProvider metric.MeterProvider = noopMetric.NewMeterProvider()
 
-	meterProvider, err := telemetry.NewMeterProvider(externalMeterExporter, ExportPeriod, nil, sdkmetric.WithExemplarFilter(exemplar.AlwaysOffFilter))
-	if err != nil {
-		return nil, fmt.Errorf("failed to create external metric provider: %w", err)
+	if telemetry.HasCollectorEndpoint() {
+		exporter, err := telemetry.NewMeterExporter(ctx, deltaTemporality)
+		if err != nil {
+			return nil, fmt.Errorf("failed to create external meter exporter: %w", err)
+		}
+		externalMeterExporter = exporter
+
+		provider, err := telemetry.NewMeterProvider(exporter, ExportPeriod, nil, sdkmetric.WithExemplarFilter(exemplar.AlwaysOffFilter))
+		if err != nil {
+			return nil, fmt.Errorf("failed to create external metric provider: %w", err)
+		}
+		meterProvider = provider
 	}
 
 	// Setup team sandbox metrics
