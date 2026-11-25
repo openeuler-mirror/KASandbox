@@ -123,7 +123,7 @@ AgentENV 使用 Runtime 原生网络，AgentENV Pod 无需配置 CNI 或 HostPor
 
 | 制品 | 安装内容 |
 | --- | --- |
-| AgentENV CRI 补丁包或 `agentenv-cri-runtime` RPM | 在已有 AgentENV v0.2.4 安装上启用 Runtime 接口，沿用 `aenv.service` |
+| AgentENV CRI 补丁包或 `agentenv` RPM | 在已有 AgentENV v0.2.4 安装上启用 Runtime 接口，沿用 `aenv.service` |
 | `KASandbox` RPM | cri-multiplex、统一 `e2b-webhook` 的程序和部署配置 |
 
 ---
@@ -132,7 +132,8 @@ AgentENV 使用 Runtime 原生网络，AgentENV Pod 无需配置 CNI 或 HostPor
 
 ### 4.1 系统要求
 
-- Linux 节点具备可用的 KVM 和 ublk 设备，`aenv.service` 可访问设备，数据盘有足够空间存放模板和 Sandbox。
+- 宿主机满足 [AgentENV 上游的 Linux 6.8+ 要求](https://kvcache-ai.github.io/AgentENV/)，具备可用的 KVM 和 ublk 设备，且 `aenv.service` 可访问设备。openEuler 6.6 的实验验证方法见第 4.2 节。
+- 数据盘有足够空间存放模板和 Sandbox。
 - 节点已运行原生 AgentENV v0.2.4，能启动原生 Sandbox。新节点先按 [AgentENV 上游文档](https://kvcache-ai.github.io/AgentENV/)部署原生服务。
 - 补丁包或 Runtime RPM 与节点架构和原生版本匹配。
 
@@ -147,6 +148,95 @@ df -h /var/lib/aenv
 ```
 
 在维护窗口暂停向目标节点提交新的 AgentENV 请求，等待在途操作结束并清理已有 AgentENV Sandbox。备份原有 AgentENV 程序和配置，记录 systemd、kubelet 和 Webhook 配置。重启共享 cri-multiplex 或切换 kubelet endpoint 前，协调同节点上的其他后端与工作负载。
+
+#### 检查宿主机 ublk
+
+AgentENV 通过 ublk 向 Sandbox 提供虚拟磁盘。请在运行 `aenv.service` 的宿主机上执行以下检查。`ublk_drv` 是内核驱动名，`/dev/ublk-control` 是驱动注册后出现的控制设备。
+
+```bash
+kernel_release=$(uname -r)
+uname -m
+test -c /dev/ublk-control && echo 'ublk 控制设备已就绪'
+grep 'CONFIG_BLK_DEV_UBLK' "/boot/config-$kernel_release"
+modinfo -k "$kernel_release" -F filename ublk_drv
+```
+
+| 检查结果 | 下一步 |
+| --- | --- |
+| 显示 `ublk 控制设备已就绪` | 检查服务账号的访问权限，然后继续安装。可用 `systemctl show -p User -p Group aenv.service` 和 `ls -l /dev/ublk-control` 核对。 |
+| `CONFIG_BLK_DEV_UBLK=m`，且 `modinfo` 返回模块路径 | 在维护窗口加载发行版模块。执行 `sudo modprobe ublk_drv`，然后用 `test -c /dev/ublk-control && echo 'ublk 控制设备已就绪'` 验证。 |
+| `CONFIG_BLK_DEV_UBLK=m`，但 `modinfo` 找不到模块 | 请管理员按完整的 `uname -r` 和 `uname -m` 从发行版仓库补齐对应的模块包，再执行上一行的加载和验证步骤。 |
+| `CONFIG_BLK_DEV_UBLK=y`，但控制设备缺失 | 驱动已编入内核。请管理员检查 `sudo journalctl -k -b` 中的 ublk 初始化日志和设备节点。 |
+| `# CONFIG_BLK_DEV_UBLK is not set` | 常规部署请选用发行版提供 ublk 的受支持内核。必须在现有 openEuler 6.6 节点复测时，请管理员参考下方实验步骤。 |
+
+如果 `/boot/config-$(uname -r)` 不存在，可用 `zgrep CONFIG_BLK_DEV_UBLK /proc/config.gz` 查询。两个位置都查不到时，向管理员确认该内核的构建配置。控制设备通过检查后，还需用现有模板实际创建、执行和删除一个 Sandbox，确认服务账号能完成 ublk I/O。
+
+<details>
+<summary>实验环境：管理员在缺少 ublk 的 openEuler 6.6 上临时编译和加载驱动</summary>
+
+openEuler 6.6 源码中已有 ublk。已在特定 openEuler 6.6 aarch64 版本上验证过临时加载后的 CRI 创建、执行和删除；其他内核版本需要重新验证。以下步骤只编译一个模块，由管理员在同架构的测试节点按维护计划执行。AgentENV RPM 和补丁包不提供该模块。
+
+**1. 准备用于当前内核的构建文件。** 从配置好的 openEuler 官方仓库获取匹配的 `kernel-devel` 和 `kernel-source`。`uname -r` 的完整输出必须匹配，包括发行版后缀和架构。缺少对应版本、或只能找到其他 6.6 小版本的包时，先请管理员补齐对应制品。
+
+```bash
+kernel_release=$(uname -r)
+sudo dnf install "kernel-devel-$kernel_release" "kernel-source-$kernel_release" \
+  gcc make binutils elfutils-libelf-devel
+```
+
+**2. 校验构建目录并编译。** `Module.symvers` 是当前内核构建生成的符号版本表。构建树缺少它、未启用 `CONFIG_MODULES` 或 `CONFIG_IO_URING` 时，下面的检查会中止。该段在 Bash 中执行，成功后会输出模块路径、vermagic 和 ELF 架构。
+
+```bash
+(
+  set -eu
+  kernel_release=$(uname -r)
+  kdir="/lib/modules/$kernel_release/build"
+  case "$(uname -m)" in
+    aarch64) kbuild_arch=arm64 ;;
+    x86_64) kbuild_arch=x86 ;;
+    *) echo '当前架构不在本文示例范围内'; exit 1 ;;
+  esac
+
+  test -s "$kdir/Module.symvers" || { echo '缺少匹配的 Module.symvers'; exit 1; }
+  test "$(make -s -C "$kdir" ARCH="$kbuild_arch" kernelrelease)" = "$kernel_release" ||
+    { echo '构建目录与运行内核版本不一致'; exit 1; }
+  grep -qx 'CONFIG_MODULES=y' "$kdir/include/config/auto.conf" ||
+    { echo '目标内核未启用模块加载支持'; exit 1; }
+  grep -qx 'CONFIG_IO_URING=y' "$kdir/include/config/auto.conf" ||
+    { echo '目标内核未启用 io_uring'; exit 1; }
+
+  mapfile -t sources < <(rpm -ql "kernel-source-$kernel_release" | grep '/drivers/block/ublk_drv\.c$')
+  test "${#sources[@]}" -eq 1 || { echo '未找到唯一匹配的 ublk_drv.c'; exit 1; }
+  workdir=$(mktemp -d /tmp/agentenv-ublk.XXXXXX)
+  cp -- "${sources[0]}" "$workdir/ublk_drv.c"
+  printf '%s\n' 'obj-m := ublk_drv.o' > "$workdir/Kbuild"
+  make -C "$kdir" ARCH="$kbuild_arch" M="$workdir" modules
+
+  module="$workdir/ublk_drv.ko"
+  vermagic=$(modinfo -F vermagic "$module")
+  test "${vermagic%% *}" = "$kernel_release"
+  printf '模块路径：%s\nvermagic：%s\n' "$module" "$vermagic"
+  readelf -h "$module" | grep 'Machine:'
+)
+```
+
+如果源码包的文件列表中没有唯一的 `drivers/block/ublk_drv.c`，请管理员从同一发行版、同一内核构建的源码树确认驱动来源后再继续。内核构建和符号版本说明见 [Linux kbuild 文档](https://docs.kernel.org/kbuild/modules.html)。
+
+**3. 临时加载并验证。** 确认 ELF 架构与目标机 `uname -m` 一致，节点尚未注册 ublk 控制设备，且 `ublk_drv` 未加载。将下面的路径替换为上一步输出的完整路径，然后在维护窗口执行。
+
+```bash
+if test -e /sys/module/ublk_drv || test -e /dev/ublk-control; then
+  echo '检测到现有 ublk，请先检查当前驱动状态'
+else
+  sudo insmod /tmp/agentenv-ublk.XXXXXX/ublk_drv.ko &&
+    test -c /dev/ublk-control && echo 'ublk 控制设备已就绪'
+fi
+sudo journalctl -k -b -n 50 --no-pager
+```
+
+遇到 `invalid module format` 或 `Unknown symbol` 时，核对源码、`Module.symvers`、内核版本和架构。遇到签名拒绝时，由管理员按 [内核模块签名规则](https://docs.kernel.org/admin-guide/module-signing.html)使用目标内核信任的签名模块。遇到内核告警时保留日志并停止验收。临时 `insmod` 仅在本次启动期间生效，重启或更换内核后重新检查。维护结束需要卸载时，请管理员先确认没有进程或 Sandbox 在使用 ublk，再执行 `sudo rmmod ublk_drv`。
+
+</details>
 
 ### 4.3 部署与验证工具
 
@@ -171,18 +261,22 @@ sha256sum -c "$package.tar.gz.sha256" &&
   sudo ./install.sh
 ```
 
-安装脚本会备份原生程序和配置并重启 `aenv.service`。记下输出中的备份目录，保留解包目录供回退使用。制品操作详见 [AgentENV 低级运行时安装指南](https://atomgit.com/m0_73757964/Agentenv-test/blob/main/agentenv-cri-selftest/%E5%AE%89%E8%A3%85%E6%8C%87%E5%8D%97.md)。
+安装脚本会备份原生程序和配置并重启 `aenv.service`。记下输出中的备份目录，保留解包目录供回退使用。制品操作详见 [AgentENV 低级运行时安装指南](https://atomgit.com/m0_73757964/Agentenv-test/blob/master/agentenv-cri-selftest/%E5%AE%89%E8%A3%85%E6%8C%87%E5%8D%97.md)。
 
 ### 5.2 RPM 安装（src-openeuler/AgentENV）
 
-也可以在原生节点安装由 [src-openeuler/AgentENV 打包仓](https://atomgit.com/src-openeuler/AgentENV)构建的 `agentenv-cri-runtime` RPM。RPM 安装后需显式激活，`--drained` 表示已完成第 4.2 节的流量停投和 Sandbox 清理。
+也可以在原生节点安装由 [src-openeuler/AgentENV 打包仓](https://atomgit.com/src-openeuler/AgentENV)构建的 `agentenv` RPM，文件名为 `agentenv-<Version>-<Release>.<架构>.rpm`。RPM 安装后需显式激活，`--drained` 表示已完成第 4.2 节的流量停投和 Sandbox 清理。
+
+先按第 4.2 节确认宿主机 ublk 可用，再安装并激活 RPM。
 
 ```bash
-# 将路径替换为本机对应架构的单个 RPM 文件。
-sudo dnf install /path/to/agentenv-cri-runtime.rpm
-sudo agentenv-runtime-package status
-sudo agentenv-runtime-package activate --drained
+# 以 aarch64 为例，按本机制品调整路径和架构。
+sudo dnf install /path/to/agentenv-0.2.4-1.oe1.aarch64.rpm &&
+  sudo agentenv-runtime-package status &&
+  sudo agentenv-runtime-package activate --drained
 ```
+
+从旧包 `agentenv-cri-runtime` 迁移时，先排空 Sandbox，执行 `sudo agentenv-runtime-package deactivate --drained`，再卸载旧包，然后安装并激活新包。两个包使用同一套 Runtime 文件路径。
 
 ### 5.3 验证 Runtime
 
@@ -464,7 +558,7 @@ kubectl -n e2b rollout status deployment/e2b-webhook
 
 ### 10.3 回退或卸载 AgentENV Runtime
 
-补丁包部署时，在原解包目录运行 `sudo ./rollback.sh`。需要选择备份时使用 `sudo ./rollback.sh --backup-dir /path/to/native-backup`。RPM 部署时运行 `sudo agentenv-runtime-package deactivate --drained`，确认已恢复后，如需卸载再运行 `sudo dnf remove agentenv-cri-runtime`。
+补丁包部署时，在原解包目录运行 `sudo ./rollback.sh`。需要选择备份时使用 `sudo ./rollback.sh --backup-dir /path/to/native-backup`。RPM 部署时运行 `sudo agentenv-runtime-package deactivate --drained`，确认已恢复后，如需卸载再运行 `sudo dnf remove agentenv`。
 
 用 `systemctl is-active aenv.service`、HTTP `/health` 和已有的原生模板验证回退。模板、Sandbox 数据及凭据目录按节点原有的数据管理策略保留。
 
@@ -478,7 +572,7 @@ kubectl -n e2b rollout status deployment/e2b-webhook
 
 | 现象 | 检查方法 |
 | --- | --- |
-| `aenv.service` 启动失败或找不到 Runtime socket | `sudo journalctl -u aenv.service -n 80`。确认 ublk 驱动与运行内核匹配，并检查 `/dev/kvm`、`/dev/ublk-control` 的访问权限。 |
+| `aenv.service` 启动失败或找不到 Runtime socket | `sudo journalctl -u aenv.service -n 80`。按[检查宿主机 ublk](#检查宿主机-ublk)核对驱动和控制设备，并检查服务账号对 `/dev/kvm` 和 `/dev/ublk-control` 的访问权限。 |
 | Pod 一直 `Pending` 或 `FailedCreatePodSandBox` | `kubectl describe pod` 查看调度和创建事件。确认 RuntimeClass、节点 endpoint、mux 启动参数、socket 路径与访问权限。 |
 | Pod 准入失败 | 检查 `e2b-webhook` 的 Deployment、Service、`caBundle` 与日志，确认 AgentENV HTTP 地址可达、Secret 键名正确。 |
 | 模板无法启动 | 到 Pod 所在节点用 `aenv template list` 确认模板 ID 或别名，检查 Runtime 日志和对应模板是否可运行。 |

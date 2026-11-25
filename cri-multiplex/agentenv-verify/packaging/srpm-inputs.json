@@ -1,7 +1,7 @@
 {
-  "rpm_release": "0.2.4-15.14",
+  "rpm_release": "0.2.4-1",
   "srpm_inputs": {
-    "agentenv.spec": "d0e68a10f9cda632d229bf7f0549e02f630ad8603bb71098120b830711980216",
+    "agentenv.spec": "7961b55836741d98bf7009622732a9ef97c7407e6d7e3d4a8404dd7a9e98e028",
     "0001-agentenv-cri-runtime.patch": "c919038cbab6303d6d05769a5c46c9e58b0480773fe3b9e136eb5d27acaa90cb",
     "0002-use-system-ca.patch": "f3bfee1ae04187d826f5614bc1a084c423618248f64388c930135c2dd7c73dae",
     "AgentENV-0.2.4.tar.gz": "21a8c90c41086edf2c919502d174a50f1b7990e22c502d5c7a55d1d43e33f925",
