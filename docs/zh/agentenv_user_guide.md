@@ -271,7 +271,7 @@ sha256sum -c "$package.tar.gz.sha256" &&
 
 ```bash
 # 以 aarch64 为例，按本机制品调整路径和架构。
-sudo dnf install /path/to/agentenv-0.2.4-1.oe1.aarch64.rpm &&
+sudo dnf install /path/to/agentenv-0.2.4-2.oe1.aarch64.rpm &&
   sudo agentenv-runtime-package status &&
   sudo agentenv-runtime-package activate --drained
 ```
