@@ -1443,8 +1443,10 @@ func (f *Factory) resumeSandbox(
 		source := f.featureFlags.StringFlag(ctx, featureflags.ResumePrefetchSourceFlag, sandboxLDContext(runtime, config))
 		useInit, useLastCycle := selectResumePrefetch(source)
 
+		// E2B_HARVEST_FAULT_ONLY: the harvest's throwaway copies no list, so
+		// its trace records what its guest touches (harvest_fault_only_ext.go).
 		var initMapping *metadata.MemoryPrefetchMapping
-		if useInit && meta.Prefetch != nil {
+		if useInit && meta.Prefetch != nil && ropts.copiesPrefetchLists() {
 			initMapping = meta.Prefetch.Memory
 		}
 
