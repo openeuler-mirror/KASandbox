@@ -118,7 +118,7 @@ func getMMDSOpts(ctx context.Context, client *http.Client, token string) (*MMDSO
 
 // GetAccessTokenHashFromMMDS reads the access token hash from MMDS.
 // This is used to validate that /init requests come from the orchestrator.
-func GetAccessTokenHashFromMMDS(ctx context.Context) (string, error) {
+func getAccessTokenHashFromMMDS(ctx context.Context) (string, error) {
 	token, err := getMMDSToken(ctx, mmdsAccessTokenClient)
 	if err != nil {
 		return "", fmt.Errorf("failed to get MMDS token: %w", err)
