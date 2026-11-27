@@ -158,7 +158,8 @@ The control-plane entry point (Gin, OpenAPI-generated from `spec/openapi.yml`, p
 
 A single Go binary running on every sandbox node (as root). `ORCHESTRATOR_SERVICES` selects its
 roles: `orchestrator` (run sandboxes) and/or `template-manager` (build templates). Code lives
-under `pkg/`, almost all Linux-only.
+under `pkg/`, almost all Linux-only. The environment switches this tree adds to the orchestrator,
+its `fc-netns-exec` helper and Firecracker are listed in [SWITCHES.md](SWITCHES.md).
 
 gRPC services on :5008 (`pkg/server/`, `pkg/service/`, `pkg/template/server/`, `pkg/volumes/`):
 
@@ -178,7 +179,11 @@ mixed-role nodes. It counts overlapping work holds, not distinct sandboxes or bu
 tracked background persistence and cleanup. Reporting nodes send an explicit zero when idle;
 an absent field means unknown. The API caches this report and exposes it as optional top-level
 `outstandingWork` in admin node list and detail responses, preserving explicit zero and omitting
-unknown counts. This observational count does not authorize node deletion.
+unknown counts. This observational count does not authorize node deletion. It does not count the
+teardown that keeps running after a sandbox's cleanup has returned, which the shutdown drain
+does not wait for either: the NBD disconnect and device release with `E2B_NBD_ASYNC_TEARDOWN=1`,
+and with `E2B_PAUSE_DEFER_FC_EXIT=1` the wait for the Firecracker exit, the uffd stop and the
+release of the cgroup and the network slot.
 
 Key mechanisms (all under `pkg/sandbox/`):
 
@@ -187,7 +192,25 @@ Key mechanisms (all under `pkg/sandbox/`):
   Guest metadata (sandbox ID, envd access token hash) is passed via MMDS.
 - **Lazy memory / UFFD** (`uffd/`): on resume, Firecracker restores the VM without loading
   memory; a userfaultfd handler serves page faults directly from the template's memfile, so only
-  touched pages are read. An optional prefetcher warms known-hot pages.
+  touched pages are read. An optional prefetcher warms known-hot pages. With the `uffd-minor`
+  flag (off by default), Firecracker backs guest memory with a memfd, and for huge page memory
+  the handler writes each page into the memfd once and maps it with UFFDIO_CONTINUE instead of
+  UFFDIO_COPY. By default only a resume with no other resume in flight does so
+  (`E2B_UFFD_MINOR_MAX_STARTING`); the others copy the pages with UFFDIO_COPY. With the
+  `memfd-export-skip-unchanged` flag (off by default), pause leaves memfd blocks that still
+  match the parent out of the memory diff; `E2B_INPLACE_SKIP_UNCHANGED=1` applies it to the
+  in-place checkpoint export as well. The memfd needs a Firecracker build that accepts
+  `use_memfd` on snapshot load. Builds with memfd reverted keep the version number, so the
+  orchestrator also looks for that field name in the Firecracker binary; without it, guest
+  memory stays private and `uffd-minor` has no effect, with nothing logged. On 6.6.0-132.*
+  kernels, which lack the hugetlb fault mutex fix 0217c7fb4de4, the memfd also needs the
+  `klp_uffd_hash` live patch, enabled and past its transition: without it the orchestrator turns
+  the memfd and `uffd-minor` off for the whole node at startup and logs a warning on the first
+  resume that asks for them. A rebuilt 6.6.0-132 kernel that carries the fix is declared with
+  `E2B_KERNEL_HAS_UFFD_HASH_FIX=1`, which skips the release check and instead turns them off
+  if the live patch is enabled. The live patch source is `scripts/gongguan/kmod/klp_uffd_hash` in
+  the source repository, fqy_Sandbox/e2b-2026.30-openeuler; the exported packaging patches leave
+  that directory out.
 - **Copy-on-write rootfs** (`rootfs/`, `nbd/`, `block/`): the template rootfs stays read-only;
   writes go to a per-sandbox COW cache exposed to Firecracker as an NBD block device served by
   an in-process userspace NBD server. On pause, the dirty blocks are exported as a diff.
@@ -198,17 +221,33 @@ Key mechanisms (all under `pkg/sandbox/`):
   and a tap device, unique host-side IP (from a /16), NAT, and per-slot nftables egress firewall
   (with SNI/Host-inspecting TCP firewall for domain allow/deny lists). Slots are pooled and
   reused; slot indexes are allocated locally against the node's netns state (leftover
-  namespaces from a previous run are torn down by startup reclaim).
+  namespaces from a previous run are torn down by startup reclaim). With `E2B_TAP_HOLD=1` (off
+  by default), a single long-running `fc-netns-exec --tap-keeper` process holds the tap queue of
+  every slot in the pool; a Firecracker restored from a snapshot gets a copy of its slot's queue
+  instead of opening the tap by name (when its binary supports that), so its exit no longer
+  detaches the queue.
 - **Sandbox proxy** (:5007, `pkg/proxy/`): reverse-proxies incoming traffic from client-proxy to
   the sandbox's slot IP and requested port over HTTP or configured HTTPS, enforcing per-sandbox
   traffic access tokens. HTTPS backends may use self-signed certificates.
 - **Sandbox-local checkpoints** (`pkg/checkpoint/`): sandbox port 49984 is handled on the
-  host through the sandbox proxy and supports create, restore, list and delete. Memory and
-  sealed rootfs layers stay under the node cache, isolated by sandbox lifecycle. Incremental
-  capture and in-place rollback require the separate checkpoint-enabled Firecracker build;
-  the bundled Firecracker is unchanged. The checkpoint index lives in process memory, so
-  recovery across orchestrator restarts or nodes is outside this API's contract. This API
-  shares the sandbox snapshot lock with the existing pause/checkpoint operations.
+  host through the sandbox proxy and supports create, restore, list and delete. As on any
+  sandbox port, a sandbox with a traffic access token requires it; when the sandbox has an envd
+  access token, every endpoint except `/health` also requires that in `X-Access-Token`. A
+  missing or wrong token gets 401 (`unauthenticated`). Memory and sealed rootfs layers stay
+  under the node cache, isolated by sandbox lifecycle. Incremental capture and in-place rollback
+  require the separate checkpoint-enabled Firecracker build; the bundled Firecracker is
+  unchanged. Create and restore answer 501 (`unimplemented`) before pausing the VM when the
+  sandbox's Firecracker binary lacks the checkpoint API, which the orchestrator detects by
+  looking for the `dirty_bitmap_path` field name in the binary. The checkpoint index lives in
+  process memory, so recovery across orchestrator restarts or nodes is outside this API's
+  contract. This API shares the sandbox snapshot lock with the existing pause/checkpoint
+  operations. Create, restore and delete read their request body before taking that or any
+  other lock, at most 64 KiB within 30 seconds; a larger body gets 413 (`resource_exhausted`),
+  and a read that fails or times out gets 400 (`invalid_argument`). Firecracker dirty page
+  tracking, which incremental capture needs and nothing else uses, is armed only for VMs whose
+  binary has the checkpoint API, and only when KVM reports hardware dirty state tracking
+  (capability 502); `FC_TRACK_DIRTY_PAGES` overrides this for every VM (`true` arms it, any
+  other value does not).
 - Writes sandbox lifecycle **events** and cgroup **host stats** to ClickHouse; exports metrics via
   OTel. Sandbox and template-build log writes go through a flag-resolved HTTP route: the legacy
   collector remains the fallback primary destination, and configured shadow destinations can mirror
@@ -361,6 +400,12 @@ The API blocks on the gRPC `Create`, which itself blocks on envd's `/init` — w
 gets a response, the sandbox is fully usable. Fresh creates are internally a *resume* of the
 template's base snapshot (cold boots happen for filesystem-only templates and builds, or when
 an explicit resume requests one — see pause and resume below; template creates never do).
+When Firecracker, or the helper that execs it, fails before the VM runs because it could not
+create a thread (as its output or its API error says), or dies on a signal other than SIGTERM
+and SIGKILL, the orchestrator tears that attempt down and runs the whole resume again, once by
+default (`E2B_FC_START_RETRIES`); other start failures and cold boots are not retried. A death
+by SIGTERM or SIGKILL is never retried, whoever sent it (a stop, the OOM killer or a cgroup
+kill), since these cannot be told apart.
 
 ### Sandbox traffic
 
@@ -477,6 +522,11 @@ sequenceDiagram
 - **Resume**: same path as creation, but placement prefers the **origin node** — if the snapshot
   is still in its local cache, resume avoids any object-storage reads. `Checkpoint` is a
   pause+resume in place used to persist state while keeping the sandbox running.
+  `E2B_INPLACE_CHECKPOINT=1` (off by default) takes that in-place path without `use_sync_wp`,
+  the `in-place-checkpoint` flag and the Firecracker release gate when `defer-memory-export` is
+  off: the memory diff is exported synchronously while the VM is paused, the checkpoint takes no
+  start slot, and with `E2B_INHERIT_PREFETCH` (checkpoint/all) the produced build inherits the
+  source template's init prefetch as on the resume-fresh path.
 - **Explicit filesystem-only resume**: `memory: false` on resume/connect demands a cold boot
   (`RebootSandbox`) even when the snapshot includes memory, as a self-serve rescue when the
   restored memory state is unusable. Gated per team by the `fs-only-resume-api` flag; when off
