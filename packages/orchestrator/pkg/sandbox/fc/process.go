@@ -281,6 +281,9 @@ func (p *Process) configure(
 		defer stderrWriter.Close()
 		defer stdoutWriter.Close()
 
+		if exitNetpoll {
+			awaitExitNetpoll(p.osProcess().Pid)
+		}
 		waitErr := p.waitCmd()
 		if waitErr != nil {
 			var exitErr *exec.ExitError
