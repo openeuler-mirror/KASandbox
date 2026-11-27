@@ -245,6 +245,8 @@ type Pool struct {
 	newSlots    chan *Slot
 	reusedSlots chan *Slot
 
+	deniedSlots chan *Slot // see newDeniedSlots
+
 	// returnsWG tracks in-flight asynchronous slot returns; Close waits for
 	// it before draining the pool.
 	returnsWG sync.WaitGroup
@@ -276,6 +278,7 @@ func NewPool(newSlotsPoolSize, reusedSlotsPoolSize int, slotStorage Storage, con
 		newSlotsSize: max(newSlotsPoolSize, 0),
 		newSlots:     newSlots,
 		reusedSlots:  reusedSlots,
+		deniedSlots:  newDeniedSlots(),
 		slotStorage:  slotStorage,
 	}
 }
@@ -293,6 +296,7 @@ func (p *Pool) createNetworkSlot(ctx context.Context) (*Slot, error) {
 
 		return nil, fmt.Errorf("failed to create network: %w", err)
 	}
+	ips.holdTap(ctx)
 
 	return ips, nil
 }
@@ -335,6 +339,10 @@ func (p *Pool) populateLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		default:
+			if !p.waitQuiet(ctx) {
+				return
+			}
+
 			if !p.reserveWarmSlot() {
 				// The pool is full; check again once a slot may have been taken.
 				select {
@@ -417,7 +425,9 @@ func (p *Pool) releaseWarmSlot() {
 	p.warmMu.Unlock()
 }
 
-func (p *Pool) Get(ctx context.Context, network *orchestrator.SandboxNetworkConfig, class EgressClass) (*Slot, error) {
+func (p *Pool) get(ctx context.Context, network *orchestrator.SandboxNetworkConfig, class EgressClass, releaseIdle bool) (*Slot, error) {
+	markSlotActivity()
+
 	var slot *Slot
 
 	select {
@@ -430,12 +440,26 @@ func (p *Pool) Get(ctx context.Context, network *orchestrator.SandboxNetworkConf
 
 		slot = s
 	default:
+		if p.newSlotsSize == 0 {
+			s, err := p.createUnpooledSlot(ctx)
+			if err != nil {
+				return nil, err
+			}
+			slot = s
+
+			break
+		}
+
 		select {
 		case <-p.done:
 			return nil, ErrClosed
 		case <-ctx.Done():
 			return nil, ctx.Err()
-		case s := <-p.newSlots:
+		case s, ok := <-p.newSlots:
+			if !ok { // Populate closes it on its way out
+				return nil, ErrClosed
+			}
+
 			newSlotsAvailableCounter.Add(ctx, -1)
 			acquiredSlots.Add(ctx, 1, metric.WithAttributes(attribute.String("pool", "new")))
 			telemetry.ReportEvent(ctx, "new network slot")
@@ -452,6 +476,8 @@ func (p *Pool) Get(ctx context.Context, network *orchestrator.SandboxNetworkConf
 
 		return nil, err
 	}
+
+	releaseIdleSticky(slot, releaseIdle)
 
 	return slot, nil
 }
@@ -516,6 +542,8 @@ func (p *Pool) tryTrackReturn() bool {
 // returning them. Close waits for all in-flight returns before draining the
 // pool. If the pool is already closed the slot is cleaned up synchronously.
 func (p *Pool) ReturnAsync(ctx context.Context, slot *Slot, releasedFn ReleaseNotify, returnDelay time.Duration) error {
+	markSlotActivity()
+
 	if !p.tryTrackReturn() {
 		return p.returnSlot(ctx, slot, releasedFn, returnDelay)
 	}
@@ -545,9 +573,14 @@ func (p *Pool) recycle(ctx context.Context, slot *Slot) error {
 		return p.cleanupWith(ctx, slot, fmt.Errorf("error resetting slot egress DSCP: %w", err))
 	}
 
+	if done, err := p.recycleDenied(ctx, slot); done {
+		return err
+	}
+
 	if err := slot.ResetInternet(ctx); err != nil {
 		return p.cleanupWith(ctx, slot, fmt.Errorf("error resetting slot internet access: %w", err))
 	}
+	slot.holdTap(ctx) // starts that open the TAP by name dropped it
 
 	reused, cause := p.tryReuse(ctx, slot)
 	if reused {
@@ -603,6 +636,8 @@ func (p *Pool) cleanup(ctx context.Context, slot *Slot) error {
 func (p *Pool) cleanupSlot(ctx context.Context, slot *Slot, deleteHostRules bool) error {
 	var errs []error
 
+	slot.ReleaseHeldTap(ctx)
+
 	err := slot.removeNetwork(deleteHostRules)
 	if err != nil {
 		errs = append(errs, fmt.Errorf("cannot remove network when releasing slot '%d': %w", slot.Idx, err))
@@ -650,6 +685,8 @@ drain:
 			break drain
 		}
 	}
+
+	slots = append(slots, p.drainDenied()...)
 
 	var errs []error
 

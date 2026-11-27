@@ -25,6 +25,7 @@ import (
 const tableName = "slot-firewall"
 
 type Firewall struct {
+	firewallExt
 	// mu serializes the shared conn buffer, which is committed on Flush().
 	mu sync.Mutex
 
@@ -53,7 +54,7 @@ type Firewall struct {
 }
 
 func NewFirewall(tapIf string, orchestratorInternalIP string, extraAllowedCIDRs, extraDeniedCIDRs []string, userRulesAllProtocols bool) (_ *Firewall, err error) {
-	conn, err := nftables.New(nftables.AsLasting())
+	conn, err := newNftConn(firewallConnOptions()...)
 	if err != nil {
 		return nil, fmt.Errorf("new nftables conn: %w", err)
 	}
@@ -64,7 +65,10 @@ func NewFirewall(tapIf string, orchestratorInternalIP string, extraAllowedCIDRs,
 		}
 	}()
 
-	table := conn.AddTable(&nftables.Table{
+	build, release := buildConn(conn)
+	defer releaseBuildOnError(&err, release)
+
+	table := build.AddTable(&nftables.Table{
 		Name:   tableName,
 		Family: nftables.TableFamilyINet,
 	})
@@ -72,7 +76,7 @@ func NewFirewall(tapIf string, orchestratorInternalIP string, extraAllowedCIDRs,
 	// Filter chain in PREROUTING
 	// This handles: allow/deny decisions for traffic from the tap interface
 	policy := nftables.ChainPolicyAccept
-	filterChain := conn.AddChain(&nftables.Chain{
+	filterChain := build.AddChain(&nftables.Chain{
 		Name:     "PREROUTE_FILTER",
 		Table:    table,
 		Type:     nftables.ChainTypeFilter,
@@ -82,20 +86,20 @@ func NewFirewall(tapIf string, orchestratorInternalIP string, extraAllowedCIDRs,
 	})
 
 	// Create deny-set and allow-set
-	alwaysDenySet, err := set.New(conn, table, "filtered_always_denylist", nftables.TypeIPAddr)
+	alwaysDenySet, err := set.New(build, table, "filtered_always_denylist", nftables.TypeIPAddr)
 	if err != nil {
 		return nil, fmt.Errorf("new deny set: %w", err)
 	}
-	alwaysAllowSet, err := set.New(conn, table, "filtered_always_allowlist", nftables.TypeIPAddr)
+	alwaysAllowSet, err := set.New(build, table, "filtered_always_allowlist", nftables.TypeIPAddr)
 	if err != nil {
 		return nil, fmt.Errorf("new allow set: %w", err)
 	}
 
-	denySet, err := set.New(conn, table, "filtered_denylist", nftables.TypeIPAddr)
+	denySet, err := set.New(build, table, "filtered_denylist", nftables.TypeIPAddr)
 	if err != nil {
 		return nil, fmt.Errorf("new deny set: %w", err)
 	}
-	allowSet, err := set.New(conn, table, "filtered_allowlist", nftables.TypeIPAddr)
+	allowSet, err := set.New(build, table, "filtered_allowlist", nftables.TypeIPAddr)
 	if err != nil {
 		return nil, fmt.Errorf("new allow set: %w", err)
 	}
@@ -103,7 +107,7 @@ func NewFirewall(tapIf string, orchestratorInternalIP string, extraAllowedCIDRs,
 	controlIP := fmt.Sprintf("%s/32", orchestratorInternalIP)
 
 	fw := &Firewall{
-		conn:               conn,
+		conn:               build,
 		table:              table,
 		predefinedDenySet:  alwaysDenySet,
 		predefinedAllowSet: alwaysAllowSet,
@@ -127,6 +131,7 @@ func NewFirewall(tapIf string, orchestratorInternalIP string, extraAllowedCIDRs,
 	if err := fw.conn.Flush(); err != nil {
 		return nil, fmt.Errorf("flush initial firewall rules: %w", err)
 	}
+	fw.finishBuild(conn, release)
 
 	return fw, nil
 }
@@ -135,11 +140,14 @@ func (fw *Firewall) Close() error {
 	fw.mu.Lock()
 	defer fw.mu.Unlock()
 
-	fw.conn.DelTable(&nftables.Table{
+	del, releaseDel := fw.deleteConn()
+	defer releaseDel()
+
+	del.DelTable(&nftables.Table{
 		Name:   tableName,
 		Family: nftables.TableFamilyINet,
 	})
-	deleteErr := fw.conn.Flush()
+	deleteErr := del.Flush()
 	if errors.Is(deleteErr, unix.ENOENT) {
 		deleteErr = nil
 	}
@@ -151,6 +159,9 @@ func (fw *Firewall) Close() error {
 // buffered messages and any sticky serialization error — nftables.Conn has no
 // API for that (see https://github.com/google/nftables/pull/324).
 func (fw *Firewall) resetConn(ctx context.Context) error {
+	if fwPerOpConn {
+		return fw.resetPerOpConn(ctx)
+	}
 	closeErr := fw.conn.CloseLasting()
 
 	conn, err := nftables.New(nftables.AsLasting())
@@ -171,14 +182,17 @@ func (fw *Firewall) resetConn(ctx context.Context) error {
 		// Both the lasting and transient constructors failed. Keep the old
 		// (already closed, possibly poisoned) conn rather than storing nil and
 		// panicking on next use; the firewall is left in a degraded state.
+		fw.lasting = false
 		logger.L().Error(ctx, "firewall nftables conn reset failed; reusing the old conn",
 			zap.String("tap_interface", fw.tapInterface), zap.Error(resetErr))
 	case resetErr != nil:
 		fw.conn = conn
+		fw.lasting = err == nil
 		logger.L().Error(ctx, "firewall nftables conn reset after apply failure encountered errors",
 			zap.String("tap_interface", fw.tapInterface), zap.Error(resetErr))
 	default:
 		fw.conn = conn
+		fw.lasting = err == nil
 		logger.L().Warn(ctx, "firewall nftables conn reset after apply failure",
 			zap.String("tap_interface", fw.tapInterface))
 	}
@@ -260,11 +274,11 @@ func (fw *Firewall) addNonTCPSetFilterRule(ipSet *nftables.Set, drop bool) {
 // addEstablishedAcceptRule buffers a rule that accepts ESTABLISHED/RELATED
 // return traffic from the tap interface, so response packets are allowed even
 // when the source sits in a deny set. Buffer-only; the caller flushes.
-func (fw *Firewall) addEstablishedAcceptRule() {
+func (fw *Firewall) addEstablishedAcceptRule(replyOnly bool) {
 	fw.conn.AddRule(&nftables.Rule{
 		Table: fw.table,
 		Chain: fw.filterChain,
-		Exprs: append(append(fw.tapIfaceMatch(),
+		Exprs: append(append(fw.establishedMatch(replyOnly),
 			// Load CT state
 			&expr.Ct{Key: expr.CtKeySTATE, Register: 1},
 			// Check ESTABLISHED or RELATED
@@ -311,7 +325,7 @@ func (fw *Firewall) installRules(byop bool) {
 
 	// Rule 1: Allow ESTABLISHED/RELATED connections - all protocols
 	// This ensures response packets are allowed even if the source is in predefinedDenySet
-	fw.addEstablishedAcceptRule()
+	fw.addEstablishedAcceptRule(false)
 
 	// Rule 2: predefinedAllowSet → accept (all protocols)
 	fw.addSetFilterRule(fw.predefinedAllowSet.Set(), false)
@@ -389,11 +403,16 @@ func (fw *Firewall) ApplyRules(ctx context.Context, byop bool, allowedCIDRs, den
 	fw.mu.Lock()
 	defer fw.mu.Unlock()
 
+	if err = fw.waitPendingClose(ctx); err != nil { // before anything is buffered
+		return err
+	}
+
 	defer func() {
 		if err != nil {
 			err = errors.Join(err, fw.resetConn(ctx))
 		}
 	}()
+	defer fw.lastingConnForFlush()()
 
 	fw.conn.FlushChain(fw.filterChain)
 	fw.installRules(byop)
@@ -429,17 +448,22 @@ func (fw *Firewall) DenyEgress(ctx context.Context) (err error) {
 	fw.mu.Lock()
 	defer fw.mu.Unlock()
 
+	if err = fw.waitPendingClose(ctx); err != nil {
+		return err
+	}
+
 	defer func() {
 		if err != nil {
 			err = errors.Join(err, fw.resetConn(ctx))
 		}
 	}()
+	defer fw.lastingConnForFlush()()
 
 	fw.conn.FlushChain(fw.filterChain)
 
 	// Rule 1: ESTABLISHED/RELATED → accept (lets the orchestrator-driven control
 	// path, which connects into the guest, get its replies back).
-	fw.addEstablishedAcceptRule()
+	fw.addEstablishedAcceptRule(true) // only the reply direction, see establishedMatch
 	// Rule 2: everything else from the tap → drop, all protocols. No
 	// guest-initiated egress is allowed, not even to the orchestrator IP.
 	fw.addTapDropRule()

@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"path/filepath"
 
 	"github.com/containernetworking/plugins/pkg/ns"
 	"github.com/vishvananda/netlink"
@@ -33,19 +32,26 @@ func (s *Slot) FlushConntrack(ctx context.Context) error {
 	))
 	defer span.End()
 
-	return errors.Join(s.flushNamespaceConntrack(), s.deleteHostConntrack())
+	return errors.Join(s.flushNamespaceConntrack(ctx, false), s.deleteHostConntrack())
 }
 
 // flushNamespaceConntrack empties the table inside the sandbox's namespace,
-// which tracks nothing but this sandbox's flows.
-func (s *Slot) flushNamespaceConntrack() error {
-	n, err := ns.GetNS(filepath.Join(NetNamespacesDir, s.NamespaceID()))
+// which tracks nothing but this sandbox's flows. The namespace of an external
+// netns slot is the CRI one, which need not be under NetNamespacesDir. With
+// viaFirewall the request goes through the slot firewall's sticky connection
+// when E2B_FW_STICKY_CT_FLUSH allows it.
+func (s *Slot) flushNamespaceConntrack(ctx context.Context, viaFirewall bool) error {
+	n, err := ns.GetNS(s.NamespacePath())
 	if err != nil {
 		return fmt.Errorf("failed to get slot network namespace '%s': %w", s.NamespaceID(), err)
 	}
 	defer n.Close()
 
 	err = n.Do(func(_ ns.NetNS) error {
+		if viaFirewall && s.Firewall != nil && s.Firewall.flushConntrack(ctx) {
+			return nil
+		}
+
 		// netlink opens a socket per request as long as the package handle
 		// owns none, so this lands in the namespace this callback runs in
 		// rather than in the host's.

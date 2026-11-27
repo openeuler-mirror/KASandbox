@@ -82,6 +82,8 @@ type Slot struct {
 	// firewallCustomRules is used to track if custom firewall rules are set for the slot and need a cleanup.
 	firewallCustomRules atomic.Bool
 
+	slotExt
+
 	// egressDSCP is the class the slot's rule currently stamps (0 = no rule).
 	// Not a synchronization point: callers need exclusive slot ownership,
 	// which the pool guarantees between Get and the recycle give-back.
@@ -370,7 +372,7 @@ func (s *Slot) CloseFirewall() error {
 		return nil
 	}
 
-	if err := s.Firewall.Close(); err != nil {
+	if err := s.closeFirewallInNamespace(); err != nil {
 		return fmt.Errorf("error closing firewall: %w", err)
 	}
 	s.Firewall = nil
@@ -507,6 +509,7 @@ func (s *Slot) ConfigureInternet(ctx context.Context, network *orchestrator.Sand
 	if err != nil {
 		return fmt.Errorf("failed execution in network namespace '%s': %w", s.NamespaceID(), err)
 	}
+	s.egressDenied.Store(false)
 
 	return nil
 }
@@ -550,6 +553,7 @@ func (s *Slot) UpdateInternet(ctx context.Context, egress *orchestrator.SandboxN
 	if err != nil {
 		return fmt.Errorf("failed execution in network namespace '%s': %w", s.NamespaceID(), err)
 	}
+	s.egressDenied.Store(false)
 
 	return nil
 }
@@ -585,6 +589,7 @@ func (s *Slot) DenyEgress(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("failed execution in network namespace '%s': %w", s.NamespaceID(), err)
 	}
+	s.egressDenied.Store(true)
 
 	return nil
 }
@@ -614,6 +619,7 @@ func (s *Slot) ResetInternet(ctx context.Context) error {
 	}
 
 	s.firewallCustomRules.Store(false)
+	s.egressDenied.Store(false)
 
 	return nil
 }
