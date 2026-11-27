@@ -28,6 +28,7 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	"github.com/e2b-dev/infra/packages/shared/pkg/hostkernel"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
+	"github.com/e2b-dev/infra/packages/shared/pkg/perftrace"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
 	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
 )
@@ -133,6 +134,7 @@ type DirectPathMount struct {
 	dispatchers []*Dispatch
 	socksClient []*os.File
 	socksServer []io.Closer
+	directPathMountExt
 
 	handlersWg sync.WaitGroup
 }
@@ -200,8 +202,12 @@ func (d *DirectPathMount) Open(ctx context.Context) (retDeviceIndex uint32, err 
 
 	var deviceIndex uint32
 
+	var watch *connWatch
+
 	for {
+		_, endGetDevice := perftrace.Phase(ctx, "nbd get device")
 		deviceIndex, err = d.devicePool.GetDevice(ctx)
+		endGetDevice()
 		if err != nil {
 			return math.MaxUint32, err
 		}
@@ -218,15 +224,22 @@ func (d *DirectPathMount) Open(ctx context.Context) (retDeviceIndex uint32, err 
 		)
 		asyncWriteZeroes := d.featureFlags.BoolFlag(ctx, featureflags.NBDAsyncWriteZeroesFlag)
 
+		// One watch per attempt: the handlers of a failed attempt never arm it.
+		watch = &connWatch{}
+		attemptWatch := watch
+
 		for i := range connections {
-			// Create the socket pairs
-			sockPair, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_STREAM, 0)
+			// Create the socket pairs. Close-on-exec keeps them out of the
+			// Firecracker processes started later, which would otherwise hold
+			// the client end of every NBD device in use.
+			sockPair, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, 0)
 			if err != nil {
 				closeErr := closeSocketPairs(d.socksClient, d.socksServer)
 				releaseErr := d.devicePool.ReleaseDevice(ctx, deviceIndex)
 
 				return math.MaxUint32, errors.Join(err, closeErr, releaseErr)
 			}
+			tuneKernelSocket(sockPair[0])
 
 			client := os.NewFile(uintptr(sockPair[0]), "client")
 			server := os.NewFile(uintptr(sockPair[1]), "server")
@@ -248,6 +261,7 @@ func (d *DirectPathMount) Open(ctx context.Context) (retDeviceIndex uint32, err 
 			// Go 1.22+ loop variable fix doesn't apply).
 			devIdx := deviceIndex
 			// Start reading commands on the socket and dispatching them to our provider
+			attemptWatch.add()
 			d.handlersWg.Go(func() {
 				handleErr := dispatch.Handle(ctx)
 				// The error is expected to happen if the nbd (socket connection) is closed
@@ -256,6 +270,7 @@ func (d *DirectPathMount) Open(ctx context.Context) (retDeviceIndex uint32, err 
 					zap.Uint32("device_index", devIdx),
 					zap.Int("socket_index", i),
 				)
+				attemptWatch.done(handleErr == nil || ctx.Err() != nil)
 			})
 
 			d.socksServer = append(d.socksServer, serverc)
@@ -272,7 +287,9 @@ func (d *DirectPathMount) Open(ctx context.Context) (retDeviceIndex uint32, err 
 		serverFlags := nbdnl.FlagHasFlags | nbdnl.FlagCanMulticonn |
 			nbdnl.FlagSendTrim | flagSendWriteZeroes
 
-		idx, connectErr := nbdnl.Connect(deviceIndex, d.socksClient, uint64(size), 0, serverFlags, opts...)
+		_, endConnect := perftrace.Phase(ctx, "nbd netlink connect")
+		idx, connectErr := connectNetlink(deviceIndex, d.socksClient, uint64(size), 0, serverFlags, opts...)
+		endConnect()
 		if connectErr == nil {
 			// The idx should be the same as deviceIndex, because we are connecting to it,
 			// but we will use the one returned by nbdnl
@@ -312,9 +329,11 @@ func (d *DirectPathMount) Open(ctx context.Context) (retDeviceIndex uint32, err 
 	}
 
 	// Wait until it's connected...
+	_, endWaitConnected := perftrace.Phase(ctx, "nbd wait connected")
 	for {
 		select {
 		case <-ctx.Done():
+			endWaitConnected()
 			closeErr := d.closeConnected(ctx, deviceIndex, "wait_connected")
 
 			return math.MaxUint32, errors.Join(ctx.Err(), closeErr)
@@ -323,13 +342,17 @@ func (d *DirectPathMount) Open(ctx context.Context) (retDeviceIndex uint32, err 
 
 		telemetry.ReportEvent(ctx, "waiting for NBD connection")
 
-		s, err := nbdnl.Status(deviceIndex)
-		if err == nil && s.Connected {
+		// The kernel adds the pid attribute while it starts the device and removes it
+		// when the last config reference goes, i.e. it tracks the same state as the
+		// netlink status. Reading it keeps the process-wide netlink connection, whose
+		// lock every Connect and Status of every sandbox queues on, for the connects.
+		if connected, err := isDeviceConnectedIn(sysBlockDir, deviceIndex); err == nil && connected {
 			break
 		}
 
 		time.Sleep(nbdStatusPollInterval)
 	}
+	endWaitConnected()
 
 	telemetry.ReportEvent(ctx, "connected to NBD")
 
@@ -350,6 +373,11 @@ func (d *DirectPathMount) Open(ctx context.Context) (retDeviceIndex uint32, err 
 	}
 
 	d.deviceFile = deviceFile
+
+	if failFastDeadConn {
+		d.watch = watch
+		watch.arm(deviceIndex, func(idx uint32) { d.disconnectDead(ctx, idx) })
+	}
 
 	return deviceIndex, nil
 }
@@ -450,9 +478,12 @@ func invalidateDevice(file *os.File) error {
 	return unix.IoctlSetInt(int(file.Fd()), unix.BLKFLSBUF, 0)
 }
 
-func (d *DirectPathMount) Close(ctx context.Context) error {
-	ctx, span := tracer.Start(ctx, "direct-path-mount-close")
-	defer span.End()
+// Quiesce writes back and closes the device descriptor and stops the server:
+// once it returns, no read or write reaches the backend any more, and the
+// content of the backend cache is final.
+func (d *DirectPathMount) Quiesce(ctx context.Context) error {
+	ctx, span, endSpan := startQuiesceSpan(ctx)
+	defer endSpan()
 
 	var errs []error
 
@@ -495,7 +526,10 @@ func (d *DirectPathMount) Close(ctx context.Context) error {
 		})
 
 		telemetry.ReportEvent(ctx, "flushing NBD device writeback")
-		if syncErr := d.deviceFile.Sync(); syncErr != nil {
+		_, endDevSync := perftrace.Phase(ctx, "device fsync")
+		syncErr := d.deviceFile.Sync()
+		endDevSync()
+		if syncErr != nil {
 			// Mark the span the way Flush does: the backend is missing writes
 			// the guest was told had landed. The error also returns below.
 			span.SetAttributes(attribute.Int64("nbd.device_index", int64(idx)))
@@ -505,14 +539,22 @@ func (d *DirectPathMount) Close(ctx context.Context) error {
 			errs = append(errs, fmt.Errorf("sync NBD device: %w", syncErr))
 		}
 
-		stage.Store("invalidate")
-		if invalidateErr := invalidateDevice(d.deviceFile); invalidateErr != nil {
-			errs = append(errs, fmt.Errorf("flush NBD device buffers: %w", invalidateErr))
+		if !skipFlushBuf {
+			stage.Store("invalidate")
+			_, endInvalidate := perftrace.Phase(ctx, "device flush buffers")
+			invalidateErr := invalidateDevice(d.deviceFile)
+			endInvalidate()
+			if invalidateErr != nil {
+				errs = append(errs, fmt.Errorf("flush NBD device buffers: %w", invalidateErr))
+			}
 		}
 
 		stage.Store("descriptor_close")
 		telemetry.ReportEvent(ctx, "closing NBD device descriptor")
-		if err := d.deviceFile.Close(); err != nil {
+		_, endDevClose := perftrace.Phase(ctx, "device close")
+		err := d.deviceFile.Close()
+		endDevClose()
+		if err != nil {
 			errs = append(errs, fmt.Errorf("error closing NBD device: %w", err))
 		}
 
@@ -528,6 +570,9 @@ func (d *DirectPathMount) Close(ctx context.Context) error {
 		d.deviceFile = nil
 	}
 
+	// The handlers are stopped below on purpose: no early disconnect from here on.
+	d.watch.disarm()
+
 	// Cancel the context, which will stop waiting on pending readAt/writeAt...
 	telemetry.ReportEvent(ctx, "canceling context")
 	if d.cancelfn != nil {
@@ -538,17 +583,17 @@ func (d *DirectPathMount) Close(ctx context.Context) error {
 	// from reporting every socket as already closed, which the Open error path
 	// would otherwise trigger for every caller that also closes on failure.
 	telemetry.ReportEvent(ctx, "closing socket pairs server")
-	for _, v := range d.socksServer {
-		err := v.Close()
-		if err != nil {
-			errs = append(errs, fmt.Errorf("error closing server pair: %w", err))
-		}
+	kept, closeErrs := stopServing(d.socksServer, quietDisconnect)
+	errs = append(errs, closeErrs...)
+	if kept != nil {
+		d.keptServer = kept
 	}
 
 	d.socksServer = nil
 
 	// Now wait until the handlers return
 	telemetry.ReportEvent(ctx, "await handlers return")
+	_, endHandlers := perftrace.Phase(ctx, "wait handlers and drain")
 	d.handlersWg.Wait()
 
 	// Now wait for any pending responses to be sent
@@ -556,10 +601,32 @@ func (d *DirectPathMount) Close(ctx context.Context) error {
 	for _, d := range d.dispatchers {
 		d.Drain()
 	}
+	endHandlers()
+
+	return errors.Join(errs...)
+}
+
+// Teardown disconnects the NBD device in the kernel, closes the client sockets
+// and then returns the device to the device pool; call it after Quiesce. The
+// pool does not hand the device out again before it is returned.
+func (d *DirectPathMount) Teardown(ctx context.Context) error {
+	var errs []error
+
+	idx := d.deviceIndex
+
+	// The device goes back to the pool below; nothing may disconnect it after.
+	d.watch.disarm()
 
 	// Disconnect NBD
 	if idx != math.MaxUint32 {
-		err := disconnectNBDWithTimeout(ctx, idx, disconnectTimeout)
+		var err error
+		stopGuard := d.keptServer.guard(quietDisconnectGrace)
+		if d.disconnectSent {
+			err = waitDisconnected(ctx, idx, disconnectTimeout)
+		} else {
+			err = disconnectNBDWithTimeout(ctx, idx, disconnectTimeout)
+		}
+		stopGuard()
 		if err != nil {
 			if ferr := ForceDisconnect(ctx, idx); ferr != nil {
 				errs = append(errs, fmt.Errorf("error disconnecting NBD: %w", errors.Join(err, ferr)))
@@ -571,6 +638,11 @@ func (d *DirectPathMount) Close(ctx context.Context) error {
 			}
 		}
 	}
+
+	// The server ends Quiesce kept open go only now that the disconnect has
+	// been requested.
+	errs = append(errs, d.keptServer.close()...)
+	d.keptServer = nil
 
 	// Close all client socket pairs...
 	telemetry.ReportEvent(ctx, "closing socket pairs client")
@@ -586,6 +658,8 @@ func (d *DirectPathMount) Close(ctx context.Context) error {
 	// Release the device back to the pool, retry if it is in use
 	if idx != math.MaxUint32 {
 		telemetry.ReportEvent(ctx, "releasing device to the pool")
+		_, endRelease := perftrace.Phase(ctx, "release device")
+		defer endRelease()
 		err := d.devicePool.ReleaseDevice(ctx, idx,
 			WithInfiniteRetry(),
 			WithTimeout(mountReleaseTimeout),
@@ -599,16 +673,33 @@ func (d *DirectPathMount) Close(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
+// Close runs Quiesce and then Teardown.
+func (d *DirectPathMount) Close(ctx context.Context) error {
+	ctx, span := tracer.Start(ctx, "direct-path-mount-close")
+	defer span.End()
+
+	return errors.Join(d.Quiesce(withinClose(ctx)), d.Teardown(ctx))
+}
+
 func disconnectNBDWithTimeout(ctx context.Context, deviceIndex uint32, timeout time.Duration) error {
 	// Now ask to disconnect
 	telemetry.ReportEvent(ctx, "disconnecting NBD")
-	err := nbdnl.Disconnect(deviceIndex)
+	_, endNetlink := perftrace.Phase(ctx, "netlink disconnect")
+	err := disconnectNetlink(deviceIndex)
+	endNetlink()
 	if err != nil {
 		return err
 	}
 
+	return waitDisconnected(ctx, deviceIndex, timeout)
+}
+
+// waitDisconnected waits until the device no longer shows as connected.
+func waitDisconnected(ctx context.Context, deviceIndex uint32, timeout time.Duration) error {
 	// Wait until it's completely disconnected...
 	telemetry.ReportEvent(ctx, "waiting for complete disconnection")
+	_, endWaitDisc := perftrace.Phase(ctx, "wait disconnected")
+	defer endWaitDisc()
 	ctxTimeout, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	for {
@@ -618,8 +709,8 @@ func disconnectNBDWithTimeout(ctx context.Context, deviceIndex uint32, timeout t
 		default:
 		}
 
-		s, err := nbdnl.Status(deviceIndex)
-		if err == nil && !s.Connected {
+		// See the connect wait in Open for why this does not ask over netlink.
+		if connected, err := isDeviceConnectedIn(sysBlockDir, deviceIndex); err == nil && !connected {
 			break
 		}
 		time.Sleep(nbdStatusPollInterval)

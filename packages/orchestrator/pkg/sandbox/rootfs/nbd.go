@@ -18,6 +18,7 @@ import (
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/nbd"
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
+	"github.com/e2b-dev/infra/packages/shared/pkg/perftrace"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage/header"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
 	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
@@ -36,8 +37,9 @@ type NBDProvider struct {
 	cachePath string
 	sealGen   atomic.Int64
 
-	finishedOperations chan struct{}
+	finishedOperations chan error // the error of flushing the device to the cache
 	devicePool         *nbd.DevicePool
+	exitWait           func(context.Context) // see SetFCExitWait
 }
 
 func NewNBDProvider(ctx context.Context, rootfs block.ReadonlyDevice, cachePath string, devicePool *nbd.DevicePool, featureFlags *featureflags.Client) (Provider, error) {
@@ -62,7 +64,7 @@ func NewNBDProvider(ctx context.Context, rootfs block.ReadonlyDevice, cachePath 
 		overlay:            overlay,
 		featureFlags:       featureFlags,
 		ready:              utils.NewSetOnce[string](),
-		finishedOperations: make(chan struct{}, 1),
+		finishedOperations: make(chan error, 1),
 		blockSize:          blockSize,
 		cachePath:          cachePath,
 		devicePool:         devicePool,
@@ -87,21 +89,30 @@ func (o *NBDProvider) ejectAndStopSandbox(
 	ctx context.Context,
 	closeSandbox func(ctx context.Context) error,
 ) (*block.Cache, error) {
+	_, endEject := perftrace.Phase(ctx, "eject cache")
 	cache, err := o.overlay.EjectCache()
+	endEject()
 	if err != nil {
 		return nil, fmt.Errorf("error ejecting cache: %w", err)
 	}
 
+	// The stop runs in another goroutine; its steps go under this phase.
+	stopCtx, endStop := perftrace.Phase(ctx, "stop sandbox and release device")
+	defer endStop()
+
 	// the error is already logged in go routine in SandboxCreate handler
 	go func() {
-		err := closeSandbox(ctx)
+		err := closeSandbox(stopCtx)
 		if err != nil {
 			logger.L().Error(ctx, "error stopping sandbox on cow export", zap.Error(err))
 		}
 	}()
 
 	select {
-	case <-o.finishedOperations:
+	case flushErr := <-o.finishedOperations:
+		if err := rejectUnflushed(ctx, cache, flushErr); err != nil {
+			return nil, err
+		}
 	case <-ctx.Done():
 		// Close the cache to avoid leaking the mmaped memory. Log an error
 		// if that failed
@@ -130,6 +141,8 @@ func (o *NBDProvider) ExportDiff(
 		return nil, err
 	}
 
+	_, endExport := perftrace.Phase(ctx, "export cache diff")
+	defer endExport()
 	m, err := cache.ExportToDiff(ctx, out)
 	if err != nil {
 		// Close the cache to avoid leaking the mmaped memory. Log an error
@@ -242,19 +255,29 @@ func (o *NBDProvider) Close(ctx context.Context) error {
 
 	var errs []error
 
-	err := o.sync(ctx)
+	async := nbd.AsyncTeardown()
+
+	_, endSync := perftrace.Phase(ctx, "cow sync")
+	err := o.closeSync(ctx, async)
+	endSync()
+	flushErr := err
 	if err != nil {
 		errs = append(errs, fmt.Errorf("error flushing cow device: %w", err))
 	}
 
-	err = o.mnt.Close(ctx)
+	mntCtx, endMnt := perftrace.Phase(ctx, "nbd mount close")
+	err = o.closeMount(mntCtx, async)
+	endMnt()
 	if err != nil {
 		errs = append(errs, fmt.Errorf("error closing overlay mount: %w", err))
 	}
 
-	o.finishedOperations <- struct{}{}
+	o.finishedOperations <- flushErr
+	o.teardownLater(ctx, async)
 
+	_, endOverlay := perftrace.Phase(ctx, "overlay close")
 	err = o.overlay.Close()
+	endOverlay()
 	if err != nil {
 		errs = append(errs, fmt.Errorf("error closing overlay cache: %w", err))
 	}

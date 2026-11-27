@@ -176,6 +176,9 @@ func (d *Dispatch) Handle(ctx context.Context) error {
 	poolBuf := dispatchBufPool.Get().(*[]byte)
 	defer dispatchBufPool.Put(poolBuf)
 	buffer := *poolBuf
+	if writeBufPool {
+		prefault(buffer)
+	}
 	wp := 0
 
 	request := Request{}
@@ -236,7 +239,7 @@ func (d *Dispatch) Handle(ctx context.Context) error {
 					return fmt.Errorf("nbd write request length %d exceeds maximum %d", request.Length, dispatchMaxWriteBufferSize)
 				}
 
-				data := make([]byte, request.Length)
+				data := getWriteBuf(int(request.Length))
 
 				dataCopied := copy(data, buffer[rp:wp])
 
@@ -393,11 +396,15 @@ func (d *Dispatch) cmdWrite(ctx context.Context, cmdHandle uint64, cmdFrom uint6
 		go func() {
 			// Even a write can fault: a store to a non-resident page pages
 			// it in first.
-			errchan <- block.RunFaultSafe(ctx, func() error {
+			err := block.RunFaultSafe(ctx, func() error {
 				_, writeErr := d.prov.WriteAt(data, int64(from))
 
 				return writeErr
 			})
+			// WriteAt has copied the payload; only this goroutine still held
+			// it (a cancelled wait below does not touch its contents).
+			putWriteBuf(data)
+			errchan <- err
 		}()
 
 		// Wait until either the WriteAt completed, or our context is cancelled...

@@ -38,7 +38,8 @@ func NewFromFd(fd int) (*Memfd, error) {
 
 		return nil, fmt.Errorf("fstat memfd: %w", err)
 	}
-	b, err := unix.Mmap(fd, 0, int(st.Size), unix.PROT_READ, unix.MAP_SHARED)
+	// MAP_NORESERVE: a huge page memfd would otherwise reserve the whole guest memory up front.
+	b, err := unix.Mmap(fd, 0, int(st.Size), unix.PROT_READ, unix.MAP_SHARED|unix.MAP_NORESERVE)
 	if err != nil {
 		_ = unix.Close(fd)
 
@@ -150,6 +151,9 @@ func newCacheFromMemfd(
 }
 
 func copyFromMemfd(ctx context.Context, cache *Cache, memfd *Memfd, dirty *roaring.Bitmap, blockSize int64) error {
+	if copyMemfdWorkers > 1 {
+		return copyFromMemfdSegments(ctx, cache, memfd, dirty, blockSize)
+	}
 	var cacheOff int64
 	for r := range BitsetRanges(dirty, blockSize) {
 		if err := ctx.Err(); err != nil {
@@ -177,6 +181,7 @@ type MemfdCache struct {
 	cache  *Cache
 	cancel context.CancelFunc
 	done   *utils.SetOnce[struct{}]
+	memfdCacheExt
 }
 
 // NewCacheFromMemfdAsync starts the memfd→cache copy on a goroutine so
@@ -201,6 +206,8 @@ func NewCacheFromMemfdAsync(
 	if err != nil {
 		return nil, errors.Join(err, memfd.Close())
 	}
+	ready := utils.NewSetOnce[struct{}]()
+	_ = ready.SetValue(struct{}{})
 	done := utils.NewSetOnce[struct{}]()
 	if dirty.IsEmpty() {
 		if closeErr := memfd.Close(); closeErr != nil {
@@ -208,12 +215,12 @@ func NewCacheFromMemfdAsync(
 		}
 		_ = done.SetValue(struct{}{})
 
-		return &MemfdCache{cache: cache, done: done}, nil
+		return &MemfdCache{cache: cache, done: done, memfdCacheExt: memfdCacheExt{blockSize: blockSize, ready: ready}}, nil
 	}
 
 	// Detach from the request context so the copy outlives Pause.
 	copyCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
-	m := &MemfdCache{cache: cache, cancel: cancel, done: done}
+	m := &MemfdCache{cache: cache, cancel: cancel, done: done, memfdCacheExt: memfdCacheExt{blockSize: blockSize, ready: ready}}
 
 	go m.runCopy(copyCtx, memfd, dirty, blockSize)
 
@@ -256,6 +263,9 @@ func (m *MemfdCache) Close() error {
 		m.cancel()
 		<-m.done.Done
 	}
+	if m.cache == nil { // the skip-unchanged copy stopped before it created the cache
+		return nil
+	}
 
 	return m.cache.Close()
 }
@@ -276,8 +286,15 @@ func (m *MemfdCache) FileSize(ctx context.Context) (int64, error) {
 	return m.cache.FileSize(ctx)
 }
 
-func (m *MemfdCache) BlockSize() int64     { return m.cache.BlockSize() }
-func (m *MemfdCache) Size() (int64, error) { return m.cache.Size() }
+func (m *MemfdCache) BlockSize() int64 { return m.blockSize }
+
+func (m *MemfdCache) Size() (int64, error) {
+	if _, err := m.ready.WaitWithContext(context.Background()); err != nil {
+		return 0, err
+	}
+
+	return m.cache.Size()
+}
 
 // DedupedMemfdCache runs compare+drain on a goroutine; metaOut resolves
 // after compare, reads against the cache block on done until drain finishes.

@@ -68,7 +68,7 @@ func (f *LocalDiffFile) CloseToDiff(
 		}
 	}()
 
-	err := f.File.Sync()
+	err := f.syncCacheFile()
 	if err != nil {
 		return nil, fmt.Errorf("failed to sync file: %w", err)
 	}
