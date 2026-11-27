@@ -66,6 +66,7 @@ func (f JSONFlag) Fallback() ldvalue.Value {
 
 func NewJSONFlag(name string, fallback ldvalue.Value) JSONFlag {
 	flag := JSONFlag{name: name, fallback: fallback}
+	flagKinds.Store(name, jsonFlagKind)
 	builder := launchDarklyOfflineStore.Flag(flag.name).ValueForAll(fallback)
 	launchDarklyOfflineStore.Update(builder)
 
@@ -122,6 +123,7 @@ func envBoolOr(key string, fallback bool) bool {
 
 func NewBoolFlag(name string, fallback bool) BoolFlag {
 	flag := BoolFlag{name: name, fallback: fallback}
+	flagKinds.Store(name, boolFlagKind)
 	builder := launchDarklyOfflineStore.Flag(flag.name).VariationForAll(fallback)
 	launchDarklyOfflineStore.Update(builder)
 
@@ -439,6 +441,7 @@ func (f IntFlag) Fallback() int {
 
 func NewIntFlag(name string, fallback int) IntFlag {
 	flag := IntFlag{name: name, fallback: fallback}
+	flagKinds.Store(name, intFlagKind)
 	builder := launchDarklyOfflineStore.Flag(flag.name).ValueForAll(ldvalue.Int(fallback))
 	launchDarklyOfflineStore.Update(builder)
 
@@ -614,7 +617,9 @@ var (
 
 	// MaxStartingInstancesPerNode limits concurrent sandbox start/resume operations on a single orchestrator node.
 	// Must be > 0.
-	MaxStartingInstancesPerNode = NewIntFlag("max-starting-instances-per-node", 30)
+	// The default is effectively no limit, so a production node never turns
+	// starts away for want of a slot; benchmarks set MAX_STARTING_INSTANCES_PER_NODE.
+	MaxStartingInstancesPerNode = NewIntFlag("max-starting-instances-per-node", 100000)
 
 	// MaxConcurrentEvictions caps the number of sandbox evictions that can run
 	// in parallel per API instance. Excess items remain expired in the store
@@ -722,6 +727,7 @@ func (f StringFlag) Fallback() string {
 
 func NewStringFlag(name string, fallback string) StringFlag {
 	flag := StringFlag{name: name, fallback: fallback}
+	flagKinds.Store(name, stringFlagKind)
 	builder := launchDarklyOfflineStore.Flag(flag.name).ValueForAll(ldvalue.String(fallback))
 	launchDarklyOfflineStore.Update(builder)
 

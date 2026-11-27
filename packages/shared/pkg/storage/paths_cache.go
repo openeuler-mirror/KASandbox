@@ -2,7 +2,6 @@ package storage
 
 import (
 	"fmt"
-	"os"
 	"path/filepath"
 
 	"github.com/google/uuid"
@@ -31,7 +30,7 @@ func (p Paths) Cache(config Config) (CachePaths, error) {
 
 	cacheDir := paths.cacheDir()
 
-	err = os.MkdirAll(cacheDir, os.ModePerm)
+	err = mkdirCacheDir(cacheDir)
 	if err != nil {
 		return CachePaths{}, fmt.Errorf("failed to create cache dir '%s': %w", cacheDir, err)
 	}
@@ -52,5 +51,5 @@ func (c CachePaths) cacheDir() string {
 }
 
 func (c CachePaths) Close() error {
-	return os.RemoveAll(c.cacheDir())
+	return c.removeDirs()
 }

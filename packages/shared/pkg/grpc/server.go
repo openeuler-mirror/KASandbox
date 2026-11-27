@@ -13,7 +13,9 @@ import (
 	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/metadata"
 
+	"github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
+	"github.com/e2b-dev/infra/packages/shared/pkg/perftrace"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
 )
 
@@ -108,6 +110,13 @@ func NewGRPCServer(tel *telemetry.Client, opts ...ServerOption) *grpc.Server {
 			MaxConnectionAge:  0, // 0 = do not forcibly close active connections
 			MaxConnectionIdle: 0, // 0 = do not forcibly close idle connections
 		}),
+		// Timing only: records when a sandbox create request arrives, so the
+		// handler can add the time before it is entered (see perftrace).
+		grpc.StatsHandler(perftrace.NewGRPCServerHandler(
+			orchestrator.SandboxService_Create_FullMethodName,
+			orchestrator.SandboxService_Pause_FullMethodName,
+			orchestrator.SandboxService_Checkpoint_FullMethodName,
+		)),
 		grpc.StatsHandler(
 			NewStatsWrapper(
 				otelgrpc.NewServerHandler(otelOpts...))),
