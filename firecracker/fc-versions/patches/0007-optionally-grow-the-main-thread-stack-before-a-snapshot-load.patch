@@ -1,0 +1,120 @@
+Subject: fc: optionally grow the main thread stack before a snapshot load
+
+---
+diff --git a/docs/snapshotting/snapshot-support.md b/docs/snapshotting/snapshot-support.md
+index 3d925bc..55d449b 100644
+--- a/docs/snapshotting/snapshot-support.md
++++ b/docs/snapshotting/snapshot-support.md
+@@ -522,6 +522,14 @@ behaves as usual.
+   any durable copy as a file of its own. Under concurrent snapshots the `fsync`
+   waits for the filesystem journal commit, and with it for the data the other
+   snapshots are writing back. Any value other than `1` has no effect.
++- `FC_PREGROW_STACK_KB`: a number of KiB, at most 4096. Before it maps guest
++  memory for a snapshot load, Firecracker touches that much of its main
++  thread's stack below the current frame, so the stack mapping grows then.
++  Restoring the devices grows the stack by a few hundred KiB, and each growth
++  takes the write side of the process `mmap_lock`; with a userfaultfd memory
++  backend that write lock queues behind the parent's `UFFDIO_COPY` calls, which
++  hold the read side, and the copies that come after it queue behind it. Unset,
++  `0` or a value that does not parse has no effect.
+ 
+ ## Provisioning host disk space for snapshots
+ 
+diff --git a/src/vmm/src/persist/mod.rs b/src/vmm/src/persist/mod.rs
+index 605e2ed..94852c8 100644
+--- a/src/vmm/src/persist/mod.rs
++++ b/src/vmm/src/persist/mod.rs
+@@ -371,6 +371,46 @@ pub enum RestoreFromSnapshotGuestMemoryError {
+     Uffd(#[from] GuestMemoryFromUffdError),
+ }
+ 
++/// Upper bound for FC_PREGROW_STACK_KB, well below the default 8 MiB main thread stack limit.
++const PREGROW_STACK_MAX_KIB: usize = 4096;
++/// Stack bytes each level of [`pregrow_stack`] touches.
++const PREGROW_STACK_FRAME: usize = 64 * 1024;
++/// Distance between two touches; the smallest page size Firecracker runs with.
++const PREGROW_STACK_STRIDE: usize = 4096;
++
++/// KiB of stack to grow before a snapshot load, from the value of FC_PREGROW_STACK_KB; none, 0 or
++/// a value that does not parse means none, and the value is capped at [`PREGROW_STACK_MAX_KIB`].
++fn pregrow_stack_kib(value: Option<&str>) -> usize {
++    value
++        .and_then(|value| value.trim().parse::<usize>().ok())
++        .map_or(0, |kib| kib.min(PREGROW_STACK_MAX_KIB))
++}
++
++/// Writes one byte per [`PREGROW_STACK_STRIDE`] into about `kib` KiB of the calling thread's stack
++/// below the current frame, from the top down, so that the stack mapping is grown now.
++///
++/// The main thread's stack grows on demand, and every growth takes the write side of the process
++/// mmap_lock. Restoring the devices of a snapshot grows it by a few hundred KiB, page by page,
++/// while the uffd handler is already installing guest pages with UFFDIO_COPY, which holds the read
++/// side for each copy: each growth waits for the copies in flight, and the copies queued behind
++/// the waiting writer wait for it. Growing the stack before guest memory is registered with the
++/// uffd takes the write lock while nothing else is using the mapping.
++#[inline(never)]
++fn pregrow_stack(kib: usize) {
++    let mut frame = [0u8; PREGROW_STACK_FRAME];
++    let mut offset = frame.len();
++    while offset > 0 {
++        offset = offset.saturating_sub(PREGROW_STACK_STRIDE);
++        // SAFETY: offset is below frame.len(), so the write stays inside the array.
++        unsafe { std::ptr::write_volatile(frame.as_mut_ptr().add(offset), 1) };
++    }
++    if kib > PREGROW_STACK_FRAME / 1024 {
++        pregrow_stack(kib - PREGROW_STACK_FRAME / 1024);
++    }
++    // Keeps the frame alive across the call above, so that the call is not turned into a jump.
++    std::hint::black_box(&frame);
++}
++
+ /// Loads a Microvm snapshot producing a 'paused' Microvm.
+ pub fn restore_from_snapshot(
+     instance_info: &InstanceInfo,
+@@ -379,6 +419,16 @@ pub fn restore_from_snapshot(
+     params: &LoadSnapshotParams,
+     vm_resources: &mut VmResources,
+ ) -> Result<Arc<Mutex<Vmm>>, RestoreFromSnapshotError> {
++    let pregrow_kib = pregrow_stack_kib(std::env::var("FC_PREGROW_STACK_KB").ok().as_deref());
++    if pregrow_kib > 0 {
++        let start = Instant::now();
++        pregrow_stack(pregrow_kib);
++        info!(
++            "Grew the stack by {} KiB before the snapshot load in {} us",
++            pregrow_kib,
++            start.elapsed().as_micros()
++        );
++    }
+     let mut microvm_state = snapshot_state_from_file(&params.snapshot_path)?;
+     for entry in &params.network_overrides {
+         microvm_state
+@@ -794,6 +844,29 @@ mod tests {
+         vmm
+     }
+ 
++    #[test]
++    fn test_pregrow_stack_kib() {
++        assert_eq!(pregrow_stack_kib(None), 0);
++        assert_eq!(pregrow_stack_kib(Some("")), 0);
++        assert_eq!(pregrow_stack_kib(Some("abc")), 0);
++        assert_eq!(pregrow_stack_kib(Some("-1")), 0);
++        assert_eq!(pregrow_stack_kib(Some("0")), 0);
++        assert_eq!(pregrow_stack_kib(Some("512")), 512);
++        assert_eq!(pregrow_stack_kib(Some(" 256\n")), 256);
++        assert_eq!(pregrow_stack_kib(Some("100000")), PREGROW_STACK_MAX_KIB);
++    }
++
++    #[test]
++    fn test_pregrow_stack() {
++        // Runs on a test thread with a fixed-size stack (2 MiB by default), so this only checks
++        // that the recursion ends and stays within its frames; a size that is not a multiple of
++        // the frame rounds up to whole frames.
++        pregrow_stack(1);
++        pregrow_stack(64);
++        pregrow_stack(200);
++        pregrow_stack(512);
++    }
++
+     #[test]
+     fn test_microvm_state_snapshot() {
+         let vmm = default_vmm_with_devices();

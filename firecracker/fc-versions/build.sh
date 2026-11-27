@@ -31,6 +31,7 @@ esac
 git clone "https://x-access-token:${FIRECRACKER_REPO_TOKEN}@${FIRECRACKER_REPO_HOST}" firecracker
 cd firecracker
 git checkout "$commit_hash"
+for p in ../patches/*.patch; do if [[ -e "$p" ]]; then git apply "$p"; fi; done # see README.md, Patches
 
 out_dir="../builds/${version_name}/${arch}"
 mkdir -p "$out_dir"
