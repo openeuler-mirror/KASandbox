@@ -85,9 +85,9 @@ AgentENV 与 E2B、CubeSandbox 可共享 cri-multiplex。各后端有自己的 R
 
 ### 2.3 K8S 快速上手
 
-1. 在 AgentENV 节点启用 `agentenv` handler，确认 kubelet 指向 cri-multiplex。
-2. 创建 `agentenv` RuntimeClass。需要 Webhook 准入时，启用统一 `e2b-webhook` 的 AgentENV provider。配置见[第 8 章](#8-部署k8s-模式)。
-3. 使用 `runtimeClassName: agentenv`，在 `sandbox.cri/template` 填写模板 ID 或别名。[创建测试 Pod](#92-通过-k8s-pod-创建和删除)，等待 Ready 后删除。
+1. 按第 4 至 6 章在目标节点检查 KVM 和 ublk、安装并激活 Runtime、准备模板。
+2. 按[第 8 章](#8-部署k8s-模式)在 cri-multiplex 启用 `agentenv` handler，确认 kubelet 指向该 mux，并检查集群中是否已有 `agentenv` RuntimeClass。
+3. 使用 `runtimeClassName: agentenv`，在 `sandbox.cri/template` 填写模板 ID 或别名。[创建测试 Pod](#92-通过-k8s-pod-创建和删除)，等待 Ready 后用 SDK 执行命令，再删除 Pod。需要验证模板准入时，再启用统一 `e2b-webhook`。
 
 ---
 
@@ -126,6 +126,8 @@ AgentENV 使用 Runtime 原生网络，AgentENV Pod 无需配置 CNI 或 HostPor
 | AgentENV CRI 补丁包或 `agentenv` RPM | 在已有 AgentENV v0.2.4 安装上启用 Runtime 接口，沿用 `aenv.service` |
 | `KASandbox` RPM | cri-multiplex、统一 `e2b-webhook` 的程序和部署配置 |
 
+两类制品分别安装。AgentENV 的原生 CLI、Firecracker、客户机内核和 ublk daemon 由原生 AgentENV 安装提供。宿主机的 `ublk_drv` 由节点管理员准备。
+
 ---
 
 ## 4. 环境准备
@@ -139,6 +141,8 @@ AgentENV 使用 Runtime 原生网络，AgentENV Pod 无需配置 CNI 或 HostPor
 
 ### 4.2 设置前提（安装前必做）
 
+在准备运行 Sandbox 的宿主机执行。下面用 AgentENV 默认数据目录举例，自定义安装使用实际目录。
+
 ```bash
 uname -m
 uname -r
@@ -147,7 +151,9 @@ ls -l /dev/kvm /dev/ublk-control
 df -h /var/lib/aenv
 ```
 
-在维护窗口暂停向目标节点提交新的 AgentENV 请求，等待在途操作结束并清理已有 AgentENV Sandbox。备份原有 AgentENV 程序和配置，记录 systemd、kubelet 和 Webhook 配置。重启共享 cri-multiplex 或切换 kubelet endpoint 前，协调同节点上的其他后端与工作负载。
+先用 `uname -m` 选择制品架构，再用 `uname -r` 核对宿主内核。若原生 `aenv.service` 尚未安装，先按第 4.1 节完成原生部署。若已有原生服务，可用 `sudo systemctl show aenv.service -p User -p Group` 查看运行账号，核对该账号对 KVM 和 ublk 控制设备的读写权限。
+
+安装或切换版本前，暂停向目标节点提交新的 AgentENV 请求，等待在途操作结束，按实例的创建方式删除仍在运行的 Sandbox。Kubernetes 创建的实例应通过删除对应 Pod 回收。确认 AgentENV Sandbox 已排空，再备份原生程序和配置。节点上的 cri-multiplex 可能同时承载 CubeSandbox、E2B 或普通容器。重启共享 mux 或切换 kubelet endpoint 前，先记录当前配置并协调维护窗口。
 
 #### 检查宿主机 ublk
 
@@ -240,7 +246,7 @@ sudo journalctl -k -b -n 50 --no-pager
 
 ### 4.3 部署与验证工具
 
-本机 CRI 冒烟需要 `crictl` 和 `jq`。Kubernetes 部署另需 `kubectl` 和可用的集群。启用普通 AgentENV Pod 的统一 Webhook 准入规则时，集群需为 Kubernetes 1.30 或更新版本。
+本机 CRI 冒烟需要 `crictl` 和 `jq`，SDK 验证需要 Python 3 和 E2B SDK。用 Admin v2 将 CRI Sandbox ID 查成 AgentENV 原生 ID 时，需要 `grpcurl`。Kubernetes 部署另需 `kubectl` 和可用的集群。启用普通 AgentENV Pod 的统一 Webhook 准入规则时，集群需为 Kubernetes 1.30 或更新版本。
 
 ---
 
@@ -250,33 +256,43 @@ sudo journalctl -k -b -n 50 --no-pager
 
 ### 5.1 补丁包安装
 
-从可信制品源取得补丁包及对应的 SHA-256 校验文件。以下以 `0.2.4-cri.17` 的 aarch64 制品为例，执行时按实际文件名调整。校验和预检均成功后再运行安装。
+将与目标节点架构匹配的补丁包和 SHA-256 校验文件放在同一目录，进入该目录执行。先校验下载文件，再解包并执行预检。把 `package` 改成下载的文件名去掉 `.tar.gz` 后的部分。
 
 ```bash
-package=agentenv-cri-runtime-patch-0.2.4-cri.17-linux-aarch64
+package='agentenv-cri-runtime-patch-<Runtime版本>-linux-<架构>'
 sha256sum -c "$package.tar.gz.sha256" &&
   tar -xzf "$package.tar.gz" &&
   cd "$package" &&
-  sudo ./install.sh --dry-run &&
-  sudo ./install.sh
+  sudo ./install.sh --dry-run
 ```
 
-安装脚本会备份原生程序和配置并重启 `aenv.service`。记下输出中的备份目录，保留解包目录供回退使用。制品操作详见 [AgentENV 低级运行时安装指南](https://atomgit.com/m0_73757964/Agentenv-test/blob/master/agentenv-cri-selftest/%E5%AE%89%E8%A3%85%E6%8C%87%E5%8D%97.md)。
+确认预检成功和 Sandbox 排空后，在解包目录执行 `sudo ./install.sh`。安装脚本会备份原生程序和配置并重启 `aenv.service`。记下输出中的备份目录，保留解包目录供第 10.3 节回退使用。制品操作详见 [AgentENV 低级运行时安装指南](https://atomgit.com/m0_73757964/Agentenv-test/blob/master/agentenv-cri-selftest/%E5%AE%89%E8%A3%85%E6%8C%87%E5%8D%97.md)。
 
 ### 5.2 RPM 安装（src-openeuler/AgentENV）
 
-也可以在原生节点安装由 [src-openeuler/AgentENV 打包仓](https://atomgit.com/src-openeuler/AgentENV)构建的 `agentenv` RPM，文件名为 `agentenv-<Version>-<Release>.<架构>.rpm`。RPM 安装后需显式激活，`--drained` 表示已完成第 4.2 节的流量停投和 Sandbox 清理。
+从配置好的软件仓库取得目标架构的二进制 RPM。验证预发布改动时，从对应 PR 的架构构建记录定位 CI 制品，再核对包名和版本。采用 PR 4 的打包方式时，文件名为 `agentenv-<Version>-<Release>.<架构>.rpm`。`Release` 可能含发行版后缀，例如 `agentenv-0.2.4-7.oe1.aarch64.rpm`。以实际下载的文件为准。[AgentENV PR 4](https://atomgit.com/src-openeuler/AgentENV/pull/4)
 
-先按第 4.2 节确认宿主机 ublk 可用，再安装并激活 RPM。
+**先安装 RPM。** 把 `rpm_file` 改成下载文件的路径。先用 `rpm -qp` 查看包名、版本和架构，再核验制品签名或来源提供的校验值。
 
 ```bash
-# 以 aarch64 为例，按本机制品调整路径和架构。
-sudo dnf install /path/to/agentenv-0.2.4-2.oe1.aarch64.rpm &&
-  sudo agentenv-runtime-package status &&
-  sudo agentenv-runtime-package activate --drained
+rpm_file='./agentenv-<Version>-<Release>.<架构>.rpm'
+rpm -qp --queryformat '%{NAME} %{VERSION}-%{RELEASE} %{ARCH}\n' "$rpm_file"
+sudo dnf install "$rpm_file"
+sudo agentenv-runtime-package status
 ```
 
-从旧包 `agentenv-cri-runtime` 迁移时，先排空 Sandbox，执行 `sudo agentenv-runtime-package deactivate --drained`，再卸载旧包，然后安装并激活新包。两个包使用同一套 Runtime 文件路径。
+`status` 显示 `native` 表示仍使用原生程序。RPM 安装只写入 Runtime 载荷，下一步激活后才切换运行时。
+
+**再激活 Runtime。** 确认第 4.2 节的 ublk、流量停投和 Sandbox 排空检查均已完成，再执行下方命令。
+
+```bash
+sudo agentenv-runtime-package activate --drained &&
+  sudo agentenv-runtime-package status
+```
+
+`--drained` 是你对已排空的确认。若提示 `仍有 AgentENV VM 进程`，先查清并回收对应的 Sandbox，再重试。成功后 `status` 显示激活的 Runtime 版本，例如 `0.2.4-cri.22`。激活会保留 `aenv.service` 原有的启停状态。激活前服务处于停止状态时，执行 `sudo systemctl start aenv.service`，然后做第 5.3 节检查。
+
+**从旧包迁移或更换版本。** 仍在使用旧版 `agentenv-cri-runtime` 或已激活其他 RPM 版本时，先排空 Sandbox 并执行 `sudo agentenv-runtime-package deactivate --drained`，确认 `status` 显示 `native`。再安装目标 RPM。PR 4 的新包声明替换符合版本条件的旧包，请在 DNF 事务摘要中核对替换项。如果需要手动卸载旧包，先完成停用，再卸载 `agentenv-cri-runtime`，最后安装并激活新包。两个包使用同一套 Runtime 文件路径。
 
 ### 5.3 验证 Runtime
 
@@ -286,11 +302,17 @@ curl -fsS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8000/health
 sudo test -S /run/aenv/agentenv-runtime.sock
 ```
 
-预期服务为 `active`，HTTP 健康接口返回 `204`，且 socket 存在。自定义 HTTP 监听地址或 socket 路径的节点使用实际配置。
+预期服务为 `active`，HTTP 健康接口返回 `204`，且 socket 检查退出码为 0。`test -S` 成功时没有输出。自定义 HTTP 监听地址或 socket 路径的节点使用实际配置，并在第 8.2 节给 mux 配置相同的 Runtime socket。检查失败时先看 `sudo journalctl -u aenv.service -n 80 --no-pager`。
 
 ### 5.4 OpenFuyao /internal 元数据（可选）
 
-AgentENV HTTP API 提供 OpenFuyao 使用的 `/internal/*` 快照及模板元数据接口。调用方按 [OpenAPI 定义](../../spec/openapi.yml)适配。由部署方配置 `AENV_INTERNAL_ADMIN_TOKEN`，调用方通过 `X-Admin-Token` 请求头鉴权。打桩验证见[第 9.3 节](#93-openfuyao-接入验证可选)。
+接入 OpenFuyao 时，给调用方提供它能访问的 AgentENV HTTP 地址和部署方管理的凭据。具体契约以正在运行的 AgentENV Runtime 的 OpenAPI 为准。使用包含 PR 4 改动的 Runtime 时，按下方步骤接入。[AgentENV PR 4](https://atomgit.com/src-openeuler/AgentENV/pull/4)
+
+1. 用 `X-API-Key` 调用 `POST /sandboxes/transform`，JSON 请求为 `{"templateName":"agentenv-demo"}`。把示例值换成已就绪模板的 ID 或别名。
+2. 从响应的 `sandbox.teamId` 读取 AgentENV 持久化的默认团队 UUID。响应还包含 `templateId`、`baseTemplateId`、`buildId` 和模板配置。调用方可记录这些值用于后续请求。
+3. 调用 `POST /internal/sandboxes/{sandboxID}/pause-snapshot` 或 `POST /internal/sandboxes/{sandboxID}/snapshot-templates` 时，路径填 **CRI Sandbox ID**（Kubernetes 场景取 Pod UID），请求体传 `team_id` 和 `operation_id`。`team_id` 取上一步的 `sandbox.teamId`，`operation_id` 由调用方生成，同一个操作重试时沿用原值。其余快照元数据由 Runtime 补齐。
+
+`/internal/*` 使用 `X-Admin-Token`。部署方可在 `aenv.service` 的受控环境配置中设置 `AENV_INTERNAL_ADMIN_TOKEN`。未单独设置时，Runtime 使用 AgentENV API Key 作为 Admin Token。凭据通过访问受限的文件或 Secret 分发。打桩验证见[第 9.3 节](#93-openfuyao-接入验证可选)。
 
 ---
 
@@ -302,7 +324,7 @@ AgentENV HTTP API 提供 OpenFuyao 使用的 `/internal/*` 快照及模板元数
 
 ### 6.2 从 OCI 镜像构建与查询
 
-下例从公开 OCI 镜像创建模板。使用私有镜像时，先按 AgentENV 的镜像仓库配置准备访问权限。
+在目标 Runtime 节点运行 `aenv auth` 并按提示配置 AgentENV HTTP 地址和 API Key。默认本机地址为 `http://127.0.0.1:8000`。下例从公开 OCI 镜像创建模板。使用私有镜像时，先按 AgentENV 的镜像仓库配置准备访问权限。
 
 ```bash
 aenv pull docker.io/library/ubuntu:22.04 --name agentenv-demo
@@ -325,11 +347,13 @@ aenv template list
 ./scripts/build-rpm.sh
 ```
 
-在目标节点安装对应架构的 RPM。包内的 cri-multiplex 位于 `/opt/e2b-infra/bin/cri-multiplex`。
+在目标节点安装对应架构的 RPM。以下使用常见的 cri-multiplex 安装路径，自定义安装或 RPM 变体以 `rpm -ql <已安装的KASandbox包名>` 和服务的 `ExecStart` 为准。共享服务已经运行时，可直接检查其生效二进制是否支持 AgentENV，再决定是否需要替换。
 
 ```bash
-sudo dnf install /path/to/KASandbox.rpm
-/opt/e2b-infra/bin/cri-multiplex --help 2>&1 | grep agentenv
+kasandbox_rpm='./<实际的KASandbox RPM文件名>'
+sudo dnf install "$kasandbox_rpm"
+mux_bin=/opt/e2b-infra/bin/cri-multiplex
+"$mux_bin" --help 2>&1 | grep -E 'agentenv-enabled|agentenv-runtime-address'
 ```
 
 开发环境也可以从 KASandbox 源码根目录执行 `./build.sh -c`，按构建输出选择节点架构对应的 cri-multiplex 二进制。
@@ -384,33 +408,78 @@ bash cri-multiplex/agentenv-verify/run.sh webhook --help
 
 ### 8.1 前置条件
 
-目标节点已通过第 5.3 节的 Runtime 服务检查，能加载第 6 章准备的模板，且已安装第 7.1 节准备的 cri-multiplex。
+开始前，在每台计划承载 AgentENV Pod 的节点完成下列检查。
+
+- AgentENV Runtime 已激活，`aenv.service` 通过第 5.3 节检查，目标节点能解析第 6 章准备的模板。
+- cri-multiplex 二进制已安装，其 `--help` 输出包含 AgentENV 参数。已有共享 mux 时，核对当前服务实际使用的二进制。
+- `kubectl get nodes` 能看到目标节点为 `Ready`。已有测试命名空间可用于后续验证。
+
+从第 8.2 节到第 8.3 节，依次确认两段连接。kubelet 连接 cri-multiplex 的 **CRI socket**，cri-multiplex 连接 AgentENV 的 **Runtime socket**。
 
 ### 8.2 部署 cri-multiplex（启用 AgentENV）
 
-首次部署 cri-multiplex 的节点可以用 `sudo /opt/e2b-infra/k8s-deploy.sh cri-multiplex` 创建基础服务。已有共享 mux 的节点直接更新现有服务配置，该脚本会重写服务单元。
+**先判断节点上是否已有 mux。** 在目标节点检查服务、启动命令和 drop-in。
 
-先用 `sudo systemctl cat cri-multiplex` 查看生效配置，再用 `sudo systemctl edit cri-multiplex` 添加 drop-in。在 `[Service]` 中先用空的 `ExecStart=` 清除原值，再写完整的原 `ExecStart=` 并追加下面两个参数。执行 `ExecStart` 的二进制需为第 7.1 节确认的版本。保留原有 socket、state-dir、CubeSandbox 和其他后端参数。若服务以非 root 身份运行，确认该用户有权连接 Runtime socket。
-
-```text
---agentenv-enabled=true --agentenv-runtime-address=unix:///run/aenv/agentenv-runtime.sock
+```bash
+sudo systemctl status cri-multiplex --no-pager
+sudo systemctl cat cri-multiplex
+sudo systemctl show cri-multiplex -p ExecStart -p DropInPaths --no-pager
 ```
+
+服务已存在时，沿用当前服务，直接进入下一步。首次部署时，由管理员从已安装的 KASandbox RPM 中定位 `k8s-deploy.sh`，通常可用 `rpm -ql <已安装的KASandbox包名> | grep '/k8s-deploy.sh$'` 查找。用实际路径执行 `sudo bash /实际安装目录/k8s-deploy.sh cri-multiplex`。这个子命令会写入基础 unit，并可能切换 kubelet endpoint 和重启 kubelet，请在维护窗口操作。
+
+**给当前 mux 增加 AgentENV 参数。** 复制上一步查到的完整 `ExecStart=` 启动命令，运行 `sudo systemctl edit cri-multiplex`。将下方结构写到编辑器顶部的修改区域。若看到注明下方内容会被丢弃的分界线，请把配置写在分界线之上。空的 `ExecStart=` 用于清除原定义，下一条 `ExecStart=` 写完整启动命令。保留原有 CRI socket、状态目录、CubeSandbox、E2B 和其他后端参数，再在命令末尾追加 AgentENV 参数。
+
+```ini
+[Service]
+ExecStart=
+ExecStart=<复制原来的完整启动命令> --agentenv-enabled=true --agentenv-runtime-address=unix:///run/aenv/agentenv-runtime.sock
+```
+
+示例使用默认 Runtime socket。自定义路径请替换为第 5.3 节确认的值。若 mux 以非 root 身份运行，确认服务运行账号有权连接 Runtime socket。
+
+**加载、检查并重启。** 保存后，先确认 `DropInPaths` 列出本次写入的文件，`ExecStart` 同时包含 `agentenv-enabled` 和 `agentenv-runtime-address`。显示较长时可用 `--no-pager` 查看完整输出。如果 `DropInPaths` 为空，回到编辑器检查配置是否写在有效区域。
 
 ```bash
 sudo systemctl daemon-reload
+sudo systemctl show cri-multiplex -p DropInPaths -p ExecStart --no-pager
+```
+
+确认配置正确后，在维护窗口重启共享 mux，再检查服务和 CRI socket。下面以默认 CRI socket 为例。
+
+```bash
 sudo systemctl restart cri-multiplex
 sudo systemctl is-active cri-multiplex
-sudo crictl --runtime-endpoint unix:///run/cri-multiplex.sock info
+cri_socket=/run/cri-multiplex.sock
+sudo crictl --runtime-endpoint "unix://$cri_socket" info
+mux_pid=$(systemctl show cri-multiplex -p MainPID --value)
+sudo cat "/proc/$mux_pid/cmdline" | tr '\0' '\n' | grep -E '^-{1,2}agentenv-'
 ```
+
+预期服务为 `active`，`crictl info` 成功，并且运行中的进程参数包含这两个 AgentENV 设置。加载配置与重启是两个步骤，只有重启后运行中的进程才会使用新参数。
 
 ### 8.3 RuntimeClass 与 Pod 注解
 
-确认 kubelet 生效的 `--container-runtime-endpoint` 指向 `unix:///run/cri-multiplex.sock`。已有相同 endpoint 时沿用当前配置。使用 kubeadm 且 endpoint 已写在 `/var/lib/kubelet/kubeadm-flags.env` 时，可在维护窗口执行 `sudo /opt/e2b-infra/k8s-deploy.sh kubelet-endpoint`，此命令会重启 kubelet。其他环境按集群管理方式更新 endpoint。
-
-已有同名 RuntimeClass 时确认其 handler 为 `agentenv`。如果只有部分节点部署了 AgentENV，请在 RuntimeClass 的 `scheduling.nodeSelector` 中指定这些节点的标签。
+**先核对 kubelet 的 CRI endpoint。** 在目标节点查看运行参数。
 
 ```bash
-kubectl apply -f - <<'EOF'
+kubelet_pid=$(systemctl show kubelet -p MainPID --value)
+sudo cat "/proc/$kubelet_pid/cmdline" | tr '\0' '\n' |
+  grep -E '^--(container-runtime-endpoint|config)(=|$)'
+```
+
+默认预期为 `--container-runtime-endpoint=unix:///run/cri-multiplex.sock`，与第 8.2 节的 CRI socket 一致。若 endpoint 由 kubelet 配置文件管理，检查实际加载的配置。已经一致时可直接继续。确需切换时，按集群管理方式更新并在维护窗口重启 kubelet。使用 kubeadm 且 endpoint 由 `/var/lib/kubelet/kubeadm-flags.env` 管理时，也可用实际安装目录中的 `k8s-deploy.sh kubelet-endpoint`。该命令会重启 kubelet。
+
+**再确认集群中的 RuntimeClass。** 在能访问集群的终端执行下方命令。
+
+```bash
+kubectl get runtimeclass agentenv -o jsonpath='{.handler}{"\n"}'
+```
+
+输出 `agentenv` 时可直接沿用。首次创建时执行下方示例。如果仅部分节点部署了 AgentENV，先由管理员为这些节点设置标签，再把对应选择条件加到 RuntimeClass 的 `scheduling.nodeSelector`。如果已有同名 RuntimeClass 的 handler 不同，请由集群管理员确认它的现有用途。
+
+```bash
+kubectl create -f - <<'EOF'
 apiVersion: node.k8s.io/v1
 kind: RuntimeClass
 metadata:
@@ -420,40 +489,51 @@ EOF
 kubectl get runtimeclass agentenv
 ```
 
-Pod 设置 `spec.runtimeClassName: agentenv`，并将模板 ID 或别名填入 `metadata.annotations["sandbox.cri/template"]`。完整示例见[第 9.2 节](#92-通过-k8s-pod-创建和删除)。
+Pod 的 `spec.runtimeClassName` 选择运行后端，`metadata.annotations["sandbox.cri/template"]` 选择该后端的模板。完整示例见[第 9.2 节](#92-通过-k8s-pod-创建和删除)。
 
 ### 8.4 统一 e2b-webhook（可选）
 
-沿用集群现有的 `e2b-webhook` Deployment、Service 和 `MutatingWebhookConfiguration`。先在 `e2b` 命名空间提供名为 `agentenv-api-key` 的 Secret，键名为 `api-key`。下面的 `$AGENTENV_KEY_FILE` 指向本机受限文件，内容为 API Key 本身且无尾部换行。
+只验证 Pod 创建、SDK 执行和删除时，可直接进入第 8.5 节。需要在 Kubernetes 准入阶段校验或补充 AgentENV 模板信息时，再配置统一 Webhook。
+
+1. 确认部署模板和镜像都包含 AgentENV provider。已有统一 `e2b-webhook` 时，沿用其 Deployment、Service 和 `MutatingWebhookConfiguration`。首次启用时，先准备 `e2b` 命名空间和含 AgentENV provider 的部署制品。
+2. 准备从 Webhook Pod 可访问的 AgentENV API 地址。若 AgentENV 只监听宿主机的 `127.0.0.1`，普通 Webhook Pod 无法连接。由部署方提供集群可达的受控内网地址，使用前从集群侧确认 `/health` 返回 `204`。
+3. 在 `e2b` 命名空间创建 `agentenv-api-key` Secret。将 `AGENTENV_KEY_FILE` 指向执行端可读取的受限文件，文件内容为实际生效的 AgentENV API Key，且无尾部换行。AgentENV 自动生成的 Key 默认位于数据目录下的 `secrets/api-key`。如果配置了外部 Key，使用部署方提供的文件。
 
 ```bash
+AGENTENV_KEY_FILE='/实际路径/agentenv-api-key'
 kubectl -n e2b create secret generic agentenv-api-key \
   --from-file=api-key="$AGENTENV_KEY_FILE" --dry-run=client -o yaml | kubectl apply -f -
 ```
 
-通过 KASandbox 部署脚本管理时，在部署目录的 `.env` 中配置以下参数，并使用含 AgentENV provider 的 Webhook 镜像。按现有部署流程更新统一 Webhook。如果原先就是通过 `./deploy.sh deploy-webhook` 管理，则继续使用该命令。Helm 管理的集群在现有 release 中设置 `webhook.enabled: true` 和 `webhook.agentenvApiURL`，保留已有 provider 配置和 TLS 证书注入流程。若仍注册了旧版独立 `agentenv-webhook`，先确认统一规则生效且通过第 8.5 节的服务端 dry-run，再由集群管理员移除旧注册。
+通过 KASandbox 部署脚本管理时，在实际部署目录的 `.env` 中配置以下变量，替换成第 2 步验证过的地址。该文件只需配置 URL，API Key 由 Secret 注入。
 
 ```dotenv
 ENABLE_WEBHOOK=true
 AGENTENV_API_URL=https://agentenv-api.example.com
 ```
 
-`AGENTENV_API_URL` 必须从 Webhook Pod 可达。更新后检查 Deployment Ready、注册项的 `caBundle` 已配置。统一规则会处理普通 `runtimeClassName: agentenv` Pod，默认排除 `e2b` 及 Kubernetes 系统命名空间。Webhook 保留 Pod 已填写的模板 ID 或别名，Runtime 在创建时解析该值。准入 dry-run 通过后，仍需创建一次 Pod 验证模板能启动。
+使用独立 Webhook 部署流程的环境，从实际部署目录运行 `./deploy.sh deploy-webhook`。Helm 管理的集群在现有 release 中设置 `webhook.enabled: true` 和 `webhook.agentenvApiURL`，沿用原来的 provider 配置和证书注入流程。发布后检查 Deployment 是否 Ready、Service 是否存在，以及注册项是否包含 CA 证书。
 
 ```bash
-kubectl -n e2b rollout status deployment/e2b-webhook
-kubectl get mutatingwebhookconfiguration e2b-webhook
+kubectl -n e2b rollout status deployment/e2b-webhook --timeout=300s
+kubectl -n e2b get service e2b-webhook
+kubectl get mutatingwebhookconfiguration e2b-webhook -o json |
+  jq -e 'all(.webhooks[]; (.clientConfig.caBundle // "") != "")'
 ```
+
+统一规则会处理 `runtimeClassName: agentenv` 的 Pod，默认排除 `e2b` 和 Kubernetes 系统命名空间。Webhook 保留 Pod 已填写的模板 ID 或别名。若测试命名空间仍被旧版独立 Webhook 拦截，请管理员先核对旧规则和端点。统一规则通过第 8.5 节的验证后，再由管理员移除确认已停用的旧注册。
 
 ### 8.5 验证
 
-根据第 9.2 节保存 `agentenv-demo.yaml` 后，先执行服务端 dry-run，确认 API Server 能处理请求，且模板注解保持原值。启用 Webhook 的集群可同时检查统一 Webhook 日志，确认该 Pod 命中准入规则。随后实际创建 Pod 并等待 Ready，完成第 9.2 节的删除检查。
+先按第 9.2 节保存 `agentenv-demo.yaml`。把 `namespace` 换成已有且获准使用的测试命名空间。下面的服务端 dry-run 会经过 API Server 和命中的准入规则，返回 YAML 中的模板注解应保留原值。
 
 ```bash
-# 将 namespace 改为现有测试命名空间。
 namespace=agentenv-test
+kubectl get namespace "$namespace"
 kubectl -n "$namespace" create --dry-run=server -f agentenv-demo.yaml -o yaml
 ```
+
+dry-run 只做校验。执行完这条命令后，`kubectl get pods` 中不会出现新 Pod。确认校验通过后，按第 9.2 节执行实际创建、等待 Ready 和删除。启用 Webhook 的集群，可同时查看 `kubectl -n e2b logs deployment/e2b-webhook --tail=80` 确认准入请求已命中。
 
 ---
 
@@ -461,36 +541,75 @@ kubectl -n "$namespace" create --dry-run=server -f agentenv-demo.yaml -o yaml
 
 ### 9.1 E2B 兼容 SDK
 
-使用 CRI 创建实例时，先按第 9.2 节创建 Pod，再用 SDK 连接和执行业务命令。
+先按第 9.2 节创建测试 Pod，等它 Ready 后再继续。本节先把 Kubernetes 的 Pod UID 查成 AgentENV 原生 Sandbox ID，再用 SDK 连接这个实例并执行一条命令。
 
-新建实例的 CRI Sandbox ID 为 Pod UID。SDK 连接需要 AgentENV 原生 Sandbox ID。可在 Pod 所在节点用 Admin v2 `GetSandboxRuntime` 查询 `runtime.extra.native_sandbox_id`。复用第 9.2 节的 `namespace`。以下命令从 KASandbox 源码根目录执行，需要 `grpcurl` 和 `jq`。
+**第一步，查询原生 Sandbox ID。** 新建实例的 CRI Sandbox ID 为 Pod UID。以下示例从 KASandbox 源码根目录执行，查询所在节点的 Admin v2 socket。将 `namespace` 改成创建 Pod 时使用的值，自定义 Admin socket 时修改 `admin_socket`。
 
 ```bash
-pod_uid=$(kubectl -n "$namespace" get pod agentenv-demo -o jsonpath='{.metadata.uid}')
-export AGENTENV_SANDBOX_ID=$(
+namespace=agentenv-test
+pod=agentenv-demo
+admin_socket=/run/cri-multiplex/admin.sock
+pod_uid=$(kubectl -n "$namespace" get pod "$pod" -o jsonpath='{.metadata.uid}')
+AGENTENV_SANDBOX_ID=$(
+  set -o pipefail
   jq -nc --arg id "$pod_uid" '{backend:"agentenv",criSandboxId:$id}' |
-    sudo grpcurl -plaintext -import-path cri-multiplex/proto -proto admin_v2.proto \
-      -d @ unix:///run/cri-multiplex/admin.sock \
+    sudo grpcurl -plaintext -unix -import-path cri-multiplex/proto -proto admin_v2.proto \
+      -d @ "$admin_socket" \
       crimultiplex.admin.v2.SandboxAdminService/GetSandboxRuntime |
-    jq -er '.runtime.extra.native_sandbox_id'
+    jq -er '.runtime.extra.native_sandbox_id | strings | select(length > 0)'
 )
+export AGENTENV_SANDBOX_ID
+printf '%s\n' "$AGENTENV_SANDBOX_ID"
 ```
 
-在 Python 虚拟环境中用 `python -m pip install e2b` 安装 E2B SDK。将 `E2B_API_KEY` 设置为 AgentENV API Key，将 `E2B_API_URL` 设置为客户端可达的 AgentENV HTTP 地址。在 Runtime 节点上可用 `http://127.0.0.1:8000`。若 SDK 在另一台机器运行，同时传入前一步查到的 `AGENTENV_SANDBOX_ID`。
+节点未安装 `grpcurl` 时，手动排查可用下例只读查询当前版本的 mux JSON 状态文件。先执行上例的前三项变量设置和 `pod_uid` 查询，再将 `mux_state_file` 改成第 8.2 节生效的 `-state-dir` 下的 `state.json`。自动化接入使用上面的 Admin v2 接口。Pod 重新创建后，需按新的 UID 重新查询。
+
+```bash
+mux_state_file=/var/lib/cri-multiplex/state/state.json
+AGENTENV_SANDBOX_ID=$(
+  sudo jq -er --arg uid "$pod_uid" '
+    .agentenv.pods.pods[] | select(.cri_sandbox_id == $uid) |
+      .native_sandbox_id | strings | select(length > 0)
+  ' "$mux_state_file"
+)
+export AGENTENV_SANDBOX_ID
+printf '%s\n' "$AGENTENV_SANDBOX_ID"
+```
+
+**第二步，准备 SDK 和 API Key。** 在运行 SDK 的终端安装依赖。以下示例在 Runtime 节点使用默认本机地址。远程执行时，把 `E2B_API_URL` 换成客户端可达的 AgentENV HTTP 地址，并将上一步查到的原生 ID 设置为 `AGENTENV_SANDBOX_ID`。输入部署方提供的 AgentENV API Key 时，终端会隐藏输入。
+
+```bash
+python3 -m venv .venv-agentenv
+source .venv-agentenv/bin/activate
+python -m pip install e2b
+export E2B_API_URL=http://127.0.0.1:8000
+read -rsp 'AgentENV API Key: ' E2B_API_KEY
+export E2B_API_KEY
+printf '\n'
+```
+
+**第三步，连接并执行命令。** 将下面的内容保存为 `verify-agentenv-sdk.py`，在同一终端运行 `python verify-agentenv-sdk.py`。预期输出 `agentenv-ok`。
 
 ```python
 import os
 from e2b import Sandbox
 
 api_url = os.environ["E2B_API_URL"].rstrip("/")
+sandbox_id = os.environ["AGENTENV_SANDBOX_ID"]
 sandbox = Sandbox.connect(
-    os.environ["AGENTENV_SANDBOX_ID"],
+    sandbox_id,
     api_key=os.environ["E2B_API_KEY"],
     api_url=api_url,
     sandbox_url=f"{api_url}/proxy",
+    headers={
+        "E2b-Sandbox-Id": sandbox_id,
+        "E2b-Sandbox-Port": "49983",
+    },
 )
-print(sandbox.commands.run("echo agentenv-ok").stdout)
+print(sandbox.commands.run("echo agentenv-ok").stdout.strip())
 ```
+
+这里的两个路由头告诉 `/proxy` 将命令送到哪个原生 Sandbox，以及 Sandbox 内 `envd` 的哪个端口。示例使用默认 envd 端口 `49983`。验证结束后可在当前终端执行 `unset E2B_API_KEY`，并按第 9.2 节删除测试 Pod。
 
 AgentENV 的 CRI 不提供 `kubectl exec`、`attach`、`port-forward`、容器日志或 exec 类型探针。通过 SDK 和 AgentENV proxy 访问业务服务。
 
@@ -514,20 +633,22 @@ spec:
       imagePullPolicy: IfNotPresent
 ```
 
+将 `namespace` 设为第 8.5 节选用的命名空间，在保存 YAML 的目录执行以下命令。预期 `kubectl get pod` 显示 `1/1 Running`。
+
 ```bash
-# 将 namespace 改为现有的测试命名空间。
 namespace=agentenv-test
 kubectl -n "$namespace" create -f agentenv-demo.yaml
 kubectl -n "$namespace" wait --for=condition=Ready pod/agentenv-demo --timeout=300s
 kubectl -n "$namespace" get pod agentenv-demo -o wide
 ```
 
-首次验收可用别名和对应模板 ID 各测一次。如需验证 SDK，在 Pod Ready 后按第 9.1 节操作。每轮结束后删除测试 Pod，由 kubelet 清理对应 Sandbox。
+如果等待超时，用 `kubectl -n "$namespace" describe pod agentenv-demo` 查看底部的 `Events`，按第 11 章定位问题。首次验收可用别名和对应模板 ID 各测一次。如需验证 SDK，在 Pod Ready 后按第 9.1 节操作。每轮结束后删除测试 Pod，由 kubelet 清理对应 Sandbox。
 
 ```bash
 kubectl -n "$namespace" delete pod agentenv-demo --wait=true
-# 在原 Pod 所在节点查看 CRI Sandbox 已清理。
-sudo crictl --runtime-endpoint unix:///run/cri-multiplex.sock pods --name agentenv-demo
+# 在原 Pod 所在节点检查，预期只剩表头。
+cri_socket=/run/cri-multiplex.sock
+sudo crictl --runtime-endpoint "unix://$cri_socket" pods --namespace "$namespace" --name agentenv-demo
 ```
 
 ### 9.3 OpenFuyao 接入验证（可选）
@@ -554,13 +675,16 @@ kubectl -n e2b rollout status deployment/e2b-webhook
 
 ### 10.2 下线 AgentENV CRI 接入
 
-先停止新建 AgentENV Pod，删除已有 AgentENV Pod 并确认对应 Sandbox 已清理。在维护窗口移除 AgentENV mux 参数并重启 mux，保留 CubeSandbox、E2B 等其他后端的配置。仅为 AgentENV 新建的 RuntimeClass 可在停用后移除。共享 mux 继续承载其他后端时，保留 kubelet 到 mux 的 endpoint。若此次部署独占 mux 并切换过 endpoint，按节点原配置恢复。
+先停止新建 AgentENV Pod，删除已有 AgentENV Pod 并确认对应 Sandbox 已清理。在维护窗口恢复第 8.2 节记录的 mux 参数并重启，只移除本次部署加入的 AgentENV 配置。确认 CubeSandbox、E2B 等后端的参数仍在。`systemctl cat cri-multiplex` 可用于核对配置来自哪个文件。仅为 AgentENV 新建的 RuntimeClass 可在停用后移除。共享 mux 继续承载其他后端时，保留 kubelet 到 mux 的 endpoint。若此次部署独占 mux 并切换过 endpoint，按节点原配置恢复。
 
 ### 10.3 回退或卸载 AgentENV Runtime
 
-补丁包部署时，在原解包目录运行 `sudo ./rollback.sh`。需要选择备份时使用 `sudo ./rollback.sh --backup-dir /path/to/native-backup`。RPM 部署时运行 `sudo agentenv-runtime-package deactivate --drained`，确认已恢复后，如需卸载再运行 `sudo dnf remove agentenv`。
+完成第 10.2 节的下线和排空后，根据安装方式选择对应的回退步骤。
 
-用 `systemctl is-active aenv.service`、HTTP `/health` 和已有的原生模板验证回退。模板、Sandbox 数据及凭据目录按节点原有的数据管理策略保留。
+- 补丁包部署，在原解包目录运行 `sudo ./rollback.sh`。需要选择备份时，使用 `sudo ./rollback.sh --backup-dir /实际备份目录`，目录取第 5.1 节记录的值。
+- RPM 部署，先执行 `sudo agentenv-runtime-package deactivate --drained`。用 `sudo agentenv-runtime-package status` 确认返回 `native`。如需移除已安装的 RPM，再执行 `sudo dnf remove agentenv`。旧版本安装的包名以 RPM 查询结果为准。
+
+检查 `aenv.service` 和 HTTP `/health`，再用已有原生模板验证。模板、Sandbox 数据及凭据目录按节点的数据管理策略保留。
 
 ### 10.4 停用 Webhook 和内部 API 接入
 
@@ -573,10 +697,13 @@ kubectl -n e2b rollout status deployment/e2b-webhook
 | 现象 | 检查方法 |
 | --- | --- |
 | `aenv.service` 启动失败或找不到 Runtime socket | `sudo journalctl -u aenv.service -n 80`。按[检查宿主机 ublk](#检查宿主机-ublk)核对驱动和控制设备，并检查服务账号对 `/dev/kvm` 和 `/dev/ublk-control` 的访问权限。 |
+| dry-run 成功，`kubectl get pods` 查不到 Pod | dry-run 只做准入校验。按第 9.2 节运行实际创建命令。 |
+| `no runtime for "agentenv" is configured` | 确认 kubelet 的 endpoint。若已指向 mux，按第 8.2 节检查 drop-in、当前进程的 AgentENV 参数和 Runtime socket。 |
 | Pod 一直 `Pending` 或 `FailedCreatePodSandBox` | `kubectl describe pod` 查看调度和创建事件。确认 RuntimeClass、节点 endpoint、mux 启动参数、socket 路径与访问权限。 |
 | Pod 准入失败 | 检查 `e2b-webhook` 的 Deployment、Service、`caBundle` 与日志，确认 AgentENV HTTP 地址可达、Secret 键名正确。 |
 | 模板无法启动 | 到 Pod 所在节点用 `aenv template list` 确认模板 ID 或别名，检查 Runtime 日志和对应模板是否可运行。 |
 | SDK 无法连接 | 核对原生 Sandbox ID、API Key 和客户端到 AgentENV HTTP API 及 `/proxy` 的连通性。 |
+| SDK 执行命令报 `missing sandbox routing header` | 在第 9.1 节的 `Sandbox.connect()` 参数中传入 `E2b-Sandbox-Id` 和 `E2b-Sandbox-Port`。 |
 
 ---
 
@@ -620,7 +747,7 @@ bash cri-multiplex/agentenv-verify/run.sh --help
 | `/run/cri-multiplex/admin.sock` | cri-multiplex Admin v2 socket |
 | `/var/lib/aenv` | AgentENV 默认数据目录 |
 | `/opt/e2b-infra/bin/cri-multiplex` | KASandbox RPM 安装的 mux |
-| `/opt/e2b-infra/k8s-deploy.sh` | Kubernetes 节点侧部署脚本 |
+| `k8s-deploy.sh` | Kubernetes 节点侧部署脚本，目录随 RPM 变体或安装方式变化，可用 `rpm -ql` 定位 |
 | `cri-multiplex/agentenv-verify/` | KASandbox 源码仓中的验证入口及脚本 |
 
 ---
