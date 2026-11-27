@@ -52,6 +52,9 @@ func (n *Node) StatusInfo() StatusInfo {
 
 	status := n.status.Status
 	if status == api.NodeStatusReady {
+		// Only the main connection counts. Creates skip an extra create
+		// connection that is failing (see clusters.GRPCClient.SandboxForCreate),
+		// so one such connection does not make the node unusable.
 		switch n.client.Connection.GetState() {
 		case connectivity.Shutdown:
 			status = api.NodeStatusUnhealthy

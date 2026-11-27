@@ -20,6 +20,8 @@ type GRPCClient struct {
 
 	Connection *grpc.ClientConn
 
+	createConnsExt
+
 	observeTarget string
 }
 
@@ -36,9 +38,11 @@ func NewGRPCClient(conn *grpc.ClientConn, observeTarget string) *GRPCClient {
 
 func (a *GRPCClient) Init(ctx context.Context) {
 	e2bgrpc.ObserveConnection(ctx, a.Connection, a.observeTarget)
+	a.initCreateConnections(ctx)
 }
 
-func (a *GRPCClient) Close() error {
+func (a *GRPCClient) Close() (closeErr error) {
+	defer a.closeCreateConnections(&closeErr)
 	err := a.Connection.Close()
 	if err != nil {
 		return fmt.Errorf("failed to close Connection: %w", err)

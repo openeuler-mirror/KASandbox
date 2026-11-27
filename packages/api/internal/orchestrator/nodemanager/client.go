@@ -13,7 +13,9 @@ import (
 
 	"github.com/e2b-dev/infra/packages/api/internal/api"
 	"github.com/e2b-dev/infra/packages/api/internal/clusters"
+	"github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator"
 	orchestratorinfo "github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator-info"
+	"github.com/e2b-dev/infra/packages/shared/pkg/perftrace"
 )
 
 var OrchestratorToApiNodeStateMapper = map[orchestratorinfo.ServiceInfoStatus]api.NodeStatus{
@@ -25,7 +27,7 @@ var OrchestratorToApiNodeStateMapper = map[orchestratorinfo.ServiceInfoStatus]ap
 }
 
 func NewClient(tracerProvider trace.TracerProvider, meterProvider metric.MeterProvider, host string) (*clusters.GRPCClient, error) {
-	conn, err := grpc.NewClient(host,
+	opts := []grpc.DialOption{
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithStatsHandler(
 			otelgrpc.NewClientHandler(
@@ -33,6 +35,9 @@ func NewClient(tracerProvider trace.TracerProvider, meterProvider metric.MeterPr
 				otelgrpc.WithMeterProvider(meterProvider),
 			),
 		),
+		// Timing only: adds the request send and response receive times under
+		// the "node.SandboxCreate (gRPC)" phase (see perftrace).
+		grpc.WithStatsHandler(perftrace.NewGRPCClientHandler(orchestrator.SandboxService_Create_FullMethodName)),
 		grpc.WithKeepaliveParams(
 			keepalive.ClientParameters{
 				Time:                30 * time.Second, // Send ping every 30s
@@ -40,10 +45,12 @@ func NewClient(tracerProvider trace.TracerProvider, meterProvider metric.MeterPr
 				PermitWithoutStream: true,             // Allow pings even without active streams
 			},
 		),
-	)
+	}
+
+	conn, err := grpc.NewClient(host, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to establish GRPC connection: %w", err)
 	}
 
-	return clusters.NewGRPCClient(conn, "orchestrator"), nil
+	return newGRPCClient(host, conn, opts)
 }

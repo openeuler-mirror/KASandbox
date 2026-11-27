@@ -34,10 +34,7 @@ func (b *BestOfK) Score(node *nodemanager.Node, resources nodemanager.SandboxRes
 	metrics := node.Metrics()
 
 	// Get locally recorded resources that haven't been reported yet.
-	pendingCPUs := int64(0)
-	for _, res := range node.PlacementMetrics.InProgress() {
-		pendingCPUs += res.CPUs
-	}
+	pendingCPUs := node.PlacementMetrics.InProgressCPUs()
 
 	// Combine allocated resources with in-progress allocations
 	reserved := metrics.CpuAllocated + uint32(pendingCPUs)
