@@ -17,6 +17,8 @@ func TestStartScriptBuilder_Build(t *testing.T) {
 	t.Parallel()
 	config, err := cfg.ParseBuilder()
 	require.NoError(t, err)
+	// The default helper path does not exist on test hosts.
+	usableNetnsExecHelpers.Store(config.FirecrackerNetnsExecHelper, struct{}{})
 
 	tests := []struct {
 		name                  string

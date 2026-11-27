@@ -4,7 +4,6 @@ package prefetch
 
 import (
 	"context"
-	"errors"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -15,7 +14,6 @@ import (
 
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/block"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/uffd"
-	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/uffd/userfaultfd"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/metadata"
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
@@ -389,35 +387,8 @@ func (p *Prefetcher) copyWorker(
 				return
 			}
 
-			installed, err := p.uffd.Prefault(ctx, d.offset, d.data)
-			if errors.Is(err, userfaultfd.ErrClosed) {
-				// The uffd is gone (sandbox teardown): every remaining queued
-				// page would hit the same path. Cancel the run so the fetch
-				// workers stop pulling pages nobody will copy, and count
-				// nothing, keeping stage="copied" consistent with the
-				// per-page prefault metric, which skips this path too.
-				cancelRun()
-
+			if p.copyBatch(ctx, cancelRun, d, copyCh, copiedCount, skippedCount) {
 				return
-			}
-			if err != nil {
-				p.logger.Debug(ctx, "prefetch: failed to copy page",
-					zap.Int64("offset", d.offset),
-					zap.Error(err),
-				)
-				skippedCount.Add(1)
-
-				continue
-			}
-
-			// A nil error doesn't mean this prefault copied the page: it may
-			// have been skipped (already resident), lost the install race to
-			// a demand fault, or deferred on EAGAIN. Count those as skipped so
-			// stage="copied" matches prefault{result="installed"} exactly.
-			if installed {
-				copiedCount.Add(1)
-			} else {
-				skippedCount.Add(1)
 			}
 		}
 	}

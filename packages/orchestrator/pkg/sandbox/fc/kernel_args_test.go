@@ -31,7 +31,7 @@ func TestBuildKernelArgs_DefaultIsUnchanged(t *testing.T) {
 			options: ProcessOptions{InitScriptPath: "/sbin/init"},
 			want: archKernelArgs(
 				"init=/sbin/init ip=" + testIPv4 +
-					" ipv6.autoconf=1 ipv6.disable=0 loglevel=1 panic=1 quiet reboot=k rootflags=discard",
+					" ipv6.autoconf=1 ipv6.disable=0 loglevel=1 panic=1 quiet reboot=k rootflags=discard,noinit_itable",
 			),
 		},
 		{
@@ -39,7 +39,7 @@ func TestBuildKernelArgs_DefaultIsUnchanged(t *testing.T) {
 			options: ProcessOptions{InitScriptPath: "/sbin/init", KvmClock: true},
 			want: archKernelArgs(
 				"clocksource=kvm-clock init=/sbin/init ip=" + testIPv4 +
-					" ipv6.autoconf=1 ipv6.disable=0 loglevel=1 panic=1 quiet reboot=k rootflags=discard",
+					" ipv6.autoconf=1 ipv6.disable=0 loglevel=1 panic=1 quiet reboot=k rootflags=discard,noinit_itable",
 			),
 		},
 		{
@@ -49,7 +49,7 @@ func TestBuildKernelArgs_DefaultIsUnchanged(t *testing.T) {
 			options: ProcessOptions{InitScriptPath: "/sbin/init", KernelLogs: true},
 			want: archKernelArgs(
 				"console=ttyS0 init=/sbin/init ip=" + testIPv4 +
-					" ipv6.autoconf=1 ipv6.disable=0 loglevel=5 panic=1 reboot=k rootflags=discard",
+					" ipv6.autoconf=1 ipv6.disable=0 loglevel=5 panic=1 reboot=k rootflags=discard,noinit_itable",
 			),
 		},
 		{
@@ -57,7 +57,7 @@ func TestBuildKernelArgs_DefaultIsUnchanged(t *testing.T) {
 			options: ProcessOptions{InitScriptPath: "/sbin/init", SystemdToKernelLogs: true},
 			want: archKernelArgs(
 				"console=ttyS0 init=/sbin/init ip=" + testIPv4 +
-					" ipv6.autoconf=1 ipv6.disable=0 loglevel=5 panic=1 reboot=k rootflags=discard" +
+					" ipv6.autoconf=1 ipv6.disable=0 loglevel=5 panic=1 reboot=k rootflags=discard,noinit_itable" +
 					" systemd.journald.forward_to_console",
 			),
 		},

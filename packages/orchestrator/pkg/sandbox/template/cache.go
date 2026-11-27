@@ -188,6 +188,10 @@ func (c *Cache) GetTemplate(
 		persistence = peerclient.NewRoutingProvider(persistence, c.peers)
 	}
 
+	if t := c.cachedTemplate(ctx, buildID, opts); t != nil {
+		return t, nil
+	}
+
 	storageTemplate, err := newTemplateFromStorage(
 		c.config.BuilderConfig,
 		buildID,
@@ -195,6 +199,7 @@ func (c *Cache) GetTemplate(
 		resolvedHeader(nil),
 		persistence,
 		c.blockMetrics,
+		nil,
 		nil,
 		nil,
 		nil,
@@ -208,7 +213,7 @@ func (c *Cache) GetTemplate(
 		maxLen = opts[0].MaxSandboxLengthHours
 	}
 
-	return c.getTemplateWithFetch(ctx, storageTemplate, maxLen), nil
+	return c.dropUnused(ctx, storageTemplate, c.getTemplateWithFetch(ctx, storageTemplate, maxLen)), nil
 }
 
 func resolvedHeader(h *header.Header) *utils.SetOnce[*header.Header] {
@@ -225,6 +230,7 @@ func (c *Cache) AddSnapshot(
 	rootfsHeader *utils.SetOnce[*header.Header],
 	localSnapfile File,
 	localMetafile File,
+	localFiles *storage.CachePaths, // see AddSnapshot in cache_ext.go
 	memfileDiff build.Diff,
 	rootfsDiff build.Diff,
 	// provisionalMemfileHeader/Diff: when non-nil the local memfile
@@ -244,30 +250,6 @@ func (c *Cache) AddSnapshot(
 	// provisional source was serving from.
 	provisionalSwapDone func(),
 ) error {
-	switch memfileDiff.(type) {
-	case *build.NoDiff:
-	default:
-		c.buildStore.Add(memfileDiff)
-	}
-	if provisionalMemfileDiff != nil {
-		if _, ok := provisionalMemfileDiff.(*build.NoDiff); !ok {
-			// This provisional entry must stay resident until the SwapHeader below
-			// (the provisional window). It is keyed by a synthetic build id with no
-			// GCS object, so if it were evicted mid-window a resume read routed to
-			// it would miss and couldn't be rebuilt (createDiff has nothing to
-			// fetch), failing the read. It is pinned below (with the main memfile
-			// diff) so disk-pressure eviction skips it for the window; TTL eviction
-			// (hours) can't fire within the window (seconds).
-			c.buildStore.Add(provisionalMemfileDiff)
-		}
-	}
-
-	switch rootfsDiff.(type) {
-	case *build.NoDiff:
-	default:
-		c.buildStore.Add(rootfsDiff)
-	}
-
 	// Build the local template from the provisional header (resolved now) so
 	// Memfile() doesn't block on dedup; fall back to the deduped header future.
 	// When serving a provisional header, pass the deduped header future as the
@@ -292,6 +274,7 @@ func (c *Cache) AddSnapshot(
 		localSnapfile,
 		localMetafile,
 		durableMemfileHeader,
+		localFiles,
 	)
 	if err != nil {
 		// The swap goroutine below (which signals the release) is never spawned on
@@ -302,6 +285,32 @@ func (c *Cache) AddSnapshot(
 		}
 
 		return fmt.Errorf("failed to create template cache from storage: %w", err)
+	}
+
+	// Take the diffs only now that nothing below fails: on an error the caller
+	// still owns them and closes them with the snapshot.
+	switch memfileDiff.(type) {
+	case *build.NoDiff:
+	default:
+		c.buildStore.Add(memfileDiff)
+	}
+	if provisionalMemfileDiff != nil {
+		if _, ok := provisionalMemfileDiff.(*build.NoDiff); !ok {
+			// This provisional entry must stay resident until the SwapHeader below
+			// (the provisional window). It is keyed by a synthetic build id with no
+			// GCS object, so if it were evicted mid-window a resume read routed to
+			// it would miss and couldn't be rebuilt (createDiff has nothing to
+			// fetch), failing the read. It is pinned below (with the main memfile
+			// diff) so disk-pressure eviction skips it for the window; TTL eviction
+			// (hours) can't fire within the window (seconds).
+			c.buildStore.Add(provisionalMemfileDiff)
+		}
+	}
+
+	switch rootfsDiff.(type) {
+	case *build.NoDiff:
+	default:
+		c.buildStore.Add(rootfsDiff)
 	}
 
 	// Use the template that is actually resident in the cache, not the local
@@ -492,10 +501,7 @@ func cleanDir(path string) error {
 }
 
 func (c *Cache) getTemplateWithFetch(ctx context.Context, tmpl *storageTemplate, maxSandboxLengthHours int64) Template {
-	ttl := templateExpiration
-	if maxSandboxLengthHours > 0 {
-		ttl = max(ttl, time.Duration(maxSandboxLengthHours)*time.Hour+templateExpirationBuffer)
-	}
+	ttl := templateTTL(maxSandboxLengthHours)
 
 	key := tmpl.Files().CacheKey()
 

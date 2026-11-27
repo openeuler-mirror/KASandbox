@@ -32,6 +32,7 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/keys"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	sbxlogger "github.com/e2b-dev/infra/packages/shared/pkg/logger/sandbox"
+	"github.com/e2b-dev/infra/packages/shared/pkg/perftrace"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
 	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
@@ -84,7 +85,7 @@ func (f *fcLogFilter) Write(p []byte) (n int, err error) {
 // snapshot diff. It must never include "noload": a filesystem-only snapshot
 // resume cold-boots from the snapshot rootfs and relies on ext4 replaying the
 // journal on mount.
-const ext4RootFlags = "discard"
+const ext4RootFlags = "discard," + ext4NoInitItable
 
 type ProcessOptions = vmm.ProcessOptions
 
@@ -100,6 +101,7 @@ type Process struct {
 	Versions              Config
 
 	cmd *exec.Cmd
+	processExt
 
 	// closeNetnsFD closes the parent's copy of the netns fd passed to the start
 	// chain through ExtraFiles, after the command started; a no-op without one
@@ -148,6 +150,7 @@ func NewProcess(
 	}
 	zap.L().Sugar().Infof("[ResumeSandbox] fc.NewProcess build start-script cost: %.3f ms, kernel=%s, rootfs=%s",
 		time.Since(tScript).Seconds()*1000, startScript.KernelPath, startScript.RootfsPath)
+	perftrace.AddChildPhase(ctx, "fc.NewProcess build start-script", tScript, time.Now())
 
 	telemetry.SetAttributes(ctx,
 		attribute.String("sandbox.cmd", startScript.Value),
@@ -160,6 +163,7 @@ func NewProcess(
 	}
 	zap.L().Sugar().Infof("[ResumeSandbox] fc.NewProcess stat firecracker binary cost: %.3f ms, path=%s",
 		time.Since(tStatFc).Seconds()*1000, versions.FirecrackerPath(config))
+	perftrace.AddChildPhase(ctx, "fc.NewProcess stat firecracker binary", tStatFc, time.Now())
 
 	tStatKernel := time.Now()
 	_, err = os.Stat(versions.HostKernelPath(config))
@@ -168,6 +172,7 @@ func NewProcess(
 	}
 	zap.L().Sugar().Infof("[ResumeSandbox] fc.NewProcess stat kernel file cost: %.3f ms, path=%s",
 		time.Since(tStatKernel).Seconds()*1000, versions.HostKernelPath(config))
+	perftrace.AddChildPhase(ctx, "fc.NewProcess stat kernel file", tStatKernel, time.Now())
 
 	tCmd := time.Now()
 	restoredSandbox := rootfsPaths.TemplateID != "" && rootfsPaths.BuildID != ""
@@ -180,7 +185,7 @@ func NewProcess(
 		prepArgv = startBuilder.PrepareVMArgv(versions, files, rootfsPaths, slot.NamespaceID())
 	}
 
-	cmd, closeNetnsFD := buildStartCommand(ctx, execCtx, config, startScript.Value, slot, restoredSandbox, prepArgv)
+	cmd, closeNetnsFD := buildStartCommand(ctx, execCtx, config, startScript.Value, slot, restoredSandbox, prepArgv, versions.FirecrackerPath(config))
 
 	p := &Process{
 		Versions:              versions,
@@ -198,12 +203,14 @@ func NewProcess(
 		kernelPath: startScript.KernelPath,
 		rootfsPath: startScript.RootfsPath,
 	}
+	p.initExt(execCtx)
 
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		Setsid: true, // Create a new session
 	}
 	zap.L().Sugar().Infof("[ResumeSandbox] fc.NewProcess build exec.Cmd cost: %.3f ms",
 		time.Since(tCmd).Seconds()*1000)
+	perftrace.AddChildPhase(ctx, "fc.NewProcess build exec.Cmd", tCmd, time.Now())
 
 	return p, nil
 }
@@ -220,20 +227,21 @@ func (p *Process) configure(
 
 	tIoWriter := time.Now()
 	stdoutWriter := &zapio.Writer{Log: sbxlogger.I(sbxMetadata).Logger.Detach(ctx), Level: zap.InfoLevel}
-	stdoutWriters := []io.Writer{stdoutWriter}
+	stdoutWriters := []io.Writer{stdoutWriter, &p.startOutput}
 	if stdoutExternal != nil {
 		stdoutWriters = append(stdoutWriters, stdoutExternal)
 	}
 	p.cmd.Stdout = &fcLogFilter{w: io.MultiWriter(stdoutWriters...)}
 
 	stderrWriter := &zapio.Writer{Log: sbxlogger.I(sbxMetadata).Logger.Detach(ctx), Level: zap.ErrorLevel}
-	stderrWriters := []io.Writer{stderrWriter}
+	stderrWriters := []io.Writer{stderrWriter, &p.startOutput}
 	if stderrExternal != nil {
 		stderrWriters = append(stderrWriters, stderrExternal)
 	}
 	p.cmd.Stderr = io.MultiWriter(stderrWriters...)
 	zap.L().Sugar().Infof("[ResumeSandbox] fc.configure setup io-writers cost: %.3f ms",
 		time.Since(tIoWriter).Seconds()*1000)
+	perftrace.AddChildPhase(ctx, "fc.configure setup io-writers", tIoWriter, time.Now())
 
 	// Set up cgroup FD for atomic placement via CLONE_INTO_CGROUP.
 	// The cgroup is created and owned by the caller (Sandbox); Process only
@@ -249,10 +257,12 @@ func (p *Process) configure(
 	}
 
 	tStart := time.Now()
-	err := p.cmd.Start()
+	startPhaseCtx, endStart := perftrace.Phase(ctx, "fc.configure cmd.Start")
+	err := p.startCmd(startPhaseCtx)
 	// ExtraFiles were duplicated into the child at fork; the parent's copy can
 	// be closed once the start returned
 	p.closeNetnsFD()
+	endStart()
 	if err != nil {
 		// cmd.Process is nil when Start fails, so Stop() won't reach the FIFO cleanup.
 		// Remove the FIFO here to avoid leaving it behind.
@@ -261,22 +271,24 @@ func (p *Process) configure(
 		return fmt.Errorf("error starting fc process: %w", err)
 	}
 	zap.L().Sugar().Infof("[ResumeSandbox] fc.configure cmd.Start cost: %.3f ms, pid=%d",
-		time.Since(tStart).Seconds()*1000, p.cmd.Process.Pid)
+		time.Since(tStart).Seconds()*1000, p.osProcess().Pid)
 
-	startCtx, cancelStart := context.WithCancelCause(ctx)
+	startCtx, cancelStart, stopForward := startContext(ctx)
 	defer cancelStart(errors.New("fc finished starting"))
+	defer stopForward()
 
 	go func() {
 		defer stderrWriter.Close()
 		defer stdoutWriter.Close()
 
-		waitErr := p.cmd.Wait()
+		waitErr := p.waitCmd()
 		if waitErr != nil {
 			var exitErr *exec.ExitError
 			if errors.As(waitErr, &exitErr) {
 				// Check if the process was killed by a signal
 				if status, ok := exitErr.Sys().(syscall.WaitStatus); ok && status.Signaled() && (status.Signal() == syscall.SIGKILL || status.Signal() == syscall.SIGTERM) {
 					p.exit.SetError(nil)
+					cancelStart(fmt.Errorf("fc process was killed: %w", waitErr))
 
 					return
 				}
@@ -285,19 +297,22 @@ func (p *Process) configure(
 			logger.L().Error(ctx, "error waiting for fc process", zap.Error(waitErr))
 
 			errMsg := fmt.Errorf("error waiting for fc process: %w", waitErr)
+			cause := p.recordStartExit(waitErr, errMsg)
 			p.exit.SetError(errMsg)
 
-			cancelStart(errMsg)
+			cancelStart(cause)
 
 			return
 		}
 
+		cause := p.recordStartExit(nil, errors.New("fc process exited"))
 		p.exit.SetError(nil)
+		cancelStart(cause)
 	}()
 
 	// Wait for the FC process to start so we can use FC API
 	tSocket := time.Now()
-	err = socket.Wait(startCtx, p.firecrackerSocketPath)
+	err = waitFCSocket(startCtx, p.firecrackerSocketPath)
 	if err != nil {
 		errMsg := fmt.Errorf("error waiting for fc socket: %w", err)
 
@@ -323,9 +338,10 @@ func (p *Process) Create(
 	txRateLimit RateLimiterConfig,
 	driveRateLimit RateLimiterConfig,
 	cgroupFD int,
-) error {
+) (e error) {
 	ctx, childSpan := tracer.Start(ctx, "create-fc")
 	defer childSpan.End()
+	defer func() { e = p.finishStart(e, false) }() // the VM runs only once startVM succeeds
 
 	// Symlink /dev/null to the rootfs link path, so we can start the FC process without the rootfs and then symlink the real rootfs.
 	err := utils.SymlinkForce("/dev/null", p.files.SandboxCacheRootfsLinkPath(p.config.StorageConfig))
@@ -493,10 +509,12 @@ func (p *Process) Resume(
 	useSyncWP bool,
 	txRateLimit RateLimiterConfig,
 	driveRateLimit RateLimiterConfig,
-) error {
+) (e error) {
 	ctx, span := tracer.Start(ctx, "resume-fc")
 	defer span.End()
 	traceID := span.SpanContext().TraceID().String()
+	vmRunning, leaveGate := false, func() {}
+	defer func() { e = p.endResume(e, vmRunning, leaveGate) }()
 
 	// Symlink /dev/null to the rootfs link path, so we can start the FC process without the rootfs and then symlink the real rootfs.
 	tSymlink := time.Now()
@@ -507,18 +525,22 @@ func (p *Process) Resume(
 	}
 	zap.L().Sugar().Infof("[ResumeSandbox] fc.Resume symlink /dev/null cost: %.3f ms, link=%s, traceID=%s",
 		time.Since(tSymlink).Seconds()*1000, rootfsLinkPath, traceID)
+	perftrace.AddChildPhase(ctx, "fc.Resume symlink /dev/null", tSymlink, time.Now())
 
 	// create errgroup with context that handled socket wait + rootfs symlink
-	eg, egCtx := errgroup.WithContext(ctx)
+	egPhaseCtx, endEg := perftrace.Phase(ctx, "eg.Wait (configure+uffd-socket+rootfs-symlink) total")
+	eg, egCtx := errgroup.WithContext(egPhaseCtx)
 
 	eg.Go(func() error {
+		configureCtx, endConfigure := perftrace.Phase(egCtx, "configured fc")
 		err := p.configure(
-			egCtx,
+			configureCtx,
 			sbxMetadata,
 			nil,
 			nil,
 			cgroupFD,
 		)
+		endConfigure()
 		if err != nil {
 			return fmt.Errorf("error starting fc process: %w", err)
 		}
@@ -541,6 +563,7 @@ func (p *Process) Resume(
 		telemetry.ReportEvent(egCtx, "uffd socket ready")
 		zap.L().Sugar().Infof("[ResumeSandbox] wait uffd-socket-ready cost: %.3f ms, uffd=%s, traceID=%s",
 			time.Since(phaseStart).Seconds()*1000, uffdSocketPath, traceID)
+		perftrace.AddChildPhase(egCtx, "wait uffd-socket-ready", phaseStart, time.Now())
 
 		return nil
 	})
@@ -556,6 +579,7 @@ func (p *Process) Resume(
 		}
 		zap.L().Sugar().Infof("[ResumeSandbox] get rootfs-provider path cost: %.3f ms, path=%s, traceID=%s",
 			time.Since(phaseStart).Seconds()*1000, rootfsPath, traceID)
+		perftrace.AddChildPhase(egCtx, "get rootfs-provider path", phaseStart, time.Now())
 
 		tSymlink2 := time.Now()
 		err = utils.SymlinkForce(rootfsPath, rootfsLinkPath)
@@ -566,12 +590,14 @@ func (p *Process) Resume(
 		telemetry.ReportEvent(egCtx, "symlinked rootfs")
 		zap.L().Sugar().Infof("[ResumeSandbox] symlink real-rootfs cost: %.3f ms, src=%s, dst=%s, traceID=%s",
 			time.Since(tSymlink2).Seconds()*1000, rootfsPath, rootfsLinkPath, traceID)
+		perftrace.AddChildPhase(egCtx, "symlink real-rootfs", tSymlink2, time.Now())
 
 		return nil
 	})
 
 	tEgWait := time.Now()
 	err = eg.Wait()
+	endEg()
 	if err != nil {
 		fcStopErr := p.Stop(ctx)
 
@@ -583,7 +609,9 @@ func (p *Process) Resume(
 	// Start the metrics reader goroutine before calling setMetrics (same ordering as Create).
 	p.startMetricsReader(ctx)
 
+	_, endSetMetrics := perftrace.Phase(ctx, "setMetrics (FC API)")
 	err = p.client.setMetrics(ctx, p.metricsPath)
+	endSetMetrics()
 	if err != nil {
 		fcStopErr := p.Stop(ctx)
 
@@ -591,15 +619,21 @@ func (p *Process) Resume(
 	}
 	telemetry.ReportEvent(ctx, "set fc metrics")
 
+	if leaveGate, err = p.enterRestoreGate(ctx); err != nil {
+		return err
+	}
+
 	phase5Start := time.Now()
+	loadCtx, endLoad := perftrace.Phase(ctx, "load snapshot")
 	err = p.client.loadSnapshot(
-		ctx,
+		loadCtx,
 		uffdSocketPath,
 		uffdReady,
 		snapfile,
 		useMemfd,
 		useSyncWP,
 	)
+	endLoad()
 	if err != nil {
 		fcStopErr := p.Stop(ctx)
 
@@ -610,6 +644,7 @@ func (p *Process) Resume(
 
 	// Always apply/reset rate limits before resuming so any limits
 	// persisted in the snapshot are overwritten by the current config.
+	_, endRateLimits := perftrace.Phase(ctx, "set rate limits (FC API)")
 	if setErr := p.client.setTxRateLimit(ctx, p.slot.VpeerName(), txRateLimit); setErr != nil {
 		fcStopErr := p.Stop(ctx)
 
@@ -623,6 +658,7 @@ func (p *Process) Resume(
 		return errors.Join(fmt.Errorf("error setting drive rate limit: %w", setErr), fcStopErr)
 	}
 	telemetry.ReportEvent(ctx, "configured drive rate limit")
+	endRateLimits()
 
 	phase6Start := time.Now()
 	err = p.client.resumeVM(ctx)
@@ -633,6 +669,8 @@ func (p *Process) Resume(
 	}
 	zap.L().Sugar().Infof("[ResumeSandbox] resumeVM (FC API) cost: %.3f ms, traceID=%s",
 		time.Since(phase6Start).Seconds()*1000, traceID)
+	perftrace.AddChildPhase(ctx, "resumeVM (FC API)", phase6Start, time.Now())
+	vmRunning = true
 
 	phase7Start := time.Now()
 	meta := &MmdsMetadata{
@@ -649,8 +687,11 @@ func (p *Process) Resume(
 	}
 	zap.L().Sugar().Infof("[ResumeSandbox] hash access token cost: %.3f ms, traceID=%s",
 		time.Since(tHash).Seconds()*1000, traceID)
+	perftrace.AddChildPhase(ctx, "hash access token", tHash, time.Now())
 
+	_, endMmds := perftrace.Phase(ctx, "setMmds (FC API)")
 	err = p.client.setMmds(ctx, meta)
+	endMmds()
 	if err != nil {
 		fcStopErr := p.Stop(ctx)
 
@@ -674,16 +715,33 @@ func (p *Process) Exit() *utils.ErrorOnce {
 }
 
 func (p *Process) Pid() (int, error) {
-	if p.cmd.Process == nil {
+	proc := p.osProcess()
+	if proc == nil {
 		return 0, errors.New("fc process not started")
 	}
 
-	return p.cmd.Process.Pid, nil
+	return proc.Pid, nil
 }
 
-func (p *Process) Stop(ctx context.Context) error {
-	if p.cmd.Process == nil {
-		return errors.New("fc process not started")
+// StopNoWait only sends SIGTERM and returns a function that waits for FC to
+// exit (sending SIGKILL if it has not exited after 10 seconds); it returns nil
+// when the exit has already been recorded. A process that is reaped but whose
+// exit is not recorded yet also gets the wait function: cmd.Wait reaps it
+// before it finishes copying the output and records the exit. A process that
+// never started gets no wait function and an error, and its exit is recorded
+// here with that error.
+func (p *Process) StopNoWait(ctx context.Context) (func() error, error) {
+	proc := p.osProcess()
+	if proc == nil {
+		// The start failed before the process ran (creating the metrics FIFO,
+		// a fork or exec error in cmd.Start, or earlier), so no cmd.Wait will
+		// ever record the exit. Record it, or whoever waits for Exit after the
+		// stop, like the sandbox stop with a context that is never canceled,
+		// waits forever.
+		err := errors.New("fc process not started")
+		p.Exit.SetError(err)
+
+		return nil, err
 	}
 
 	// Always remove the metrics FIFO, even if the process already exited,
@@ -692,7 +750,7 @@ func (p *Process) Stop(ctx context.Context) error {
 		logger.L().Warn(ctx, "failed to remove fc metrics FIFO", zap.Error(removeErr), logger.WithSandboxID(p.files.SandboxID))
 	}
 
-	pid := p.cmd.Process.Pid
+	pid := proc.Pid
 
 	// Check if the Firecracker leader has already exited. Descendant cleanup is
 	// handled by the sandbox cgroup so Stop never signals a numeric process group.
@@ -700,7 +758,7 @@ func (p *Process) Stop(ctx context.Context) error {
 	case <-p.Exit().Done():
 		logger.L().Info(ctx, "fc process already exited", logger.WithSandboxID(p.files.SandboxID))
 
-		return nil
+		return nil, nil
 	default:
 	}
 
@@ -708,49 +766,59 @@ func (p *Process) Stop(ctx context.Context) error {
 	ctx = context.WithoutCancel(ctx)
 
 	// On Linux >= 5.4, Go backs os.Process with pidfd, so Signal is safe against PID reuse.
-	err := p.cmd.Process.Signal(syscall.SIGTERM)
-	if err != nil {
-		if errors.Is(err, os.ErrProcessDone) {
-			logger.L().Info(ctx, "fc process already exited", logger.WithSandboxID(p.files.SandboxID))
-
-			return nil
-		}
-
+	err := proc.Signal(syscall.SIGTERM)
+	switch {
+	case errors.Is(err, os.ErrProcessDone):
+		// Reaped, but Exit is not set yet; wait for it below like for any
+		// other exit, so that the exit is recorded when Stop returns.
+		logger.L().Info(ctx, "fc process already exited", logger.WithSandboxID(p.files.SandboxID))
+	case err != nil:
 		logger.L().Warn(ctx, "failed to send SIGTERM to fc process", zap.Error(err), logger.WithSandboxID(p.files.SandboxID))
 	}
 
-	termDeadline := time.NewTimer(10 * time.Second)
-	defer termDeadline.Stop()
-
-	select {
-	case <-p.Exit().Done():
-		return nil
-	case <-termDeadline.C:
-		killErr := p.cmd.Process.Kill()
-		if killErr == nil {
-			logger.L().Info(ctx, "sent SIGKILL to fc process because it was not responding to SIGTERM for 10 seconds",
-				logger.WithSandboxID(p.files.SandboxID),
-			)
-		}
-		if errors.Is(killErr, os.ErrProcessDone) {
-			logger.L().Info(ctx, "fc process already exited", logger.WithSandboxID(p.files.SandboxID))
-
-			return nil
-		}
-		if killErr != nil && !errors.Is(killErr, os.ErrProcessDone) {
-			logger.L().Warn(ctx, "failed to send SIGKILL to fc process", zap.Error(killErr), logger.WithSandboxID(p.files.SandboxID))
-		}
-
-		killDeadline := time.NewTimer(time.Second)
-		defer killDeadline.Stop()
+	return func() error {
+		termDeadline := time.NewTimer(10 * time.Second)
+		defer termDeadline.Stop()
 
 		select {
 		case <-p.Exit().Done():
 			return nil
-		case <-killDeadline.C:
-			return fmt.Errorf("fc process %d still exists after SIGKILL", pid)
+		case <-termDeadline.C:
+			killErr := proc.Kill()
+			if killErr == nil {
+				logger.L().Info(ctx, "sent SIGKILL to fc process because it was not responding to SIGTERM for 10 seconds",
+					logger.WithSandboxID(p.files.SandboxID),
+				)
+			}
+			if errors.Is(killErr, os.ErrProcessDone) {
+				logger.L().Info(ctx, "fc process already exited", logger.WithSandboxID(p.files.SandboxID))
+
+				return nil
+			}
+			if killErr != nil && !errors.Is(killErr, os.ErrProcessDone) {
+				logger.L().Warn(ctx, "failed to send SIGKILL to fc process", zap.Error(killErr), logger.WithSandboxID(p.files.SandboxID))
+			}
+
+			killDeadline := time.NewTimer(time.Second)
+			defer killDeadline.Stop()
+
+			select {
+			case <-p.Exit.Done():
+				return nil
+			case <-killDeadline.C:
+				return fmt.Errorf("fc process %d still exists after SIGKILL", pid)
+			}
 		}
+	}, nil
+}
+
+func (p *Process) Stop(ctx context.Context) error {
+	wait, err := p.StopNoWait(ctx)
+	if wait == nil {
+		return err
 	}
+
+	return wait()
 }
 
 func (p *Process) Pause(ctx context.Context) error {

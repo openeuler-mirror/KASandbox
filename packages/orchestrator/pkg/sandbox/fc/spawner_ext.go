@@ -1,0 +1,658 @@
+//go:build linux
+
+package fc
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"os/exec"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"go.uber.org/zap"
+	"golang.org/x/sys/unix"
+
+	"github.com/e2b-dev/infra/packages/shared/pkg/perftrace"
+)
+
+// E2B_FC_SPAWNER=1 starts the Firecracker start chain from a small spawner
+// process instead of forking the orchestrator itself.
+//
+// Every fork copies the file descriptor table of the forking process: dup_fd
+// takes a reference on each open file, and the exec of the child drops them
+// again when it closes the close-on-exec descriptors. The orchestrator holds
+// about 18 descriptors per running sandbox (NBD, uffd, memfd, pidfd, output
+// pipes, metrics FIFO, API connections), about 1,800 with 100 sandboxes, so
+// every start touches that many reference counts, and concurrent starts touch
+// the same ones. The exec of the child also takes the read side of the
+// orchestrator's mmap_lock before its exec status pipe closes. On the 950,
+// cmd.Start took 1.7 ms alone, 5.4 ms (p50) at 100 concurrent resumes and
+// 15 ms (p90 39 ms) at 500, all of it while holding a starting slot.
+//
+// The spawner is the orchestrator binary executed again with only its control
+// socket. A start sends the path, the arguments, the environment and the
+// descriptors of the child (stdin, stdout, stderr, then ExtraFiles) over a
+// SOCK_SEQPACKET socket, and the spawner forks with CLONE_PARENT: the child is
+// still a child of the orchestrator, so os.FindProcess (a pidfd), Wait, Signal
+// and the wait status work as after cmd.Start. A start that cannot reach the
+// spawner before its request is sent falls back to cmd.Start.
+//
+// E2B_FC_SPAWNER=N starts N spawners (at most 16) that take the starts in turn,
+// so that fewer forks share one spawner's descriptor table.
+var fcSpawners = spawnerCount(os.Getenv("E2B_FC_SPAWNER"))
+
+func spawnerCount(v string) int {
+	n, err := strconv.Atoi(strings.TrimSpace(v))
+	if err != nil || n < 1 {
+		return 0
+	}
+
+	return min(n, 16)
+}
+
+const (
+	// spawnerServeEnv makes the binary run as the spawner (see init).
+	spawnerServeEnv = "E2B_FC_SPAWNER_SERVE"
+	// spawnerCtlFD is the control socket of the spawner (its first ExtraFile).
+	spawnerCtlFD = 3
+	// spawnerMaxRequest bounds one request; the environment is most of it.
+	spawnerMaxRequest = 1 << 20
+	// spawnerMaxFiles bounds the descriptors of one request.
+	spawnerMaxFiles = 16
+	// spawnerReplyTimeout bounds the wait for the answer to a sent request.
+	spawnerReplyTimeout = 30 * time.Second
+)
+
+var errSpawnerGone = errors.New("fc spawner is not running")
+
+type spawnRequest struct {
+	ID     uint64   `json:"id"`
+	Path   string   `json:"path"`
+	Args   []string `json:"args"`
+	Env    []string `json:"env"`
+	Setsid bool     `json:"setsid"`
+	Files  int      `json:"files"`
+}
+
+type spawnReply struct {
+	ID  uint64 `json:"id"`
+	Pid int    `json:"pid"`
+	Err string `json:"err,omitempty"`
+	// When the spawner read the request, started and ended the fork (Unix
+	// nanoseconds, the same clock as the orchestrator's on one host).
+	RecvNS int64 `json:"recv,omitempty"`
+	ForkNS int64 `json:"fork,omitempty"`
+	DoneNS int64 `json:"done,omitempty"`
+}
+
+func init() {
+	if os.Getenv(spawnerServeEnv) != "1" {
+		return
+	}
+
+	os.Exit(serveSpawner(os.NewFile(spawnerCtlFD, "fc-spawner-ctl")))
+}
+
+// serveSpawner answers start requests on ctl until the orchestrator closes it.
+func serveSpawner(ctl *os.File) int {
+	// FileConn works on a close-on-exec copy; closing ctl keeps the inherited
+	// descriptor 3, which is not close-on-exec, out of every child.
+	c, err := net.FileConn(ctl)
+	ctl.Close()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "fc-spawner: control socket: %v\n", err)
+
+		return 2
+	}
+	conn, ok := c.(*net.UnixConn)
+	if !ok {
+		fmt.Fprintf(os.Stderr, "fc-spawner: control socket is %T\n", c)
+
+		return 2
+	}
+
+	var wmu sync.Mutex
+	buf := make([]byte, spawnerMaxRequest)
+	oob := make([]byte, unix.CmsgSpace(spawnerMaxFiles*4))
+	for {
+		// On Linux ReadMsgUnix receives with MSG_CMSG_CLOEXEC, so a received
+		// descriptor never leaks into a child forked at the same time.
+		n, oobn, flags, _, err := conn.ReadMsgUnix(buf, oob)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "fc-spawner: read: %v\n", err)
+
+			return 1
+		}
+		if n == 0 && oobn == 0 {
+			// The orchestrator closed the socket.
+			return 0
+		}
+		recv := time.Now().UnixNano()
+
+		// Only take the descriptors here; parsing the request (mostly the
+		// environment) happens in its own goroutine, so that concurrent starts
+		// do not queue behind one reader.
+		files, reqErr := receivedFiles(oob[:oobn])
+		if reqErr == nil && flags&(unix.MSG_TRUNC|unix.MSG_CTRUNC) != 0 {
+			reqErr = errors.New("truncated request")
+		}
+		msg := append([]byte(nil), buf[:n]...)
+
+		go func() {
+			var req spawnRequest
+			err := reqErr
+			if err == nil {
+				err = json.Unmarshal(msg, &req)
+			}
+			reply := spawnReply{ID: req.ID, RecvNS: recv}
+			if err == nil {
+				reply.ForkNS = time.Now().UnixNano()
+				reply.Pid, err = spawnChild(req, files)
+				reply.DoneNS = time.Now().UnixNano()
+			}
+			for _, fd := range files {
+				unix.Close(fd)
+			}
+			if err != nil {
+				reply.Err = err.Error()
+			}
+
+			b, _ := json.Marshal(reply)
+			wmu.Lock()
+			_, _, werr := conn.WriteMsgUnix(b, nil, nil)
+			wmu.Unlock()
+			if werr != nil {
+				fmt.Fprintf(os.Stderr, "fc-spawner: reply %d: %v\n", req.ID, werr)
+			}
+		}()
+	}
+}
+
+func receivedFiles(oob []byte) ([]int, error) {
+	msgs, err := unix.ParseSocketControlMessage(oob)
+	if err != nil {
+		return nil, err
+	}
+
+	var files []int
+	for i := range msgs {
+		fds, err := unix.ParseUnixRights(&msgs[i])
+		if err != nil {
+			continue
+		}
+		files = append(files, fds...)
+	}
+
+	return files, nil
+}
+
+// spawnChild forks and executes the request with the received descriptors as
+// the child's 0, 1, 2, 3, ... and returns its pid.
+func spawnChild(req spawnRequest, files []int) (int, error) {
+	if len(files) != req.Files || len(files) < 3 {
+		return 0, fmt.Errorf("request for %d descriptors, received %d", req.Files, len(files))
+	}
+
+	// ForkExec reaps a child whose exec failed, but a CLONE_PARENT child is
+	// the orchestrator's: it would stay a zombie that nothing knows to reap.
+	// Refuse a path that cannot be executed before forking.
+	if err := unix.Access(req.Path, unix.X_OK); err != nil {
+		return 0, &os.PathError{Op: "exec", Path: req.Path, Err: err}
+	}
+
+	fds := make([]uintptr, len(files))
+	for i, fd := range files {
+		fds[i] = uintptr(fd)
+	}
+
+	return syscall.ForkExec(req.Path, req.Args, &syscall.ProcAttr{
+		Env:   req.Env,
+		Files: fds,
+		Sys: &syscall.SysProcAttr{
+			Setsid:     req.Setsid,
+			Cloneflags: syscall.CLONE_PARENT,
+		},
+	})
+}
+
+type spawnerClient struct {
+	conn *net.UnixConn
+	wmu  sync.Mutex
+
+	mu      sync.Mutex
+	pending map[uint64]chan spawnReply
+	dead    bool
+	deadErr error
+
+	nextID atomic.Uint64
+}
+
+var spawner struct {
+	once     sync.Once
+	clients  []*spawnerClient
+	err      error
+	next     atomic.Uint64
+	warnOnce sync.Once
+}
+
+// getSpawner starts the spawners on first use and returns the next one in turn.
+func getSpawner() (*spawnerClient, error) {
+	spawner.once.Do(func() {
+		n := max(fcSpawners, 1)
+		for range n {
+			c, err := startSpawner()
+			if err != nil {
+				spawner.err = err
+
+				return
+			}
+			spawner.clients = append(spawner.clients, c)
+		}
+	})
+	if len(spawner.clients) == 0 {
+		return nil, spawner.err
+	}
+
+	return spawner.clients[spawner.next.Add(1)%uint64(len(spawner.clients))], nil
+}
+
+func startSpawner() (*spawnerClient, error) {
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return nil, fmt.Errorf("fc spawner socket pair: %w", err)
+	}
+	ours := os.NewFile(uintptr(fds[0]), "fc-spawner-ctl")
+	theirs := os.NewFile(uintptr(fds[1]), "fc-spawner-ctl-child")
+	defer theirs.Close()
+
+	cmd := exec.Command("/proc/self/exe")
+	cmd.Args = []string{"fc-spawner"}
+	// A few Ps are enough: the spawner only parses requests and forks, and a
+	// fork waits in the kernel without its P. An empty GODEBUG keeps an
+	// inherited gctrace out of the orchestrator's log.
+	cmd.Env = append(os.Environ(), spawnerServeEnv+"=1", "GOMAXPROCS=8", "GODEBUG=")
+	cmd.ExtraFiles = []*os.File{theirs}
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Start(); err != nil {
+		ours.Close()
+
+		return nil, fmt.Errorf("start fc spawner: %w", err)
+	}
+
+	c, err := net.FileConn(ours)
+	ours.Close()
+	if err != nil {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+
+		return nil, fmt.Errorf("fc spawner control socket: %w", err)
+	}
+
+	s := &spawnerClient{conn: c.(*net.UnixConn), pending: make(map[uint64]chan spawnReply)}
+	go s.readReplies()
+	go func() {
+		err := cmd.Wait()
+		s.fail(fmt.Errorf("fc spawner exited: %v", err))
+		s.conn.Close()
+	}()
+
+	return s, nil
+}
+
+func (s *spawnerClient) readReplies() {
+	buf := make([]byte, 64<<10)
+	for {
+		n, _, _, _, err := s.conn.ReadMsgUnix(buf, nil)
+		if err != nil || n == 0 {
+			s.fail(fmt.Errorf("fc spawner connection closed: %v", err))
+
+			return
+		}
+
+		var r spawnReply
+		if err := json.Unmarshal(buf[:n], &r); err != nil {
+			zap.L().Warn("bad reply from fc spawner", zap.Error(err))
+
+			continue
+		}
+
+		s.mu.Lock()
+		ch := s.pending[r.ID]
+		delete(s.pending, r.ID)
+		s.mu.Unlock()
+		if ch != nil {
+			ch <- r
+		}
+	}
+}
+
+// fail ends every pending request with err; later requests are not sent.
+func (s *spawnerClient) fail(err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if !s.dead {
+		s.dead = true
+		s.deadErr = err
+	}
+	for id, ch := range s.pending {
+		ch <- spawnReply{ID: id, Err: s.deadErr.Error()}
+		delete(s.pending, id)
+	}
+}
+
+// spawn asks the spawner to start req with files and returns its reply, with
+// the pid. sent reports whether the request may have reached the spawner:
+// after that a failure must not fall back to a local start, which could start
+// the chain a second time.
+func (s *spawnerClient) spawn(req spawnRequest, files []*os.File) (r spawnReply, sent bool, err error) {
+	if len(files) > spawnerMaxFiles {
+		return r, false, fmt.Errorf("fc spawner: %d descriptors, at most %d", len(files), spawnerMaxFiles)
+	}
+
+	req.ID = s.nextID.Add(1)
+	req.Files = len(files)
+	b, err := json.Marshal(req)
+	if err != nil {
+		return r, false, err
+	}
+	if len(b) > spawnerMaxRequest {
+		return r, false, fmt.Errorf("fc spawner: request of %d bytes", len(b))
+	}
+
+	ch := make(chan spawnReply, 1)
+	s.mu.Lock()
+	if s.dead {
+		s.mu.Unlock()
+
+		return r, false, errSpawnerGone
+	}
+	s.pending[req.ID] = ch
+	s.mu.Unlock()
+
+	fds := make([]int, len(files))
+	for i, f := range files {
+		fds[i] = int(f.Fd())
+	}
+	s.wmu.Lock()
+	// A SOCK_SEQPACKET message is sent whole or not at all.
+	_, _, err = s.conn.WriteMsgUnix(b, unix.UnixRights(fds...), nil)
+	s.wmu.Unlock()
+	runtime.KeepAlive(files)
+	if err != nil {
+		s.mu.Lock()
+		delete(s.pending, req.ID)
+		s.mu.Unlock()
+
+		return r, false, fmt.Errorf("fc spawner request: %w", err)
+	}
+
+	timeout := time.NewTimer(spawnerReplyTimeout)
+	defer timeout.Stop()
+
+	select {
+	case r = <-ch:
+		if r.Err != "" {
+			return r, true, fmt.Errorf("fc spawner: %s", r.Err)
+		}
+
+		return r, true, nil
+	case <-timeout.C:
+		s.mu.Lock()
+		delete(s.pending, req.ID)
+		s.mu.Unlock()
+
+		return r, true, errors.New("fc spawner did not answer")
+	}
+}
+
+// spawnPhases records the spawner's steps of one start as children of the
+// phase ctx is in: from before the request to the spawner reading it, its
+// parsing, the fork and exec, and the reply.
+func spawnPhases(ctx context.Context, sentAt, gotAt time.Time, r spawnReply) {
+	if r.RecvNS == 0 || r.ForkNS == 0 || r.DoneNS == 0 {
+		return
+	}
+
+	marks := []time.Time{sentAt, time.Unix(0, r.RecvNS), time.Unix(0, r.ForkNS), time.Unix(0, r.DoneNS), gotAt}
+	for i := 1; i < len(marks); i++ {
+		if marks[i].Before(marks[i-1]) {
+			marks[i] = marks[i-1]
+		}
+	}
+	names := []string{"fc.spawner send+read", "fc.spawner parse", "fc.spawner fork+exec", "fc.spawner reply"}
+	for i, name := range names {
+		perftrace.AddChildPhase(ctx, name, marks[i], marks[i+1])
+	}
+}
+
+// spawnedCmd is a command started through the spawner: what exec.Cmd keeps
+// after Start, for a child it did not fork itself.
+type spawnedCmd struct {
+	proc  *os.Process
+	state *os.ProcessState
+
+	copies  sync.WaitGroup
+	copyMu  sync.Mutex
+	copyErr error
+
+	stopKill func() bool
+}
+
+// startSpawned starts cmd through s as cmd.Start would: nil stdin and output
+// read /dev/null and write to it, an output that is not an *os.File gets a
+// pipe copied to it, ExtraFiles follow as 3, 4, ..., and the child is killed
+// when execCtx ends. sent is false when the start failed before the request
+// was sent, and cmd can still be started with cmd.Start. The spawner's steps
+// are recorded as children of the phase ctx is in.
+func startSpawned(ctx context.Context, s *spawnerClient, cmd *exec.Cmd, execCtx context.Context) (sp *spawnedCmd, sent bool, err error) {
+	if cmd.Err != nil {
+		return nil, false, cmd.Err
+	}
+	if execCtx != nil && execCtx.Err() != nil {
+		return nil, false, execCtx.Err()
+	}
+
+	var childEnds, readEnds []*os.File
+	closeAll := func(fs []*os.File) {
+		for _, f := range fs {
+			f.Close()
+		}
+	}
+
+	stdin, err := os.Open(os.DevNull)
+	if err != nil {
+		return nil, false, err
+	}
+	childEnds = append(childEnds, stdin)
+
+	files := []*os.File{stdin}
+	writers := make([]io.Writer, 0, 2)
+	for _, w := range []io.Writer{cmd.Stdout, cmd.Stderr} {
+		switch f := w.(type) {
+		case nil:
+			devNull, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
+			if err != nil {
+				closeAll(childEnds)
+				closeAll(readEnds)
+
+				return nil, false, err
+			}
+			childEnds = append(childEnds, devNull)
+			files = append(files, devNull)
+		case *os.File:
+			files = append(files, f)
+		default:
+			pr, pw, err := os.Pipe()
+			if err != nil {
+				closeAll(childEnds)
+				closeAll(readEnds)
+
+				return nil, false, err
+			}
+			childEnds = append(childEnds, pw)
+			readEnds = append(readEnds, pr)
+			writers = append(writers, w)
+			files = append(files, pw)
+		}
+	}
+	files = append(files, cmd.ExtraFiles...)
+
+	env := cmd.Env
+	if env == nil {
+		env = os.Environ()
+	}
+
+	sentAt := time.Now()
+	r, sent, err := s.spawn(spawnRequest{
+		Path:   cmd.Path,
+		Args:   cmd.Args,
+		Env:    dedupEnv(env),
+		Setsid: cmd.SysProcAttr != nil && cmd.SysProcAttr.Setsid,
+	}, files)
+	spawnPhases(ctx, sentAt, time.Now(), r)
+	// The child has its own copies now (or never will).
+	closeAll(childEnds)
+	if err != nil {
+		closeAll(readEnds)
+
+		return nil, sent, err
+	}
+
+	// The child is ours (CLONE_PARENT) and nobody else reaps it, so its pid
+	// stays valid until our Wait; FindProcess opens a pidfd for it.
+	proc, err := os.FindProcess(r.Pid)
+	if err != nil {
+		closeAll(readEnds)
+
+		return nil, true, fmt.Errorf("find spawned process %d: %w", r.Pid, err)
+	}
+
+	sp = &spawnedCmd{proc: proc}
+	for i, r := range readEnds {
+		sp.copies.Add(1)
+		go func(w io.Writer, r *os.File) {
+			defer sp.copies.Done()
+			_, err := io.Copy(w, r)
+			r.Close()
+			if err != nil {
+				sp.copyMu.Lock()
+				if sp.copyErr == nil {
+					sp.copyErr = err
+				}
+				sp.copyMu.Unlock()
+			}
+		}(writers[i], r)
+	}
+	if execCtx != nil {
+		sp.stopKill = context.AfterFunc(execCtx, func() { _ = proc.Kill() })
+	}
+
+	return sp, true, nil
+}
+
+// Wait waits for the child and its output as exec.Cmd.Wait does: an
+// *exec.ExitError when it did not exit with status 0, else the first error of
+// copying its output.
+func (sp *spawnedCmd) Wait() error {
+	state, err := sp.proc.Wait()
+	if sp.stopKill != nil {
+		sp.stopKill()
+	}
+	sp.copies.Wait()
+	sp.state = state
+	if err != nil {
+		return err
+	}
+	if !state.Success() {
+		return &exec.ExitError{ProcessState: state}
+	}
+
+	sp.copyMu.Lock()
+	defer sp.copyMu.Unlock()
+
+	return sp.copyErr
+}
+
+// dedupEnv keeps the last value of a repeated variable, as exec.Cmd does.
+func dedupEnv(env []string) []string {
+	idx := make(map[string]int, len(env))
+	out := make([]string, 0, len(env))
+	for _, kv := range env {
+		k, _, _ := strings.Cut(kv, "=")
+		if i, ok := idx[k]; ok {
+			out[i] = kv
+
+			continue
+		}
+		idx[k] = len(out)
+		out = append(out, kv)
+	}
+
+	return out
+}
+
+// startCmd starts the Firecracker start chain, through a spawner when
+// E2B_FC_SPAWNER is on and a spawner can be reached; ctx is the phase the
+// spawner's steps are recorded under.
+func (p *Process) startCmd(ctx context.Context) error {
+	if fcSpawners > 0 {
+		s, err := getSpawner()
+		if err == nil {
+			var sp *spawnedCmd
+			var sent bool
+			sp, sent, err = startSpawned(ctx, s, p.cmd, p.execCtx)
+			if err == nil {
+				p.spawned = sp
+
+				return nil
+			}
+			if sent {
+				return err
+			}
+		}
+		spawner.warnOnce.Do(func() {
+			zap.L().Warn("fc spawner unavailable, starting Firecracker from the orchestrator", zap.Error(err))
+		})
+	}
+
+	return p.cmd.Start()
+}
+
+// waitCmd waits for the process started by startCmd.
+func (p *Process) waitCmd() error {
+	if p.spawned != nil {
+		return p.spawned.Wait()
+	}
+
+	return p.cmd.Wait()
+}
+
+// osProcess is the started process, or nil before a successful start.
+func (p *Process) osProcess() *os.Process {
+	if p.spawned != nil {
+		return p.spawned.proc
+	}
+
+	return p.cmd.Process
+}
+
+// processState is the wait status once waitCmd has returned, else nil.
+func (p *Process) processState() *os.ProcessState {
+	if p.spawned != nil {
+		return p.spawned.state
+	}
+
+	return p.cmd.ProcessState
+}

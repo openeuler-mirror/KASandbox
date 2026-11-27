@@ -26,6 +26,7 @@ type Cleanup struct {
 
 	hasRun atomic.Bool
 	mu     sync.Mutex
+	cleanupExt
 }
 
 func NewCleanup() *Cleanup {

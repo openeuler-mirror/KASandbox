@@ -11,6 +11,8 @@ type Region struct {
 	Offset           uintptr `json:"offset"`
 	// This field is deprecated in the newer version of the Firecracker with a new field `page_size`.
 	PageSize uintptr `json:"page_size_kib"` // This is actually in bytes in the deprecated version.
+	// UffdMinor is set when Firecracker registered the region for minor faults as well.
+	UffdMinor bool `json:"uffd_minor"`
 }
 
 // endOffset returns the end offset of the region in bytes.

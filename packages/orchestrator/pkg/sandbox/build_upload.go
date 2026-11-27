@@ -32,6 +32,8 @@ type Upload struct {
 	future         *utils.ErrorOnce
 	useV4          bool
 	headerVersion  uint64
+	// bodies is the upload of the data objects StartBodies started, or nil.
+	bodies *bodyUpload
 }
 
 func NewUpload(

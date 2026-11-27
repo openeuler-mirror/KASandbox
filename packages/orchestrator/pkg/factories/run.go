@@ -420,6 +420,12 @@ func run(config cfg.Config, opts Options) (success bool) {
 		}()
 	}
 
+	if usesSandboxRuntime {
+		if err := checkRunningKernelUffdHashFix(); err != nil {
+			sandbox.DisableSharedGuestMemory(err)
+		}
+	}
+
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -723,8 +729,13 @@ func run(config cfg.Config, opts Options) (success bool) {
 	}
 	checkpointService := checkpoint.NewService(checkpointStore, sandboxes)
 	sandboxes.Subscribe(checkpointService)
+	// Whether a VM gets dirty page tracking also depends on its Firecracker
+	// binary, so only the host side of the decision is known here.
+	dirtyTracking := fc.TrackDirtyPagesHost()
 	logger.L().Info(ctx, "checkpoint capabilities", zap.String("store", checkpointDir),
-		zap.Bool("track_dirty_pages", fc.TrackDirtyPagesEnabled()),
+		zap.Bool("fc_track_dirty_pages_set", dirtyTracking.EnvSet),
+		zap.String("fc_track_dirty_pages", dirtyTracking.Env),
+		zap.Bool("hardware_dirty_tracking", dirtyTracking.Hardware),
 		zap.String("track_dirty_pages_reason", fc.TrackDirtyPagesReason()))
 
 	// sandbox proxy
@@ -863,6 +874,9 @@ func run(config cfg.Config, opts Options) (success bool) {
 		// mount table is minimal and references no netns. A failure only logs,
 		// and sandboxes start with plain unshare -m as before.
 		fc.WarmupPinnedMountNS(ctx, config.BuilderConfig)
+		// The tap keeper (E2B_TAP_HOLD) likewise has to start before the
+		// network pool starts filling.
+		network.StartTapKeeper(ctx, config.BuilderConfig.FirecrackerNetnsExecHelper)
 		startService("network pool", func() error {
 			v1Pool.Populate(ctx)
 

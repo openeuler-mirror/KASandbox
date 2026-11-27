@@ -31,7 +31,7 @@ func NewLocalTemplate(
 }
 
 func (t *LocalTemplate) Close(ctx context.Context) error {
-	return closeTemplate(ctx, t)
+	return closeTemplate(ctx, t, nil)
 }
 
 func (t *LocalTemplate) Files() storage.CachePaths {

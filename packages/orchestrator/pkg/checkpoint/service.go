@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -18,7 +17,6 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox"
-	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/fc"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 )
 
@@ -117,7 +115,7 @@ func (s *Service) ServeCheckpoint(w http.ResponseWriter, r *http.Request, sandbo
 
 	// The proxy validates the traffic access token below the point where this
 	// service intercepts, so the same check happens here.
-	if err := authorize(r, sbx); err != nil {
+	if err := authorizeWithEnvd(r, sbx); err != nil {
 		writeError(w, http.StatusUnauthorized, "unauthenticated", err.Error())
 
 		return
@@ -131,6 +129,7 @@ func (s *Service) ServeCheckpoint(w http.ResponseWriter, r *http.Request, sandbo
 
 	var (
 		err       error
+		body      []byte
 		stats     = &callStats{}
 		operation = r.URL.Path[len(rpcPrefix):]
 		start     = time.Now()
@@ -139,16 +138,22 @@ func (s *Service) ServeCheckpoint(w http.ResponseWriter, r *http.Request, sandbo
 	switch operation {
 	case createMethod:
 		operation = "create"
-		err = s.withCheckpointGuard(w, sbx, func() error { return s.create(w, r, sbx, stats) })
+		if body, err = readRequestBody(w, r); err == nil {
+			err = s.withCheckpointGuard(w, sbx, func() error { return s.create(w, r, body, sbx, stats) })
+		}
 	case restoreMethod:
 		operation = "restore"
-		err = s.withCheckpointGuard(w, sbx, func() error { return s.restore(w, r, sbx, stats) })
+		if body, err = readRequestBody(w, r); err == nil {
+			err = s.withCheckpointGuard(w, sbx, func() error { return s.restore(w, r, body, sbx, stats) })
+		}
 	case listMethod:
 		operation = "list"
 		err = s.list(w, sbx)
 	case deleteMethod:
 		operation = "delete"
-		err = s.delete(w, r, sbx)
+		if body, err = readRequestBody(w, r); err == nil {
+			err = s.delete(w, body, sbx)
+		}
 	default:
 		writeError(w, http.StatusNotFound, "unimplemented", fmt.Sprintf("unknown method %s", r.URL.Path))
 
@@ -199,15 +204,10 @@ func fullRootEnabled() bool {
 	}
 }
 
-func (s *Service) create(w http.ResponseWriter, r *http.Request, sbx *sandbox.Sandbox, stats *callStats) error {
+func (s *Service) create(w http.ResponseWriter, r *http.Request, body []byte, sbx *sandbox.Sandbox, stats *callStats) error {
 	// The VM is paused partway through. A client that gives up on the request
 	// must not leave it that way, so the work is not tied to the request.
 	ctx := context.WithoutCancel(r.Context())
-
-	body, err := io.ReadAll(r.Body)
-	if err != nil {
-		return writeError(w, http.StatusBadRequest, "invalid_argument", fmt.Sprintf("failed to read request: %s", err))
-	}
 
 	var req struct {
 		Name string `json:"name"`
@@ -234,9 +234,10 @@ func (s *Service) create(w http.ResponseWriter, r *http.Request, sbx *sandbox.Sa
 	// subtree because nothing links it to what came before.
 	parentID, broken := s.store.BaseState(sandboxID)
 	rooting := parentID == "" && fullRootEnabled()
-	diff := fc.TrackDirtyPagesEnabled() && !broken && !rooting
+	tracking := sbx.TrackDirtyPages()
+	diff := tracking && !broken && !rooting
 
-	if !fc.TrackDirtyPagesEnabled() {
+	if !tracking {
 		logger.L().Warn(ctx, "dirty page tracking is off; every checkpoint captures full memory",
 			logger.WithSandboxID(sandboxID))
 	} else if broken {
@@ -355,12 +356,12 @@ func (s *Service) failCreate(ctx context.Context, entry *Entry, memMode string, 
 // scenarios a rebuild would serve (a dead process, a torn VM) are explicitly
 // outside what checkpoint restore promises and belong to e2b's own snapshot
 // machinery.
-func (s *Service) restore(w http.ResponseWriter, r *http.Request, sbx *sandbox.Sandbox, stats *callStats) error {
+func (s *Service) restore(w http.ResponseWriter, r *http.Request, body []byte, sbx *sandbox.Sandbox, stats *callStats) error {
 	// Same as create: a restore must not be abandoned mid-flight because the
 	// client gave up.
 	ctx := context.WithoutCancel(r.Context())
 
-	id, err := checkpointIDFrom(r)
+	id, err := checkpointIDFrom(body)
 	if err != nil {
 		return writeError(w, http.StatusBadRequest, "invalid_argument", err.Error())
 	}
@@ -492,8 +493,8 @@ func (s *Service) list(w http.ResponseWriter, sbx *sandbox.Sandbox) error {
 	return nil
 }
 
-func (s *Service) delete(w http.ResponseWriter, r *http.Request, sbx *sandbox.Sandbox) error {
-	id, err := checkpointIDFrom(r)
+func (s *Service) delete(w http.ResponseWriter, body []byte, sbx *sandbox.Sandbox) error {
+	id, err := checkpointIDFrom(body)
 	if err != nil {
 		return writeError(w, http.StatusBadRequest, "invalid_argument", err.Error())
 	}
@@ -512,12 +513,7 @@ func (s *Service) delete(w http.ResponseWriter, r *http.Request, sbx *sandbox.Sa
 	return nil
 }
 
-func checkpointIDFrom(r *http.Request) (string, error) {
-	body, err := io.ReadAll(r.Body)
-	if err != nil {
-		return "", fmt.Errorf("failed to read request: %w", err)
-	}
-
+func checkpointIDFrom(body []byte) (string, error) {
 	// protojson emits lowerCamelCase, but accepts the proto field name too, so
 	// both spellings have to be understood here.
 	var req struct {
@@ -592,6 +588,11 @@ func writeTimings(path string, t sandbox.PhaseTimings) {
 func (s *Service) withCheckpointGuard(w http.ResponseWriter, sbx *sandbox.Sandbox, operation func() error) error {
 	if !sbx.SupportsLocalCheckpoints() {
 		return writeError(w, http.StatusPreconditionFailed, "failed_precondition", "local checkpoints require a Firecracker sandbox")
+	}
+	// Refuse before anything pauses the VM: a Firecracker without the
+	// checkpoint API only rejects the calls once the VM is paused.
+	if !sbx.FirecrackerSupportsCheckpoints() {
+		return writeError(w, http.StatusNotImplemented, "unimplemented", "this sandbox's Firecracker does not support local checkpoints")
 	}
 	if !sbx.BeginInPlaceCheckpoint() {
 		return writeError(w, http.StatusConflict, "failed_precondition", "a checkpoint is already in progress")

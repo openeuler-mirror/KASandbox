@@ -23,7 +23,9 @@ type Template interface {
 	Close(ctx context.Context) error
 }
 
-func closeTemplate(ctx context.Context, t Template) (e error) {
+// closeTemplate closes the template's files, metafile among them when the
+// template has one, then removes its cache directory.
+func closeTemplate(ctx context.Context, t Template, metafile func() (File, error)) (e error) {
 	closable := make([]io.Closer, 0)
 
 	memfile, err := t.Memfile(ctx)
@@ -47,10 +49,23 @@ func closeTemplate(ctx context.Context, t Template) (e error) {
 		closable = append(closable, snapfile)
 	}
 
+	if metafile != nil {
+		meta, err := metafile()
+		if err != nil {
+			e = errors.Join(e, err)
+		} else {
+			closable = append(closable, meta)
+		}
+	}
+
 	for _, c := range closable {
 		if err := c.Close(); err != nil {
 			e = errors.Join(e, err)
 		}
+	}
+
+	if err := t.Files().Close(); err != nil {
+		e = errors.Join(e, err)
 	}
 
 	if e != nil {

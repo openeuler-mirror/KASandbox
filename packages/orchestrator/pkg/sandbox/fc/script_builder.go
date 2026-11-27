@@ -125,7 +125,7 @@ func (sb *StartScriptBuilder) firecrackerCommand(args startScriptArgs, rootfsPat
 		return fmt.Sprintf("ip netns exec %s %s", args.NamespaceID, firecrackerArgs)
 	}
 
-	if rootfsPaths.TemplateID == "" || rootfsPaths.BuildID == "" {
+	if rootfsPaths.TemplateID == "" || rootfsPaths.BuildID == "" || !netnsExecHelperUsable(helper) {
 		return fmt.Sprintf("ip netns exec %s %s", args.NamespaceID, firecrackerArgs)
 	}
 

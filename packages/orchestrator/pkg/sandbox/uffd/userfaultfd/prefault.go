@@ -43,6 +43,13 @@ func (u *Userfaultfd) Prefault(ctx context.Context, offset int64, data []byte) (
 		(*h)(0, faultPhaseBeforePrefaultRLock)
 	}
 
+	// Wait for a slot before settleRequests.RLock, so a waiting prefault does
+	// not hold off Close.
+	if u.shared != nil && minorPrefetchSlots != nil {
+		minorPrefetchSlots <- struct{}{}
+		defer func() { <-minorPrefetchSlots }()
+	}
+
 	u.settleRequests.RLock()
 	defer u.settleRequests.RUnlock()
 
@@ -144,6 +151,15 @@ type directDataSource struct {
 	data []byte
 }
 
-func (d directDataSource) ReadAt(_ context.Context, p []byte, _ int64) (int, error) {
-	return copy(p, d.data), nil
+// ReadAt copies the page, recovering a memory fault: d.data is often a view
+// of a cache file mapping, and ReadAt is the fallback after the page could not
+// be filled from that view, so the copy may fault on the same page again.
+func (d directDataSource) ReadAt(ctx context.Context, p []byte, _ int64) (n int, err error) {
+	err = block.RunFaultSafe(ctx, func() error {
+		n = copy(p, d.data)
+
+		return nil
+	})
+
+	return n, err
 }

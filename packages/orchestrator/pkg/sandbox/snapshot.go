@@ -12,6 +12,7 @@ import (
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/template"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/scheduling"
 	"github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator"
+	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage/header"
 	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
 )
@@ -60,6 +61,8 @@ type Snapshot struct {
 	// MemorySnapshot.BlockSize.)
 	RootfsBlockSize uint64
 
+	snapshotExt
+
 	cleanup *Cleanup
 }
 
@@ -79,15 +82,18 @@ func (s *Snapshot) WaitMemorySealed(ctx context.Context) error {
 }
 
 // NewFilesystemOnlySnapshot wraps a host-generated rootfs layer for upload.
-// It owns rootfsDiff and metafile until the template cache accepts them.
+// It owns rootfsDiff, metafile and files, the cache directory of metafile,
+// until the template cache accepts them.
 func NewFilesystemOnlySnapshot(
 	ctx context.Context,
 	buildID uuid.UUID,
 	rootfsDiff build.Diff,
 	rootfsHeader *header.Header,
 	metafile template.File,
+	files storage.CachePaths,
 ) *Snapshot {
 	cleanup := NewCleanup()
+	cleanup.AddNoContext(ctx, files.Close)
 	cleanup.AddNoContext(ctx, rootfsDiff.Close)
 	cleanup.AddNoContext(ctx, metafile.Close)
 
@@ -100,6 +106,7 @@ func NewFilesystemOnlySnapshot(
 		RootfsDiffHeader:   NewResolvedDiffHeader(rootfsHeader),
 		Snapfile:           &template.NoopFile{},
 		Metafile:           metafile,
+		snapshotExt:        snapshotExt{Files: &files},
 		BuildID:            buildID,
 		SchedulingMetadata: scheduling.FromHeaders(buildID, nil, rootfsHeader, 0),
 		FilesystemSnapshot: true,

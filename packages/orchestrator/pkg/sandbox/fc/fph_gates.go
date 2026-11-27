@@ -18,12 +18,14 @@ func FCSupportsFreePageHinting(fcVersion string) bool {
 
 // FCSupportsMemfd reports whether the FC build accepts the use_memfd field
 // on snapshot load. Combined with UseMemFdFlag in sandbox.go so an old FC
-// won't reject the request even if the flag is on.
-func FCSupportsMemfd(fcVersion string) bool {
+// won't reject the request even if the flag is on. The version alone does not
+// tell: builds of v1.14.4 with memfd reverted are in use, so the binary at
+// fcPath must also know the field.
+func FCSupportsMemfd(fcVersion, fcPath string) bool {
 	info, err := fcversion.New(fcVersion)
-	if err != nil {
+	if err != nil || !info.HasMemfd() {
 		return false
 	}
 
-	return info.HasMemfd()
+	return firecrackerHas(&fcMemfdSupport, fcPath, "use_memfd")
 }

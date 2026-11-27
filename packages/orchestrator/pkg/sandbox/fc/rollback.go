@@ -27,9 +27,11 @@ type RollbackResult struct {
 	} `json:"timings_us"`
 }
 
-// RollbackUnsupportedError marks a Firecracker that does not know the
-// rollback endpoint — an unmodified binary. The orchestrator and Firecracker
-// ship as a pair; mismatched binaries fail the restore rather than degrade.
+// RollbackUnsupportedError marks a Firecracker that reports the rollback
+// endpoint as missing (404). An unmodified binary answers 400 instead, and the
+// checkpoint service turns it away before pausing the VM (see
+// FCSupportsCheckpoints). The orchestrator and Firecracker ship as a pair;
+// mismatched binaries fail the restore rather than degrade.
 type RollbackUnsupportedError struct{}
 
 func (RollbackUnsupportedError) Error() string {
@@ -126,7 +128,8 @@ func (c *apiClient) rollbackSnapshot(
 
 		return result, nil
 	case res.StatusCode == http.StatusNotFound:
-		// An unmodified Firecracker routes unknown /snapshot/* to 404.
+		// Not an unmodified Firecracker: that one answers an unknown
+		// /snapshot/* path with 400 and lands in the default case.
 		return nil, RollbackUnsupportedError{}
 	default:
 		message := string(resBody)

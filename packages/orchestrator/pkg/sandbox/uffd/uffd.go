@@ -59,6 +59,8 @@ type Uffd struct {
 	// DiffMetadata can refuse the tracker dirty source for a WP_ASYNC
 	// sandbox instead of trusting the caller's comment-enforced precondition.
 	syncWP atomic.Bool
+
+	sharedGuestMemory atomic.Bool // see SetSharedGuestMemory
 }
 
 var (
@@ -166,6 +168,8 @@ func (u *Uffd) handle(ctx context.Context, fdExit *fdexit.FdExit) error {
 	}
 
 	regionMappingsBuf = regionMappingsBuf[:numBytesMappings]
+	received := newFdGuard(fdBuf[:numBytesFd])
+	defer received.closeRest()
 
 	var regions []memory.Region
 
@@ -191,6 +195,8 @@ func (u *Uffd) handle(ctx context.Context, fdExit *fdexit.FdExit) error {
 	if len(fds) == 0 {
 		return errors.New("expected at least 1 file descriptor")
 	}
+
+	fds = received.take(fds)
 
 	m := memory.NewMapping(regions)
 
@@ -234,6 +240,10 @@ func (u *Uffd) handle(ctx context.Context, fdExit *fdexit.FdExit) error {
 	}()
 
 	if len(fds) > 1 {
+		if err := u.shareGuestMemory(ctx, uffd, regions, fds[1]); err != nil {
+			return err
+		}
+
 		memfd, err := block.NewFromFd(fds[1])
 		if err != nil {
 			return fmt.Errorf("failed to wrap memfd: %w", err)

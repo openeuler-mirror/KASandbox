@@ -76,6 +76,8 @@ type Server struct {
 	featureFlags             *featureflags.Client
 	sbxEventsService         *events.EventsService
 	startingSandboxes        *utils.AdjustableSemaphore
+	startingScope            string                     // MAX_STARTING_INSTANCES_SCOPE: see restoreSlot
+	inflightCreates          *utils.AdjustableSemaphore // E2B_MAX_INFLIGHT_CREATES, nil: no cap
 	peerRegistry             peerclient.Registry
 	uploadedBuilds           *ttlcache.Cache[string, struct{}]
 	uploads                  *sandbox.Uploads
@@ -136,6 +138,10 @@ func New(ctx context.Context, cfg ServiceConfig) (*Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to create starting sandboxes semaphore: %w", err)
 	}
+	inflightCreates, err := newInflightCreates()
+	if err != nil {
+		return nil, fmt.Errorf("failed to create in-flight creates semaphore: %w", err)
+	}
 
 	server := &Server{
 		config:            cfg.Config,
@@ -149,6 +155,8 @@ func New(ctx context.Context, cfg ServiceConfig) (*Server, error) {
 		featureFlags:      cfg.FeatureFlags,
 		sbxEventsService:  cfg.SbxEventsService,
 		startingSandboxes: startingSandboxes,
+		startingScope:     env.GetEnv("MAX_STARTING_INSTANCES_SCOPE", startingScopeCreate),
+		inflightCreates:   inflightCreates,
 		peerRegistry:      cfg.PeerRegistry,
 		uploadedBuilds:    uploadedBuilds,
 		uploads:           cfg.Uploads,
@@ -364,6 +372,12 @@ func (s *Server) drainUploads(ctx context.Context, uploadsDone <-chan struct{}) 
 
 // DrainSandboxes waits for the live sandboxes on this node to exit on their own
 // during a graceful shutdown, then waits for their lifecycle cleanup to finish.
+// Part of that cleanup runs in goroutines that are neither waited for here nor
+// counted as outstanding work, and may still run after the drain, while the
+// network and NBD device pools close: the disconnect and the return of the NBD
+// device with E2B_NBD_ASYNC_TEARDOWN=1, and with E2B_PAUSE_DEFER_FC_EXIT=1 the
+// wait for the Firecracker exit, the uffd stop and the release of the cgroup
+// and the network slot.
 // It does not reject new sandbox starts; that admission gating is layered in
 // separately. It returns ctx.Err() if ctx is cancelled before the node empties.
 func (s *Server) DrainSandboxes(ctx context.Context) error {
@@ -411,6 +425,11 @@ func (s *Server) waitSandboxLifecycles(ctx context.Context) error {
 }
 
 func (s *Server) refreshStartingSandboxesLimit(ctx context.Context) {
+	// An explicit MAX_STARTING_INSTANCES_PER_NODE takes precedence over the feature flag.
+	if envLimit, err := env.GetEnvAsInt("MAX_STARTING_INSTANCES_PER_NODE", 0); err == nil && envLimit > 0 {
+		return
+	}
+
 	ticker := time.NewTicker(startingSandboxesLimitRefreshInterval)
 	defer ticker.Stop()
 

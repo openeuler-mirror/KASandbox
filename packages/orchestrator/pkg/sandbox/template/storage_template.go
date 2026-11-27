@@ -21,6 +21,7 @@ import (
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/metadata"
 	"github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
+	"github.com/e2b-dev/infra/packages/shared/pkg/perftrace"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage/header"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
@@ -65,12 +66,22 @@ func newTemplateFromStorage(
 	localSnapfile File,
 	localMetafile File,
 	durableMemfileHeader *utils.SetOnce[*header.Header],
+	// localFiles, when non-nil, is the cache directory localSnapfile and
+	// localMetafile were written to; a template of the same build takes it
+	// over instead of creating its own, and removes it when closed.
+	localFiles *storage.CachePaths,
 ) (*storageTemplate, error) {
-	paths, err := storage.Paths{
-		BuildID: buildId,
-	}.Cache(config.StorageConfig)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create cache paths: %w", err)
+	var paths storage.CachePaths
+	if localFiles != nil && localFiles.BuildID == buildId {
+		paths = *localFiles
+	} else {
+		var err error
+		paths, err = storage.Paths{
+			BuildID: buildId,
+		}.Cache(config.StorageConfig)
+		if err != nil {
+			return nil, fmt.Errorf("failed to create cache paths: %w", err)
+		}
 	}
 
 	return &storageTemplate{
@@ -188,7 +199,9 @@ func (t *storageTemplate) Fetch(ctx context.Context, buildStore *build.DiffStore
 	})
 
 	wg.Go(func() error {
+		_, endHdr := perftrace.Phase(ctx, "template memfile wait header")
 		memHdr, hdrErr := t.memfileHeader.WaitWithContext(ctx)
+		endHdr()
 		if hdrErr != nil {
 			errMsg := fmt.Errorf("failed to resolve memfile header: %w", hdrErr)
 			if err := t.memfile.SetError(errMsg); err != nil {
@@ -198,6 +211,7 @@ func (t *storageTemplate) Fetch(ctx context.Context, buildStore *build.DiffStore
 			return nil
 		}
 
+		_, endStorage := perftrace.Phase(ctx, "template memfile new storage")
 		memfileStorage, memfileErr := NewStorage(
 			ctx,
 			buildStore,
@@ -207,6 +221,7 @@ func (t *storageTemplate) Fetch(ctx context.Context, buildStore *build.DiffStore
 			t.persistence,
 			t.metrics,
 		)
+		endStorage()
 
 		if memfileErr != nil {
 			errMsg := fmt.Errorf("failed to create memfile storage: %w", memfileErr)
@@ -297,7 +312,7 @@ func (t *storageTemplate) Fetch(ctx context.Context, buildStore *build.DiffStore
 }
 
 func (t *storageTemplate) Close(ctx context.Context) error {
-	return closeTemplate(ctx, t)
+	return closeTemplate(ctx, t, t.metafile.Wait)
 }
 
 func (t *storageTemplate) Files() storage.CachePaths {
@@ -392,7 +407,7 @@ func (t *storageTemplate) UpdateMetadata(meta metadata.Template) error {
 		return fmt.Errorf("failed to get metafile: %w", err)
 	}
 
-	if err := meta.ReplaceFile(metafile.Path()); err != nil {
+	if err := meta.ReplaceCacheFile(metafile.Path()); err != nil {
 		return err
 	}
 	// Durable metafile now carries Prefetch (or intentionally lacks it); drop

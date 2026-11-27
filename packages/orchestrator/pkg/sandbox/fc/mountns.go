@@ -48,7 +48,7 @@ import (
 //
 // Go cannot setns(CLONE_NEWNS) itself: the kernel refuses mount namespace
 // changes in a multi-threaded process. Any failure falls back to the plain
-// `unshare -m` start and is logged once.
+// `unshare -m` start and is logged once. E2B_FC_DIRECT_HELPER: see slimStartCommand.
 
 // fcNetnsFDEnv matches netnsFDEnv in cmd/fc-netns-exec
 const fcNetnsFDEnv = "E2B_FC_NETNS_FD"
@@ -66,6 +66,7 @@ var pinnedMountNS struct {
 	cmd         *exec.Cmd
 	keepOpen    *os.File // write end of the pipe, open as long as the orchestrator runs
 	prepareVMOK bool     // result of the helper --prepare-vm probe
+	directOK    bool     // directHelperEnv is on and the helper -mntns probe passed
 	warnOnce    sync.Once
 	// holderGone is set as soon as the holder has exited and been reaped.
 	// From then on its pid may belong to an unrelated process, so
@@ -101,8 +102,12 @@ func buildStartCommand(
 	slot *network.Slot,
 	restoredSandbox bool,
 	prepArgv []string,
+	fcPath string,
 ) (*exec.Cmd, func()) {
+	tapQueue := takeTapQueue(ctx, slot, fcPath)
 	fallback := func() (*exec.Cmd, func()) {
+		dropTapQueue(ctx, slot, tapQueue)
+
 		return exec.CommandContext(execCtx,
 			"unshare",
 			"-m",
@@ -115,6 +120,10 @@ func buildStartCommand(
 
 	helper := strings.TrimSpace(config.FirecrackerNetnsExecHelper)
 	if helper == "" || helper == "disabled" || helper == "ip-netns-exec" || !restoredSandbox {
+		return fallback()
+	}
+
+	if !netnsExecHelperUsable(helper) { // see netnsExecHelperUsable
 		return fallback()
 	}
 
@@ -163,10 +172,11 @@ func buildStartCommand(
 	cmd := exec.CommandContext(execCtx,
 		"nsenter", append([]string{"--mount=" + pinPath}, inner...)...,
 	)
+	cmd = slimStartCommand(execCtx, cmd, pinPath, startScript, prepArgv)
 	cmd.ExtraFiles = []*os.File{netnsFile}
 	cmd.Env = append(os.Environ(), fmt.Sprintf("%s=%d", fcNetnsFDEnv, 3))
 
-	return cmd, func() { netnsFile.Close() }
+	return cmd, extendStartCommand(cmd, netnsFile, tapQueue)
 }
 
 // netnsHostPath returns the path of the slot's netns in the host view.
@@ -185,6 +195,10 @@ func WarmupPinnedMountNS(ctx context.Context, builderConfig cfg.BuilderConfig) {
 		return
 	}
 
+	// Probe the helper now rather than in the first sandbox starts.
+	if !netnsExecHelperUsable(helper) {
+		return
+	}
 	if _, err := pinnedMountNSPath(ctx, helper); err != nil {
 		zap.L().Error("warmup pinned mount namespace failed", zap.Error(err))
 	}
@@ -212,7 +226,7 @@ func setupPinnedMountNS(ctx context.Context, helper string) (string, error) {
 	// it blocks reading stdin and exits on EOF when the orchestrator exits
 	cmd := exec.CommandContext(context.Background(),
 		"unshare", "-m", "--propagation", "private", "--",
-		"sh", "-c", "umount -l /run/netns 2>/dev/null; read _ || true",
+		"sh", "-c", holderScriptFor(),
 	)
 	cmd.Stdin = pipeR
 
@@ -300,6 +314,8 @@ func setupPinnedMountNS(ctx context.Context, helper string) (string, error) {
 		pinnedMountNS.prepareVMOK = true
 		zap.L().Info("helper --prepare-vm probe passed, bash start script chain merged into helper", zap.String("helper", helper))
 	}
+
+	probeDirectHelper(ctx, helper, nsPath)
 
 	pinnedMountNS.cmd = cmd
 	pinnedMountNS.keepOpen = pipeW

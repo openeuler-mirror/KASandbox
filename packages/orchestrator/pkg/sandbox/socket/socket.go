@@ -5,8 +5,6 @@ import (
 	"fmt"
 	"os"
 	"time"
-
-	"github.com/e2b-dev/infra/packages/shared/pkg/env"
 )
 
 const (
@@ -16,15 +14,16 @@ const (
 
 // Wait waits for the given file to exist.
 func Wait(ctx context.Context, socketPath string) error {
-	timeoutSeconds, err := env.GetEnvAsInt("SOCKET_WAIT_TIMEOUT_SECONDS", defaultWaitTimeoutSeconds)
-	if err != nil {
-		return err
-	}
+	timeoutSeconds := waitTimeoutSeconds(ctx)
 
 	// KASandbox: bound wait via SOCKET_WAIT_TIMEOUT_SECONDS (default 300s),
 	// independent of short caller deadlines.
-	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeoutSeconds)*time.Second)
+	ctx, cancel := waitContext(ctx, time.Duration(timeoutSeconds)*time.Second)
 	defer cancel()
+
+	if done, err := waitInotify(ctx, socketPath); done {
+		return err
+	}
 
 	ticker := time.NewTicker(waitInterval)
 	defer ticker.Stop()

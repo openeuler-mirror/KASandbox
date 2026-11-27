@@ -10,11 +10,45 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/build"
+	"github.com/e2b-dev/infra/packages/shared/pkg/perftrace"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
 	headers "github.com/e2b-dev/infra/packages/shared/pkg/storage/header"
 )
 
 func (u *Upload) runV3(ctx context.Context) error {
+	meta := storage.WithMetadata(u.objectMetadata)
+
+	if b := u.bodies; b != nil {
+		select {
+		case <-b.done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		if b.err != nil {
+			return b.err
+		}
+		if err := uploadBlobWithMetrics(ctx, u.store, u.paths.Metadata(), u.snap.Metafile.Path(), uploadFileMeta, meta); err != nil {
+			return err
+		}
+	} else {
+		eg, egCtx := errgroup.WithContext(ctx)
+		eg.Go(func() error {
+			return u.runV3Bodies(egCtx)
+		})
+		eg.Go(func() error {
+			return uploadBlobWithMetrics(egCtx, u.store, u.paths.Metadata(), u.snap.Metafile.Path(), uploadFileMeta, meta)
+		})
+		if err := eg.Wait(); err != nil {
+			return err
+		}
+	}
+
+	return u.finishV3(ctx)
+}
+
+// runV3Bodies uploads everything of the V3 layout except the metadata object.
+func (u *Upload) runV3Bodies(ctx context.Context) error {
+	ctx = u.snap.numaHome.With(ctx)
 	memfilePath, err := u.snap.MemorySnapshot.Diff.CachePath(ctx)
 	if err != nil {
 		return fmt.Errorf("error getting memfile diff path: %w", err)
@@ -64,7 +98,9 @@ func (u *Upload) runV3(ctx context.Context) error {
 			return nil
 		}
 
+		_, endHeader := perftrace.Phase(egCtx, "upload wait memfile header")
 		h, err := u.snap.MemorySnapshot.DiffHeader.WaitWithContext(egCtx)
+		endHeader()
 		if err != nil {
 			return fmt.Errorf("wait memfile diff header: %w", err)
 		}
@@ -73,7 +109,9 @@ func (u *Upload) runV3(ctx context.Context) error {
 		if err != nil {
 			return fmt.Errorf("memfile stat: %w", err)
 		}
+		_, endStore := perftrace.Phase(egCtx, "upload store memfile")
 		_, _, err = storage.UploadFramed(egCtx, u.store, u.paths.Memfile(), memfilePath, storage.WithMetadata(u.layerSizeMetadata(h)))
+		endStore()
 		if err != nil {
 			return err
 		}
@@ -123,14 +161,12 @@ func (u *Upload) runV3(ctx context.Context) error {
 		return uploadBlobWithMetrics(egCtx, u.store, u.paths.Snapfile(), u.snap.Snapfile.Path(), uploadFileSnap, meta)
 	})
 
-	eg.Go(func() error {
-		return uploadBlobWithMetrics(egCtx, u.store, u.paths.Metadata(), u.snap.Metafile.Path(), uploadFileMeta, meta)
-	})
+	return eg.Wait()
+}
 
-	if err := eg.Wait(); err != nil {
-		return err
-	}
-
+// finishV3 records the ancestor builds and swaps the finalized headers into
+// the local cached devices, once all objects are uploaded.
+func (u *Upload) finishV3(ctx context.Context) error {
 	// Body uploads done; headers must be ready by now (the per-file Goroutines
 	// above already Wait-ed). Wait() is a fast lookup here.
 	memfileDiffHeader, err := u.snap.MemorySnapshot.DiffHeader.WaitWithContext(ctx)

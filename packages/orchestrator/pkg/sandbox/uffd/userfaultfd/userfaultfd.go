@@ -104,6 +104,8 @@ type Userfaultfd struct {
 	pageSize    uintptr
 	pageTracker *block.Tracker
 
+	shared *sharedMemory // see UseSharedMemory
+
 	// settleRequests guards the pageTracker / prefetchTracker. Workers take
 	// RLock for the lookup→install→SetRange sequence; the REMOVE batch takes
 	// Lock so a concurrent worker can't overwrite a removed state. The lock
@@ -493,6 +495,7 @@ func (u *Userfaultfd) Serve(
 					startIdx := uint32(header.BlockIdx(startOff, int64(u.pageSize)))
 					endIdx := startIdx + uint32(uint64(rm.end-rm.start)/uint64(u.pageSize))
 					u.pageTracker.SetRange(startIdx, endIdx, block.Removed)
+					u.forgetShared(startIdx, endIdx)
 
 					// Corruption tripwire: a REMOVE zapping a window page
 					// whose pre-image is not captured yet destroys content
@@ -534,7 +537,7 @@ func (u *Userfaultfd) Serve(
 		noDataCounter.Log(ctx)
 
 		for _, pf := range pagefaults {
-			if pf.flags&UFFD_PAGEFAULT_FLAG_MINOR != 0 {
+			if pf.flags&UFFD_PAGEFAULT_FLAG_MINOR != 0 && u.shared == nil { // only the shared guest memory has them
 				return errors.New("unexpected MINOR pagefault event, closing UFFD")
 			}
 
@@ -641,6 +644,8 @@ func (u *Userfaultfd) Serve(
 					// Dirty/Clean, and it records Removed.
 					pclass = pageClassResident
 					result = faultResultPresent
+
+					u.mapWrittenPage(pf.flags&UFFD_PAGEFAULT_FLAG_MINOR != 0, addr)
 
 					return nil
 				case block.Zero, block.Removed:
@@ -1012,8 +1017,14 @@ func (u *Userfaultfd) faultPage(
 		// install and arm raises no UFFD event (the page is present and
 		// unprotected), and an EAGAIN'd arm after a successful install was
 		// never retried because the deferred re-serve hits EEXIST.
-		writeErr = u.fd.copy(addr, copySize, header.EmptyHugePage[:copySize], mode)
+		writeErr = u.install(addr, offset, nil, copySize, mode)
 	default:
+		if done, err := u.installFromView(ctx, source, addr, offset, copySize, mode); done {
+			writeErr = err
+
+			break
+		}
+
 		var b []byte
 		if u.pageSize == header.HugepageSize {
 			bufPtr := pagePool.Get().(*[]byte)
@@ -1043,7 +1054,8 @@ func (u *Userfaultfd) faultPage(
 				break
 			}
 
-			if attempt >= sliceMaxRetries || ctx.Err() != nil {
+			var fault *block.MemoryFaultError // a memory fault reads the same broken mapping again
+			if attempt >= sliceMaxRetries || ctx.Err() != nil || errors.As(dataErr, &fault) {
 				break
 			}
 
@@ -1085,7 +1097,7 @@ func (u *Userfaultfd) faultPage(
 
 			return faultDiscarded, fmt.Errorf("failed to read from source after %d attempts: %w", attempt+1, joinedErr)
 		}
-		writeErr = u.fd.copy(addr, copySize, b, mode)
+		writeErr = u.install(addr, offset, b, copySize, mode)
 	}
 
 	// EEXIST: page already mapped. Wake in case the install used DONTWAKE.
@@ -1177,5 +1189,10 @@ func (u *Userfaultfd) Close() error {
 	syscall.Close(u.wakeupPipe[0])
 	syscall.Close(u.wakeupPipe[1])
 
-	return u.fd.close()
+	err := u.fd.close()
+	if u.shared != nil {
+		err = errors.Join(err, u.shared.close())
+	}
+
+	return err
 }

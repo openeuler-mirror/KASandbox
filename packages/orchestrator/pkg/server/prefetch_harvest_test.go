@@ -41,6 +41,7 @@ type fakeHarvestInstance struct {
 	closeErr error
 	stopped  bool
 	closed   bool
+	onStop   func()
 }
 
 func (f *fakeHarvestInstance) MemoryPrefetchData(context.Context) (block.PrefetchData, error) {
@@ -49,6 +50,9 @@ func (f *fakeHarvestInstance) MemoryPrefetchData(context.Context) (block.Prefetc
 
 func (f *fakeHarvestInstance) Stop(context.Context) error {
 	f.stopped = true
+	if f.onStop != nil {
+		f.onStop()
+	}
 
 	return f.stopErr
 }

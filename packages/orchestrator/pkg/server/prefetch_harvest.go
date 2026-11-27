@@ -166,7 +166,7 @@ type prefetchHarvester struct {
 }
 
 func (s *Server) newPrefetchHarvester() *prefetchHarvester {
-	return &prefetchHarvester{
+	h := &prefetchHarvester{
 		resumer:   factoryResumer{factory: s.sandboxFactory},
 		templates: s.templateCache,
 		uploadMetadata: func(ctx context.Context, meta metadata.Template, objectMetadata storage.ObjectMetadata) error {
@@ -175,6 +175,12 @@ func (s *Server) newPrefetchHarvester() *prefetchHarvester {
 		acquire: s.waitForAcquire,
 		release: func() { s.startingSandboxes.Release(1) },
 	}
+	if harvestSem != nil {
+		h.acquire = func(ctx context.Context) error { return harvestSem.Acquire(ctx, 1) }
+		h.release = func() { harvestSem.Release(1) }
+	}
+
+	return h
 }
 
 // harvestResumePrefetchAsync records a resume page-fault trace for a freshly
@@ -412,7 +418,14 @@ func (h *prefetchHarvester) resumeMapping(
 	if err := h.acquire(ctx); err != nil {
 		return nil, harvestSkipped, fmt.Errorf("acquire start slot: %w", err)
 	}
-	defer h.release()
+	var released bool
+	release := func() {
+		if !released {
+			released = true
+			h.release()
+		}
+	}
+	defer release()
 
 	// Load the just-written snapshot from the LOCAL cache (warm): the harvest
 	// pays no cold GCS/NFS fetch, only a local re-fault. isSnapshot=true mirrors
@@ -482,6 +495,9 @@ func (h *prefetchHarvester) resumeMapping(
 	// ResumeSandbox blocks on WaitForEnvd -> initEnvd, so by here the trace
 	// covers the full resume-through-envd-init working set.
 	prefetchData, err := resumedSbx.MemoryPrefetchData(ctx)
+	if harvestReleaseBeforeReap {
+		release()
+	}
 	if err != nil {
 		return nil, harvestCollectFailed, fmt.Errorf("collect prefetch data: %w", err)
 	}

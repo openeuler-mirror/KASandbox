@@ -18,6 +18,7 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/fc/client"
 	"github.com/e2b-dev/infra/packages/shared/pkg/fc/client/operations"
 	"github.com/e2b-dev/infra/packages/shared/pkg/fc/models"
+	"github.com/e2b-dev/infra/packages/shared/pkg/perftrace"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage/header"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
 )
@@ -26,6 +27,10 @@ const archARM64 = "arm64"
 
 type apiClient struct {
 	client *client.Firecracker
+
+	// trackDirtyPages is TrackDirtyPagesEnabled for this VM's Firecracker
+	// binary, sent in both the machine config and the snapshot load.
+	trackDirtyPages bool
 }
 
 func newApiClient(socketPath string) *apiClient {
@@ -64,22 +69,29 @@ func (c *apiClient) loadSnapshot(
 		backend.UseSyncWp = &useSyncWP
 	}
 
+	_, endSnapPath := perftrace.Phase(ctx, "fc.loadSnapshot get snapfile-path")
 	snapfilePath := snapfile.Path()
+	endSnapPath()
 
 	telemetry.ReportEvent(ctx, "got snapfile path")
 
-	if err := c.loadSnapshotWithBackend(ctx, snapfilePath, backend); err != nil {
+	_, endFcApi := perftrace.Phase(ctx, "fc.loadSnapshot FC API LoadSnapshot")
+	err := c.loadSnapshotWithBackend(ctx, snapfilePath, backend)
+	endFcApi()
+	if err != nil {
 		return err
 	}
 
 	telemetry.ReportEvent(ctx, "loaded snapshot")
 
+	_, endUffdReady := perftrace.Phase(ctx, "fc.loadSnapshot wait uffd-ready")
 	select {
 	case <-ctx.Done():
 		return fmt.Errorf("context canceled while waiting for uffd ready: %w", ctx.Err())
 	case <-uffdReady:
 		// Wait for the uffd to be ready to serve requests
 	}
+	endUffdReady()
 
 	telemetry.ReportEvent(ctx, "uffd ready")
 
@@ -99,7 +111,7 @@ func (c *apiClient) loadSnapshotWithBackend(
 		Context: ctx,
 		Body: &models.SnapshotLoadParams{
 			ResumeVM:            false,
-			EnableDiffSnapshots: trackDirtyPagesEnabled,
+			EnableDiffSnapshots: c.trackDirtyPages,
 			MemBackend:          backend,
 			SnapshotPath:        &snapfilePath,
 		},
@@ -414,7 +426,7 @@ func (c *apiClient) setMachineConfig(
 	// We use runtime.GOARCH (not TARGET_ARCH) because the orchestrator binary
 	// always runs on the same architecture as Firecracker.
 	smt := runtime.GOARCH != archARM64
-	trackDirtyPages := trackDirtyPagesEnabled
+	trackDirtyPages := c.trackDirtyPages
 	machineConfig := &models.MachineConfiguration{
 		VcpuCount:       &vCPUCount,
 		MemSizeMib:      &memoryMB,

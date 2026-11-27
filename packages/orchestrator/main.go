@@ -62,6 +62,7 @@ func applyTestFlagOverrides() {
 	if src := os.Getenv("E2B_FF_RESUME_PREFETCH_SOURCE"); src != "" {
 		featureflags.OverrideStringFlag(featureflags.ResumePrefetchSourceFlag, src)
 	}
+	applyFlagOverridesFromEnv()
 }
 
 func defaultEgressFactory(_ context.Context, deps *factories.Deps) (*factories.EgressSetup, error) {

@@ -111,6 +111,11 @@ func countBalanceDirtyThreads() int {
 }
 
 func init() {
+	// The fc spawner (spawner.go) only forks; the orchestrator samples.
+	if os.Getenv(spawnerServeEnv) == "1" {
+		return
+	}
+
 	go monitorDirtyPageThrottle()
 }
 
