@@ -194,6 +194,8 @@ spec:
           value: "{{ .Values.mooncakeLocalBufferSize }}"
         - name: MOONCAKE_GLOBAL_SEGMENT_SIZE
           value: "{{ .Values.mooncakeGlobalSegmentSize }}"
+        - name: MOONCAKE_REPLICA_NUM
+          value: "{{ .Values.mooncakeReplicaNum }}"
         - name: MOONCAKE_PROTOCOL
           value: "{{ .Values.mooncakeProtocol }}"
         - name: MC_URMA_TRANS_MODE

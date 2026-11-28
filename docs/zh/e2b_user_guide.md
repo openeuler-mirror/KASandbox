@@ -527,6 +527,7 @@ export STORAGE_PROVIDER=MooncakeBucket
 | `GLOG_logtostderr` | 日志输出到 stderr | `1` |
 | `MOONCAKE_LOCAL_BUFFER_SIZE` | 本地缓冲区大小 | `536870912`（512MB） |
 | `MOONCAKE_GLOBAL_SEGMENT_SIZE` | 全局段大小 | `0` |
+| `MOONCAKE_REPLICA_NUM` | 写入副本数（1=单副本；>1 时需集群有足够可用 segment，且为 best-effort） | `1` |
 | `MOONCAKE_PROTOCOL` | 传输协议 | `ub` |
 | `MC_URMA_TRANS_MODE` | URMA 传输模式 | `RM` |
 | `MOONCAKE_DEVICE_NAME` | 设备名 | `bonding_dev_0` |
@@ -2221,6 +2222,7 @@ kubectl get svc ingress-nginx-controller -n ingress-nginx
 | `MC_TCP_BIND_ADDRESS` | 本地绑定地址（自动获取，无需设置） | 同上 |
 | `MOONCAKE_LOCAL_BUFFER_SIZE` | 本地缓冲区大小 | `536870912`（512MB） |
 | `MOONCAKE_GLOBAL_SEGMENT_SIZE` | 全局段大小 | `0` |
+| `MOONCAKE_REPLICA_NUM` | 写入副本数（1=单副本；>1 时需集群有足够可用 segment，且为 best-effort） | `1` |
 | `MOONCAKE_PROTOCOL` | 传输协议 | `ub` |
 | `MC_URMA_TRANS_MODE` | URMA 传输模式 | `RM` |
 | `MOONCAKE_DEVICE_NAME` | 设备名 | `bonding_dev_0` |
