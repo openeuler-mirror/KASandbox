@@ -27,12 +27,15 @@ const (
 	routeQueueCapacity = 8
 	backendDialTimeout = 10 * time.Second
 	unixSocketPathMax  = 107
+	// acceptPollTimeoutMS bounds how long a non-blocking listener waits for a
+	// pending connection before re-checking the mux context.
+	acceptPollTimeoutMS = 200
 )
 
 // VsockListen creates an AF_VSOCK SOCK_STREAM listener for the process-local
 // global Android mux.
 func VsockListen(cid, port uint32) (*os.File, error) {
-	fd, err := unix.Socket(unix.AF_VSOCK, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	fd, err := unix.Socket(unix.AF_VSOCK, unix.SOCK_STREAM|unix.SOCK_CLOEXEC|unix.SOCK_NONBLOCK, 0)
 	if err != nil {
 		return nil, fmt.Errorf("vsock socket(cid=%d, port=%d): %w", cid, port, err)
 	}
@@ -449,6 +452,13 @@ func (m *VsockMux) acceptLoop(listener *vsockListener) {
 			}
 			if errors.Is(err, unix.EBADF) || errors.Is(err, unix.EINVAL) {
 				return
+			}
+			if errors.Is(err, unix.EAGAIN) {
+				// Non-blocking listener: no pending connection. Wait briefly for
+				// readability instead of busy-looping, then re-check ctx.
+				pollFds := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
+				_, _ = unix.Poll(pollFds, acceptPollTimeoutMS)
+				continue
 			}
 			logger.L().Error(context.Background(), "vsock mux accept failed",
 				zap.Uint32("frontend_port", listener.port),
