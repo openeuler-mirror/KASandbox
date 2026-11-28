@@ -270,7 +270,7 @@ sha256sum -c "$package.tar.gz.sha256" &&
 
 ### 5.2 RPM 安装（src-openeuler/AgentENV）
 
-从配置好的软件仓库取得目标架构的二进制 RPM。验证预发布改动时，从对应 PR 的架构构建记录定位 CI 制品，再核对包名和版本。采用 PR 4 的打包方式时，文件名为 `agentenv-<Version>-<Release>.<架构>.rpm`。`Release` 可能含发行版后缀，例如 `agentenv-0.2.4-7.oe1.aarch64.rpm`。以实际下载的文件为准。[AgentENV PR 4](https://atomgit.com/src-openeuler/AgentENV/pull/4)
+从配置好的软件仓库取得目标架构的二进制 RPM。文件名格式为 `agentenv-<Version>-<Release>.<架构>.rpm`。`Release` 可能含发行版后缀，以实际下载的文件为准。
 
 **先安装 RPM。** 把 `rpm_file` 改成下载文件的路径。先用 `rpm -qp` 查看包名、版本和架构，再核验制品签名或来源提供的校验值。
 
@@ -290,9 +290,9 @@ sudo agentenv-runtime-package activate --drained &&
   sudo agentenv-runtime-package status
 ```
 
-`--drained` 是你对已排空的确认。若提示 `仍有 AgentENV VM 进程`，先查清并回收对应的 Sandbox，再重试。成功后 `status` 显示激活的 Runtime 版本，例如 `0.2.4-cri.22`。激活会保留 `aenv.service` 原有的启停状态。激活前服务处于停止状态时，执行 `sudo systemctl start aenv.service`，然后做第 5.3 节检查。
+`--drained` 是你对已排空的确认。若提示 `仍有 AgentENV VM 进程`，先查清并回收对应的 Sandbox，再重试。成功后 `status` 显示激活的 Runtime 版本，例如 `0.2.4-cri.<修订号>`。激活会保留 `aenv.service` 原有的启停状态。激活前服务处于停止状态时，执行 `sudo systemctl start aenv.service`，然后做第 5.3 节检查。
 
-**从旧包迁移或更换版本。** 仍在使用旧版 `agentenv-cri-runtime` 或已激活其他 RPM 版本时，先排空 Sandbox 并执行 `sudo agentenv-runtime-package deactivate --drained`，确认 `status` 显示 `native`。再安装目标 RPM。PR 4 的新包声明替换符合版本条件的旧包，请在 DNF 事务摘要中核对替换项。如果需要手动卸载旧包，先完成停用，再卸载 `agentenv-cri-runtime`，最后安装并激活新包。两个包使用同一套 Runtime 文件路径。
+**从旧包迁移或更换版本。** 仍在使用旧版 `agentenv-cri-runtime` 或已激活其他 RPM 版本时，先排空 Sandbox 并执行 `sudo agentenv-runtime-package deactivate --drained`，确认 `status` 显示 `native`。再安装目标 RPM，并在 DNF 事务摘要中核对旧包是否会被替换。如果需要手动卸载旧包，先完成停用，再卸载 `agentenv-cri-runtime`，最后安装并激活新包。两个包使用同一套 Runtime 文件路径。
 
 ### 5.3 验证 Runtime
 
@@ -306,7 +306,7 @@ sudo test -S /run/aenv/agentenv-runtime.sock
 
 ### 5.4 OpenFuyao /internal 元数据（可选）
 
-接入 OpenFuyao 时，给调用方提供它能访问的 AgentENV HTTP 地址和部署方管理的凭据。具体契约以正在运行的 AgentENV Runtime 的 OpenAPI 为准。使用包含 PR 4 改动的 Runtime 时，按下方步骤接入。[AgentENV PR 4](https://atomgit.com/src-openeuler/AgentENV/pull/4)
+接入 OpenFuyao 时，给调用方提供它能访问的 AgentENV HTTP 地址和部署方管理的凭据。先在当前 Runtime 的 OpenAPI 中确认支持 `POST /sandboxes/transform`，再按下方步骤接入。
 
 1. 用 `X-API-Key` 调用 `POST /sandboxes/transform`，JSON 请求为 `{"templateName":"agentenv-demo"}`。把示例值换成已就绪模板的 ID 或别名。
 2. 从响应的 `sandbox.teamId` 读取 AgentENV 持久化的默认团队 UUID。响应还包含 `templateId`、`baseTemplateId`、`buildId` 和模板配置。调用方可记录这些值用于后续请求。
