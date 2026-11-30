@@ -19,6 +19,7 @@ var commitSHA string
 
 func main() {
 	applyTestFlagOverrides()
+	pregrowFDTable()
 
 	factories.Run(factories.Options{
 		Version:       version.Version,
