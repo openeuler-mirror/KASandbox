@@ -395,7 +395,40 @@ mux_bin=/opt/e2b-infra/bin/cri-multiplex
 
 ### 7.3 自动化验收
 
-在 KASandbox 源码根目录使用 [agentenv-verify/run.sh](../../cri-multiplex/agentenv-verify/run.sh)。`cri` 安装态用例需要已接入的 Kubernetes、统一 Webhook、专用 `agentenv-e2e` 命名空间和 SDK，以及没有存量 AgentENV Sandbox 的测试节点。`webhook` 用例通过服务端 dry-run 验证模板 ID 和别名保持原值。
+在目标节点的 KASandbox 源码根目录运行 [agentenv-verify/run.sh](../../cri-multiplex/agentenv-verify/run.sh)。`cri` 套件会创建一个真实的测试 Pod，检查 CRI 状态、SDK 命令、HTTP 访问和资源回收。
+
+**准备环境。** 按第 8 章完成 Kubernetes 接入，确认 `agentenv` RuntimeClass、`e2b` 命名空间中的 `e2b-webhook` Deployment 和专用 `agentenv-e2e` 命名空间已就绪。选择没有存量 AgentENV Pod 或 Sandbox 的测试环境。运行脚本的 root 用户需要能使用 `kubectl`、`crictl` 和 Python 3.11+，能导入 `e2b`，并已通过 `sudo -H aenv auth` 配置凭据。
+
+**执行验收。** 将 `template` 改为第 6 章查到的就绪模板 ID 或别名，将 `node` 改为 `kubectl get nodes` 列出的目标节点名。每次运行都生成新的输出路径，脚本会创建最后一级 `cri` 目录。
+
+```bash
+template='agentenv-demo'
+node='<目标 Kubernetes 节点名>'
+out_parent="$(mktemp -d /tmp/agentenv-verify.XXXXXX)" &&
+  out="$out_parent/cri" &&
+  sudo bash cri-multiplex/agentenv-verify/run.sh cri \
+    --template "$template" --node "$node" --output "$out"
+```
+
+CRI socket 默认是 `/run/cri-multiplex.sock`。使用自定义路径时，加上 `--socket <实际的 socket 路径>`。
+
+**查看结果。** 终端出现 `PASS native installed cleanup and shared service audit`，即功能检查和资源回收均通过。在同一个终端查看结果：
+
+```bash
+sudo cat "$out/result.json"
+sudo jq '{pod_ip, sdk_exec, exit37, stats, pod_ip_http, native_proxy_http}' \
+  "$out/live-result.json"
+```
+
+| 文件 | 怎么看 |
+| --- | --- |
+| `result.json` | `result` 为 `PASS`，`cleanup` 为 `true`，表示本次测试 Pod、CRI Sandbox 和 AgentENV Sandbox 已回收。 |
+| `live-result.json` | `sdk_exec`、`exit37`、`stats`、`pod_ip_http` 和 `native_proxy_http` 均为 `true`。最后两项分别表示从节点通过 PodIP 直连和通过 AgentENV `/proxy` 访问 Sandbox 内的 18080 端口成功。 |
+| `cri-pod.json`、`cri-container.json` | 记录测试 Pod 运行时的 CRI 状态，分别应为 `SANDBOX_READY` 和 `CONTAINER_RUNNING`。 |
+
+脚本会在退出时清理本次测试 Pod，正常完成后在 `kubectl -n agentenv-e2e get pods` 中查不到它。如果没有生成 `result.json`，先看终端最后一条错误，再查看本次输出目录里已生成的记录。每次重跑要重新执行生成输出路径的命令。
+
+查看套件参数时使用 `--help`。单独运行 `webhook` 套件时，使用 Kubernetes 服务端 dry-run 验证模板 ID 和别名保持原值。
 
 ```bash
 bash cri-multiplex/agentenv-verify/run.sh cri --help
@@ -703,7 +736,10 @@ kubectl -n e2b rollout status deployment/e2b-webhook
 | Pod 准入失败 | 检查 `e2b-webhook` 的 Deployment、Service、`caBundle` 与日志，确认 AgentENV HTTP 地址可达、Secret 键名正确。 |
 | 模板无法启动 | 到 Pod 所在节点用 `aenv template list` 确认模板 ID 或别名，检查 Runtime 日志和对应模板是否可运行。 |
 | SDK 无法连接 | 核对原生 Sandbox ID、API Key 和客户端到 AgentENV HTTP API 及 `/proxy` 的连通性。 |
-| SDK 执行命令报 `missing sandbox routing header` | 在第 9.1 节的 `Sandbox.connect()` 参数中传入 `E2b-Sandbox-Id` 和 `E2b-Sandbox-Port`。 |
+| SDK 执行命令报 `missing sandbox routing header` | 按第 9.1 节传入 `E2b-Sandbox-Id` 和 `E2b-Sandbox-Port`，分别使用 AgentENV 原生 Sandbox ID 和 envd 端口 `49983`。更新后的验收脚本会自动传入。 |
+| CRI 验收报 `nc: No such file or directory` 或 `timeout: PodIP HTTP` | 旧脚本用模板内的 `nc` 启动 HTTP 服务。更新后的脚本使用 AgentENV 自带的 BusyBox `httpd`。如果仍超时，检查测试 Sandbox 内的 HTTP 服务和节点到 PodIP 的连通性。 |
+| PodIP 直连通过，HTTP 代理检查报 `404 Not Found` | 确认请求 URL 为 `http://127.0.0.1:8000/proxy`。更新后的脚本已使用不带尾斜杠的代理根路径。 |
+| 验收刚启动就报 `FileExistsError` | 按第 7.3 节重新生成 `--output` 路径。已有目录中的结果可以保留。 |
 
 ---
 

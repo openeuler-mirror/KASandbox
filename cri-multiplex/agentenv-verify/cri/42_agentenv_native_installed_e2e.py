@@ -101,8 +101,14 @@ def main():
         assert len(sandboxes) == 1, '预期隔离验收中仅有本次 Sandbox'
         native_id = sandboxes[0]['sandboxID']
         # 业务命令通过 AgentENV 兼容的 E2B SDK 执行，不依赖 CRI Exec。
-        sandbox = Sandbox.connect(native_id, api_key=key, api_url='http://127.0.0.1:8000',
-                                  sandbox_url='http://127.0.0.1:8000/proxy', request_timeout=30)
+        sandbox = Sandbox.connect(
+            native_id,
+            api_key=key,
+            api_url='http://127.0.0.1:8000',
+            sandbox_url='http://127.0.0.1:8000/proxy',
+            headers={'E2b-Sandbox-Id': native_id, 'E2b-Sandbox-Port': '49983'},
+            request_timeout=30,
+        )
         assert sandbox.commands.run('printf NATIVE_INSTALLED_EXEC_OK', timeout=30).stdout == 'NATIVE_INSTALLED_EXEC_OK'
         try:
             sandbox.commands.run('exit 37', timeout=30)
@@ -116,9 +122,15 @@ def main():
         assert measured['attributes']['id'] == cid
         assert not measured.get('memory') and not measured.get('writableLayer')
         body = 'NATIVE_INSTALLED_' + pod_name
-        # 持续监听并先读取请求头，避免循环 nc 的非标准报文和监听间隙。
-        handler = '#!/bin/sh\nwhile IFS= read -r line; do\n [ -z "$line" ] && break\n [ "$line" = "$(printf \'\\r\')" ] && break\ndone\nprintf \'HTTP/1.1 200 OK\\r\\nContent-Length: ' + str(len(body)) + '\\r\\nConnection: close\\r\\n\\r\\n' + body + "'\n"
-        server = 'printf %s ' + shlex.quote(handler) + ' >/tmp/native-handler.sh && chmod 700 /tmp/native-handler.sh && nohup nc -lk -p 18080 -e /tmp/native-handler.sh >/tmp/native-http.log 2>&1 </dev/null &'
+        # 用 AgentENV 自带的 BusyBox 启动测试 HTTP 服务。
+        server = (
+            'bb=/agentenv/bin/busybox; '
+            'if ! "$bb" --list | "$bb" grep -qx httpd; then '
+            'echo "AgentENV BusyBox 缺少 httpd" >&2; exit 1; fi; '
+            'http_dir=$("$bb" mktemp -d /tmp/agentenv-http.XXXXXX) && '
+            f'printf %s {shlex.quote(body)} >"$http_dir/index.html" && '
+            'exec "$bb" httpd -c /dev/null -p 18080 -h "$http_dir"'
+        )
         save('http-server-fixture.txt', sandbox.commands.run(server, timeout=30).stdout)
         def http_ok():
             try:
@@ -126,7 +138,7 @@ def main():
                     return response.status == 200 and response.read() == body.encode()
             except OSError: return False
         wait(http_ok, 'PodIP HTTP', timeout=30)
-        request = urllib.request.Request('http://127.0.0.1:8000/proxy/', headers={'X-API-Key': key,
+        request = urllib.request.Request('http://127.0.0.1:8000/proxy', headers={'X-API-Key': key,
                     'x-agentenv-sandbox-id': native_id, 'x-agentenv-target-port': '18080'})
         with opener.open(request, timeout=10) as response: assert response.status == 200 and response.read() == body.encode()
         save('live-result.json', {'uid': uid, 'native_id': native_id, 'pod_ip': ip, 'webhook': True,
