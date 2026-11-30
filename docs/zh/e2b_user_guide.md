@@ -163,8 +163,8 @@ rpmbuild -ba KASandbox.spec
 ```
 
 > **说明**：
-> - 当前版本 **1.1.0**：KASandbox 已不再区分 Android 与非 Android，RPM 名不再带 `.android` 后缀（如 `KASandbox-1.1.0-1.aarch64.rpm`）。
-> - spec 从同目录读取 `KASandbox-<src_version>.tar.gz`（当前为 `KASandbox-1.1.0.tar.gz`，由本仓 `git archive` 生成）、Mooncake 分片、`tools-*.tar.gz` 等 Source；修改源码后需重新生成源码包并同步 `%global src_version`。
+> - 自 **1.1.0** 起，KASandbox 不再区分 Android 与非 Android，RPM 名不再带 `.android` 后缀（如 `KASandbox-1.1.0-1.aarch64.rpm`）。
+> - spec 从同目录读取 `KASandbox-<src_version>.tar.gz`（由本仓 `git archive` 生成）、Mooncake 分片、`tools-*.tar.gz` 等 Source；修改源码后需重新生成源码包并同步 `%global src_version`。
 > - 产物输出到 `~/rpmbuild/RPMS/<架构>/`，可直接 `rpm -ivh` 安装。
 
 ```bash
