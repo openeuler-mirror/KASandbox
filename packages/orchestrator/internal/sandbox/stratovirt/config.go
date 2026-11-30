@@ -22,6 +22,7 @@ type Config struct {
 	StratoVirtVersion string
 	OsType            vmm.OsType
 	AndroidVersion    vmm.AndroidVersion
+	AndroidBalloon    *bool
 }
 
 func (t Config) SandboxKernelDir() string {

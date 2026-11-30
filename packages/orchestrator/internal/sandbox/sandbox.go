@@ -834,6 +834,7 @@ func (f *Factory) ResumeSandbox(
 		return nil, fmt.Errorf("invalid template android version metadata: %w", err)
 	}
 	config.VMMConfig.AndroidVersion = metadataAndroidVersion
+	config.VMMConfig.AndroidBalloon = meta.Template.AndroidBalloon
 	vmmFactory, vmmErr := newVMMFactory(config.VMMConfig.Backend())
 	if vmmErr != nil {
 		return nil, vmmErr

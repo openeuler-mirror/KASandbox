@@ -15,12 +15,12 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
 )
 
-func rawImageBaseSource(osType vmm.OsType, resolved coreraw.ResolvedSource, androidVersion, persistentDigest, newfsDigest string, sdcardSizeMB int64, generatorVersion string) (string, error) {
+func rawImageBaseSource(osType vmm.OsType, resolved coreraw.ResolvedSource, androidVersion, persistentDigest, newfsDigest string, sdcardSizeMB int64, generatorVersion string, androidBalloonEnabled bool) (string, error) {
 	keys := []string{"raw-cache", string(osType), resolved.ManifestDigest, resolved.LayerDigest}
 	switch osType {
 	case vmm.OsWindows:
 	case vmm.OsAndroid:
-		keys = append(keys, androidVersion, persistentDigest, strconv.FormatInt(sdcardSizeMB, 10), newfsDigest, generatorVersion)
+		keys = append(keys, androidVersion, persistentDigest, strconv.FormatInt(sdcardSizeMB, 10), newfsDigest, generatorVersion, "android_balloon_enabled="+strconv.FormatBool(androidBalloonEnabled))
 	default:
 		return "", fmt.Errorf("unsupported raw-image guest OS %q", osType)
 	}
@@ -41,7 +41,7 @@ func (bb *BaseBuilder) Hash(ctx context.Context, _ phases.LayerResult) (string, 
 		if err := bb.resolveRawInputs(ctx); err != nil {
 			return "", err
 		}
-		baseSource, err = rawImageBaseSource(bb.Config.GuestOS(), *bb.resolvedSource, string(bb.Config.AndroidVersion), bb.persistentDigest, bb.newfsDigest, androidSDCardImageSizeMB, androidSDCardGeneratorVersion)
+		baseSource, err = rawImageBaseSource(bb.Config.GuestOS(), *bb.resolvedSource, string(bb.Config.AndroidVersion), bb.persistentDigest, bb.newfsDigest, androidSDCardImageSizeMB, androidSDCardGeneratorVersion, bb.BuilderConfig.AndroidBuildBalloonEnabled)
 		if err != nil {
 			return "", err
 		}

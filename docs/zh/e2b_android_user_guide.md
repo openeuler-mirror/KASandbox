@@ -242,6 +242,10 @@ oras push --insecure "$REGISTRY/$PROJECT/android-os:${ANDROID_VERSION}" --disabl
 
 ## 6. 配置 template-manager
 
+`ANDROID_TEMPLATE_BUILD_BALLOON_ENABLED` 只影响使用 Android 原始镜像（`from_image_raw`）从零构建的新模板。未设置或设置为 `false` 时，新模板明确记录关闭状态。若为新模板添加支持空闲页上报的 virtio-balloon 设备，请在负责构建的 orchestrator 环境中设置 `ANDROID_TEMPLATE_BUILD_BALLOON_ENABLED=true`。
+
+从已有模板创建沙箱、派生新模板或再次打快照时，均沿用原模板的设备配置，与当前环境变量无关。模板元数据中的 `template.android_balloon_enabled` 记录是否启用 balloon。旧模板缺少此字段时，orchestrator 从快照的设备表识别实际配置。
+
 编辑 template-manager DaemonSet：
 
 ```bash

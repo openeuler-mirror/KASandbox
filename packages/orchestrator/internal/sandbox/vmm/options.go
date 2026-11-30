@@ -155,6 +155,7 @@ type VMMConfig struct {
 	VMMVersion     string
 	OsType         OsType
 	AndroidVersion AndroidVersion
+	AndroidBalloon *bool
 }
 
 func (c VMMConfig) Backend() BackendType {
