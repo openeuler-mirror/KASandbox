@@ -80,7 +80,7 @@ func (s *Server) acquireInflightCreate(ctx context.Context) (func(), error) {
 	ctx, cancel := context.WithTimeout(ctx, acquireTimeout)
 	defer cancel()
 
-	if err := s.inflightCreates.Acquire(ctx, 1); err != nil {
+	if err := acquireSlot(ctx, s.inflightCreates, &inflightSlotWaiting); err != nil {
 		telemetry.ReportEvent(ctx, "too many sandboxes in flight on node")
 
 		return nil, status.Errorf(codes.ResourceExhausted, "too many sandboxes starting on this node, please retry")
@@ -134,10 +134,12 @@ func (r *restoreSlot) Enter(ctx context.Context) error {
 		return nil
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, acquireTimeout)
+	// It waits as a create does: a slot taken here is a create's restore-scoped
+	// one (start_slot_wait_ext.go).
+	ctx, cancel := context.WithTimeout(ctx, startSlotWait)
 	defer cancel()
 
-	if err := r.sem.Acquire(ctx, 1); err != nil {
+	if err := acquireSlot(ctx, r.sem, &startSlotWaiting); err != nil {
 		telemetry.ReportEvent(ctx, "too many starting sandboxes on node")
 
 		return errNoStartSlot
@@ -148,7 +150,7 @@ func (r *restoreSlot) Enter(ctx context.Context) error {
 }
 
 // errNoStartSlot is the refusal of a restore-scoped slot that did not free up
-// within acquireTimeout. The api tries another node on ResourceExhausted, but
+// within startSlotWait. The api tries another node on ResourceExhausted, but
 // takes any other code as a failure of this node.
 var errNoStartSlot = status.Error(codes.ResourceExhausted, "too many sandboxes starting on this node, please retry")
 

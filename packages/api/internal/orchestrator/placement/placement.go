@@ -71,6 +71,7 @@ func placeSandbox(
 	defer span.End()
 
 	nodesExcluded := make(map[string]struct{})
+	var refused refusalRound // placement_refusal_ext.go
 	var err error
 
 	var node *nodemanager.Node
@@ -134,6 +135,14 @@ func placeSandbox(
 		if node != nil {
 			telemetry.ReportEvent(ctx, "Placing sandbox on the preferred node", telemetry.WithNodeID(node.ID))
 		} else {
+			// Every node left refused: wait, then try them again.
+			if refused.exhausted(clusterNodes, nodesExcluded) {
+				if !refused.backoff(ctx) {
+					return deadline()
+				}
+
+				continue
+			}
 			if len(nodesExcluded) >= len(clusterNodes) {
 				if lastCreateErr != nil {
 					return failed(SandboxCreateError{Attempts: attempt, LastErr: lastCreateErr})
@@ -143,9 +152,17 @@ func placeSandbox(
 			}
 
 			_, endChooseNode := perftrace.Phase(ctx, "placement.chooseNode")
-			node, err = algorithm.chooseNode(ctx, clusterNodes, nodesExcluded, nodemanager.SandboxResources{CPUs: sbxRequest.GetSandbox().GetVcpu(), MiBMemory: sbxRequest.GetSandbox().GetRamMb()}, cpu, features, labelFilteringEnabled, requiredLabels)
+			node, err = algorithm.chooseNode(ctx, clusterNodes, refused.excluded(nodesExcluded), nodemanager.SandboxResources{CPUs: sbxRequest.GetSandbox().GetVcpu(), MiBMemory: sbxRequest.GetSandbox().GetRamMb()}, cpu, features, labelFilteringEnabled, requiredLabels)
 			endChooseNode()
 			if err != nil {
+				// The nodes left cannot take it, but some that refused might.
+				if refused.pending() {
+					if !refused.backoff(ctx) {
+						return deadline()
+					}
+
+					continue
+				}
 				// A create was already attempted: its error explains the failure
 				// better than the empty candidate set it caused.
 				if lastCreateErr != nil {
@@ -212,6 +229,7 @@ func placeSandbox(
 		switch statusCode {
 		case codes.ResourceExhausted:
 			refusals++
+			refused.add(failedNode.ID)
 			failedNode.PlacementMetrics.Skip(sbxRequest.GetSandbox().GetSandboxId())
 			logger.L().Warn(ctx, "Node exhausted, trying another node", logger.WithSandboxID(sbxRequest.GetSandbox().GetSandboxId()), logger.WithNodeID(failedNode.ID), zap.Error(utils.UnwrapGRPCError(err)))
 		default:

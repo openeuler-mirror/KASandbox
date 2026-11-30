@@ -231,6 +231,9 @@ func (s *Server) Create(ctx context.Context, req *orchestrator.SandboxCreateRequ
 	}
 
 	if req.GetSandbox().GetSnapshot() {
+		if err := lostExportRefusal(req.GetSandbox().GetSandboxId(), req.GetSandbox().GetBuildId()); err != nil { // export_fail_ext.go
+			return nil, err
+		}
 		expeditePausedExport(req.GetSandbox().GetBuildId()) // pause_expedite_ext.go
 	}
 
@@ -1669,6 +1672,7 @@ func (s *Server) snapshotAndCacheSandbox(
 
 	completeUpload := func(ctx context.Context, uploadErr error) {
 		upload.Finish(ctx, uploadErr)
+		markLostExport(meta.Template.BuildID, uploadErr) // export_fail_ext.go
 
 		if !peerEnabled {
 			return

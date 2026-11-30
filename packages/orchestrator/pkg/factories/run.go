@@ -421,12 +421,8 @@ func run(config cfg.Config, opts Options) (success bool) {
 	}
 
 	if usesSandboxRuntime {
-		if err := checkRunningKernelUffdHashFix(); err != nil {
-			sandbox.DisableSharedGuestMemory(err)
-		} else {
-			// Checked again before resumes (sandbox_ext.go).
-			sandbox.SetSharedGuestMemoryCheck(checkRunningKernelUffdHashFix)
-		}
+		// Checked again before resumes, also when it fails now (sandbox_ext.go).
+		sandbox.SetSharedGuestMemoryCheck(checkRunningKernelUffdHashFix, checkRunningKernelUffdHashFix())
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())

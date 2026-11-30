@@ -209,7 +209,8 @@ func TestPlaceSandbox_ResourceExhausted(t *testing.T) {
 	assert.Equal(t, node2, resultNode.Node, "should succeed on node2 after node1 was exhausted")
 	algorithm.AssertExpectations(t)
 
-	// Verify node1 was NOT excluded (ResourceExhausted nodes should be retried)
+	// A ResourceExhausted node is skipped only until every node left has
+	// refused, not excluded for good (placement_refusal_ext.go)
 	algorithm.AssertNumberOfCalls(t, "chooseNode", 2)
 }
 

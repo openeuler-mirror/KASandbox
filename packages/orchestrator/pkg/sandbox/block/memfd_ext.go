@@ -177,10 +177,10 @@ func spliceLoop(out int, p [2]int, size int, src []byte, off int64) error {
 // whole segment, same reason as the NUMA mirror fill.
 const copyMemfdChunk = 4 << 20
 
-// Expedite lets the rest of the background comparison run without waiting
-// for the comparison slots shared with other exports
-// (E2B_SKIP_UNCHANGED_MAX_BLOCKS), for a resume from this snapshot waits
-// until the comparison is done. It does nothing for an export that compares
+// Expedite moves the rest of the background comparison from the comparison
+// slots shared with other exports (E2B_SKIP_UNCHANGED_MAX_BLOCKS) to those of
+// the expedited comparisons (skipUrgentSlots), for a resume from this
+// snapshot waits until the comparison is done. It does nothing for an export that compares
 // nothing in the background, and it is safe to call more than once and after
 // the export ended.
 func (m *MemfdCache) Expedite() {
@@ -257,7 +257,7 @@ func (m *MemfdCache) runSkipCopy(
 	if closeErr := memfd.Close(); closeErr != nil {
 		err = errors.Join(err, fmt.Errorf("close memfd: %w", closeErr))
 	}
-	_ = m.done.SetResult(struct{}{}, err)
+	_ = m.done.SetResult(struct{}{}, exportFailure(ctx, filePath, err)) // memfd_export_err_ext.go
 }
 
 // memfdCacheExt holds the MemfdCache fields this tree adds.
@@ -268,8 +268,8 @@ type memfdCacheExt struct {
 	ready     *utils.SetOnce[struct{}]
 
 	// urgent is closed by Expedite once a resume waits for this export; the
-	// background comparison then stops waiting for the comparison slots it
-	// shares with other exports. Nil unless unchanged blocks are skipped on
+	// background comparison then takes the slots of the expedited ones
+	// instead of those it shares with other exports. Nil unless unchanged blocks are skipped on
 	// the copy goroutine.
 	urgent     chan struct{}
 	urgentOnce sync.Once

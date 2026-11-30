@@ -44,35 +44,6 @@ func newSkipBlockSlots(v string) chan struct{} {
 	return make(chan struct{}, n)
 }
 
-// compareBlockBounded runs compare once a slot of slots is free; with slots
-// nil it runs compare at once. Once urgent is closed (a resume waits for this
-// export, see MemfdCache.Expedite) compare runs without a slot, also when it
-// was already waiting for one; a nil urgent never closes. It returns false
-// without running compare if ctx ends first, so the block stays dirty. The
-// slot is given back even if compare panics.
-func compareBlockBounded(ctx context.Context, slots chan struct{}, urgent <-chan struct{}, compare func() bool) bool {
-	if slots == nil {
-		return compare()
-	}
-
-	select {
-	case <-urgent:
-		return compare()
-	default:
-	}
-
-	select {
-	case slots <- struct{}{}:
-	case <-urgent:
-		return compare()
-	case <-ctx.Done():
-		return false
-	}
-	defer func() { <-slots }()
-
-	return compare()
-}
-
 var skipUnchangedBufs = sync.Pool{New: func() any {
 	b := make([]byte, skipUnchangedChunk)
 
@@ -98,18 +69,21 @@ type baseReader interface {
 // and the diff inherits them from base. A block that cannot be read from
 // either side, also through a memory fault, stays dirty. dirty is not modified.
 func SkipUnchangedBlocks(ctx context.Context, guest guestView, base baseReader, dirty *roaring.Bitmap, blockSize int64) *roaring.Bitmap {
-	return skipUnchangedBlocks(ctx, guest, base, dirty, blockSize, nil, nil)
+	return skipUnchangedBlocks(ctx, guest, base, dirty, blockSize, nil)
 }
 
 // SkipUnchangedBlocksInBackground is SkipUnchangedBlocks for a comparison
 // that runs after the pause has returned; it shares skipBlockSlots with the
-// other background comparisons of the process until urgent is closed, from
-// then on it compares without them.
+// other background comparisons of the process, at most skipSlotsPerExport of
+// them at once, until urgent is closed, from then on it shares skipUrgentSlots
+// with the other expedited ones. It gives up comparing, leaving the rest of
+// the blocks dirty, when it would queue for a slot too long or while the huge
+// page pool is short (skip_slots_ext.go).
 func SkipUnchangedBlocksInBackground(ctx context.Context, guest guestView, base baseReader, dirty *roaring.Bitmap, blockSize int64, urgent <-chan struct{}) *roaring.Bitmap {
-	return skipUnchangedBlocks(ctx, guest, base, dirty, blockSize, skipBlockSlots, urgent)
+	return skipUnchangedBlocks(ctx, guest, base, dirty, blockSize, newSkipSlots(skipBlockSlots, skipUrgentSlots, urgent))
 }
 
-func skipUnchangedBlocks(ctx context.Context, guest guestView, base baseReader, dirty *roaring.Bitmap, blockSize int64, slots chan struct{}, urgent <-chan struct{}) *roaring.Bitmap {
+func skipUnchangedBlocks(ctx context.Context, guest guestView, base baseReader, dirty *roaring.Bitmap, blockSize int64, slots *skipSlots) *roaring.Bitmap {
 	start := time.Now()
 	blocks := dirty.ToArray()
 	kept := dirty.Clone()
@@ -131,7 +105,7 @@ func skipUnchangedBlocks(ctx context.Context, guest guestView, base baseReader, 
 				if ctx.Err() != nil {
 					return
 				}
-				unchanged[j] = compareBlockBounded(ctx, slots, urgent, func() bool {
+				unchanged[j] = compareBlockBounded(ctx, slots, func() bool {
 					return blockUnchanged(ctx, guest, base, *buf, int64(blocks[j])*blockSize, blockSize)
 				})
 			}
@@ -150,6 +124,7 @@ func skipUnchangedBlocks(ctx context.Context, guest guestView, base baseReader, 
 	logger.L().Info(ctx, "memfd export skipped unchanged blocks",
 		zap.Int("dirty_blocks", len(blocks)),
 		zap.Int("skipped_blocks", skipped),
+		zap.String("gave_up", slots.gaveUpReason()),
 		zap.Duration("duration", time.Since(start)))
 
 	return kept

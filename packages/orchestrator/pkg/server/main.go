@@ -310,6 +310,10 @@ func New(ctx context.Context, cfg ServiceConfig) (*Server, error) {
 		return nil, fmt.Errorf("failed to register orchestrator sandbox resource gauges: %w", err)
 	}
 
+	if err := registerStartSlotGauge(meter, server); err != nil { // start_slot_wait_ext.go
+		return nil, fmt.Errorf("failed to register start slot gauge: %w", err)
+	}
+
 	go server.refreshStartingSandboxesLimit(ctx)
 
 	return server, nil

@@ -231,7 +231,7 @@ func (m *MemfdCache) runCopy(ctx context.Context, memfd *Memfd, dirty *roaring.B
 	if closeErr := memfd.Close(); closeErr != nil {
 		err = errors.Join(err, fmt.Errorf("close memfd: %w", closeErr))
 	}
-	_ = m.done.SetResult(struct{}{}, err)
+	_ = m.done.SetResult(struct{}{}, exportFailure(ctx, m.cache.filePath, err)) // memfd_export_err_ext.go
 }
 
 // Wait blocks until the background copy completes (or ctx is cancelled).
@@ -472,7 +472,7 @@ func (d *DedupedMemfdCache) runDedup(
 	compareDur := time.Since(compareStart)
 	if err != nil {
 		logSetOnceErr(ctx, "dedup metaOut", metaOut.SetError(err))
-		logSetOnceErr(ctx, "dedup done", d.done.SetError(errors.Join(err, d.releaseMemfd())))
+		logSetOnceErr(ctx, "dedup done", d.done.SetError(exportFailure(ctx, d.outPath, errors.Join(err, d.releaseMemfd())))) // memfd_export_err_ext.go
 
 		return
 	}
@@ -520,7 +520,7 @@ func (d *DedupedMemfdCache) runDedup(
 	// wait so a failed or absent swap can't leak the mapping. When no provisional
 	// source is built, buildProvisionalMemfile calls MarkSwapped up front, so this
 	// returns immediately and releases at drain-time like the non-inflight path.
-	logSetOnceErr(ctx, "dedup done", d.done.SetResult(cache, err))
+	logSetOnceErr(ctx, "dedup done", d.done.SetResult(cache, exportFailure(ctx, d.outPath, err))) // memfd_export_err_ext.go
 	if d.inflight {
 		select {
 		case <-d.swapped.Done:

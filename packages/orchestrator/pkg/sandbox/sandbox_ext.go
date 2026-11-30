@@ -25,25 +25,9 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
 )
 
-// sharedGuestMemoryDisabled keeps every resume off the memfd backend and the
-// uffd-minor path whatever their flags say; see DisableSharedGuestMemory.
-// sharedGuestMemoryReason, set before it, says why.
-var (
-	sharedGuestMemoryDisabled atomic.Bool
-	sharedGuestMemoryReason   error
-	sharedGuestMemoryWarning  sync.Once
-)
-
-// DisableSharedGuestMemory keeps every later resume on private guest memory
-// with the UFFDIO_COPY page install, for a kernel that lacks the hugetlb fault
-// mutex fix and its live patch. There, UFFDIO_CONTINUE and a UFFDIO_COPY into
-// the shared memfd can both leave a vCPU asleep on a page cache folio lock;
-// private hugetlb pages never enter the page cache. Call it before the first
-// resume; reason is logged when a resume asks for the memfd or uffd-minor.
-func DisableSharedGuestMemory(reason error) {
-	sharedGuestMemoryReason = reason
-	sharedGuestMemoryDisabled.Store(true)
-}
+// sharedGuestMemoryWarning logs once that the flags asking for shared guest
+// memory are ignored.
+var sharedGuestMemoryWarning sync.Once
 
 // sharedGuestMemoryRecheck bounds how often the kernel check is run again.
 const sharedGuestMemoryRecheck = 5 * time.Second
@@ -56,15 +40,25 @@ var sharedGuestMemoryCheck struct {
 	err error
 }
 
-// SetSharedGuestMemoryCheck registers the check of the running kernel that a
-// node passed at start, before DisableSharedGuestMemory would have been called.
-// A resume that would share guest memory runs it again (at most every
-// sharedGuestMemoryRecheck): the klp_uffd_hash live patch can be replaced (an
-// atomic-replace cumulative patch without it) or disabled while the
-// orchestrator runs, and the later resumes must then keep their memory private
-// again. Sandboxes already resumed keep what they have.
-func SetSharedGuestMemoryCheck(check func() error) {
-	sharedGuestMemoryCheck.check.Store(&check)
+// SetSharedGuestMemoryCheck registers check, the check of the running kernel
+// that a resume sharing guest memory (the memfd backend, uffd-minor) needs,
+// with startErr, what it found at start. On a kernel that lacks the hugetlb
+// fault mutex fix and its live patch, UFFDIO_CONTINUE and a UFFDIO_COPY into
+// the shared memfd can both leave a vCPU asleep on a page cache folio lock;
+// private hugetlb pages never enter the page cache, so a resume there keeps
+// guest memory private and installs pages with UFFDIO_COPY, whatever the
+// flags say. A resume that would share guest memory runs the check again, at
+// most every sharedGuestMemoryRecheck, whatever it found at start: the
+// klp_uffd_hash live patch can be enabled after the start, which no longer
+// takes a restart, or replaced (an atomic-replace cumulative patch without
+// it) or disabled while the orchestrator runs. Sandboxes already resumed keep
+// what they have. Call it before the first resume.
+func SetSharedGuestMemoryCheck(check func() error, startErr error) {
+	c := &sharedGuestMemoryCheck
+	c.mu.Lock()
+	c.at, c.err = time.Now(), startErr
+	c.mu.Unlock()
+	c.check.Store(&check)
 }
 
 // sharedGuestMemoryRecheckErr returns the latest result of the registered
@@ -96,13 +90,13 @@ func sharedGuestMemoryRecheckErr(ctx context.Context) error {
 }
 
 // warnSharedGuestMemoryDisabled logs once that the use-memfd and uffd-minor
-// flags are ignored, and what lets them take effect.
-func warnSharedGuestMemoryDisabled(ctx context.Context) {
+// flags are ignored, why, and what lets them take effect.
+func warnSharedGuestMemoryDisabled(ctx context.Context, reason error) {
 	sharedGuestMemoryWarning.Do(func() {
 		logger.L().Warn(ctx, "use-memfd and uffd-minor are ignored: guest memory stays private and pages are "+
 			"installed with UFFDIO_COPY; to use them, run a kernel with the hugetlb fault mutex fix 0217c7fb4de4 "+
-			"or enable a live patch named klp_uffd_hash that carries it",
-			zap.Error(sharedGuestMemoryReason))
+			"or enable a live patch named klp_uffd_hash that carries it (checked again before resumes, at most every 5 s)",
+			zap.Error(reason))
 	})
 }
 
@@ -228,17 +222,17 @@ func flushDeniedConntrack(ctx context.Context, ropts *resumeOptions, slot *netwo
 // resumeMemfd reports whether a resume backs the guest memory with a memfd, and tells fcUffd whether to install
 // the pages with uffd-minor. uffd-minor needs the memfd as well: the handler writes the pages into it. A resume
 // started while others are in flight keeps the memfd but copies the pages (see minorAllowed).
-// DisableSharedGuestMemory turns both off. The flags come first: only then is the Firecracker binary read.
+// A kernel that fails the check of SetSharedGuestMemoryCheck turns both off. The flags come first: only then are
+// the kernel and the Firecracker binary looked at.
 func (f *Factory) resumeMemfd(ctx context.Context, runtime RuntimeMetadata, config *Config, fcUffd *uffd.Uffd, starting int64) bool {
 	ld := sandboxLDContext(runtime, config)
 	useMinor := f.featureFlags.BoolFlag(ctx, featureflags.UffdMinorFlag, ld)
 	useMemfd := useMinor || f.featureFlags.BoolFlag(ctx, featureflags.UseMemFdFlag, ld)
-	if useMemfd && sharedGuestMemoryDisabled.Load() {
-		warnSharedGuestMemoryDisabled(ctx)
-		useMinor, useMemfd = false, false
-	}
-	if useMemfd && sharedGuestMemoryRecheckErr(ctx) != nil {
-		useMinor, useMemfd = false, false
+	if useMemfd {
+		if err := sharedGuestMemoryRecheckErr(ctx); err != nil {
+			warnSharedGuestMemoryDisabled(ctx, err)
+			useMinor, useMemfd = false, false
+		}
 	}
 	useMemfd = useMemfd && fc.FCSupportsMemfd(config.FirecrackerConfig.FirecrackerVersion, config.FirecrackerConfig.FirecrackerPath(f.config))
 	fcUffd.SetSharedGuestMemory(useMemfd && useMinor && minorAllowed(starting))

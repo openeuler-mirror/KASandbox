@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io/fs"
 
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/block"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/build"
 	"github.com/e2b-dev/infra/packages/shared/pkg/retry"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
@@ -46,6 +47,8 @@ func isRetryableUploadErr(err error) bool {
 		return false // parent cancelled (shutdown)
 	case errors.Is(err, build.ErrDeferredSealFailed):
 		return false // deferred rootfs seal ran once and failed; it never re-runs
+	case errors.Is(err, block.ErrMemoryExportFailed):
+		return false // the memory export ran once and failed; its result is latched (export_fail_ext.go)
 	default:
 		// Includes per-attempt context.DeadlineExceeded, GCS 401/503, rate
 		// limiting, and unknown errors — all worth retrying within the budget.

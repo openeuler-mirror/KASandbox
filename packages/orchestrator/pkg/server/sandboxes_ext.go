@@ -40,8 +40,12 @@ func beginPerf(ctx context.Context, op, sandboxID string, handlerStart time.Time
 // MAX_STARTING_INSTANCES_SCOPE and E2B_SNAPSHOT_SLOT_SCOPE_VM set. A scoped slot
 // is given back by fc.Process.Resume once the VM runs, through the gate the
 // returned ctx carries; the returned function gives back what is still held.
+// The waits for both slots together end after startSlotWait.
 func (s *Server) acquireCreateSlots(ctx context.Context, snapshot bool) (context.Context, func(), error) {
-	releaseInflight, err := s.acquireInflightCreate(ctx)
+	waitCtx, cancelWait := context.WithTimeout(ctx, startSlotWait)
+	defer cancelWait()
+
+	releaseInflight, err := s.acquireInflightCreate(waitCtx)
 	if err != nil {
 		return ctx, nil, err
 	}
@@ -54,7 +58,7 @@ func (s *Server) acquireCreateSlots(ctx context.Context, snapshot bool) (context
 
 	switch {
 	case snapshot:
-		if err := s.waitForAcquire(ctx); err != nil {
+		if err := s.waitForAcquire(waitCtx); err != nil {
 			releaseInflight()
 
 			return ctx, nil, err
@@ -70,10 +74,7 @@ func (s *Server) acquireCreateSlots(ctx context.Context, snapshot bool) (context
 
 		return scoped(fc.WithRestoreGate(ctx, slot), slot.Leave)
 	default:
-		acqCtx, acqCancel := context.WithTimeout(ctx, acquireTimeout)
-		err := s.startingSandboxes.Acquire(acqCtx, 1)
-		acqCancel()
-		if err != nil {
+		if err := acquireSlot(waitCtx, s.startingSandboxes, &startSlotWaiting); err != nil {
 			releaseInflight()
 			telemetry.ReportEvent(ctx, "too many starting sandboxes on node")
 

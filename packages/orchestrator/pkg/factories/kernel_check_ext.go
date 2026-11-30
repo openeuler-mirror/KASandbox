@@ -78,7 +78,7 @@ func checkUffdHashFix(release string, hasFix bool, read func(name string) ([]byt
 // to carry the fix, and nil otherwise. The node
 // then keeps guest memory private and installs pages with UFFDIO_COPY: the
 // memfd backend and uffd-minor stay off whatever their flags say, since both
-// can hang a vCPU on such a kernel (see sandbox.DisableSharedGuestMemory).
+// can hang a vCPU on such a kernel (see sandbox.SetSharedGuestMemoryCheck).
 // Pause then reads guest memory from the Firecracker process. Nothing is
 // logged here: with both flags off, the default, the node needs nothing.
 func checkRunningKernelUffdHashFix() error {

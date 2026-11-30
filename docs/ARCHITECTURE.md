@@ -117,7 +117,9 @@ The control-plane entry point (Gin, OpenAPI-generated from `spec/openapi.yml`, p
 - **Placement**: keeps a live map of orchestrator nodes (discovered via Nomad, Kubernetes, or a
   static list). Chooses a node per sandbox with a **best-of-K** algorithm
   (`internal/orchestrator/placement/`): sample K ready nodes, score by CPU
-  commitment/usage, pick the lowest; retry on exhausted nodes. Tunable live via feature flags.
+  commitment/usage, pick the lowest. A node that refuses with ResourceExhausted is skipped for
+  the rest of that request's round; once every node left has refused, the request backs off
+  (100 ms doubling up to 2 s) and tries them again until its deadline. Tunable live via feature flags.
 - **State**: writes sandbox records to Redis (source of truth for *running* sandboxes) and the
   sandbox→node **routing catalog** (`sandbox:catalog:{id}`) in Redis that client-proxy reads. This
   API-written record is the default routing source; the orchestrator-written
@@ -209,9 +211,10 @@ Key mechanisms (all under `pkg/sandbox/`):
   orchestrator also looks for that field name in the Firecracker binary; without it, guest
   memory stays private and `uffd-minor` has no effect, with nothing logged. On 6.6.0-132.*
   kernels, which lack the hugetlb fault mutex fix 0217c7fb4de4, the memfd also needs the
-  `klp_uffd_hash` live patch, enabled and past its transition: without it the orchestrator turns
-  the memfd and `uffd-minor` off for the whole node at startup and logs a warning on the first
-  resume that asks for them. A rebuilt 6.6.0-132 kernel that carries the fix is declared with
+  `klp_uffd_hash` live patch, enabled and past its transition: without it the orchestrator keeps
+  the memfd and `uffd-minor` off and logs a warning on the first resume that asks for them. It
+  checks again before such resumes, at most every 5 s, so the live patch enabled, replaced or
+  disabled while the orchestrator runs takes effect for the later resumes. A rebuilt 6.6.0-132 kernel that carries the fix is declared with
   `E2B_KERNEL_HAS_UFFD_HASH_FIX=1`, which skips the release check and instead turns them off
   if the live patch is enabled. The live patch source is `scripts/gongguan/kmod/klp_uffd_hash` in
   the source repository, fqy_Sandbox/e2b-2026.30-openeuler; the exported packaging patches leave
@@ -524,6 +527,10 @@ sequenceDiagram
     async upload — and any origin-node resume/prefetch that reads the rootfs diff — waits on the
     seal. A seal failure is permanent (it never re-runs), so the upload fails fast rather than
     retrying.
+  - A failed background export of the memory into the local cache (ENOSPC, EIO) is permanent
+    in the same way: the upload fails at once instead of retrying for its budget, the failure is
+    logged and counted (`orchestrator.memfd.export_failed`) when it happens, and the node refuses
+    later resumes of that build with FailedPrecondition, as a snapshot whose files are missing.
 - **Resume**: same path as creation, but placement prefers the **origin node** — if the snapshot
   is still in its local cache, resume avoids any object-storage reads. `Checkpoint` is a
   pause+resume in place used to persist state while keeping the sandbox running.

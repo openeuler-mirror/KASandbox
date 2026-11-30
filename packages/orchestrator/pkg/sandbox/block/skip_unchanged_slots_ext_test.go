@@ -65,7 +65,7 @@ func TestSkipUnchangedBlocksBoundedAcrossExports(t *testing.T) {
 	results := make([][]uint32, 4)
 	for i := range results {
 		wg.Go(func() {
-			results[i] = skipUnchangedBlocks(context.Background(), sliceView(guest), cb, dirty, blockSize, slots, nil).ToArray()
+			results[i] = skipUnchangedBlocks(context.Background(), sliceView(guest), cb, dirty, blockSize, testSkipSlots(slots, nil, nil)).ToArray()
 		})
 	}
 	wg.Wait()
@@ -91,7 +91,7 @@ func TestSkipUnchangedBlocksBoundedStopsOnCancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan []uint32, 1)
 	go func() {
-		done <- skipUnchangedBlocks(ctx, sliceView(guest), baseView{data: base}, roaring.BitmapOf(0, 1, 2, 3), blockSize, slots, nil).ToArray()
+		done <- skipUnchangedBlocks(ctx, sliceView(guest), baseView{data: base}, roaring.BitmapOf(0, 1, 2, 3), blockSize, testSkipSlots(slots, nil, nil)).ToArray()
 	}()
 
 	time.Sleep(20 * time.Millisecond)
@@ -142,11 +142,11 @@ func TestCompareBlockBoundedGivesBackSlotOnPanic(t *testing.T) {
 
 	slots := make(chan struct{}, 1)
 	require.Panics(t, func() {
-		compareBlockBounded(context.Background(), slots, nil, func() bool { panic("compare failed") })
+		compareBlockBounded(context.Background(), testSkipSlots(slots, nil, nil), func() bool { panic("compare failed") })
 	})
 	assert.Empty(t, slots)
 
-	assert.True(t, compareBlockBounded(context.Background(), nil, nil, func() bool { return true }), "nil slots run at once")
+	assert.True(t, compareBlockBounded(context.Background(), nil, func() bool { return true }), "nil slots run at once")
 }
 
 func TestCompareBlockBoundedUrgentSkipsSlots(t *testing.T) {
@@ -159,9 +159,9 @@ func TestCompareBlockBoundedUrgentSkipsSlots(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	assert.True(t, compareBlockBounded(ctx, slots, urgent, func() bool { return true }))
+	assert.True(t, compareBlockBounded(ctx, testSkipSlots(slots, nil, urgent), func() bool { return true }))
 	require.NoError(t, ctx.Err(), "an urgent comparison must not wait for a slot")
-	assert.Len(t, slots, 1, "an urgent comparison takes no slot")
+	assert.Len(t, slots, 1, "an urgent comparison takes no slot of the shared ones")
 }
 
 func TestSkipUnchangedBlocksExpeditedWhileWaiting(t *testing.T) {
@@ -180,7 +180,7 @@ func TestSkipUnchangedBlocksExpeditedWhileWaiting(t *testing.T) {
 	defer cancel()
 	done := make(chan []uint32, 1)
 	go func() {
-		done <- skipUnchangedBlocks(ctx, sliceView(guest), baseView{data: base}, roaring.BitmapOf(0, 1, 2, 3), blockSize, slots, urgent).ToArray()
+		done <- skipUnchangedBlocks(ctx, sliceView(guest), baseView{data: base}, roaring.BitmapOf(0, 1, 2, 3), blockSize, testSkipSlots(slots, nil, urgent)).ToArray()
 	}()
 
 	select {
