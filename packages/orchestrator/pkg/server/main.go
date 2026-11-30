@@ -358,6 +358,7 @@ func (s *Server) drainUploads(ctx context.Context, uploadsDone <-chan struct{}) 
 		case <-ctx.Done():
 			logger.L().Warn(ctx, "shutting down with snapshot uploads still in flight",
 				zap.Int64("uploads", s.uploadsInFlight.Load()),
+				zap.Strings("builds", pendingUploads()), // shutdown_pause_ext.go: snapshots lost with the cache
 				zap.Error(context.Cause(ctx)),
 			)
 

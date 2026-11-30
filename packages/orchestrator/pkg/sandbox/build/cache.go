@@ -334,6 +334,9 @@ func (s *DiffStore) deleteOldestFromCache(ctx context.Context) (suc bool, e erro
 		if dd, ok := item.Value().(*deferredDiff); ok && !dd.sealed() {
 			return true
 		}
+		if evictionSkips(item.Key(), item.Value()) { // cache_evict_ext.go
+			return true
+		}
 
 		sfSize, err := item.Value().FileSize(ctx)
 		if err != nil {
@@ -416,7 +419,7 @@ func (s *DiffStore) scheduleDelete(ctx context.Context, key DiffStoreKey, dSize 
 			// pinned diff would tear down state an in-flight provisional resume
 			// still needs. Clear the pending-delete record so the entry becomes
 			// eligible for eviction again once it is unpinned.
-			if s.isPinned(key) {
+			if s.isPinned(key) || uploadPinned(key) { // cache_evict_ext.go
 				s.resetDelete(key)
 
 				return

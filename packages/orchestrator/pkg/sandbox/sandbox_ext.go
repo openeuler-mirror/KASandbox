@@ -4,6 +4,7 @@ package sandbox
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"sync"
@@ -323,6 +324,31 @@ type memorySnapshotExt struct {
 	// export stop queueing for the slots it shares with other exports; see
 	// ExpediteExport.
 	expedite func()
+}
+
+// uffdHugePagesWait bounds the wait for the uffd handler's end after a failed
+// start, which closes the uffd that Firecracker's snapshot load then fails on.
+const uffdHugePagesWait = time.Second
+
+// uffdHugePagesRefusal returns the uffd handler's error when it ended because
+// the node has too few huge pages to reserve the guest memory
+// (block.ErrHugePagesExhausted), so that the failed resume carries it and the
+// server refuses the create as a full node; nil otherwise. Firecracker's own
+// error for the snapshot load does not say why the uffd went away.
+func uffdHugePagesRefusal(u *uffd.Uffd) error {
+	if u == nil {
+		return nil
+	}
+	select {
+	case <-u.Exit().Done():
+	case <-time.After(uffdHugePagesWait):
+		return nil
+	}
+	if err := u.Exit().Error(); errors.Is(err, block.ErrHugePagesExhausted) {
+		return err
+	}
+
+	return nil
 }
 
 // releaseStartFiles closes the parent's copies of the descriptors a VM process

@@ -1016,7 +1016,8 @@ func (s *Server) Pause(ctx context.Context, in *orchestrator.SandboxPauseRequest
 	// Skip it for a filesystem-only pause: that snapshot has no memory diff, so a
 	// memory resume of it would just fail (the resume is reserved for memory
 	// snapshots; fs-only is a reboot) — there is no memory working set to harvest.
-	if !in.GetFilesystemOnly() {
+	// Not on a node that is leaving (shutdown_pause_ext.go).
+	if !in.GetFilesystemOnly() && !s.nodeLeaving() {
 		s.harvestResumePrefetchAsync(ctx, sbx, res, in.GetBuildId(), res.objectMetadata)
 	}
 	endKick()
@@ -1026,11 +1027,16 @@ func (s *Server) Pause(ctx context.Context, in *orchestrator.SandboxPauseRequest
 	// snapshot uploads for disk IO. pause-wait-prefetch-ready waits until the
 	// harvest has published a same-node Prefetch overlay (when harvest+consume
 	// are enabled), so the next resume can actually consume it.
-	if s.featureFlags.BoolFlag(ctx, featureflags.PauseWaitUploadFlag) {
+	// Also always on a node that is leaving (shutdown_pause_ext.go), where an
+	// upload that did not land fails the Pause instead of reporting it paused.
+	if s.pauseWaitsForUpload(ctx) {
 		_, endWaitUpload := perftrace.Phase(ctx, "wait upload")
 		defer endWaitUpload()
 		if waitErr := res.upload.Wait(ctx); waitErr != nil {
 			sbxlogger.I(sbx).Warn(ctx, "pause-wait-upload: snapshot upload failed", zap.Error(waitErr))
+			if s.nodeLeaving() {
+				return nil, status.Errorf(codes.Internal, "snapshot of sandbox '%s' was not uploaded before the node shut down: %s", in.GetSandboxId(), waitErr)
+			}
 		}
 	}
 	if s.featureFlags.BoolFlag(ctx, featureflags.PauseWaitPrefetchReadyFlag) && res.prefetchReady != nil {
@@ -1191,6 +1197,7 @@ func (s *Server) Checkpoint(ctx context.Context, in *orchestrator.SandboxCheckpo
 // it to Running, not kill it), resume-fresh passes Internal (its failure
 // closure tears the resumed sandbox down, so a kill describes reality).
 func (s *Server) runCheckpointUpload(ctx context.Context, sbx *sandbox.Sandbox, res *snapshotResult, in *orchestrator.SandboxCheckpointRequest, failureCode codes.Code, onUploadFailure func()) error {
+	defer pinUploadDiffs(in.GetBuildId())() // upload_pin_ext.go
 	async := s.featureFlags.BoolFlag(ctx, featureflags.PeerToPeerAsyncCheckpointFlag)
 	if async && res.memoryExportDeferred {
 		// A deferred (CoW window) memory export can still FAIL after this
@@ -1359,6 +1366,9 @@ func (s *Server) checkpointResumeFresh(ctx context.Context, sbx *sandbox.Sandbox
 	// resumed sandbox's MarkRunning (InsertIfAbsent) and keep routing traffic
 	// to a dead lifecycle; without the deferred stop, a failure past this
 	// point would leak a running but unaddressable Firecracker process.
+	if err := checkpointTimeLeft(ctx); err != nil { // sandboxes_ext.go
+		return nil, err
+	}
 	marked := s.sandboxFactory.Sandboxes.MarkStopping(ctx, sbx.Runtime.SandboxID, sbx.LifecycleID)
 	if !marked {
 		telemetry.ReportCriticalError(ctx, "failed to mark sandbox as stopping", nil, telemetry.WithSandboxID(in.GetSandboxId()))
@@ -1708,10 +1718,14 @@ func (s *Server) uploadSnapshotAsync(ctx context.Context, sbx *sandbox.Sandbox, 
 	releaseWork := s.info.TrackWork()
 	s.uploadsInFlight.Add(1)
 	untrackExport := trackPausedExport(res.meta.Template.BuildID, res.expediteMemoryExport) // pause_expedite_ext.go
+	unpinDiffs := pinUploadDiffs(res.meta.Template.BuildID)                                 // upload_pin_ext.go
+	untrackUpload := trackUpload(res.meta.Template.BuildID)                                 // shutdown_pause_ext.go
 	s.uploadsWG.Go(func() {
 		defer releaseWork()
 		defer s.uploadsInFlight.Add(-1)
 		defer untrackExport()
+		defer unpinDiffs()
+		defer untrackUpload()
 
 		spanCtx, span := tracer.Start(uploadCtx, "upload snapshot")
 		defer span.End()

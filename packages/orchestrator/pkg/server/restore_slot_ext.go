@@ -11,6 +11,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/block"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/fc"
 	"github.com/e2b-dev/infra/packages/shared/pkg/perftrace"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
@@ -151,12 +152,22 @@ func (r *restoreSlot) Enter(ctx context.Context) error {
 // takes any other code as a failure of this node.
 var errNoStartSlot = status.Error(codes.ResourceExhausted, "too many sandboxes starting on this node, please retry")
 
-// startSlotRefusal returns errNoStartSlot when err carries it. With
-// MAX_STARTING_INSTANCES_SCOPE=restore the slot is taken inside the resume
-// (fc.Process.Resume), whose errors Create otherwise reports as Internal.
+// errNoHugePages refuses a resume on a node whose huge page pool cannot hold
+// the guest memory (block.ErrHugePagesExhausted), so that the api places it on
+// another node instead of counting a failure of this one.
+var errNoHugePages = status.Error(codes.ResourceExhausted, "not enough free huge pages on this node, please retry")
+
+// startSlotRefusal returns the ResourceExhausted refusal that err carries from
+// inside the resume, whose errors Create otherwise reports as Internal: a
+// restore-scoped starting slot that did not free up
+// (MAX_STARTING_INSTANCES_SCOPE=restore, taken in fc.Process.Resume), or a
+// huge page pool too small to reserve the guest memory.
 func startSlotRefusal(err error) error {
-	if errors.Is(err, errNoStartSlot) {
+	switch {
+	case errors.Is(err, errNoStartSlot):
 		return errNoStartSlot
+	case errors.Is(err, block.ErrHugePagesExhausted):
+		return errNoHugePages
 	}
 
 	return nil

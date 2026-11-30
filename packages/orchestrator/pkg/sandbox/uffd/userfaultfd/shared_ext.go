@@ -36,9 +36,11 @@ func newSharedMemory(fd int, size, pagesize int64) (*sharedMemory, error) {
 	// set it again for callers that do not.
 	syscall.CloseOnExec(fd)
 
-	data, err := unix.Mmap(fd, 0, int(size), unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED|unix.MAP_NORESERVE)
+	// Without MAP_NORESERVE: the guest memory is reserved in the huge page
+	// pool up front, or the resume is refused (block.ErrHugePagesExhausted).
+	data, err := unix.Mmap(fd, 0, int(size), unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED)
 	if err != nil {
-		return nil, fmt.Errorf("failed to map shared guest memory: %w", err)
+		return nil, fmt.Errorf("failed to map shared guest memory: %w", block.HugePagesRefusal(err))
 	}
 
 	pages := size / pagesize

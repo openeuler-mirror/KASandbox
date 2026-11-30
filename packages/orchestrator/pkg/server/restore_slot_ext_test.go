@@ -8,9 +8,11 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/block"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/fc"
 	"github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator"
 	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
@@ -120,6 +122,21 @@ func TestStartSlotRefusalSurvivesTheResumeErrors(t *testing.T) {
 	require.NoError(t, startSlotRefusal(status.Error(codes.ResourceExhausted, "storage quota")))
 }
 
+// A huge page pool too small to reserve the guest memory, which the resume
+// learns from the uffd handler, refuses the create as a full node.
+func TestHugePagesExhaustedIsARefusal(t *testing.T) {
+	t.Parallel()
+
+	mapErr := fmt.Errorf("failed to wrap memfd: %w", fmt.Errorf("mmap memfd: %w", block.HugePagesRefusal(unix.ENOMEM)))
+	err := fmt.Errorf("failed to start FC: %w", errors.Join(errors.New("error loading snapshot"), mapErr))
+	refusal := startSlotRefusal(err)
+	require.Equal(t, codes.ResourceExhausted, status.Code(refusal))
+	require.Contains(t, status.Convert(refusal).Message(), "huge pages")
+
+	// Another mapping error is no refusal.
+	require.NoError(t, startSlotRefusal(block.HugePagesRefusal(unix.EINVAL)))
+}
+
 // With E2B_CHECKPOINT_SLOT_AT_RESUME a full node still refuses a checkpoint
 // before its pause, as ResourceExhausted, and the pause half holds no slot.
 func TestCheckpointSlotAtResumeAdmission(t *testing.T) {
@@ -141,6 +158,34 @@ func TestCheckpointSlotAtResumeAdmission(t *testing.T) {
 	cancel()
 	_, _, _, err = s.checkpointStartSlot(ctx, false)
 	require.Equal(t, codes.ResourceExhausted, status.Code(err))
+}
+
+// The admission wait is short, so a full node refuses quickly, and a
+// checkpoint whose caller is nearly out of time is refused before it touches
+// the sandbox.
+//
+//nolint:paralleltest // replaces the package's checkpoint switches
+func TestCheckpointAdmissionIsShortAndNeedsTimeLeft(t *testing.T) {
+	saved, savedWait := checkpointSlotAtResume, checkpointAdmissionWait
+	checkpointSlotAtResume, checkpointAdmissionWait = true, 20*time.Millisecond
+	t.Cleanup(func() { checkpointSlotAtResume, checkpointAdmissionWait = saved, savedWait })
+	sem, err := utils.NewAdjustableSemaphore(1)
+	require.NoError(t, err)
+	require.True(t, sem.TryAcquire(1))
+	s := &Server{startingSandboxes: sem}
+
+	start := time.Now()
+	_, _, _, err = s.checkpointStartSlot(context.Background(), false)
+	require.Equal(t, codes.ResourceExhausted, status.Code(err))
+	require.Less(t, time.Since(start), 5*time.Second, "bounded by checkpointAdmissionWait")
+
+	require.NoError(t, checkpointTimeLeft(context.Background()), "no deadline")
+	ctx, cancel := context.WithTimeout(context.Background(), 2*checkpointMinTimeLeft)
+	defer cancel()
+	require.NoError(t, checkpointTimeLeft(ctx))
+	short, cancelShort := context.WithTimeout(context.Background(), checkpointMinTimeLeft/2)
+	defer cancelShort()
+	require.Equal(t, codes.ResourceExhausted, status.Code(checkpointTimeLeft(short)))
 }
 
 // After the snapshot the old sandbox is gone either way: a resume that finds

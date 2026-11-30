@@ -113,8 +113,12 @@ func (s *Server) checkpointStartSlot(ctx context.Context, inPlace bool) (context
 		// slot refuses the checkpoint with ResourceExhausted while the
 		// sandbox is still untouched, and the API keeps it running. The slot
 		// is given back at once and taken again for the resume
-		// (checkpointResumeSlot), so the pause half holds none.
-		if err := s.waitForAcquire(ctx); err != nil {
+		// (checkpointResumeSlot), so the pause half holds none. The wait is
+		// short (checkpointAdmissionWait): the rest of the caller's time is
+		// for the checkpoint itself, see checkpointTimeLeft.
+		admissionCtx, cancel := context.WithTimeout(ctx, checkpointAdmissionWait)
+		defer cancel()
+		if err := s.waitForAcquire(admissionCtx); err != nil {
 			return ctx, inPlace, nil, err
 		}
 		s.startingSandboxes.Release(1)
@@ -175,6 +179,33 @@ func (s *Server) beforeCheckpointResume(ctx context.Context, sbx *sandbox.Sandbo
 	}
 
 	return s.startCheckpointBodies(ctx, res)
+}
+
+// checkpointAdmissionWait bounds the admission wait for a free starting slot of
+// a checkpoint with E2B_CHECKPOINT_SLOT_AT_RESUME. A variable for the tests.
+var checkpointAdmissionWait = 10 * time.Second
+
+// checkpointMinTimeLeft is the least time the caller must still have when a
+// resume-fresh checkpoint starts replacing the sandbox.
+const checkpointMinTimeLeft = 60 * time.Second
+
+// checkpointTimeLeft refuses, as ResourceExhausted, a resume-fresh checkpoint
+// whose caller has less than checkpointMinTimeLeft left. From MarkStopping on
+// the checkpoint goes on without the caller (finishCheckpointContext), while
+// the api, past its own deadline, restores the sandbox to Running: the old
+// sandbox would be gone from the node and the resumed one unknown to the api,
+// and the user's sandbox lost. The api keeps the sandbox running on
+// ResourceExhausted.
+func checkpointTimeLeft(ctx context.Context) error {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return nil
+	}
+	if left := time.Until(deadline); left < checkpointMinTimeLeft {
+		return status.Errorf(codes.ResourceExhausted, "only %s left to checkpoint the sandbox, please retry", left.Round(time.Second))
+	}
+
+	return nil
 }
 
 // checkpointResumeSlotWait bounds the wait for the slots of a checkpoint's

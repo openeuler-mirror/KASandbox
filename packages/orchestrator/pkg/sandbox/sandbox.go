@@ -1920,6 +1920,8 @@ func (f *Factory) resumeSandbox(
 	endResumeVM()
 
 	if fcStartErr != nil {
+		fcStartErr = errors.Join(fcStartErr, uffdHugePagesRefusal(fcUffd)) // sandbox_ext.go
+
 		return nil, fmt.Errorf("failed to start FC: %w", fcStartErr)
 	}
 
