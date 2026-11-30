@@ -247,7 +247,11 @@ func TestPageFillFromARetiredMirrorFails(t *testing.T) {
 	view, dst := retiredView(t)
 
 	require.ErrorIs(t, populateSourceForRead(view), unix.EFAULT)
-	require.ErrorIs(t, populateCopyGo(dst, view), unix.EFAULT)
+	// Without MADV_POPULATE_WRITE the fill fails on dst before it reaches
+	// the source.
+	if probePopulate() == nil {
+		require.ErrorIs(t, populateCopyGo(dst, view), unix.EFAULT)
+	}
 
 	// The range itself is fenced off too, not only listed.
 	var got byte
@@ -260,7 +264,10 @@ func TestPageFillFromARetiredMirrorFails(t *testing.T) {
 	require.ErrorAs(t, err, &fault, "read %d", got)
 }
 
+// Without MADV_POPULATE_READ the check lets the copy run unchecked, as
+// populateSourceForRead says, so there is nothing to test.
 func TestPageFillFromAnInaccessibleRangeFails(t *testing.T) {
+	requirePopulate(t)
 	buf, err := unix.Mmap(-1, 0, os.Getpagesize(), unix.PROT_NONE, unix.MAP_PRIVATE|unix.MAP_ANONYMOUS)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = unix.Munmap(buf) })

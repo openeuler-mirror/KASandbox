@@ -31,9 +31,13 @@ func TestWaitInotifyExistingFile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "fc.sock")
 	require.NoError(t, os.WriteFile(path, nil, 0o600))
 
-	start := time.Now()
+	// The inotify wait itself finds the file, so Wait does not fall back to
+	// its poll. Checked without a clock: on a loaded machine even an
+	// immediate return can take longer than one poll interval.
+	done, err := waitInotify(context.Background(), path)
+	require.True(t, done, "inotify could not be used")
+	require.NoError(t, err)
 	require.NoError(t, Wait(context.Background(), path))
-	require.Less(t, time.Since(start), waitInterval)
 }
 
 func TestWaitInotifyMissingDirFallsBack(t *testing.T) {

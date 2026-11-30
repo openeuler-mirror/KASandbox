@@ -3,6 +3,7 @@
 package network
 
 import (
+	"errors"
 	"os"
 	"testing"
 
@@ -138,13 +139,22 @@ func TestCheckTapQueueNetns(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("creating a tap needs root")
 	}
+	// A container without the tun device or CAP_NET_ADMIN, such as the CI
+	// gate, cannot create a tap even as root.
 	fd, err := unix.Open("/dev/net/tun", unix.O_RDWR|unix.O_CLOEXEC, 0)
+	if errors.Is(err, unix.ENOENT) || errors.Is(err, unix.EACCES) || errors.Is(err, unix.EPERM) {
+		t.Skipf("cannot open /dev/net/tun: %v", err)
+	}
 	require.NoError(t, err)
 	defer unix.Close(fd)
 	ifr, err := unix.NewIfreq("e2btapq0")
 	require.NoError(t, err)
 	ifr.SetUint16(unix.IFF_TAP | unix.IFF_NO_PI | unix.IFF_MULTI_QUEUE)
-	require.NoError(t, unix.IoctlIfreq(fd, unix.TUNSETIFF, ifr))
+	err = unix.IoctlIfreq(fd, unix.TUNSETIFF, ifr)
+	if errors.Is(err, unix.EPERM) {
+		t.Skipf("creating a tap needs CAP_NET_ADMIN: %v", err)
+	}
+	require.NoError(t, err)
 
 	require.NoError(t, checkTapQueueNetns(fd, "/proc/self/ns/net"))
 

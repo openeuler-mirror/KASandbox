@@ -39,6 +39,7 @@ func TestPopulateCopyInCReturnsAFaultAfterTheCheck(t *testing.T) {
 }
 
 func TestPopulateCopyInCFillsPages(t *testing.T) {
+	requirePopulate(t)
 	saved := pageCopyInC
 	pageCopyInC = true
 	t.Cleanup(func() { pageCopyInC = saved })
@@ -57,6 +58,7 @@ func TestPopulateCopyInCFillsPages(t *testing.T) {
 }
 
 func TestPageFillInCFromARetiredMirrorFails(t *testing.T) {
+	requirePopulate(t)
 	saved := pageCopyInC
 	pageCopyInC = true
 	t.Cleanup(func() { pageCopyInC = saved })

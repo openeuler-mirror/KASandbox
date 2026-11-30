@@ -13,18 +13,36 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage/header"
 )
 
+// probePopulate reports whether madvise knows MADV_POPULATE_READ and
+// MADV_POPULATE_WRITE, which came with Linux 5.14. Older kernels, such as the
+// 5.10 of openEuler 22.03, refuse both with EINVAL.
+func probePopulate() error {
+	m, err := unix.Mmap(-1, 0, os.Getpagesize(), unix.PROT_READ|unix.PROT_WRITE, unix.MAP_PRIVATE|unix.MAP_ANONYMOUS)
+	if err != nil {
+		return err
+	}
+	defer unix.Munmap(m)
+	if err := unix.Madvise(m, unix.MADV_POPULATE_READ); err != nil {
+		return err
+	}
+
+	return unix.Madvise(m, unix.MADV_POPULATE_WRITE)
+}
+
+// requirePopulate skips a test that needs MADV_POPULATE_READ and
+// MADV_POPULATE_WRITE; see probePopulate.
+func requirePopulate(t *testing.T) {
+	t.Helper()
+	if err := probePopulate(); err != nil {
+		t.Skipf("MADV_POPULATE_READ/WRITE unavailable: %v", err)
+	}
+}
+
 // truncatedSource maps two pages of a file and then shrinks the file to one
 // page, so reading the second page of the returned mapping raises SIGBUS.
 func truncatedSource(t *testing.T) (src, dst []byte) {
 	t.Helper()
-
-	probe, err := unix.Mmap(-1, 0, os.Getpagesize(), unix.PROT_READ, unix.MAP_PRIVATE|unix.MAP_ANONYMOUS)
-	require.NoError(t, err)
-	err = unix.Madvise(probe, unix.MADV_POPULATE_READ)
-	require.NoError(t, unix.Munmap(probe))
-	if err != nil {
-		t.Skipf("MADV_POPULATE_READ unavailable: %v", err)
-	}
+	requirePopulate(t)
 
 	size := 2 * os.Getpagesize()
 	f, err := os.CreateTemp(t.TempDir(), "source")
@@ -50,6 +68,7 @@ func truncatedSource(t *testing.T) (src, dst []byte) {
 // back.
 func faultsAfterCheck(t *testing.T) []byte {
 	t.Helper()
+	requirePopulate(t)
 
 	src := anonPages(t, os.Getpagesize())
 	src[0] = 1
@@ -119,6 +138,7 @@ func TestPopulateCopyReturnsAFaultAfterTheCheck(t *testing.T) {
 }
 
 func TestPopulateCopyFillsPages(t *testing.T) {
+	requirePopulate(t)
 	size := 2 * os.Getpagesize()
 	src := fileSource(t, size)
 	dst := anonPages(t, size)

@@ -20,7 +20,24 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage/header"
 )
 
+// requirePopulate skips a test of the page fill, which checks the source with
+// MADV_POPULATE_READ and faults the page in with MADV_POPULATE_WRITE. Both came
+// with Linux 5.14; older kernels, such as the 5.10 of openEuler 22.03, refuse
+// them with EINVAL.
+func requirePopulate(t *testing.T) {
+	t.Helper()
+	m, err := unix.Mmap(-1, 0, os.Getpagesize(), unix.PROT_READ|unix.PROT_WRITE, unix.MAP_PRIVATE|unix.MAP_ANONYMOUS)
+	require.NoError(t, err)
+	defer unix.Munmap(m)
+	for _, advice := range []int{unix.MADV_POPULATE_READ, unix.MADV_POPULATE_WRITE} {
+		if err := unix.Madvise(m, advice); err != nil {
+			t.Skipf("MADV_POPULATE_READ/WRITE unavailable: %v", err)
+		}
+	}
+}
+
 func TestSharedMemoryWritesEachPageOnce(t *testing.T) {
+	requirePopulate(t)
 	const pagesize = 4096
 
 	fd, err := unix.MemfdCreate("shared-test", 0)
@@ -55,6 +72,7 @@ func TestSharedMemoryWritesEachPageOnce(t *testing.T) {
 // A source page that cannot be read fails the fill instead of ending the
 // process, and the page can still be filled afterwards.
 func TestSharedMemoryWriteReturnsAnUnreadableSource(t *testing.T) {
+	requirePopulate(t)
 	pagesize := os.Getpagesize()
 
 	fd, err := unix.MemfdCreate("shared-test", 0)
