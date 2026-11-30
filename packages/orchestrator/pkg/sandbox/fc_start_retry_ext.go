@@ -6,10 +6,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"os"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"go.uber.org/zap"
 
@@ -109,8 +111,35 @@ func retryFCStart(
 			zap.String("output_tail", startExit.Output),
 			zap.Error(err),
 		)
-		if !retry {
+		if !retry || !waitFCStartRetry(ctx, attempt) {
 			return sbx, err
 		}
+	}
+}
+
+// The wait before retry attempt+1 of a Firecracker start: fcStartRetryBackoff
+// doubling up to fcStartRetryBackoffMax, a random time between half the value
+// and the value. The starts that clone() failed come in bursts; retrying them
+// all at once ran them into the same burst again.
+var (
+	fcStartRetryBackoff    = 20 * time.Millisecond
+	fcStartRetryBackoffMax = 200 * time.Millisecond
+)
+
+// waitFCStartRetry waits before the retry after attempt; false if ctx ended.
+func waitFCStartRetry(ctx context.Context, attempt int) bool {
+	d := min(fcStartRetryBackoff<<min(attempt, 8), fcStartRetryBackoffMax)
+	if d <= 0 {
+		return ctx.Err() == nil
+	}
+	d = d/2 + rand.N(d/2+1)
+
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
 	}
 }

@@ -13,6 +13,7 @@ import (
 	"unsafe"
 
 	"github.com/e2b-dev/infra/packages/shared/pkg/env"
+	"github.com/e2b-dev/infra/packages/shared/pkg/fallback"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	"go.uber.org/zap"
 	"golang.org/x/sys/unix"
@@ -119,6 +120,11 @@ func waitInotify(ctx context.Context, socketPath string) (bool, error) {
 		return false, nil
 	}
 	err := waitCreated(ctx, socketPath)
+	if errors.Is(err, errNoNotify) {
+		fallback.Note(ctx, "socket.inotify", "unavailable")
 
-	return !errors.Is(err, errNoNotify), err
+		return false, err
+	}
+
+	return true, err
 }

@@ -88,8 +88,9 @@ func TestSkipUnchangedBlocksDoNotQueueWhileHugePagesAreShort(t *testing.T) {
 	base := make([]byte, 2*blockSize)
 	guest := append([]byte(nil), base...)
 
-	// A free slot is still used.
-	free := make(chan struct{}, 1)
+	// Free slots are still used: one for each of the two workers, so that
+	// neither has to wait.
+	free := make(chan struct{}, 2)
 	s := testSkipSlots(free, nil, nil)
 	s.short = func() bool { return true }
 	assert.True(t, skipUnchangedBlocks(t.Context(), sliceView(guest), baseView{data: base}, roaring.BitmapOf(0, 1), blockSize, s).IsEmpty())

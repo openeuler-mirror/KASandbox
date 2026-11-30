@@ -11,6 +11,7 @@ import (
 
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/fc"
+	"github.com/e2b-dev/infra/packages/shared/pkg/fallback"
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	"github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator"
 	"github.com/e2b-dev/infra/packages/shared/pkg/perftrace"
@@ -233,10 +234,12 @@ func (s *Server) checkpointResumeSlot(ctx context.Context, in *orchestrator.Sand
 	releaseInflight, err := s.acquireInflightCreate(waitCtx)
 	if err != nil {
 		telemetry.ReportCriticalError(ctx, "no in-flight slot after checkpoint snapshot, resuming without one", err, telemetry.WithSandboxID(in.GetSandboxId()))
+		fallback.Note(ctx, "server.checkpoint_slot", "inflight")
 		releaseInflight = func() {}
 	}
 	if err := s.waitForAcquire(waitCtx); err != nil {
 		telemetry.ReportCriticalError(ctx, "no starting slot after checkpoint snapshot, resuming without one", err, telemetry.WithSandboxID(in.GetSandboxId()))
+		fallback.Note(ctx, "server.checkpoint_slot", "starting")
 
 		return ctx, releaseInflight, nil
 	}

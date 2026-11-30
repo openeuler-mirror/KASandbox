@@ -148,7 +148,7 @@ func NewProcess(
 	if err != nil {
 		return nil, err
 	}
-	zap.L().Sugar().Infof("[ResumeSandbox] fc.NewProcess build start-script cost: %.3f ms, kernel=%s, rootfs=%s",
+	zap.L().Sugar().Debugf("[ResumeSandbox] fc.NewProcess build start-script cost: %.3f ms, kernel=%s, rootfs=%s",
 		time.Since(tScript).Seconds()*1000, startScript.KernelPath, startScript.RootfsPath)
 	perftrace.AddChildPhase(ctx, "fc.NewProcess build start-script", tScript, time.Now())
 
@@ -161,7 +161,7 @@ func NewProcess(
 	if err != nil {
 		return nil, fmt.Errorf("error stating firecracker binary: %w", err)
 	}
-	zap.L().Sugar().Infof("[ResumeSandbox] fc.NewProcess stat firecracker binary cost: %.3f ms, path=%s",
+	zap.L().Sugar().Debugf("[ResumeSandbox] fc.NewProcess stat firecracker binary cost: %.3f ms, path=%s",
 		time.Since(tStatFc).Seconds()*1000, versions.FirecrackerPath(config))
 	perftrace.AddChildPhase(ctx, "fc.NewProcess stat firecracker binary", tStatFc, time.Now())
 
@@ -170,7 +170,7 @@ func NewProcess(
 	if err != nil {
 		return nil, fmt.Errorf("error stating kernel file: %w", err)
 	}
-	zap.L().Sugar().Infof("[ResumeSandbox] fc.NewProcess stat kernel file cost: %.3f ms, path=%s",
+	zap.L().Sugar().Debugf("[ResumeSandbox] fc.NewProcess stat kernel file cost: %.3f ms, path=%s",
 		time.Since(tStatKernel).Seconds()*1000, versions.HostKernelPath(config))
 	perftrace.AddChildPhase(ctx, "fc.NewProcess stat kernel file", tStatKernel, time.Now())
 
@@ -208,7 +208,7 @@ func NewProcess(
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		Setsid: true, // Create a new session
 	}
-	zap.L().Sugar().Infof("[ResumeSandbox] fc.NewProcess build exec.Cmd cost: %.3f ms",
+	zap.L().Sugar().Debugf("[ResumeSandbox] fc.NewProcess build exec.Cmd cost: %.3f ms",
 		time.Since(tCmd).Seconds()*1000)
 	perftrace.AddChildPhase(ctx, "fc.NewProcess build exec.Cmd", tCmd, time.Now())
 
@@ -239,7 +239,7 @@ func (p *Process) configure(
 		stderrWriters = append(stderrWriters, stderrExternal)
 	}
 	p.cmd.Stderr = io.MultiWriter(stderrWriters...)
-	zap.L().Sugar().Infof("[ResumeSandbox] fc.configure setup io-writers cost: %.3f ms",
+	zap.L().Sugar().Debugf("[ResumeSandbox] fc.configure setup io-writers cost: %.3f ms",
 		time.Since(tIoWriter).Seconds()*1000)
 	perftrace.AddChildPhase(ctx, "fc.configure setup io-writers", tIoWriter, time.Now())
 
@@ -272,7 +272,7 @@ func (p *Process) configure(
 
 		return fmt.Errorf("error starting fc process: %w", err)
 	}
-	zap.L().Sugar().Infof("[ResumeSandbox] fc.configure cmd.Start cost: %.3f ms, pid=%d",
+	zap.L().Sugar().Debugf("[ResumeSandbox] fc.configure cmd.Start cost: %.3f ms, pid=%d",
 		time.Since(tStart).Seconds()*1000, p.osProcess().Pid)
 
 	startCtx, cancelStart, stopForward := startContext(ctx)
@@ -325,7 +325,7 @@ func (p *Process) configure(
 
 		return errors.Join(errMsg, fcStopErr)
 	}
-	zap.L().Sugar().Infof("[ResumeSandbox] fc.configure wait fc-socket cost: %.3f ms, socket=%s",
+	zap.L().Sugar().Debugf("[ResumeSandbox] fc.configure wait fc-socket cost: %.3f ms, socket=%s",
 		time.Since(tSocket).Seconds()*1000, p.firecrackerSocketPath)
 
 	return nil
@@ -528,7 +528,7 @@ func (p *Process) Resume(
 	if err != nil {
 		return fmt.Errorf("error symlinking rootfs: %w", err)
 	}
-	zap.L().Sugar().Infof("[ResumeSandbox] fc.Resume symlink /dev/null cost: %.3f ms, link=%s, traceID=%s",
+	zap.L().Sugar().Debugf("[ResumeSandbox] fc.Resume symlink /dev/null cost: %.3f ms, link=%s, traceID=%s",
 		time.Since(tSymlink).Seconds()*1000, rootfsLinkPath, traceID)
 	perftrace.AddChildPhase(ctx, "fc.Resume symlink /dev/null", tSymlink, time.Now())
 
@@ -566,7 +566,7 @@ func (p *Process) Resume(
 		}
 
 		telemetry.ReportEvent(egCtx, "uffd socket ready")
-		zap.L().Sugar().Infof("[ResumeSandbox] wait uffd-socket-ready cost: %.3f ms, uffd=%s, traceID=%s",
+		zap.L().Sugar().Debugf("[ResumeSandbox] wait uffd-socket-ready cost: %.3f ms, uffd=%s, traceID=%s",
 			time.Since(phaseStart).Seconds()*1000, uffdSocketPath, traceID)
 		perftrace.AddChildPhase(egCtx, "wait uffd-socket-ready", phaseStart, time.Now())
 
@@ -582,7 +582,7 @@ func (p *Process) Resume(
 		if err != nil {
 			return fmt.Errorf("error getting rootfs path: %w", err)
 		}
-		zap.L().Sugar().Infof("[ResumeSandbox] get rootfs-provider path cost: %.3f ms, path=%s, traceID=%s",
+		zap.L().Sugar().Debugf("[ResumeSandbox] get rootfs-provider path cost: %.3f ms, path=%s, traceID=%s",
 			time.Since(phaseStart).Seconds()*1000, rootfsPath, traceID)
 		perftrace.AddChildPhase(egCtx, "get rootfs-provider path", phaseStart, time.Now())
 
@@ -593,7 +593,7 @@ func (p *Process) Resume(
 		}
 
 		telemetry.ReportEvent(egCtx, "symlinked rootfs")
-		zap.L().Sugar().Infof("[ResumeSandbox] symlink real-rootfs cost: %.3f ms, src=%s, dst=%s, traceID=%s",
+		zap.L().Sugar().Debugf("[ResumeSandbox] symlink real-rootfs cost: %.3f ms, src=%s, dst=%s, traceID=%s",
 			time.Since(tSymlink2).Seconds()*1000, rootfsPath, rootfsLinkPath, traceID)
 		perftrace.AddChildPhase(egCtx, "symlink real-rootfs", tSymlink2, time.Now())
 
@@ -608,7 +608,7 @@ func (p *Process) Resume(
 
 		return errors.Join(fmt.Errorf("error waiting for uffd socket or symlinking rootfs: %w", err), fcStopErr)
 	}
-	zap.L().Sugar().Infof("[ResumeSandbox] eg.Wait (configure+uffd-socket+rootfs-symlink) total cost: %.3f ms, traceID=%s",
+	zap.L().Sugar().Debugf("[ResumeSandbox] eg.Wait (configure+uffd-socket+rootfs-symlink) total cost: %.3f ms, traceID=%s",
 		time.Since(tEgWait).Seconds()*1000, traceID)
 
 	// Start the metrics reader goroutine before calling setMetrics (same ordering as Create).
@@ -644,7 +644,7 @@ func (p *Process) Resume(
 
 		return errors.Join(fmt.Errorf("error loading snapshot: %w", err), fcStopErr)
 	}
-	zap.L().Sugar().Infof("[ResumeSandbox] load snapshot cost: %.3f ms, snapfile=%s, traceID=%s",
+	zap.L().Sugar().Debugf("[ResumeSandbox] load snapshot cost: %.3f ms, snapfile=%s, traceID=%s",
 		time.Since(phase5Start).Seconds()*1000, snapfile.Path(), traceID)
 
 	// Always apply/reset rate limits before resuming so any limits
@@ -672,7 +672,7 @@ func (p *Process) Resume(
 
 		return errors.Join(fmt.Errorf("error resuming vm: %w", err), fcStopErr)
 	}
-	zap.L().Sugar().Infof("[ResumeSandbox] resumeVM (FC API) cost: %.3f ms, traceID=%s",
+	zap.L().Sugar().Debugf("[ResumeSandbox] resumeVM (FC API) cost: %.3f ms, traceID=%s",
 		time.Since(phase6Start).Seconds()*1000, traceID)
 	perftrace.AddChildPhase(ctx, "resumeVM (FC API)", phase6Start, time.Now())
 	vmRunning = true
@@ -690,7 +690,7 @@ func (p *Process) Resume(
 	} else {
 		meta.AccessTokenHash = keys.HashAccessToken("")
 	}
-	zap.L().Sugar().Infof("[ResumeSandbox] hash access token cost: %.3f ms, traceID=%s",
+	zap.L().Sugar().Debugf("[ResumeSandbox] hash access token cost: %.3f ms, traceID=%s",
 		time.Since(tHash).Seconds()*1000, traceID)
 	perftrace.AddChildPhase(ctx, "hash access token", tHash, time.Now())
 
@@ -702,7 +702,7 @@ func (p *Process) Resume(
 
 		return errors.Join(fmt.Errorf("error setting mmds: %w", err), fcStopErr)
 	}
-	zap.L().Sugar().Infof("[ResumeSandbox] setMmds (FC API) cost: %.3f ms, traceID=%s",
+	zap.L().Sugar().Debugf("[ResumeSandbox] setMmds (FC API) cost: %.3f ms, traceID=%s",
 		time.Since(phase7Start).Seconds()*1000, traceID)
 
 	telemetry.SetAttributes(

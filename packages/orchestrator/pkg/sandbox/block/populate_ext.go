@@ -11,6 +11,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/e2b-dev/infra/packages/shared/pkg/fallback"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage/header"
 )
 
@@ -126,7 +127,14 @@ var populateReadKnown = sync.OnceValue(func() bool {
 	}
 	defer unix.Munmap(buf)
 
-	return unix.Madvise(buf, unix.MADV_POPULATE_READ) == nil
+	if err := unix.Madvise(buf, unix.MADV_POPULATE_READ); err != nil {
+		// Page fills then copy without checking the source first.
+		fallback.Note(nil, "block.populate", fallback.Errno(err)) //nolint:staticcheck // no ctx here
+
+		return false
+	}
+
+	return true
 })
 
 // resident reports whether all pages of [addr, addr+length) are in memory.

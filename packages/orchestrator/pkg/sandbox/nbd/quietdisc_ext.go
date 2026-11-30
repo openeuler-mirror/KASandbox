@@ -8,6 +8,8 @@ import (
 	"os"
 	"sync"
 	"time"
+
+	"github.com/e2b-dev/infra/packages/shared/pkg/fallback"
 )
 
 // E2B_NBD_QUIET_DISCONNECT=1 keeps the server end of each NBD socket pair open
@@ -60,6 +62,8 @@ func stopServing(conns []io.Closer, quiet bool) (kept *keptEnds, errs []error) {
 
 				continue
 			}
+			// Closed now: the kernel logs the disconnect of this socket.
+			fallback.Note(nil, "nbd.quiet_disconnect", "deadline") //nolint:staticcheck // no ctx here
 		}
 
 		if err := c.Close(); err != nil {

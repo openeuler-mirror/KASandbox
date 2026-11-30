@@ -22,6 +22,7 @@ import (
 	"go.uber.org/zap"
 	"golang.org/x/sys/unix"
 
+	"github.com/e2b-dev/infra/packages/shared/pkg/fallback"
 	"github.com/e2b-dev/infra/packages/shared/pkg/perftrace"
 )
 
@@ -243,35 +244,21 @@ type spawnerClient struct {
 	readDone chan struct{}
 
 	nextID atomic.Uint64
+
+	// proc is the spawner process and started when it started; nil and zero
+	// for a client made on a bare connection, as in tests.
+	proc    *os.Process
+	started time.Time
 }
 
+// spawner is the set of spawners the starts take in turn (spawner_pool_ext.go).
 var spawner struct {
-	once     sync.Once
-	clients  []*spawnerClient
-	err      error
+	mu sync.Mutex
+	// slots holds one spawner per place, started on first use and again,
+	// after a backoff, once it is gone or failed to start.
+	slots    []spawnerSlot
 	next     atomic.Uint64
 	warnOnce sync.Once
-}
-
-// getSpawner starts the spawners on first use and returns the next one in turn.
-func getSpawner() (*spawnerClient, error) {
-	spawner.once.Do(func() {
-		n := max(fcSpawners, 1)
-		for range n {
-			c, err := startSpawner()
-			if err != nil {
-				spawner.err = err
-
-				return
-			}
-			spawner.clients = append(spawner.clients, c)
-		}
-	})
-	if len(spawner.clients) == 0 {
-		return nil, spawner.err
-	}
-
-	return spawner.clients[spawner.next.Add(1)%uint64(len(spawner.clients))], nil
 }
 
 func startSpawner() (*spawnerClient, error) {
@@ -308,6 +295,7 @@ func startSpawner() (*spawnerClient, error) {
 	}
 
 	s := newSpawnerClient(c.(*net.UnixConn))
+	s.proc, s.started = cmd.Process, time.Now()
 	go s.readReplies()
 	go func() {
 		s.spawnerExited(cmd.Wait())
@@ -426,7 +414,7 @@ func (s *spawnerClient) fail(err error) {
 // the chain a second time.
 func (s *spawnerClient) spawn(req spawnRequest, files []*os.File) (r spawnReply, sent bool, err error) {
 	if len(files) > spawnerMaxFiles {
-		return r, false, fmt.Errorf("fc spawner: %d descriptors, at most %d", len(files), spawnerMaxFiles)
+		return r, false, fmt.Errorf("%w: %d descriptors, at most %d", errSpawnerRequest, len(files), spawnerMaxFiles)
 	}
 
 	req.ID = s.nextID.Add(1)
@@ -436,7 +424,7 @@ func (s *spawnerClient) spawn(req spawnRequest, files []*os.File) (r spawnReply,
 		return r, false, err
 	}
 	if len(b) > spawnerMaxRequest {
-		return r, false, fmt.Errorf("fc spawner: request of %d bytes", len(b))
+		return r, false, fmt.Errorf("%w: %d bytes", errSpawnerRequest, len(b))
 	}
 
 	ch := make(chan spawnReply, 1)
@@ -454,7 +442,9 @@ func (s *spawnerClient) spawn(req spawnRequest, files []*os.File) (r spawnReply,
 		fds[i] = int(f.Fd())
 	}
 	s.wmu.Lock()
-	// A SOCK_SEQPACKET message is sent whole or not at all.
+	// A SOCK_SEQPACKET message is sent whole or not at all. A spawner that
+	// does not take a request within spawnerSendTimeout is stuck.
+	_ = s.conn.SetWriteDeadline(time.Now().Add(spawnerSendTimeout))
 	_, _, err = s.conn.WriteMsgUnix(b, unix.UnixRights(fds...), nil)
 	s.wmu.Unlock()
 	runtime.KeepAlive(files)
@@ -462,6 +452,9 @@ func (s *spawnerClient) spawn(req spawnRequest, files []*os.File) (r spawnReply,
 		s.mu.Lock()
 		delete(s.pending, req.ID)
 		s.mu.Unlock()
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			s.kill("did not take a request") // spawner_pool_ext.go
+		}
 
 		return r, false, fmt.Errorf("fc spawner request: %w", err)
 	}
@@ -701,6 +694,7 @@ func (p *Process) startCmd(ctx context.Context) error {
 		spawner.warnOnce.Do(func() {
 			zap.L().Warn("fc spawner unavailable, starting Firecracker from the orchestrator", zap.Error(err))
 		})
+		fallback.Note(ctx, "fc.spawner", spawnerFallbackReason(err)) // spawner_pool_ext.go
 	}
 
 	return p.cmd.Start()

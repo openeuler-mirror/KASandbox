@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/bgwork"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/block"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/nbd"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
@@ -74,12 +75,14 @@ func (o *NBDProvider) teardownLater(ctx context.Context, async bool) {
 	if !async {
 		return
 	}
+	done := bgwork.Track(bgwork.NBDTeardown)
 	go func() {
+		defer done()
 		ctx := context.WithoutCancel(ctx)
 		o.mnt.SendDisconnect(ctx)
 		o.waitFCExit(ctx)
 		if err := o.mnt.Teardown(ctx); err != nil {
-			logger.L().Warn(ctx, "background nbd teardown failed", zap.Error(err))
+			logger.L().Warn(ctx, "background nbd teardown failed", zap.Uint32("device_index", o.mnt.DeviceIndex()), zap.Error(err))
 		}
 	}()
 }

@@ -186,11 +186,13 @@ mixed-role nodes. It counts overlapping work holds, not distinct sandboxes or bu
 tracked background persistence and cleanup. Reporting nodes send an explicit zero when idle;
 an absent field means unknown. The API caches this report and exposes it as optional top-level
 `outstandingWork` in admin node list and detail responses, preserving explicit zero and omitting
-unknown counts. This observational count does not authorize node deletion. It does not count the
-teardown that keeps running after a sandbox's cleanup has returned, which the shutdown drain
-does not wait for either: the NBD disconnect and device release with `E2B_NBD_ASYNC_TEARDOWN=1`,
-and with `E2B_PAUSE_DEFER_FC_EXIT=1` the wait for the Firecracker exit, the uffd stop and the
-release of the cgroup and the network slot.
+unknown counts. This observational count does not authorize node deletion. It also counts the
+teardown that keeps running after a sandbox's cleanup has returned (`pkg/bgwork`, reported as
+`orchestrator.background.inflight{kind}`): the NBD disconnect and device release with
+`E2B_NBD_ASYNC_TEARDOWN=1`, and with `E2B_PAUSE_DEFER_FC_EXIT=1` the wait for the Firecracker
+exit, the uffd stop and the release of the cgroup and the network slot. The shutdown drain does
+not wait for that teardown; a node stopped meanwhile leaves its NBD devices and network
+namespaces to the reclaim of its next start.
 
 Key mechanisms (all under `pkg/sandbox/`):
 

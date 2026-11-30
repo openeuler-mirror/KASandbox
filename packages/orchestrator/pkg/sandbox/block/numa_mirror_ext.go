@@ -14,8 +14,11 @@ import (
 	"time"
 	"unsafe"
 
+	"go.uber.org/zap"
 	"golang.org/x/sys/unix"
 
+	"github.com/e2b-dev/infra/packages/shared/pkg/fallback"
+	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	"github.com/e2b-dev/infra/packages/shared/pkg/numaspread"
 )
 
@@ -139,7 +142,7 @@ func (mir *deviceMirror) retire() {
 				unix.MAP_PRIVATE|unix.MAP_ANONYMOUS|unix.MAP_FIXED|unix.MAP_NORESERVE)
 		}
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "numa template mirror of build %s: retiring a copy: %v\n", mir.buildID, err)
+			logger.L().Warn(context.Background(), "numa template mirror: retiring a copy", zap.String("build_id", mir.buildID), zap.Error(err))
 		}
 	}
 	time.AfterFunc(mirrorUnmapDelay, func() {
@@ -349,7 +352,9 @@ func (m *mirroredDevice) startMirror(cur *deviceMirror) {
 
 		mir, err := buildMirror(src, buildID)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "numa template mirror of build %s: %v\n", buildID, err)
+			logger.L().Warn(context.Background(), "numa template mirror not built, pages are filled from the template cache",
+				zap.String("build_id", buildID), zap.Duration("retry_in", mirrorRetry), zap.Error(err))
+			fallback.Note(nil, "block.numa_mirror", "build") //nolint:staticcheck // no ctx here
 			mirrorRetryAt.Store(mirrorNow() + int64(mirrorRetry))
 
 			return
@@ -358,7 +363,9 @@ func (m *mirroredDevice) startMirror(cur *deviceMirror) {
 		if old := mirrorState.Swap(mir); old != nil {
 			time.AfterFunc(mirrorReleaseDelay, old.retire)
 		}
-		fmt.Fprintf(os.Stderr, "numa template mirror ready: build %s, %d nodes x %d bytes\n", buildID, mir.copies(), mir.size)
+		go watchMirrorMemory(mir) // numa_mirror_pressure_ext.go
+		logger.L().Info(context.Background(), "numa template mirror ready",
+			zap.String("build_id", buildID), zap.Int("nodes", mir.copies()), zap.Int64("bytes_per_node", mir.size))
 	}()
 }
 
@@ -381,7 +388,8 @@ func buildMirror(src ReadonlyDevice, buildID string) (*deviceMirror, error) {
 		if err != nil {
 			// A node the kernel will not place memory on gets no copy, and
 			// the other nodes keep theirs.
-			fmt.Fprintf(os.Stderr, "numa template mirror of build %s: no copy on node %d: %v\n", buildID, node, err)
+			logger.L().Warn(context.Background(), "numa template mirror: no copy on a node",
+				zap.String("build_id", buildID), zap.Int("node", node), zap.Error(err))
 
 			continue
 		}
@@ -403,27 +411,15 @@ func buildMirror(src ReadonlyDevice, buildID string) (*deviceMirror, error) {
 // checkMemoryFor refuses a mirror of total bytes unless MemAvailable is at
 // least twice as much, so the mirror never takes more than half of it.
 func checkMemoryFor(total int64) error {
-	data, err := os.ReadFile("/proc/meminfo")
+	avail, err := memAvailable() // numa_mirror_pressure_ext.go
 	if err != nil {
 		return err
 	}
-	for _, line := range strings.Split(string(data), "\n") {
-		rest, ok := strings.CutPrefix(line, "MemAvailable:")
-		if !ok {
-			continue
-		}
-		kb, err := strconv.ParseInt(strings.TrimSpace(strings.TrimSuffix(rest, "kB")), 10, 64)
-		if err != nil {
-			return err
-		}
-		if avail := kb << 10; avail < 2*total {
-			return fmt.Errorf("needs %d bytes, only %d available", total, avail)
-		}
-
-		return nil
+	if avail < 2*total {
+		return fmt.Errorf("needs %d bytes, only %d available", total, avail)
 	}
 
-	return errors.New("no MemAvailable in /proc/meminfo")
+	return nil
 }
 
 // fillMirror copies src into buf mirrorChunk bytes at a time.

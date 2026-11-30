@@ -36,6 +36,9 @@ func startSlotWaitFromEnv() time.Duration {
 var (
 	startSlotWaiting    atomic.Int64
 	inflightSlotWaiting atomic.Int64
+	// harvestSlotWaiting counts the harvests waiting for their slot
+	// (E2B_HARVEST_MAX_CONCURRENT, or a starting slot without it).
+	harvestSlotWaiting atomic.Int64
 )
 
 // acquireSlot takes one unit of sem, counting the caller in waiting while it
@@ -83,6 +86,9 @@ func registerStartSlotGauge(meter metric.Meter, s *Server) error {
 		if s.inflightCreates != nil {
 			observe(obs, "inflight", s.inflightCreates, &inflightSlotWaiting)
 		}
+		// The harvests' own semaphore; without it they wait for starting
+		// slots and only their waiting is reported here.
+		observe(obs, "harvest", harvestSem, &harvestSlotWaiting)
 
 		return nil
 	}, gauge)

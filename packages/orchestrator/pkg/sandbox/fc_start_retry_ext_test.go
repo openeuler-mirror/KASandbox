@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -147,4 +148,30 @@ func TestRetryFCStartStopsWhenContextIsDone(t *testing.T) {
 	_, err := retryFCStart(ctx, "sbx", 1, start)
 	require.Error(t, err)
 	assert.Equal(t, []int{0}, *attempts)
+}
+
+// A retry waits a random backoff first, bounded, and gives up when ctx ends
+// during the wait.
+func TestRetryFCStartBacksOff(t *testing.T) {
+	t.Parallel()
+
+	start, attempts := fakeStart(t, startExitErr(), startExitErr())
+	begin := time.Now()
+	_, err := retryFCStart(t.Context(), "sbx", 2, start)
+	require.NoError(t, err)
+	assert.Equal(t, []int{0, 1, 2}, *attempts)
+	// At least half of 20 ms, then half of 40 ms.
+	assert.GreaterOrEqual(t, time.Since(begin), 30*time.Millisecond)
+
+	for attempt := range 12 {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		begin := time.Now()
+		require.True(t, waitFCStartRetry(ctx, attempt))
+		assert.LessOrEqual(t, time.Since(begin), fcStartRetryBackoffMax+100*time.Millisecond, "attempt %d", attempt)
+		cancel()
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	assert.False(t, waitFCStartRetry(ctx, 0))
 }

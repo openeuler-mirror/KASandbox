@@ -15,6 +15,7 @@ import (
 	"go.uber.org/zap"
 	"golang.org/x/sys/unix"
 
+	"github.com/e2b-dev/infra/packages/shared/pkg/fallback"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 )
 
@@ -150,6 +151,8 @@ func newLastingConn() (*nftables.Conn, lastingRelease, error) {
 		if sockFD >= 0 {
 			unix.Close(sockFD)
 		}
+		// The caller goes on with a transient conn and a synchronous close.
+		fallback.Note(nil, "network.fw_conn", "lasting") //nolint:staticcheck // no ctx here
 
 		return nil, nil, err
 	}
@@ -312,6 +315,8 @@ func (fw *Firewall) useSticky() *nftables.Conn {
 	if fw.sticky == nil {
 		conn, nl, err := newStickyConn()
 		if err != nil {
+			fallback.Note(nil, "network.fw_conn", "sticky") //nolint:staticcheck // no ctx here
+
 			return nil
 		}
 		fw.sticky, fw.stickyNL = conn, nl

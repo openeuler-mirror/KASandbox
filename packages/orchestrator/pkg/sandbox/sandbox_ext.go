@@ -18,6 +18,7 @@ import (
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/network"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/template"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/uffd"
+	"github.com/e2b-dev/infra/packages/shared/pkg/fallback"
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	"github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
@@ -228,14 +229,20 @@ func (f *Factory) resumeMemfd(ctx context.Context, runtime RuntimeMetadata, conf
 	ld := sandboxLDContext(runtime, config)
 	useMinor := f.featureFlags.BoolFlag(ctx, featureflags.UffdMinorFlag, ld)
 	useMemfd := useMinor || f.featureFlags.BoolFlag(ctx, featureflags.UseMemFdFlag, ld)
+	privateBecause := "flags"
 	if useMemfd {
 		if err := sharedGuestMemoryRecheckErr(ctx); err != nil {
 			warnSharedGuestMemoryDisabled(ctx, err)
 			useMinor, useMemfd = false, false
+			privateBecause = "kernel"
 		}
 	}
-	useMemfd = useMemfd && fc.FCSupportsMemfd(config.FirecrackerConfig.FirecrackerVersion, config.FirecrackerConfig.FirecrackerPath(f.config))
-	fcUffd.SetSharedGuestMemory(useMemfd && useMinor && minorAllowed(starting))
+	if useMemfd && !fc.FCSupportsMemfd(config.FirecrackerConfig.FirecrackerVersion, config.FirecrackerConfig.FirecrackerPath(f.config)) {
+		useMemfd, privateBecause = false, "firecracker"
+	}
+	minor := useMemfd && useMinor && minorAllowed(starting)
+	fcUffd.SetSharedGuestMemory(minor)
+	countResumeMemoryMode(ctx, useMemfd, useMinor, minor, privateBecause) // resume_mode_ext.go
 
 	return useMemfd
 }
@@ -257,6 +264,7 @@ func (f *Factory) resumeSyncWP(ctx context.Context, flagOn bool, config *Config)
 	if fc.FCSupportsSyncWP(fcPath) {
 		return true
 	}
+	fallback.Note(ctx, "sandbox.sync_wp", "firecracker")
 	syncWPUnsupportedWarned.Do(func() {
 		logger.L().Warn(ctx, "use-sync-wp is on but the Firecracker binary has no use_sync_wp, resuming with WP_ASYNC",
 			zap.String("firecracker", fcPath))

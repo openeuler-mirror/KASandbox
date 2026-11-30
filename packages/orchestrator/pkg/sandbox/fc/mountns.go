@@ -124,6 +124,8 @@ func buildStartCommand(
 	}
 
 	if !netnsExecHelperUsable(helper) { // see netnsExecHelperUsable
+		noteStartChain(ctx, "helper_unusable") // start_chain_fallback_ext.go
+
 		return fallback()
 	}
 
@@ -132,6 +134,7 @@ func buildStartCommand(
 		pinnedMountNS.warnOnce.Do(func() {
 			zap.L().Warn("pinned mount namespace unavailable, falling back to plain unshare for all sandboxes", zap.Error(err))
 		})
+		noteStartChain(ctx, "mount_ns_setup")
 
 		return fallback()
 	}
@@ -143,6 +146,7 @@ func buildStartCommand(
 		pinnedMountNS.warnOnce.Do(func() {
 			zap.L().Warn("pinned mount namespace holder has exited, falling back to plain unshare for all sandboxes", zap.String("path", pinPath))
 		})
+		noteStartChain(ctx, "holder_gone")
 
 		return fallback()
 	}
@@ -150,6 +154,7 @@ func buildStartCommand(
 		pinnedMountNS.warnOnce.Do(func() {
 			zap.L().Warn("pinned mount namespace holder is gone, falling back to plain unshare for all sandboxes", zap.String("path", pinPath), zap.Error(err))
 		})
+		noteStartChain(ctx, "holder_gone")
 
 		return fallback()
 	}
@@ -160,12 +165,14 @@ func buildStartCommand(
 	netnsFile, err := os.Open(netnsHostPath(slot))
 	if err != nil {
 		zap.L().Error("open sandbox netns failed, falling back to plain unshare", zap.String("netns", slot.NamespaceID()), zap.Error(err))
+		noteStartChain(ctx, "netns_open")
 
 		return fallback()
 	}
 
 	// What the helper binary now at the path supports (mountns_ext.go).
 	prepareVMOK, directOK := startHelperCaps(helper, pinPath)
+	noteStartChainSteps(ctx, prepArgv, prepareVMOK, directOK) // start_chain_fallback_ext.go
 
 	inner := []string{"unshare", "-m", "--", "bash", "-c", startScript}
 	if len(prepArgv) > 0 && prepareVMOK && prepareVMEnabled() {
@@ -324,6 +331,7 @@ func setupPinnedMountNS(ctx context.Context, helper string) (string, error) {
 	pinnedMountNS.keepOpen = pipeW
 
 	watchHolder(cmd)
+	mountNSHolderStarted.Store(true) // start_chain_fallback_ext.go
 
 	zap.L().Sugar().Infof("pinned minimal mount namespace via holder pid %d (%s)", cmd.Process.Pid, nsPath)
 

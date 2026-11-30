@@ -54,6 +54,7 @@ var checkpointSlotAtResume = os.Getenv("E2B_CHECKPOINT_SLOT_AT_RESUME") == "1"
 // one, so a production node never turns creates away for it; benchmarks set
 // it well above the starting slots, so that early return keeps its gain. 0 is
 // no cap as well; a value that is not a number is an error rather than no cap.
+// Waiting creates are served in order, as for the starting slots.
 func newInflightCreates() (*utils.AdjustableSemaphore, error) {
 	v := os.Getenv("E2B_MAX_INFLIGHT_CREATES")
 	if v == "" {
@@ -67,7 +68,7 @@ func newInflightCreates() (*utils.AdjustableSemaphore, error) {
 		return nil, nil
 	}
 
-	return utils.NewAdjustableSemaphore(int64(n))
+	return utils.NewFIFOAdjustableSemaphore(int64(n))
 }
 
 // acquireInflightCreate takes an in-flight create slot, waiting at most

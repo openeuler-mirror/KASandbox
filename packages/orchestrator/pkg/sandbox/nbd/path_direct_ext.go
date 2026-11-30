@@ -66,3 +66,9 @@ type directPathMountExt struct {
 	// (E2B_NBD_FAIL_FAST); nil when the flag is off or before Open succeeds.
 	watch *connWatch
 }
+
+// DeviceIndex is the NBD device index of the mount, 0 before it is connected,
+// for the logs of the work done on it in the background.
+func (d *DirectPathMount) DeviceIndex() uint32 {
+	return d.deviceIndex
+}

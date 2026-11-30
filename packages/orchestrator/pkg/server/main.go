@@ -134,7 +134,7 @@ func New(ctx context.Context, cfg ServiceConfig) (*Server, error) {
 	} else {
 		startingLimit = envLimit
 	}
-	startingSandboxes, err := utils.NewAdjustableSemaphore(int64(startingLimit))
+	startingSandboxes, err := utils.NewFIFOAdjustableSemaphore(int64(startingLimit)) // FIFO: resizable_semaphore_ext.go
 	if err != nil {
 		return nil, fmt.Errorf("failed to create starting sandboxes semaphore: %w", err)
 	}

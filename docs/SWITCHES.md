@@ -22,11 +22,19 @@ Unless a row says otherwise:
 
 - A switch is on only when set to `1`. Any other value, or none, leaves it off.
 - A number that does not parse, or is out of the range given, is read as the
-  default, without a log line.
+  default.
 - The default is the behaviour of the packaged release. Every new switch is off
   by default; `E2B_FC_START_RETRIES` is the exception, see its row.
 
 The "Needs" column names what a switch has no effect without.
+
+At start the orchestrator checks its environment against the switches of this
+page. It logs an error `switch misconfigured` for each value a switch does not
+take (such as `E2B_TAP_HOLD=true`, which leaves it off) and for each switch that
+is on without one it needs, a warning naming the `E2B_` variables that are no
+switch (a misspelled name), and one line `effective switches` with every
+switch set. The gauge `orchestrator.config.switch{name,value}` reports the same
+set.
 
 ## Start limits
 
@@ -47,7 +55,7 @@ The "Needs" column names what a switch has no effect without.
 | `E2B_FC_PREPARE_VM` (packaged) | on | `0`, `false`, `no`, `off` turn it off | `fc-netns-exec --prepare-vm` makes the mounts, directories and links of a start with system calls instead of five tool processes. | |
 | `E2B_FC_DIRECT_HELPER` | off | `1`, `true`, `yes`, `on` | A resume starts `fc-netns-exec` directly; the helper enters the pinned mount namespace and copies a private one itself, saving the `nsenter` and `unshare` execs. Firecracker still runs in its own mount namespace and the slot's network namespace. | `E2B_FC_PREPARE_VM` on |
 | `E2B_FC_SLIM_MOUNT_NS` | off | `1` | The holder of the pinned mount namespace also unmounts the system mounts Firecracker never uses, each start copies it without making it private again, and the helper skips `mount --make-rprivate /`. Each of those steps walks the mount table under the global `namespace_sem`. Without it the holder only unmounts `/run/netns`. | |
-| `E2B_FC_START_RETRIES` | 1 | 0 to 5; `0`, `off`, `false` and `no` disable it; above 5 is read as 5 and any other value as 1, both logged once as a warning | A resume whose Firecracker, or the helper that execs it, fails by itself before the VM runs is retried as a whole, at most N times, after the cleanup of the failed attempt. "By itself" means the output or the Firecracker API error says a thread could not be created, or the process died of a signal other than SIGTERM and SIGKILL; SIGTERM and SIGKILL are never retried, since a stop, the OOM killer and a cgroup kill cannot be told apart. Cold boots are not retried. Each such exit logs `firecracker exited by itself during sandbox start`. | |
+| `E2B_FC_START_RETRIES` | 1 | 0 to 5; `0`, `off`, `false` and `no` disable it; above 5 is read as 5 and any other value as 1, both logged once as a warning | A resume whose Firecracker, or the helper that execs it, fails by itself before the VM runs is retried as a whole, at most N times, after the cleanup of the failed attempt and a random wait (10-20 ms before the first retry, doubling up to 100-200 ms), so that the starts a burst failed do not retry into the same burst. "By itself" means the output or the Firecracker API error says a thread could not be created, or the process died of a signal other than SIGTERM and SIGKILL; SIGTERM and SIGKILL are never retried, since a stop, the OOM killer and a cgroup kill cannot be told apart. Cold boots are not retried. Each such exit logs `firecracker exited by itself during sandbox start`. | |
 | `E2B_FC_EXIT_NETPOLL` | off | `1` | The goroutine that waits for Firecracker to exit parks on a non-blocking pidfd in the Go runtime's network poller and reaps the process only after it has exited, instead of sitting in a blocking `waitid` for the whole life of the VM. A goroutine in a blocking system call keeps its P until sysmon takes it back, which waits up to 10 ms while another P is idle or a thread spins; at 100 concurrent resumes these waits held about a third of the Ps at the start of a batch. When the pidfd cannot be opened non-blocking or polled, the wait blocks as without the switch. | |
 | `SOCKET_WAIT_MODE` | polling every 10 ms | `inotify` | Waits for the Firecracker and uffd socket files by watching their directory. Falls back to polling when inotify cannot be used. | |
 | `SOCKET_WAIT_TIMEOUT_SECONDS` (packaged) | 300 | positive integer | Upper bound of each socket wait, independent of the caller's deadline; an explicit cancellation still ends the wait. A value that does not parse, or is 0 or less, is read as 300 and logged once as a warning. | |
@@ -93,7 +101,7 @@ The "Needs" column names what a switch has no effect without.
 | `E2B_MINOR_PREFETCH_MAX` | no bound | positive integer | At most N prefetches across the node write into shared guest memory at once; each clears a huge page and copies it in user space. Demand faults are not bounded. | `uffd-minor` |
 | `E2B_UFFD_PREFETCH_COPIERS` | no bound | positive integer | At most N prefetch copy batches run at once across the process, each of at most 16 pages, so that some CPU slots stay free for demand-fault workers. A copy worker waits for a slot parked, before it pins its thread. Demand faults are not bounded. | |
 | `E2B_PAGE_COPY_CGO` | off | `1` | Minor-fault page fills copy in C, which the Go scheduler counts as a system call, so a goroutine copying huge pages does not hold up a stop-the-world pause. Only sources a read cannot fault on are copied in C (the shared zero huge page and the current template mirror); the others are copied in Go, where a memory fault becomes an error. | a cgo build; `uffd-minor` |
-| `E2B_NUMA_TEMPLATE_MIRROR` | off | `1` | Keeps one copy of the template's memory per NUMA node and fills pages from the copy on the caller's node. One template is mirrored at a time, at the cost of a device-sized buffer per node (2 GiB per node for a 2 GiB template); every failure falls back to the template itself. | |
+| `E2B_NUMA_TEMPLATE_MIRROR` | off | `1` | Keeps one copy of the template's memory per NUMA node and fills pages from the copy on the caller's node. One template is mirrored at a time, at the cost of a device-sized buffer per node (2 GiB per node for a 2 GiB template); every failure falls back to the template itself. A mirror is built only while MemAvailable is at least twice its size, and released, with a warning, once MemAvailable falls below its size, checked every 10 s; no mirror is then built for 10 minutes. | |
 | `E2B_NUMA_SPREAD_WORKERS` | off | `1` | Gives each sandbox a home NUMA node when it first starts, the nodes taken in turn, and keeps it when the sandbox is resumed. The prefetch at every start and resume takes the pages it copies into guest memory from the home node. While copies for sandboxes at home on other nodes are in progress, the export of its memory at a checkpoint, the upload of its snapshot files to local storage and the prefetch at resume bind their thread to the CPUs of the home node for the copy. The export, upload and harvest a pause leaves running after it returns are never bound, and a copy with no other node busy stays where the scheduler put it. Without it the copies of many sandboxes gather on the node of the thread that woke them and go through one memory controller. | |
 | `E2B_MEMFD_COPY_PWRITE` | off | `1` | The memfd export writes the cache file with pwrite instead of through its mapping. | `use-memfd` |
 | `E2B_MEMFD_COPY_SPLICE` | off | `1` | The memfd export moves pages into the cache file with vmsplice and splice; a segment that fails is written again with pwrite. | `use-memfd` |
@@ -142,6 +150,18 @@ stops the orchestrator at start. The overrides only apply when
 `LAUNCH_DARKLY_API_KEY` is not set; otherwise the orchestrator logs that it
 ignores them and uses LaunchDarkly.
 
+`E2B_FF_OVERRIDES_FILE` names a file holding such a JSON object that the
+orchestrator reads again every 5 s and applies on top of the values set at
+start, so that a feature behind a flag can be turned off on a running node,
+for example with `{"uffd-minor":false,"use-memfd":false}`. Each change is
+logged as a warning (`feature flag set by the overrides file`). A key removed
+from the file, or the file removed, gives the flag back the value it had
+before (`feature flag no longer set by the overrides file`). A file that does
+not parse, or sets an unknown flag or a value of the wrong type, is logged as
+an error and changes nothing. Like `E2B_FF_OVERRIDES` it only applies without
+`LAUNCH_DARKLY_API_KEY`. A flag change takes effect for the next operation
+that reads the flag: sandboxes already running keep what they have.
+
 Flags added or changed in this tree:
 
 | Flag | Default | Effect |
@@ -161,6 +181,66 @@ starts.
 | `E2B_FC_NETNS_FD` | `fc-netns-exec` | The slot's network namespace is inherited as this descriptor. |
 | `FC_TAP_FD`, `FC_TAP_OFFLOAD` | Firecracker | The inherited tap queue and the offload flags already set on it (`E2B_TAP_HOLD`). |
 | `GOMAXPROCS=1` | `fc-netns-exec` | The helper on the start chain runs with one P. |
+
+## Operations
+
+### Turning a feature off
+
+- A feature behind a flag (`uffd-minor`, `use-memfd`,
+  `memfd-export-skip-unchanged`, `pause-resume-prefetch-harvest`,
+  `in-place-checkpoint`, `defer-memory-export`, ...) can be turned off on a
+  running node: without LaunchDarkly, write it to the file named by
+  `E2B_FF_OVERRIDES_FILE`, for example `{"uffd-minor":false,"use-memfd":false}`;
+  it applies to the next operation that reads the flag, within 5 s. Sandboxes
+  already running keep what they have. This is the first step when the guest
+  memory paths misbehave: new resumes go back to private memory and
+  `UFFDIO_COPY`.
+- An environment switch changes with a restart of the orchestrator. Drain the
+  node first: the api places no new sandboxes on a draining node, and its
+  Pauses wait for their uploads. Wait until the outstanding work the node reports is 0 (it
+  includes the background teardowns and deferred cleanups), then restart; the
+  job's `kill_timeout` of 10 minutes covers the uploads still running.
+- Turn a switch off together with the switches that need it (the "Needs"
+  column): the start check logs `switch misconfigured` for any switch left on
+  without one it needs. Groups that go together: the `E2B_FW_*` switches with
+  `E2B_FW_PER_OP_CONN` (and `E2B_FW_KEEPER_CLOSE` with `E2B_TAP_HOLD`); the
+  `E2B_NBD_SKIP_FLUSHBUF`, `E2B_NBD_DISCONNECT_SHARED_CONN` and
+  `E2B_PAUSE_DEFER_FC_EXIT*` switches with `E2B_NBD_ASYNC_TEARDOWN`;
+  `E2B_MEMFD_COPY_SPLICE_MAX` and `E2B_INPLACE_SPLICE_UNBOUNDED` with
+  `E2B_MEMFD_COPY_SPLICE`; `E2B_CHECKPOINT_EXPEDITE_EXPORT` with
+  `E2B_SKIP_UNCHANGED_MAX_BLOCKS`.
+
+### What to watch
+
+| Metric | Tells |
+|---|---|
+| `orchestrator.fallback{path,reason}` | An optimization fell back to the slower path, for example `fc.spawner`, `fc.start_chain`, `network.tap_hold`, `network.tap_keeper`, `uffd.minor`, `block.skip_unchanged`, `block.memfd_splice`, `storage.fs_link`, `nbd.fail_fast`, `server.checkpoint_slot`. A path that keeps counting runs degraded. |
+| `orchestrator.helper.alive{helper}` | The Firecracker spawners (with `of`, how many there should be), the tap keeper and the mount namespace holder that run. Spawners and the keeper are started again after a backoff; the holder is not, and its starts count as `fc.start_chain` `holder_gone` until a restart. |
+| `orchestrator.resume.memory_mode{mode,reason}` | Resumes on `memfd-minor`, `memfd-copy` or `private` memory, and why not on `memfd-minor`. |
+| `orchestrator.sandbox.start_slots{slot,state}` | Starting, in-flight and harvest slots: used, limit and requests waiting. Waiting that stays above 0 turns creates away after `E2B_START_SLOT_WAIT_MS`. |
+| `orchestrator.block.limiter{name,state}` | The comparison slots and the splice bound of the memory export, used and limit. |
+| `orchestrator.background.inflight{kind}` | Background teardowns and deferred cleanups not ended. |
+| `orchestrator.memfd.export_failed` | Background memory exports that failed: the snapshot of that pause is lost. |
+| `orchestrator.config.switch{name,value}` | The switches the node runs with. |
+
+Log lines to know: `switch misconfigured` and `effective switches` at start;
+`fc spawner gone, starting it again after a backoff`; `tap keeper exited` and
+`tap keeper did not answer, killing it`; `pinned mount namespace holder
+exited`; `memory export to the local cache failed`; `the kernel no longer
+passes the hugetlb fault mutex check`; `numa template mirror released: the
+node is short of memory`; `feature flag set by the overrides file`.
+
+### After a crash or a kill
+
+The next start of the orchestrator cleans up what the previous one left:
+it empties the node-local cache directory, so a snapshot whose upload had not
+landed is lost (the reason a draining node's Pauses wait for their uploads);
+it force-disconnects the NBD devices left connected (`reclaiming orphaned nbd
+device`); and it takes back or removes the network namespaces left in
+`/run/netns`. To check a node by hand after a stop: no `firecracker` process
+remains (`pgrep -x firecracker`), no NBD device is connected
+(`cat /sys/block/nbd*/pid` finds nothing), and `HugePages_Free` in
+`/proc/meminfo` is back to `HugePages_Total` once no sandbox runs.
 
 ## Benchmark configuration
 

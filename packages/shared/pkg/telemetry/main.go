@@ -122,6 +122,9 @@ func NewAnonymous(ctx context.Context, serviceName string) (*Client, error) {
 }
 
 func (t *Client) Shutdown(ctx context.Context) error {
+	ctx, cancel := boundShutdown(ctx) // shutdown_ext.go
+	defer cancel()
+
 	var errs []error
 
 	// Flush before the exporter is torn down: shutting it down first would

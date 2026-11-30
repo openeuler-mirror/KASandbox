@@ -10,6 +10,7 @@ import (
 
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/uffd/memory"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/uffd/userfaultfd"
+	"github.com/e2b-dev/infra/packages/shared/pkg/fallback"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage/header"
 	"golang.org/x/sys/unix"
 )
@@ -92,6 +93,7 @@ func (u *Uffd) shareGuestMemory(ctx context.Context, uffd *userfaultfd.Userfault
 			u.logger.Warn(ctx, "uffd-minor: Firecracker did not register the guest memory for minor faults, using UFFDIO_COPY")
 		})
 		u.logger.Debug(ctx, "uffd-minor: guest memory not registered for minor faults, using UFFDIO_COPY")
+		fallback.Note(ctx, "uffd.minor", "not_registered")
 	}
 	if u.sharedGuestMemory.Load() && minor && uffd.PageSize() == header.HugepageSize {
 		// Close-on-exec from the start: a plain dup would leave a window

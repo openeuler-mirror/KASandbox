@@ -18,6 +18,7 @@ import (
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/sys/unix"
 
+	"github.com/e2b-dev/infra/packages/shared/pkg/fallback"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	"github.com/e2b-dev/infra/packages/shared/pkg/numaspread"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage/header"
@@ -100,6 +101,7 @@ var (
 func spliceWriteAt(ctx context.Context, f *os.File, src []byte, off int64) bool {
 	err := spliceCopy(f, src, off)
 	if err != nil {
+		fallback.Note(ctx, "block.memfd_splice", fallback.Errno(err))
 		copySpliceFailLogged.Do(func() {
 			logger.L().Warn(ctx, "memfd copy splice failed; falling back to pwrite", zap.Int("bytes", len(src)), zap.Error(err))
 		})
@@ -297,6 +299,9 @@ func copyFromMemfdSegments(ctx context.Context, cache *Cache, memfd *Memfd, dirt
 		n := memfdExportsInFlight.Add(1)
 		defer memfdExportsInFlight.Add(-1)
 		splice = spliceAllowed(n) || (memfdCopySplice && spliceUnbounded(ctx))
+		if !splice {
+			fallback.Note(ctx, "block.memfd_splice", "busy")
+		}
 	}
 
 	// SPLICE also writes through the file and falls back to pwrite, so it

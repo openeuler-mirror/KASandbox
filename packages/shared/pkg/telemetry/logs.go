@@ -41,7 +41,7 @@ func NewLogProvider(ctx context.Context, res *resource.Resource, extraOpts ...ot
 
 	p := sdklog.NewLoggerProvider(
 		sdklog.WithResource(res),
-		sdklog.WithProcessor(sdklog.NewBatchProcessor(exporter)),
+		sdklog.WithProcessor(sdklog.NewBatchProcessor(exporter, logBatchOptions()...)), // logs_ext.go
 	)
 
 	return p, nil

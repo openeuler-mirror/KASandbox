@@ -9,6 +9,7 @@ import (
 
 	"go.uber.org/zap"
 
+	"github.com/e2b-dev/infra/packages/shared/pkg/fallback"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 )
 
@@ -98,10 +99,12 @@ func (d *DirectPathMount) disconnectDead(ctx context.Context, idx uint32) {
 	if err := disconnectNetlink(idx); err != nil {
 		logger.L().Warn(ctx, "no NBD connection of the device is served, disconnect failed",
 			zap.Uint32("device_index", idx), zap.Error(err))
+		fallback.Note(ctx, "nbd.fail_fast", "disconnect_failed")
 
 		return
 	}
 
+	fallback.Note(ctx, "nbd.fail_fast", "disconnected")
 	d.disconnectSent = true
 	logger.L().Warn(ctx, "no NBD connection of the device is served, disconnected it",
 		zap.Uint32("device_index", idx))

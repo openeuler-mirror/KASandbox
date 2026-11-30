@@ -5,12 +5,14 @@ import (
 	"context"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/RoaringBitmap/roaring/v2"
 	"go.uber.org/zap"
 
+	"github.com/e2b-dev/infra/packages/shared/pkg/fallback"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	"github.com/e2b-dev/infra/packages/shared/pkg/numaspread"
 )
@@ -121,6 +123,9 @@ func skipUnchangedBlocks(ctx context.Context, guest guestView, base baseReader, 
 		}
 	}
 
+	if reason := slots.gaveUpReason(); reason != "" {
+		fallback.Note(ctx, "block.skip_unchanged", strings.ReplaceAll(reason, " ", "_"))
+	}
 	logger.L().Info(ctx, "memfd export skipped unchanged blocks",
 		zap.Int("dirty_blocks", len(blocks)),
 		zap.Int("skipped_blocks", skipped),

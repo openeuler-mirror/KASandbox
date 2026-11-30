@@ -10,6 +10,7 @@ import (
 
 	"go.uber.org/zap"
 
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/bgwork"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	"github.com/e2b-dev/infra/packages/shared/pkg/perftrace"
 )
@@ -71,11 +72,13 @@ func (c *Cleanup) deferUntilFCExit(ctx context.Context, f func(ctx context.Conte
 	}
 
 	ctx = context.WithoutCancel(ctx)
+	done := bgwork.Track(bgwork.DeferredCleanup)
 	go func() {
+		defer done()
 		c.waitFCExit(ctx)
 
 		if err := f(ctx); err != nil {
-			logger.L().Warn(ctx, "deferred sandbox cleanup failed", zap.Error(err))
+			logger.L().Warn(ctx, "deferred sandbox cleanup failed", logger.WithSandboxID(c.fcExitSandboxID), zap.Error(err))
 		}
 	}()
 

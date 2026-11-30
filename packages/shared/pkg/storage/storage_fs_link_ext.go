@@ -5,6 +5,8 @@ import (
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+
+	"github.com/e2b-dev/infra/packages/shared/pkg/fallback"
 )
 
 // E2B_FS_STORE_LINK=1 makes StoreFile of the local storage hard-link the
@@ -46,20 +48,27 @@ func storeFileLink(src, dst string) (int64, bool) {
 
 	info, err := os.Stat(src)
 	if err != nil || !info.Mode().IsRegular() {
+		fallback.Note(nil, "storage.fs_link", "stat") //nolint:staticcheck // no ctx here
+
 		return 0, false
 	}
 
 	if err := syncFileData(src); err != nil {
+		fallback.Note(nil, "storage.fs_link", "fsync_"+fallback.Errno(err)) //nolint:staticcheck // no ctx here
+
 		return 0, false
 	}
 
 	tmp := fmt.Sprintf("%s.link-%016x", dst, rand.Uint64())
 	if err := os.Link(src, tmp); err != nil {
+		fallback.Note(nil, "storage.fs_link", "link_"+fallback.Errno(err)) //nolint:staticcheck // no ctx here
+
 		return 0, false
 	}
 
 	if err := os.Rename(tmp, dst); err != nil {
 		_ = os.Remove(tmp)
+		fallback.Note(nil, "storage.fs_link", "rename_"+fallback.Errno(err)) //nolint:staticcheck // no ctx here
 
 		return 0, false
 	}

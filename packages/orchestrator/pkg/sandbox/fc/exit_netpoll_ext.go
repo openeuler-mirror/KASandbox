@@ -6,6 +6,8 @@ import (
 	"os"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/e2b-dev/infra/packages/shared/pkg/fallback"
 )
 
 // E2B_FC_EXIT_NETPOLL=1 waits for Firecracker to exit in the runtime's
@@ -29,6 +31,8 @@ var exitNetpoll = os.Getenv("E2B_FC_EXIT_NETPOLL") == "1"
 func awaitExitNetpoll(pid int) {
 	fd, err := unix.PidfdOpen(pid, unix.PIDFD_NONBLOCK)
 	if err != nil {
+		fallback.Note(nil, "fc.exit_netpoll", fallback.Errno(err)) //nolint:staticcheck // no ctx here
+
 		return
 	}
 	// A non-blocking descriptor makes os.NewFile register it with the poller.
@@ -37,6 +41,8 @@ func awaitExitNetpoll(pid int) {
 
 	rc, err := f.SyscallConn()
 	if err != nil {
+		fallback.Note(nil, "fc.exit_netpoll", "poller") //nolint:staticcheck // no ctx here
+
 		return
 	}
 	// Read calls the function, and while it reports false parks until the

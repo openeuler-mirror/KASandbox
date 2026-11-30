@@ -500,6 +500,7 @@ func run(config cfg.Config, opts Options) (success bool) {
 		}
 	}(globalLogger)
 	logger.ReplaceGlobals(ctx, globalLogger)
+	ReportSwitches(ctx, tel.MeterProvider.Meter("github.com/e2b-dev/infra/packages/orchestrator/pkg/factories")) // switches_report_ext.go
 
 	sbxLoggerInternal := sbxlogger.NewLogger(
 		ctx,
@@ -563,6 +564,8 @@ func run(config cfg.Config, opts Options) (success bool) {
 	featureFlags.SetDeploymentName(config.DomainName)
 	featureFlags.RegisterContextProvider(orchestratorContextProvider(nodeID, commitSHA))
 	featureFlags.RegisterContextProvider(instanceGroupContextProvider(config.InstanceGroupName))
+	// E2B_FF_OVERRIDES_FILE: flags an operator can change on a running node (overrides_file_ext.go).
+	go featureflags.WatchOverridesFile(ctx, featureFlags, os.Getenv("E2B_FF_OVERRIDES_FILE"))
 
 	// External sandbox logger routes through LaunchDarkly (LogsWriteConfigFlag),
 	// falling back to the fixed collector address. Created here so it can use the

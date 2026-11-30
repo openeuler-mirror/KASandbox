@@ -11,6 +11,7 @@ import (
 	"google.golang.org/protobuf/types/known/emptypb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/bgwork"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/metrics"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/service/machineinfo"
@@ -69,7 +70,7 @@ func (s *Server) ServiceInfo(ctx context.Context, _ *emptypb.Empty) (*orchestrat
 
 	info.statusMu.RLock()
 	serviceStatus := info.status
-	outstandingWork := uint64(info.outstandingWork)
+	outstandingWork := uint64(info.outstandingWork) + uint64(bgwork.Inflight()) // bgwork_ext.go
 	info.statusMu.RUnlock()
 
 	return &orchestratorinfo.ServiceInfoResponse{

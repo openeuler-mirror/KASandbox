@@ -17,12 +17,27 @@ import (
 // is uploaded. Default off.
 var checkpointEarlyUpload = os.Getenv("E2B_CHECKPOINT_EARLY_UPLOAD") == "1"
 
+// checkpointUploadsAsync reads PeerToPeerAsyncCheckpointFlag once for the
+// checkpoint of res and returns that answer to every later caller. The early
+// upload and runCheckpointUpload used to read it apart: a flag flipped to on
+// in between started the bodies for a synchronous upload and then uploaded
+// in the background, and the stop deferred by the checkpoint cancelled the
+// bodies under that upload, which failed for good.
+func (s *Server) checkpointUploadsAsync(ctx context.Context, res *snapshotResult) bool {
+	if res.asyncCheckpoint == nil {
+		async := s.featureFlags.BoolFlag(ctx, featureflags.PeerToPeerAsyncCheckpointFlag)
+		res.asyncCheckpoint = &async
+	}
+
+	return *res.asyncCheckpoint
+}
+
 // startCheckpointBodies starts the early upload of the data objects of res
 // when checkpointEarlyUpload is set and the checkpoint uploads synchronously.
 // The caller defers the returned function, which stops an upload Run has not
 // consumed, for the paths that fail before the upload step.
 func (s *Server) startCheckpointBodies(ctx context.Context, res *snapshotResult) func() {
-	if !checkpointEarlyUpload || res.upload == nil || s.featureFlags.BoolFlag(ctx, featureflags.PeerToPeerAsyncCheckpointFlag) {
+	if !checkpointEarlyUpload || res.upload == nil || s.checkpointUploadsAsync(ctx, res) {
 		return func() {}
 	}
 

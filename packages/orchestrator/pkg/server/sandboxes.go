@@ -246,7 +246,7 @@ func (s *Server) Create(ctx context.Context, req *orchestrator.SandboxCreateRequ
 	}
 	defer releaseSlots()
 	endAcquire()
-	zap.L().Sugar().Infof("[ResumeSandbox] acquire starting slot cost: %.3f ms, traceID=%s", time.Since(tAcquire).Seconds()*1000, traceID)
+	zap.L().Sugar().Debugf("[ResumeSandbox] acquire starting slot cost: %.3f ms, traceID=%s", time.Since(tAcquire).Seconds()*1000, traceID)
 
 	tGetTemplate := time.Now()
 	_, endGetTemplate := perftrace.Phase(ctx, "templateCache.GetTemplate")
@@ -262,7 +262,7 @@ func (s *Server) Create(ctx context.Context, req *orchestrator.SandboxCreateRequ
 		return nil, fmt.Errorf("failed to get template snapshot data: %w", err)
 	}
 
-	zap.L().Sugar().Infof("[ResumeSandbox] templateCache.GetTemplate cost: %.3f ms, traceID=%s", time.Since(tGetTemplate).Seconds()*1000, traceID)
+	zap.L().Sugar().Debugf("[ResumeSandbox] templateCache.GetTemplate cost: %.3f ms, traceID=%s", time.Since(tGetTemplate).Seconds()*1000, traceID)
 	// Clone the network config to avoid modifying the original request
 	network := withAllowInternetAccess(proto.CloneOf(req.GetSandbox().GetNetwork()), req.GetSandbox().AllowInternetAccess)
 
@@ -447,7 +447,7 @@ func (s *Server) Create(ctx context.Context, req *orchestrator.SandboxCreateRequ
 	)
 	endPost()
 
-	zap.L().Sugar().Infof("[ResumeSandbox] post-resume lifecycle setup cost: %.3f ms, traceID=%s", time.Since(tPost).Seconds()*1000, traceID)
+	zap.L().Sugar().Debugf("[ResumeSandbox] post-resume lifecycle setup cost: %.3f ms, traceID=%s", time.Since(tPost).Seconds()*1000, traceID)
 	return &orchestrator.SandboxCreateResponse{
 		ClientId: s.info.ClientId,
 		// The sandbox's slot IP: the node routes it, so node-local callers
@@ -1200,8 +1200,8 @@ func (s *Server) Checkpoint(ctx context.Context, in *orchestrator.SandboxCheckpo
 // it to Running, not kill it), resume-fresh passes Internal (its failure
 // closure tears the resumed sandbox down, so a kill describes reality).
 func (s *Server) runCheckpointUpload(ctx context.Context, sbx *sandbox.Sandbox, res *snapshotResult, in *orchestrator.SandboxCheckpointRequest, failureCode codes.Code, onUploadFailure func()) error {
-	defer pinUploadDiffs(in.GetBuildId())() // upload_pin_ext.go
-	async := s.featureFlags.BoolFlag(ctx, featureflags.PeerToPeerAsyncCheckpointFlag)
+	defer pinUploadDiffs(in.GetBuildId())()     // upload_pin_ext.go
+	async := s.checkpointUploadsAsync(ctx, res) // checkpoint_early_upload_ext.go
 	if async && res.memoryExportDeferred {
 		// A deferred (CoW window) memory export can still FAIL after this
 		// function would have answered success: a cancelled window poisons
@@ -1578,6 +1578,7 @@ type snapshotResult struct {
 	memoryExportDeferred bool
 	waitMemorySealed     func(ctx context.Context) error
 	expediteMemoryExport func() // see beforeCheckpointResume
+	asyncCheckpoint      *bool  // see checkpointUploadsAsync
 	// prefetchReady is closed when the pause-resume prefetch harvest has
 	// published a same-node overlay (or finished without one). Nil when harvest
 	// was not started. Pause may wait on it when pause-wait-prefetch-ready is on.

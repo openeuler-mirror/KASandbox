@@ -220,6 +220,7 @@ func (s *Server) harvestResumePrefetchAsync(
 	// with no customer-visible change before enabling prefetch on resume.
 	consume := s.featureFlags.BoolFlag(ctx, featureflags.PauseResumePrefetchConsumeFlag)
 	harvester := s.newPrefetchHarvester()
+	countHarvestWait(harvester) // harvest_wait_ext.go
 
 	if res.prefetchReady == nil {
 		res.prefetchReady = make(chan struct{})

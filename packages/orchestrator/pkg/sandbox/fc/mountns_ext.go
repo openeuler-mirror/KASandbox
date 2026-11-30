@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/network"
+	"github.com/e2b-dev/infra/packages/shared/pkg/fallback"
 	"go.uber.org/zap"
 )
 
@@ -138,6 +139,7 @@ func takeTapQueue(ctx context.Context, slot *network.Slot, fcPath string) *os.Fi
 		return slot.TakeTapQueue()
 	}
 	slot.ReleaseHeldTap(ctx)
+	fallback.Note(ctx, "network.tap_hold", "firecracker")
 
 	return nil
 }

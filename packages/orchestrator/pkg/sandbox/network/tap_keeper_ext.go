@@ -17,6 +17,7 @@ import (
 	"go.uber.org/zap"
 	"golang.org/x/sys/unix"
 
+	"github.com/e2b-dev/infra/packages/shared/pkg/fallback"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 )
 
@@ -56,23 +57,43 @@ type tapKeeper struct {
 	conn  *os.File
 	pidfd int
 	alive atomic.Bool
+	proc  *os.Process // nil for a keeper made by a test
 }
 
 var keeper atomic.Pointer[tapKeeper]
 
 // StartTapKeeper starts the tap keeper. Without E2B_TAP_HOLD, or when the start
-// fails, it does nothing and Firecracker keeps opening the slots' TAPs by name.
-// Call it before the network pool starts filling.
+// fails, it does nothing and Firecracker keeps opening the slots' TAPs by name;
+// a keeper that failed to start or is gone is started again later
+// (tap_keeper_restart_ext.go). Call it before the network pool starts filling.
 func StartTapKeeper(ctx context.Context, helper string) {
 	if !tapHold || helper == "" || helper == "disabled" || helper == "ip-netns-exec" {
 		return
 	}
-
-	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET|unix.SOCK_CLOEXEC, 0)
+	keeperRestart.helper.Store(&helper)
+	k, permanent, err := startTapKeeper(ctx, helper)
 	if err != nil {
-		logger.L().Error(ctx, "tap keeper: socketpair failed", zap.Error(err))
+		keeperStartFailed(ctx, permanent, err)
 
 		return
+	}
+	keeper.Store(k)
+}
+
+// startTapKeeper starts a tap keeper process; permanent reports a failure that
+// a later start cannot get past.
+func startTapKeeper(ctx context.Context, helper string) (_ *tapKeeper, permanent bool, _ error) {
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return nil, false, fmt.Errorf("tap keeper: socketpair: %w", err)
+	}
+	// The orchestrator's end goes through the poller, so its requests can
+	// have a deadline (keeperRequestTimeout).
+	if err := unix.SetNonblock(fds[0], true); err != nil {
+		unix.Close(fds[0])
+		unix.Close(fds[1])
+
+		return nil, false, fmt.Errorf("tap keeper: nonblock: %w", err)
 	}
 	parent := os.NewFile(uintptr(fds[0]), "tap-keeper")
 	child := os.NewFile(uintptr(fds[1]), "tap-keeper-peer")
@@ -86,9 +107,8 @@ func StartTapKeeper(ctx context.Context, helper string) {
 	child.Close()
 	if err != nil {
 		parent.Close()
-		logger.L().Error(ctx, "tap keeper: start failed", zap.Error(err))
 
-		return
+		return nil, false, fmt.Errorf("tap keeper: start: %w", err)
 	}
 
 	pidfd, err := unix.PidfdOpen(cmd.Process.Pid, 0)
@@ -96,9 +116,8 @@ func StartTapKeeper(ctx context.Context, helper string) {
 		parent.Close()
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
-		logger.L().Error(ctx, "tap keeper: pidfd_open failed", zap.Error(err))
 
-		return
+		return nil, true, fmt.Errorf("tap keeper: pidfd_open: %w", err)
 	}
 
 	// Handing queues to Firecracker relies on pidfd_getfd, which needs Linux
@@ -110,34 +129,35 @@ func StartTapKeeper(ctx context.Context, helper string) {
 		unix.Close(pidfd)
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
-		logger.L().Error(ctx, "tap keeper: pidfd_getfd unavailable, keeping taps opened by name", zap.Error(err))
 
-		return
+		return nil, true, fmt.Errorf("tap keeper: pidfd_getfd unavailable, keeping taps opened by name: %w", err)
 	}
 	unix.Close(probe)
 
-	k := &tapKeeper{conn: parent, pidfd: pidfd}
+	k := &tapKeeper{conn: parent, pidfd: pidfd, proc: cmd.Process}
 	k.alive.Store(true)
 	go func() {
 		err := cmd.Wait()
 		k.alive.Store(false)
-		logger.L().Error(context.Background(), "tap keeper exited, slots fall back to opening the tap by name", zap.Error(err))
+		keeperExited(k, err) // tap_keeper_restart_ext.go
 	}()
-	keeper.Store(k)
 	logger.L().Info(ctx, "tap keeper started", zap.Int("pid", cmd.Process.Pid))
+
+	return k, false, nil
 }
 
 func (k *tapKeeper) request(msg string) (string, error) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 
+	k.deadline() // tap_keeper_restart_ext.go
 	if _, err := k.conn.Write([]byte(msg)); err != nil {
-		return "", fmt.Errorf("tap keeper write: %w", err)
+		return "", k.failed("write", err)
 	}
 	buf := make([]byte, 512)
 	n, err := k.conn.Read(buf)
 	if err != nil {
-		return "", fmt.Errorf("tap keeper read: %w", err)
+		return "", k.failed("read", err)
 	}
 	reply := string(buf[:n])
 	if !strings.HasPrefix(reply, "OK") {
@@ -158,13 +178,15 @@ func (k *tapKeeper) pass(fds ...int) error {
 	if err != nil {
 		return fmt.Errorf("tap keeper raw conn: %w", err)
 	}
+	k.deadline() // tap_keeper_restart_ext.go
 	var sendErr error
 	if err := rc.Write(func(s uintptr) bool {
 		sendErr = unix.Sendmsg(int(s), []byte("R"), unix.UnixRights(fds...), nil, 0)
 
-		return true
+		// A full socket of the non-blocking end: wait until it can be written.
+		return !errors.Is(sendErr, unix.EAGAIN)
 	}); err != nil {
-		return fmt.Errorf("tap keeper write: %w", err)
+		return k.failed("write", err)
 	}
 	if sendErr != nil {
 		return fmt.Errorf("tap keeper sendmsg: %w", sendErr)
@@ -173,7 +195,7 @@ func (k *tapKeeper) pass(fds ...int) error {
 	buf := make([]byte, 512)
 	n, err := k.conn.Read(buf)
 	if err != nil {
-		return fmt.Errorf("tap keeper read: %w", err)
+		return k.failed("read", err)
 	}
 	if reply := string(buf[:n]); !strings.HasPrefix(reply, "OK") {
 		return errors.New(reply)
@@ -204,21 +226,34 @@ func handOffToKeeper(fds ...int) {
 	}
 }
 
-// activeKeeper returns the tap keeper if it is still running, nil otherwise.
+// activeKeeper returns the tap keeper if it is still running, nil otherwise;
+// a keeper that is gone is started again once its backoff has passed.
 func activeKeeper() *tapKeeper {
 	k := keeper.Load()
 	if k == nil || !k.alive.Load() {
-		return nil
+		return restartKeeper(k) // tap_keeper_restart_ext.go
 	}
 
 	return k
 }
 
-// heldTap is the descriptor number, in the keeper, of the TAP queue the keeper
-// holds for a slot; 0 means none.
+// heldTap is the descriptor number, in the keeper owner, of the TAP queue it
+// holds for a slot; 0 means none. A queue held by a keeper that is gone is
+// none: its number means nothing in a keeper started again.
 type heldTap struct {
-	mu sync.Mutex
-	fd int
+	mu    sync.Mutex
+	fd    int
+	owner *tapKeeper
+}
+
+// heldBy returns the descriptor number of the queue k holds for the slot, 0
+// when k holds none. s.tap.mu is held.
+func (h *heldTap) heldBy(k *tapKeeper) int {
+	if h.fd <= 0 || h.owner != k {
+		return 0
+	}
+
+	return h.fd
 }
 
 // holdTap has the keeper open and hold a TAP queue for the slot, and does
@@ -232,9 +267,10 @@ func (s *Slot) holdTap(ctx context.Context) {
 
 	s.tap.mu.Lock()
 	defer s.tap.mu.Unlock()
-	if s.tap.fd > 0 {
+	if s.tap.heldBy(k) > 0 {
 		return
 	}
+	s.tap.fd, s.tap.owner = 0, nil
 
 	reply, err := k.request(fmt.Sprintf("O %d %s %s", s.Idx, filepath.Join(NetNamespacesDir, s.NamespaceID()), s.TapName()))
 	if err != nil {
@@ -248,7 +284,7 @@ func (s *Slot) holdTap(ctx context.Context) {
 
 		return
 	}
-	s.tap.fd = fd
+	s.tap.fd, s.tap.owner = fd, k
 }
 
 // ReleaseHeldTap has the keeper close the TAP queue held for the slot. Call it
@@ -260,10 +296,11 @@ func (s *Slot) ReleaseHeldTap(ctx context.Context) {
 	if s.tap.fd <= 0 {
 		return
 	}
-	s.tap.fd = 0
+	owner := s.tap.owner
+	s.tap.fd, s.tap.owner = 0, nil
 
 	k := activeKeeper()
-	if k == nil {
+	if k == nil || k != owner {
 		return
 	}
 	if _, err := k.request(fmt.Sprintf("C %d", s.Idx)); err != nil {
@@ -276,7 +313,9 @@ func (s *Slot) HoldsTapQueue() bool {
 	s.tap.mu.Lock()
 	defer s.tap.mu.Unlock()
 
-	return s.tap.fd > 0
+	k := keeper.Load()
+
+	return k != nil && k.alive.Load() && s.tap.heldBy(k) > 0
 }
 
 // siocGSkNS is SIOCGSKNS: on a tun file it opens the network namespace the
@@ -331,7 +370,7 @@ func (s *Slot) TakeTapQueue() *os.File {
 	}
 
 	s.tap.mu.Lock()
-	kfd := s.tap.fd
+	kfd := s.tap.heldBy(k)
 	s.tap.mu.Unlock()
 	if kfd <= 0 {
 		return nil
@@ -343,6 +382,7 @@ func (s *Slot) TakeTapQueue() *os.File {
 	fd, err := unix.PidfdGetfd(k.pidfd, kfd, 0)
 	if err != nil {
 		logger.L().Warn(context.Background(), "tap keeper: pidfd_getfd failed", zap.Int("slot_index", s.Idx), zap.Error(err))
+		fallback.Note(context.Background(), "network.tap_hold", "getfd")
 		s.ReleaseHeldTap(context.Background())
 
 		return nil
@@ -356,6 +396,7 @@ func (s *Slot) TakeTapQueue() *os.File {
 		unix.Close(fd)
 		logger.L().Error(context.Background(), "tap keeper: held queue is not the slot's tap",
 			zap.Int("slot_index", s.Idx), zap.Error(err))
+		fallback.Note(context.Background(), "network.tap_hold", "netns")
 		s.ReleaseHeldTap(context.Background())
 
 		return nil
@@ -372,6 +413,7 @@ func (s *Slot) TakeTapQueue() *os.File {
 	if err != nil {
 		unix.Close(fd)
 		logger.L().Warn(context.Background(), "tap keeper: cannot set the tap queue non-blocking", zap.Int("slot_index", s.Idx), zap.Error(err))
+		fallback.Note(context.Background(), "network.tap_hold", "flags")
 		s.ReleaseHeldTap(context.Background())
 
 		return nil

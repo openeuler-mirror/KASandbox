@@ -18,6 +18,8 @@ type AdjustableSemaphore struct {
 
 	used  int64
 	limit int64
+
+	fifo *fifoWaiters // NewFIFOAdjustableSemaphore (resizable_semaphore_ext.go)
 }
 
 func NewAdjustableSemaphore(limit int64) (*AdjustableSemaphore, error) {
@@ -32,6 +34,10 @@ func NewAdjustableSemaphore(limit int64) (*AdjustableSemaphore, error) {
 }
 
 func (s *AdjustableSemaphore) Acquire(ctx context.Context, n int64) error {
+	if s.fifo != nil {
+		return s.fifoAcquire(ctx, n) // resizable_semaphore_ext.go
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -69,7 +75,7 @@ func (s *AdjustableSemaphore) TryAcquire(n int64) bool {
 		return false
 	}
 
-	if s.used+n > s.limit {
+	if s.used+n > s.limit || (s.fifo != nil && s.fifo.Len() > 0) { // no overtaking a FIFO queue
 		return false
 	}
 
@@ -92,6 +98,9 @@ func (s *AdjustableSemaphore) SetLimit(limit int64) error {
 
 	s.limit = limit
 	s.cond.Broadcast()
+	if s.fifo != nil {
+		s.grantLocked() // resizable_semaphore_ext.go
+	}
 
 	return nil
 }
@@ -109,5 +118,8 @@ func (s *AdjustableSemaphore) Release(n int64) {
 	}
 
 	s.used -= n
+	if s.fifo != nil {
+		s.grantLocked() // resizable_semaphore_ext.go
+	}
 	s.cond.Broadcast()
 }

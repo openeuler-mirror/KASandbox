@@ -1359,7 +1359,7 @@ func (f *Factory) resumeSandbox(
 	sandboxFiles := t.Files().NewSandboxFiles(runtime.SandboxID)
 	cleanup.Add(ctx, traced("cleanup files", cleanupFiles(f.config, sandboxFiles)))
 
-	zap.L().Sugar().Infof("[ResumeSandbox] new sandbox files cost: %.3f ms, traceID=%s", time.Since(tFiles).Seconds()*1000, traceID)
+	zap.L().Sugar().Debugf("[ResumeSandbox] new sandbox files cost: %.3f ms, traceID=%s", time.Since(tFiles).Seconds()*1000, traceID)
 	perftrace.AddChildPhase(ctx, "new sandbox files", tFiles, time.Now())
 	telemetry.ReportEvent(ctx, "created sandbox files")
 
@@ -1377,7 +1377,7 @@ func (f *Factory) resumeSandbox(
 		}
 		memfile = ropts.mirror(memfile, t)
 
-		zap.L().Sugar().Infof("[ResumeSandbox] t.Memfile cost: %.3f ms, traceID=%s", time.Since(tMemfile).Seconds()*1000, traceID)
+		zap.L().Sugar().Debugf("[ResumeSandbox] t.Memfile cost: %.3f ms, traceID=%s", time.Since(tMemfile).Seconds()*1000, traceID)
 		perftrace.AddChildPhase(ctx, "t.Memfile", tMemfile, time.Now())
 		telemetry.ReportEvent(ctx, "got template memfile")
 
@@ -1526,7 +1526,7 @@ func (f *Factory) resumeSandbox(
 			return nil, fmt.Errorf("failed to create rootfs overlay: %w", err)
 		}
 
-		zap.L().Sugar().Infof("[ResumeSandbox] create NBD providers cost: %.3f ms, traceID=%s", time.Since(tNBD).Seconds()*1000, traceID)
+		zap.L().Sugar().Debugf("[ResumeSandbox] create NBD providers cost: %.3f ms, traceID=%s", time.Since(tNBD).Seconds()*1000, traceID)
 		perftrace.AddChildPhase(ctx, "create NBD providers", tNBD, time.Now())
 		gateRootfsOnFCExit(overlay, cleanup)
 
@@ -1561,7 +1561,7 @@ func (f *Factory) resumeSandbox(
 			return struct{}{}, fmt.Errorf("failed to serve memory: %w", err)
 		}
 
-		zap.L().Sugar().Infof("[ResumeSandbox] serveMemory (uffd start) cost: %.3f ms, traceID=%s", time.Since(tServe).Seconds()*1000, traceID)
+		zap.L().Sugar().Debugf("[ResumeSandbox] serveMemory (uffd start) cost: %.3f ms, traceID=%s", time.Since(tServe).Seconds()*1000, traceID)
 		perftrace.AddChildPhase(ctx, "serveMemory (uffd start)", tServe, time.Now())
 		telemetry.ReportEvent(ctx, "started serving memory")
 
@@ -1955,7 +1955,7 @@ func (f *Factory) resumeSandbox(
 		f.Sandboxes.MarkRunning(ctx, sbx)
 	}
 
-	zap.L().Sugar().Infof("[ResumeSandbox] wait envd ready cost: %.3f ms, traceID=%s", time.Since(tEnvd).Seconds()*1000, traceID)
+	zap.L().Sugar().Debugf("[ResumeSandbox] wait envd ready cost: %.3f ms, traceID=%s", time.Since(tEnvd).Seconds()*1000, traceID)
 	telemetry.ReportEvent(execCtx, "envd initialized")
 
 	sbx.androidServices = androidServices
