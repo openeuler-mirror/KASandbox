@@ -134,7 +134,7 @@ AgentENV 使用 Runtime 原生网络，AgentENV Pod 无需配置 CNI 或 HostPor
 
 ### 4.1 系统要求
 
-- 宿主机内核需启用 KVM 和 ublk，并提供 `/dev/kvm` 和 `/dev/ublk-control`。`aenv.service` 的运行账号需要对这两个设备有读写权限。设备检查和 openEuler 6.6 的实验验证方法见[第 4.2 节](#42-设置前提安装前必做)。
+- 宿主机内核需启用 KVM 和 ublk，并提供 `/dev/kvm` 和 `/dev/ublk-control`。Linux 6.8 及更新版本具备这两项特性。`aenv.service` 的运行账号需要对这两个设备有读写权限。设备检查和 openEuler 6.6 的实验验证方法见[第 4.2 节](#42-设置前提安装前必做)。
 - 数据盘有足够空间存放模板和 Sandbox。
 - 节点已运行原生 AgentENV v0.2.4，能启动原生 Sandbox。新节点先按 [AgentENV 上游文档](https://kvcache-ai.github.io/AgentENV/)部署原生服务。
 - 补丁包或 Runtime RPM 与节点架构和原生版本匹配。
