@@ -83,12 +83,13 @@ func (e *Engine) loadPods() ([]E2BPodState, error) {
 }
 
 func (e *Engine) savePod(p E2BPodState) error {
-	e.stateMu.Lock()
-	defer e.stateMu.Unlock()
-
 	if e == nil || e.stateStore == nil {
 		return nil
 	}
+
+	e.stateMu.Lock()
+	defer e.stateMu.Unlock()
+
 	pods, err := e.loadPods()
 	if err != nil {
 		return err
@@ -98,12 +99,13 @@ func (e *Engine) savePod(p E2BPodState) error {
 }
 
 func (e *Engine) deletePod(sandboxID string) error {
-	e.stateMu.Lock()
-	defer e.stateMu.Unlock()
-
 	if e == nil || e.stateStore == nil {
 		return nil
 	}
+
+	e.stateMu.Lock()
+	defer e.stateMu.Unlock()
+
 	pods, err := e.loadPods()
 	if err != nil {
 		return err
@@ -123,12 +125,13 @@ func (e *Engine) loadImages() ([]string, error) {
 }
 
 func (e *Engine) saveImage(imageRef string) error {
-	e.stateMu.Lock()
-	defer e.stateMu.Unlock()
-
 	if e == nil || e.stateStore == nil || imageRef == "" {
 		return nil
 	}
+
+	e.stateMu.Lock()
+	defer e.stateMu.Unlock()
+
 	images, err := e.loadImages()
 	if err != nil {
 		return err
@@ -137,12 +140,13 @@ func (e *Engine) saveImage(imageRef string) error {
 }
 
 func (e *Engine) deleteImage(imageRef string) error {
-	e.stateMu.Lock()
-	defer e.stateMu.Unlock()
-
 	if e == nil || e.stateStore == nil || imageRef == "" {
 		return nil
 	}
+
+	e.stateMu.Lock()
+	defer e.stateMu.Unlock()
+
 	images, err := e.loadImages()
 	if err != nil {
 		return err
@@ -162,12 +166,13 @@ func (e *Engine) loadOperations() (map[string]E2BOperation, error) {
 }
 
 func (e *Engine) persistOperation(op E2BOperation) error {
-	e.stateMu.Lock()
-	defer e.stateMu.Unlock()
-
 	if e == nil || e.stateStore == nil || op.OperationID == "" {
 		return nil
 	}
+
+	e.stateMu.Lock()
+	defer e.stateMu.Unlock()
+
 	operations, err := e.loadOperations()
 	if err != nil {
 		return err
