@@ -164,15 +164,18 @@ func buildStartCommand(
 		return fallback()
 	}
 
+	// What the helper binary now at the path supports (mountns_ext.go).
+	prepareVMOK, directOK := startHelperCaps(helper, pinPath)
+
 	inner := []string{"unshare", "-m", "--", "bash", "-c", startScript}
-	if len(prepArgv) > 0 && pinnedMountNS.prepareVMOK && prepareVMEnabled() {
+	if len(prepArgv) > 0 && prepareVMOK && prepareVMEnabled() {
 		inner = append([]string{"unshare", "-m", "--"}, prepArgv...)
 	}
 
 	cmd := exec.CommandContext(execCtx,
 		"nsenter", append([]string{"--mount=" + pinPath}, inner...)...,
 	)
-	cmd = slimStartCommand(execCtx, cmd, pinPath, startScript, prepArgv)
+	cmd = slimStartCommand(execCtx, cmd, pinPath, startScript, prepArgv, prepareVMOK, directOK)
 	cmd.ExtraFiles = []*os.File{netnsFile}
 	cmd.Env = append(os.Environ(), fmt.Sprintf("%s=%d", fcNetnsFDEnv, 3))
 

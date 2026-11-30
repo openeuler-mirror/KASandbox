@@ -23,6 +23,14 @@ import (
 // for the tests.
 var viewGrace = 30 * time.Second
 
+// ViewMaxAge is how long after a Slice its view may still be read, with
+// margin: the cache may be closed right after the Slice, and its addresses
+// stay reserved for viewGrace from the close. A reader that keeps views longer,
+// queued pages of a prefetch, must drop older ones.
+func ViewMaxAge() time.Duration {
+	return viewGrace / 2
+}
+
 // unmapAfterViews releases the mapping m of a closing cache, as m.Unmap does,
 // but keeps its address range reserved for viewGrace: the file mapping is
 // replaced at once by an inaccessible anonymous one, so its pages go with the

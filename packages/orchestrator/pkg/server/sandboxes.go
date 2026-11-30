@@ -230,6 +230,10 @@ func (s *Server) Create(ctx context.Context, req *orchestrator.SandboxCreateRequ
 		return nil, status.Errorf(codes.ResourceExhausted, "max number of running sandboxes on node reached (%d), please retry", maxRunningSandboxesPerNode)
 	}
 
+	if req.GetSandbox().GetSnapshot() {
+		expeditePausedExport(req.GetSandbox().GetBuildId()) // pause_expedite_ext.go
+	}
+
 	// Check if we've reached the max number of starting instances on this node
 	tAcquire := time.Now()
 	_, endAcquire := perftrace.Phase(ctx, "acquire starting slot")
@@ -1703,9 +1707,11 @@ func (s *Server) uploadSnapshotAsync(ctx context.Context, sbx *sandbox.Sandbox, 
 
 	releaseWork := s.info.TrackWork()
 	s.uploadsInFlight.Add(1)
+	untrackExport := trackPausedExport(res.meta.Template.BuildID, res.expediteMemoryExport) // pause_expedite_ext.go
 	s.uploadsWG.Go(func() {
 		defer releaseWork()
 		defer s.uploadsInFlight.Add(-1)
+		defer untrackExport()
 
 		spanCtx, span := tracer.Start(uploadCtx, "upload snapshot")
 		defer span.End()

@@ -9,6 +9,8 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/network"
 	"go.uber.org/zap"
@@ -157,9 +159,9 @@ func dropTapQueue(ctx context.Context, slot *network.Slot, tapQueue *os.File) {
 // private, so the copied mount namespace is private too; unshare's default
 // --propagation private would change it all again recursively under the global
 // namespace_sem write lock.
-func slimStartCommand(execCtx context.Context, cmd *exec.Cmd, pinPath, startScript string, prepArgv []string) *exec.Cmd {
-	usePrep := len(prepArgv) > 0 && pinnedMountNS.prepareVMOK && prepareVMEnabled()
-	if usePrep && pinnedMountNS.directOK {
+func slimStartCommand(execCtx context.Context, cmd *exec.Cmd, pinPath, startScript string, prepArgv []string, prepareVMOK, directOK bool) *exec.Cmd {
+	usePrep := len(prepArgv) > 0 && prepareVMOK && prepareVMEnabled()
+	if usePrep && directOK {
 		// prepArgv holds the helper, --prepare-vm and the remaining arguments;
 		// -mntns goes right after --prepare-vm.
 		return exec.CommandContext(execCtx, prepArgv[0], append([]string{prepArgv[1], "-mntns", pinPath}, prepArgv[2:]...)...)
@@ -224,8 +226,11 @@ func holderScriptFor() string {
 }
 
 // probeDirectHelper checks, with E2B_FC_DIRECT_HELPER on, whether the helper can
-// enter the pinned mount namespace itself with -mntns.
+// enter the pinned mount namespace itself with -mntns, and records what the
+// setup probes found for this helper binary (startHelperCaps).
 func probeDirectHelper(ctx context.Context, helper, nsPath string) {
+	defer recordHelperCaps(helper)
+
 	if !pinnedMountNS.prepareVMOK || !prepareVMEnabled() || !directHelperEnabled() {
 		return
 	}
@@ -236,4 +241,85 @@ func probeDirectHelper(ctx context.Context, helper, nsPath string) {
 		pinnedMountNS.directOK = true
 		zap.L().Info("helper enters the pinned mount namespace itself, nsenter and unshare dropped from the start chain", zap.String("helper", helper))
 	}
+}
+
+// helperCaps is what the --prepare-vm and -mntns probes found for the helper
+// binary they ran against.
+type helperCaps struct {
+	key       fcBinaryKey
+	prepareVM bool
+	direct    bool
+}
+
+var helperProbes struct {
+	mu   sync.Mutex
+	caps atomic.Pointer[helperCaps]
+}
+
+// helperProbeTimeout bounds one probe run of a replaced helper.
+const helperProbeTimeout = 5 * time.Second
+
+func helperBinaryKey(path string) (fcBinaryKey, bool) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return fcBinaryKey{}, false
+	}
+
+	return fcBinaryKey{path: path, size: info.Size(), mtime: info.ModTime().UnixNano()}, true
+}
+
+// recordHelperCaps keeps what the setup probes found for the helper at path.
+func recordHelperCaps(helper string) {
+	key, ok := helperBinaryKey(helper)
+	if !ok {
+		key = fcBinaryKey{path: helper}
+	}
+	helperProbes.caps.Store(&helperCaps{key: key, prepareVM: pinnedMountNS.prepareVMOK, direct: pinnedMountNS.directOK})
+}
+
+// startHelperCaps reports whether a start may run the helper's --prepare-vm
+// chain and let the helper enter the pinned mount namespace itself (-mntns).
+// The setup probed the binary at the path once; one replaced in place since,
+// by an upgrade or a rollback of the helper while the orchestrator runs, is
+// probed again before a start uses it. An older helper exits on an unknown
+// -mntns, so every start would otherwise fail until the orchestrator restarts.
+// One start probes, the others wait for its answer.
+func startHelperCaps(helper, nsPath string) (prepareVM, direct bool) {
+	caps := helperProbes.caps.Load()
+	if caps == nil {
+		return pinnedMountNS.prepareVMOK, pinnedMountNS.directOK
+	}
+	key, ok := helperBinaryKey(helper)
+	if !ok || key == caps.key {
+		return caps.prepareVM, caps.direct
+	}
+
+	helperProbes.mu.Lock()
+	defer helperProbes.mu.Unlock()
+	if caps = helperProbes.caps.Load(); caps.key == key {
+		return caps.prepareVM, caps.direct
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), helperProbeTimeout)
+	defer cancel()
+	next := &helperCaps{key: key}
+	if out, err := exec.CommandContext(ctx, helper, "--prepare-vm", "--probe").CombinedOutput(); err != nil {
+		zap.L().Warn("replaced helper does not support --prepare-vm, falling back to the bash start script",
+			zap.String("helper", helper), zap.Error(err), zap.String("output", strings.TrimSpace(string(out))))
+	} else {
+		next.prepareVM = true
+	}
+	if next.prepareVM && prepareVMEnabled() && directHelperEnabled() {
+		if out, err := exec.CommandContext(ctx, helper, "--prepare-vm", "-mntns", nsPath, "--probe").CombinedOutput(); err != nil {
+			zap.L().Warn("replaced helper cannot enter the pinned mount namespace itself, keeping nsenter and unshare",
+				zap.String("helper", helper), zap.Error(err), zap.String("output", strings.TrimSpace(string(out))))
+		} else {
+			next.direct = true
+		}
+	}
+	zap.L().Warn("the netns exec helper binary was replaced while the orchestrator runs; probed it again",
+		zap.String("helper", helper), zap.Bool("prepare_vm", next.prepareVM), zap.Bool("direct", next.direct))
+	helperProbes.caps.Store(next)
+
+	return next.prepareVM, next.direct
 }

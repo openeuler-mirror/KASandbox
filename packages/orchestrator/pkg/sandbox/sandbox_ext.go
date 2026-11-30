@@ -44,6 +44,56 @@ func DisableSharedGuestMemory(reason error) {
 	sharedGuestMemoryDisabled.Store(true)
 }
 
+// sharedGuestMemoryRecheck bounds how often the kernel check is run again.
+const sharedGuestMemoryRecheck = 5 * time.Second
+
+var sharedGuestMemoryCheck struct {
+	check atomic.Pointer[func() error]
+
+	mu  sync.Mutex
+	at  time.Time
+	err error
+}
+
+// SetSharedGuestMemoryCheck registers the check of the running kernel that a
+// node passed at start, before DisableSharedGuestMemory would have been called.
+// A resume that would share guest memory runs it again (at most every
+// sharedGuestMemoryRecheck): the klp_uffd_hash live patch can be replaced (an
+// atomic-replace cumulative patch without it) or disabled while the
+// orchestrator runs, and the later resumes must then keep their memory private
+// again. Sandboxes already resumed keep what they have.
+func SetSharedGuestMemoryCheck(check func() error) {
+	sharedGuestMemoryCheck.check.Store(&check)
+}
+
+// sharedGuestMemoryRecheckErr returns the latest result of the registered
+// check, run again when it is older than sharedGuestMemoryRecheck, and logs
+// when the answer changes.
+func sharedGuestMemoryRecheckErr(ctx context.Context) error {
+	p := sharedGuestMemoryCheck.check.Load()
+	if p == nil {
+		return nil
+	}
+
+	c := &sharedGuestMemoryCheck
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.at.IsZero() && time.Since(c.at) < sharedGuestMemoryRecheck {
+		return c.err
+	}
+	err := (*p)()
+	switch {
+	case err != nil && c.err == nil:
+		logger.L().Error(ctx, "the kernel no longer passes the hugetlb fault mutex check: later resumes keep guest memory private "+
+			"and install pages with UFFDIO_COPY, whatever use-memfd and uffd-minor say", zap.Error(err))
+	case err == nil && c.err != nil:
+		logger.L().Warn(ctx, "the kernel passes the hugetlb fault mutex check again: use-memfd and uffd-minor take effect")
+	}
+	c.at, c.err = time.Now(), err
+
+	return err
+}
+
 // warnSharedGuestMemoryDisabled logs once that the use-memfd and uffd-minor
 // flags are ignored, and what lets them take effect.
 func warnSharedGuestMemoryDisabled(ctx context.Context) {
@@ -184,6 +234,9 @@ func (f *Factory) resumeMemfd(ctx context.Context, runtime RuntimeMetadata, conf
 	useMemfd := useMinor || f.featureFlags.BoolFlag(ctx, featureflags.UseMemFdFlag, ld)
 	if useMemfd && sharedGuestMemoryDisabled.Load() {
 		warnSharedGuestMemoryDisabled(ctx)
+		useMinor, useMemfd = false, false
+	}
+	if useMemfd && sharedGuestMemoryRecheckErr(ctx) != nil {
 		useMinor, useMemfd = false, false
 	}
 	useMemfd = useMemfd && fc.FCSupportsMemfd(config.FirecrackerConfig.FirecrackerVersion, config.FirecrackerConfig.FirecrackerPath(f.config))

@@ -3,8 +3,10 @@ package fc
 import (
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -69,4 +71,50 @@ func TestReleaseStartFilesClosesTheStartChainFiles(t *testing.T) {
 	// The fallback start chain has nothing to close.
 	(&Process{closeNetnsFD: func() {}}).ReleaseStartFiles()
 	(&Process{}).ReleaseStartFiles()
+}
+
+// writeHelper puts a fake netns exec helper at path, by a rename as a package
+// upgrade does, with an mtime of its own.
+func writeHelper(t *testing.T, path, script string, mtime time.Time) {
+	t.Helper()
+
+	tmp := path + ".new"
+	require.NoError(t, os.WriteFile(tmp, []byte("#!/bin/sh\n"+script), 0o755))
+	require.NoError(t, os.Chtimes(tmp, mtime, mtime))
+	require.NoError(t, os.Rename(tmp, path))
+}
+
+// A helper binary replaced in place while the orchestrator runs is probed
+// again before a start passes it -mntns: an older one exits on the unknown
+// option (a rollback), and a newer one gets the direct chain back.
+//
+//nolint:paralleltest // replaces the package's helper probe state
+func TestStartHelperCapsProbesAReplacedHelper(t *testing.T) {
+	t.Setenv(directHelperEnv, "1")
+	t.Setenv(prepareVMEnv, "")
+	saved := helperProbes.caps.Load()
+	t.Cleanup(func() { helperProbes.caps.Store(saved) })
+
+	const knowsMntns = `case "$*" in *--probe*) exit 0;; esac; exit 1`
+	const oldHelper = `case "$*" in *-mntns*) echo "flag provided but not defined: -mntns" >&2; exit 2;; *--probe*) exit 0;; esac; exit 1`
+	helper := filepath.Join(t.TempDir(), "fc-netns-exec")
+	now := time.Now()
+	writeHelper(t, helper, knowsMntns, now)
+
+	key, ok := helperBinaryKey(helper)
+	require.True(t, ok)
+	helperProbes.caps.Store(&helperCaps{key: key, prepareVM: true, direct: true})
+	prep, direct := startHelperCaps(helper, "/proc/self/ns/mnt")
+	require.True(t, prep)
+	require.True(t, direct, "the probed binary: no probe again")
+
+	writeHelper(t, helper, oldHelper, now.Add(time.Second))
+	prep, direct = startHelperCaps(helper, "/proc/self/ns/mnt")
+	require.True(t, prep)
+	require.False(t, direct, "the older helper must not get -mntns")
+
+	writeHelper(t, helper, knowsMntns, now.Add(2*time.Second))
+	prep, direct = startHelperCaps(helper, "/proc/self/ns/mnt")
+	require.True(t, prep)
+	require.True(t, direct, "the newer helper gets the direct chain back")
 }

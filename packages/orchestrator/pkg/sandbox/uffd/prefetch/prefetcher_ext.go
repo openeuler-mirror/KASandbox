@@ -8,9 +8,11 @@ import (
 	"os"
 	"strconv"
 	"sync/atomic"
+	"time"
 
 	"go.uber.org/zap"
 
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/block"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/uffd/userfaultfd"
 	"github.com/e2b-dev/infra/packages/shared/pkg/numaspread"
 )
@@ -126,9 +128,23 @@ type settleWaiter interface {
 	WaitSettled(ctx context.Context)
 }
 
-// prefault installs one page.
+// prefault installs one page, unless it waited in the queue too long (stale).
 func (p *Prefetcher) prefault(ctx context.Context, d prefetchData) (bool, error) {
+	if d.stale() {
+		return false, nil
+	}
+
 	return p.uffd.Prefault(ctx, d.offset, d.data)
+}
+
+// stale reports a page queued for longer than a view of a block cache stays
+// safe to read (block.ViewMaxAge). Its data is often such a view, and a cache
+// closed meanwhile (the disk-pressure eviction) keeps the view's addresses
+// reserved only for a while; after that another mapping may take them and the
+// install would copy it into the guest. A stale page is not installed but
+// counted as skipped: the guest's fault on it is served from the source then.
+func (d prefetchData) stale() bool {
+	return !d.fetchedAt.IsZero() && time.Since(d.fetchedAt) > block.ViewMaxAge()
 }
 
 // copyBatch copies the page and those already queued behind it in one go into

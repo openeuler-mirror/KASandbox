@@ -11,6 +11,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/block"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/uffd"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/uffd/userfaultfd"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
@@ -147,6 +148,30 @@ func TestCopyQueuedBatchBound(t *testing.T) {
 			require.Len(t, copyCh, tc.left)
 		})
 	}
+}
+
+// A page queued for longer than a view stays safe to read is not installed
+// from its view but left to the guest's fault; a fresh one is installed.
+//
+//nolint:paralleltest // replaces the package's copySlots
+func TestCopyQueuedSkipsAStaleView(t *testing.T) {
+	setCopySlots(t, 0)
+	p, b := newSlotPrefetcher(t, 0)
+
+	ctx, cancelRun := context.WithCancel(t.Context())
+	defer cancelRun()
+
+	copyCh := make(chan prefetchData, 1)
+	copyCh <- prefetchData{offset: 4096, fetchedAt: time.Now()}
+	stale := prefetchData{offset: 0, fetchedAt: time.Now().Add(-2 * block.ViewMaxAge())}
+
+	var copied, skipped atomic.Uint64
+	stop, busy := p.copyQueued(ctx, cancelRun, stale, copyCh, &copied, &skipped)
+	require.False(t, stop)
+	require.Nil(t, busy)
+	require.EqualValues(t, 1, b.calls.Load(), "only the fresh page is installed")
+	require.EqualValues(t, 1, copied.Load())
+	require.EqualValues(t, 1, skipped.Load())
 }
 
 // busyBackend reports the sandbox busy for the first prefault and records how

@@ -27,6 +27,8 @@ var tracer = otel.Tracer("github.com/e2b-dev/infra/packages/orchestrator/pkg/san
 type prefetchData struct {
 	offset int64
 	data   []byte
+	// fetchedAt is when data was taken from the source; see stale.
+	fetchedAt time.Time
 }
 
 // extent is a run of contiguous block indices fetched from the source in a
@@ -322,6 +324,7 @@ func (p *Prefetcher) fetchWorker(
 
 			// Fetch from source - this populates the cache. A multi-block
 			// extent is one larger sequential read spanning e.blocks pages.
+			fetchedAt := time.Now()
 			data, err := p.source.Slice(ctx, baseOffset, blockSize*int64(e.blocks))
 			if err != nil {
 				p.logger.Debug(ctx, "prefetch: failed to fetch extent",
@@ -361,7 +364,7 @@ func (p *Prefetcher) fetchWorker(
 				off := baseOffset + int64(b)*blockSize
 				sub := data[int64(b)*blockSize : int64(b+1)*blockSize]
 				select {
-				case copyCh <- prefetchData{offset: off, data: sub}:
+				case copyCh <- prefetchData{offset: off, data: sub, fetchedAt: fetchedAt}:
 				case <-ctx.Done():
 					return
 				}
