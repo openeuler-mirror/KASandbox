@@ -213,6 +213,8 @@ func (e *Engine) ContainerStatus(_ context.Context, req *runtime.ContainerStatus
 }
 
 func containerStatusFromRecord(record containerRecord) *runtime.ContainerStatus {
+	// kubelet 按日志路径前缀清理文件。存量记录也要返回受控的绝对路径。
+	logID := agentenvContainerID(record.CRISandboxID, record.Name, record.Attempt)
 	return &runtime.ContainerStatus{
 		Id: record.ContainerID,
 		Metadata: &runtime.ContainerMetadata{
@@ -226,6 +228,7 @@ func containerStatusFromRecord(record containerRecord) *runtime.ContainerStatus 
 		ExitCode:    record.ExitCode,
 		Image:       &runtime.ImageSpec{Image: record.ImageName},
 		ImageRef:    record.ImageRef,
+		LogPath:     "/var/log/agentenv/containers/" + logID + ".log",
 		Labels:      cloneStringMap(record.Labels),
 		Annotations: cloneStringMap(record.Annotations),
 	}

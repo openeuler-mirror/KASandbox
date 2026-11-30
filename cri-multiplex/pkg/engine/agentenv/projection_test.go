@@ -39,9 +39,10 @@ func TestProjectionPersistenceRollback(t *testing.T) {
 		t.Fatal(err)
 	}
 	id := created.GetContainerId()
+	wantLogPath := "/var/log/agentenv/containers/" + id + ".log"
 	info, err := e.ContainerStatus(context.Background(), &runtime.ContainerStatusRequest{ContainerId: id})
-	if err != nil || info.GetStatus().GetLogPath() != "" {
-		t.Fatal("逻辑容器不应发布虚假的日志路径")
+	if err != nil || info.GetStatus().GetLogPath() != wantLogPath {
+		t.Fatalf("CRI 日志路径 = %q，期望 %q，错误: %v", info.GetStatus().GetLogPath(), wantLogPath, err)
 	}
 	store.fail = true
 	if _, err := e.StartContainer(context.Background(), &runtime.StartContainerRequest{ContainerId: id}); err == nil {
@@ -82,6 +83,11 @@ func TestProjectionPersistenceRollback(t *testing.T) {
 	record, ok := restored.getContainer(id)
 	if !ok || record.State != containerStateExited {
 		t.Fatal("停止状态未持久化")
+	}
+	// 旧版持久化格式没有日志路径，恢复后的容器也必须可安全回收。
+	info, err = restored.ContainerStatus(context.Background(), &runtime.ContainerStatusRequest{ContainerId: id})
+	if err != nil || info.GetStatus().GetLogPath() != wantLogPath {
+		t.Fatalf("恢复后的 CRI 日志路径 = %q，期望 %q，错误: %v", info.GetStatus().GetLogPath(), wantLogPath, err)
 	}
 }
 
