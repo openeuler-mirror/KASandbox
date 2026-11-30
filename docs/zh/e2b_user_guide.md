@@ -168,8 +168,10 @@ rpmbuild -ba KASandbox.spec
 > - 产物输出到 `~/rpmbuild/RPMS/<架构>/`，可直接 `rpm -ivh` 安装。
 
 ```bash
-# 安装 RPM 后，回到快速开始继续执行「修改 .env」及后续步骤
+# 安装 RPM 后，回到快速开始继续执行「修改 .env」及后续步骤。
+# 编排栈二进制在 e2b-infra 包里，必须在 KASandbox 之后安装（见 2.2 / 2.3 / 4.1）
 rpm -ivh ~/rpmbuild/RPMS/$(uname -m)/KASandbox-*.rpm
+rpm -ivh e2b-infra-*.aarch64.rpm
 ```
 
 ### 1.6 构建 Docker 镜像（可选）
@@ -209,9 +211,12 @@ rpm -ivh ~/rpmbuild/RPMS/$(uname -m)/KASandbox-*.rpm
 ### 2.2 Nomad 模式快速上手
 
 ```bash
-# 1. 安装 RPM 包（下载地址：https://gitcode.com/src-openeuler/KASandbox/releases；或从源码构建，见第 1 章「源码编译」）
-#    安装后组件落地 /opt/e2b-infra/，下述命令均在该目录执行
+# 1. 安装 RPM 包（KASandbox 与 e2b-infra 两个包，顺序不能反；或从源码构建，见第 1 章「源码编译」）
+#    KASandbox：部署脚本、.env、helm、nomad、cri-multiplex、e2b-webhook
+#    e2b-infra：api/orchestrator/envd/client-proxy 等编排二进制、镜像配方、DB 迁移、/fc-* 资产
+#    两者都落地 /opt/e2b-infra/，下述命令均在该目录执行
 rpm -ivh KASandbox-*.aarch64.rpm        # x86_64 机器选择对应 x86_64 包
+rpm -ivh e2b-infra-*.aarch64.rpm        # Android 场景改装 e2b-infra-android-*.aarch64.rpm，见 2.4
 cd /opt/e2b-infra
 
 # 2. 修改 .env 中的 SERVER_IP 为本机 IP
@@ -245,9 +250,12 @@ python3 create_sandbox.py --server-ip <SERVER_IP>
 ### 2.3 K8S 模式快速上手
 
 ```bash
-# 1. 安装 RPM 包（下载地址：https://gitcode.com/src-openeuler/KASandbox/releases；或从源码构建，见第 1 章「源码编译」）
-#    安装后组件落地 /opt/e2b-infra/，下述命令均在该目录执行
+# 1. 安装 RPM 包（KASandbox 与 e2b-infra 两个包，顺序不能反；或从源码构建，见第 1 章「源码编译」）
+#    KASandbox：部署脚本、.env、helm、nomad、cri-multiplex、e2b-webhook
+#    e2b-infra：api/orchestrator/envd/client-proxy 等编排二进制、镜像配方、DB 迁移、/fc-* 资产
+#    两者都落地 /opt/e2b-infra/，下述命令均在该目录执行
 rpm -ivh KASandbox-*.aarch64.rpm        # x86_64 机器选择对应 x86_64 包
+rpm -ivh e2b-infra-*.aarch64.rpm        # Android 场景改装 e2b-infra-android-*.aarch64.rpm，见 2.4
 cd /opt/e2b-infra
 
 # 2. 修改 .env：SERVER_IP 为本机 IP，DEPLOY_MODE=k8s
@@ -366,7 +374,7 @@ systemctl restart e2b-orchestrator cri-multiplex
 完整的源码目录树与部署目标目录树见 [附录 C：目录结构](#附录-c目录结构)。要点如下：
 
 - 源码仓库 `deploy/` 含构建 / 部署脚本（`build.sh`、`k8s-deploy.sh`、`deploy-worker.sh` 等）、配置模板（`.env`）与 Nomad 任务定义（`nomad/`）。
-- 通过 RPM 安装后落地到 `/opt/e2b-infra/`，包含脚本、`bin/`（二进制与 Dockerfile）、`helm/`（Helm 模板）、`dep/`（部署依赖脚本副本）。
+- 通过两个 RPM（先 KASandbox、后 e2b-infra）安装后落地到 `/opt/e2b-infra/`：脚本、`.env`、`helm/`、`nomad/`、`dep/` 来自 KASandbox，`bin/` 下的编排二进制与 Dockerfile 来自 e2b-infra。
 - 所有环境变量统一在 `.env` 中配置，详见 [4.2 修改配置文件](#42-修改配置文件) 与 [附录 A：环境变量全览](#附录-a环境变量全览)。
 
 ---
@@ -387,16 +395,29 @@ systemctl restart e2b-orchestrator cri-multiplex
 
 **安装 RPM 包（第一步）**
 
-部署所有组件前，必须先安装 RPM 包，组件落地到 `/opt/e2b-infra/`：
+部署所有组件前，必须先安装**两个** RPM 包，它们共同铺满 `/opt/e2b-infra/`：
+
+| 包 | 提供内容 | 安装顺序 |
+|---|---|---|
+| `KASandbox-*.rpm` | 部署脚本（`build.sh` / `deploy.sh` / `k8s-deploy.sh` 等）、`.env` 模板、`helm/`、`nomad/`、`dep/`、`cri-multiplex`、`e2b-webhook` | 先装 |
+| `e2b-infra-*.rpm` | `api` / `orchestrator` / `envd` / `client-proxy` / `migrator` / `seed-db` / `fc-netns-exec` 等编排二进制、`bin/*.Dockerfile`、PostgreSQL 与 ClickHouse 迁移、`/fc-versions`、`/fc-kernels`、`/fc-busybox` | 后装 |
 
 ```bash
-# 从发布页下载对应架构的 RPM 包
-# https://gitcode.com/src-openeuler/KASandbox/releases
+# 两个包都从发布页取对应架构的版本：
+#   https://gitcode.com/src-openeuler/KASandbox/releases
+#   https://gitcode.com/src-openeuler/e2b-infra/releases
 rpm -ivh KASandbox-*.rpm
+rpm -ivh e2b-infra-*.rpm
 
 # 后续所有命令均在 /opt/e2b-infra/ 下执行
 cd /opt/e2b-infra
 ```
+
+> **为什么顺序不能反**：KASandbox 只铺脚本与 `cri-multiplex` / `e2b-webhook`，`bin/` 里的编排二进制由 e2b-infra 填入；e2b-infra 的 `%pre` 还会先删掉旧版 KASandbox 留在 `/opt/e2b-infra/bin/migrations` 的重复迁移（与 2026.30 自带的 `volumes`、`env deleted_at` 迁移冲突，会让 db-migrator 失败）。先装 e2b-infra 再装 KASandbox，这次清理就不会发生。
+>
+> **只装 KASandbox 会怎样**：`bin/` 里没有 `orchestrator` / `api` / `envd`，`./build.sh --install` 复制 `/usr/bin/orchestrator` 会失败，`deploy.sh` 也没有 `bin/*.Dockerfile` 可构建，集群起不来。
+>
+> Android 场景把第二个包换成 `e2b-infra-android-*.rpm`，并需要 rsync 桥接，见 [2.4](#24-安装-e2b-infra-android-变体android-沙箱场景)。
 
 ### 4.2 修改配置文件
 
@@ -2386,7 +2407,7 @@ deploy/
 
 ### C.2 部署目标目录 `/opt/e2b-infra/`
 
-通过 RPM 包安装（`rpm -ivh KASandbox-*.aarch64.rpm`）后落地，结构与源码 `deploy/` 基本一致，并额外包含构建产物：
+通过两个 RPM 包安装（先 `rpm -ivh KASandbox-*.aarch64.rpm`，再 `rpm -ivh e2b-infra-*.aarch64.rpm`）后落地：脚本与 `deploy/` 结构基本一致，`bin/` 下的编排二进制、`*.Dockerfile` 与迁移来自 e2b-infra：
 
 ```
 /opt/e2b-infra/
