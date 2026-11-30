@@ -45,7 +45,17 @@ func TestE2BOperationRoundTrip(t *testing.T) {
 		t.Fatalf("loadOperations: %v", err)
 	}
 	got, ok := ops["op-1"]
-	if !ok || got != op {
+	if !ok {
+		t.Fatalf("operation op-1 missing after reopen")
+	}
+	// time.Now() 带 monotonic 时钟读数，JSON roundtrip 后会丢掉；直接 != 比较
+	// 两个看起来完全相同的时间也会被判为不等。先按语义比较时间，再整体比较其它字段。
+	if !got.StartedAt.Equal(op.StartedAt) || !got.FinishedAt.Equal(op.FinishedAt) {
+		t.Fatalf("operation timestamps mismatch: got %v..%v want %v..%v",
+			got.StartedAt, got.FinishedAt, op.StartedAt, op.FinishedAt)
+	}
+	got.StartedAt, got.FinishedAt = op.StartedAt, op.FinishedAt
+	if got != op {
 		t.Fatalf("operation mismatch: got %+v want %+v", got, op)
 	}
 }
