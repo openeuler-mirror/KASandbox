@@ -164,7 +164,7 @@ rpmbuild -ba KASandbox.spec
 
 > **说明**：
 > - 当前版本 **1.1.0**：KASandbox 已不再区分 Android 与非 Android，RPM 名不再带 `.android` 后缀（如 `KASandbox-1.1.0-1.aarch64.rpm`）。
-> - spec 从同目录读取 `KASandbox-<src_version>.tar.gz`（本仓 `git archive` 产物）、Mooncake 分片、`tools-*.tar.gz` 等 Source；修改源码后需重新生成源码包并同步 `%global src_version`。
+> - spec 从同目录读取 `KASandbox-<src_version>.tar.gz`（当前为 `KASandbox-1.1.0.tar.gz`，由本仓 `git archive` 生成）、Mooncake 分片、`tools-*.tar.gz` 等 Source；修改源码后需重新生成源码包并同步 `%global src_version`。
 > - 产物输出到 `~/rpmbuild/RPMS/<架构>/`，可直接 `rpm -ivh` 安装。
 
 ```bash
@@ -937,7 +937,7 @@ Worker 部署依赖 Master 节点生成的安装包与证书，执行前请确�
 
 | 项目 | 默认路径 | 说明 |
 |------|----------|------|
-| e2b-infra 代码包 | `/home/e2b`（`E2B_INFRA_SRC` 可覆盖） | 待分发的部署代码包，由 [6.3 Master 节点部署](#63-master-节点部署) 步骤二生成 |
+| 安装包与 firecracker | `/home/e2b`（`E2B_INFRA_SRC` 可覆盖） | 待分发的 `KASandbox-*.rpm`、`e2b-infra-*.rpm` 与 `firecracker` 二进制。远端会先 `rpm -ivh /home/e2b/*.rpm --force` 装齐两个包，再执行 `build.sh --install-client` 与 `init-client.sh`，因此两个 RPM 缺一不可 |
 | containerd 证书 | `/etc/containerd/certs.d/<SERVER_IP>:30443` | containerd 拉取 Harbor 私有仓库所需，由 [6.3 Master 节点部署](#63-master-节点部署) 步骤三生成 |
 | Harbor 证书 | `/etc/harbor/certs/harbor.crt` | Harbor SSL 证书，由 [6.3 Master 节点部署](#63-master-节点部署) 步骤三生成 |
 | E2B API Token | `/root/.e2b/config.json` | E2B API 访问令牌，由 [6.3 Master 节点部署](#63-master-节点部署) 步骤三生成 |
@@ -957,7 +957,7 @@ Worker 部署依赖 Master 节点生成的安装包与证书，执行前请确�
 
 Worker 节点部署内容：
 
-- 分发 e2b-infra 代码包
+- 分发两个 RPM 安装包与 firecracker
 - 复制 containerd/Harbor 证书
 - 复制 E2B API Token
 - 远程执行安装和初始化
@@ -2006,11 +2006,15 @@ kubectl rollout restart deployment harbor -n e2b
 **更新 cri-multiplex（K8S only）**
 
 ```bash
-# 源码构建 cri-multiplex 二进制后
-cd /opt/e2b-infra
-cp bin/cri-multiplex /usr/local/bin/      # 替换旧二进制
+# 推荐直接用新包升级（systemd unit 的 ExecStart 指向 /opt/e2b-infra/bin/cri-multiplex）
+rpm -Uvh KASandbox-*.aarch64.rpm
 systemctl daemon-reload
 systemctl restart cri-multiplex
+
+# 或手工替换（同样要落到 /opt/e2b-infra/bin/，不要放 /usr/local/bin）
+install -m 0755 /path/to/new/cri-multiplex /opt/e2b-infra/bin/cri-multiplex
+systemctl restart cri-multiplex
+
 # 验证
 systemctl status cri-multiplex
 curl --unix-socket /run/cri-multiplex.sock http://localhost/version
@@ -2019,12 +2023,15 @@ curl --unix-socket /run/cri-multiplex.sock http://localhost/version
 **更新 Orchestrator（仅 systemd 承载模式，`ORCHESTRATOR_TYPE=systemd`）**
 
 ```bash
-# 源码编译后（rpm 安装包则 rpm -Uvh 升级）
-cd /opt/e2b-infra
-cp bin/orchestrator /usr/local/bin/orchestrator
-cp bin/orchestrator /usr/local/bin/template-manager    # 同一二进制两个名称
-cp orchestrator-run.sh /opt/e2b-infra/bin/orchestrator-run.sh
-chmod +x /opt/e2b-infra/bin/orchestrator-run.sh
+# 推荐直接用新包升级（e2b-infra 提供 bin/orchestrator 与 bin/orchestrator.Dockerfile）
+rpm -Uvh e2b-infra-*.aarch64.rpm
+systemctl daemon-reload
+systemctl restart e2b-orchestrator.service
+
+# 或手工替换：unit 的 ExecStart 是 bin/orchestrator-run.sh，后者 exec bin/orchestrator
+install -m 0755 /path/to/new/orchestrator /opt/e2b-infra/bin/orchestrator
+install -m 0755 /path/to/new/orchestrator /opt/e2b-infra/bin/template-manager   # 同一二进制两个名称
+install -m 0755 /path/to/new/orchestrator-run.sh /opt/e2b-infra/bin/orchestrator-run.sh
 systemctl daemon-reload
 systemctl restart e2b-orchestrator.service
 systemctl status e2b-orchestrator.service
