@@ -72,6 +72,7 @@ type Process interface {
 		metaOut *utils.SetOnce[*header.DiffMetadata],
 		dedupInflightServe bool,
 		keepMemfdOpen bool,
+		skipBase block.ReadonlyDevice,
 	) (block.DiffSource, error)
 	ResumeVM(ctx context.Context) error
 	OrdinarySnapshotEpoch() uint64

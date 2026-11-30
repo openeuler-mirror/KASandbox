@@ -29,7 +29,7 @@ func TestProcessStopWaitsForExitOfReapedProcess(t *testing.T) {
 
 	p := &Process{
 		cmd:         cmd,
-		Exit:        utils.NewErrorOnce(),
+		exit:        utils.NewErrorOnce(),
 		files:       &storage.SandboxFiles{SandboxID: "test"},
 		metricsPath: filepath.Join(t.TempDir(), "metrics.fifo"),
 	}
@@ -43,7 +43,7 @@ func TestProcessStopWaitsForExitOfReapedProcess(t *testing.T) {
 	case <-time.After(100 * time.Millisecond):
 	}
 
-	p.Exit.SetError(nil)
+	p.exit.SetError(nil)
 
 	select {
 	case err := <-stopped:
@@ -95,7 +95,7 @@ func TestProcessStopRecordsExitOfProcessThatNeverStarted(t *testing.T) {
 				firecrackerSocketPath: filepath.Join(dir, "fc.sock"),
 				metricsPath:           filepath.Join(tt.fifoDir(dir), "metrics.fifo"),
 				files:                 &storage.SandboxFiles{SandboxID: "test"},
-				Exit:                  utils.NewErrorOnce(),
+				exit:                  utils.NewErrorOnce(),
 			}
 
 			if tt.configure {
@@ -106,7 +106,7 @@ func TestProcessStopRecordsExitOfProcessThatNeverStarted(t *testing.T) {
 			stopped := make(chan error, 1)
 			go func() {
 				err := p.Stop(context.WithoutCancel(t.Context()))
-				<-p.Exit.Done()
+				<-p.exit.Done()
 				stopped <- err
 			}()
 
@@ -116,7 +116,7 @@ func TestProcessStopRecordsExitOfProcessThatNeverStarted(t *testing.T) {
 			case <-time.After(5 * time.Second):
 				t.Fatal("the exit of a process that never started was not recorded")
 			}
-			require.ErrorContains(t, p.Exit.Error(), "fc process not started")
+			require.ErrorContains(t, p.exit.Error(), "fc process not started")
 		})
 	}
 }

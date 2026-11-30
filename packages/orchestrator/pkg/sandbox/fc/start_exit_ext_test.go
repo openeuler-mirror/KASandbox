@@ -113,7 +113,7 @@ func newStartTestProcess(t *testing.T, script string) *Process {
 		firecrackerSocketPath: filepath.Join(dir, "fc.sock"),
 		metricsPath:           filepath.Join(dir, "metrics.fifo"),
 		files:                 &storage.SandboxFiles{SandboxID: "test"},
-		Exit:                  utils.NewErrorOnce(),
+		exit:                  utils.NewErrorOnce(),
 	}
 }
 
@@ -152,7 +152,7 @@ func TestConfigureReportsProcessKilledByOwnSignal(t *testing.T) {
 	assert.Contains(t, startExit.Output, "API thread spawn failed.")
 	assert.Contains(t, err.Error(), "error waiting for fc process")
 	assert.Same(t, startExit, p.startExit.Load())
-	require.Error(t, p.Exit.Wait())
+	require.Error(t, p.exit.Wait())
 }
 
 // The launch helper that dies before its exec, as fc-netns-exec does when the
@@ -227,7 +227,7 @@ func TestConfigureDoesNotReportOurCancellation(t *testing.T) {
 	var startExit *StartExitError
 	require.NotErrorAs(t, err, &startExit)
 	assert.Nil(t, p.startExit.Load())
-	require.ErrorContains(t, p.Exit.Wait(), "exit status 3")
+	require.ErrorContains(t, p.exit.Wait(), "exit status 3")
 }
 
 func TestFinishStart(t *testing.T) {
@@ -282,7 +282,7 @@ func TestFinishStart(t *testing.T) {
 
 		loadErr := vcpuSpawnErr("Resource temporarily unavailable (os error 11)")
 
-		p := &Process{cmd: &exec.Cmd{}, Exit: utils.NewErrorOnce()}
+		p := &Process{cmd: &exec.Cmd{}, exit: utils.NewErrorOnce()}
 		err := p.finishStart(loadErr, false)
 
 		var got *StartExitError
@@ -299,9 +299,9 @@ func TestFinishStart(t *testing.T) {
 		cmd := exec.Command("true")
 		require.NoError(t, cmd.Run())
 
-		p := &Process{cmd: cmd, Exit: utils.NewErrorOnce()}
+		p := &Process{cmd: cmd, exit: utils.NewErrorOnce()}
 		_, _ = p.startOutput.Write([]byte("runtime: failed to create new OS thread (have 2 already; errno=11)\n"))
-		p.Exit.SetError(nil)
+		p.exit.SetError(nil)
 
 		err := p.finishStart(apiErr, false)
 

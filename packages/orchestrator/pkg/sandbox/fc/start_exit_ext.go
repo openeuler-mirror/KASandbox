@@ -169,7 +169,7 @@ func (p *Process) finishStart(err error, vmRunning bool) error {
 // recorded, else nil.
 func (p *Process) exitState() *os.ProcessState {
 	select {
-	case <-p.Exit.Done():
+	case <-p.exit.Done():
 		return p.processState()
 	default:
 		return nil

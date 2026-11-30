@@ -132,7 +132,7 @@ func TestConfigureExitNetpollRecordsExit(t *testing.T) {
 	require.Error(t, err)
 
 	select {
-	case <-p.Exit.Done():
+	case <-p.exit.Done():
 	case <-time.After(5 * time.Second):
 		t.Fatal("exit was not recorded")
 	}

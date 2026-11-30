@@ -185,7 +185,7 @@ func (s *Sandbox) stopDeferringExit(ctx context.Context) error {
 	s.cleanup.armFCExit(s.Runtime.SandboxID)
 
 	_, endFcStop := perftrace.Phase(ctx, "fc stop")
-	waitExit, fcStopErr := s.process.StopNoWait(ctx)
+	waitExit, fcStopErr := s.stopNoWait(ctx)
 	endFcStop()
 
 	// No cgroup kill here: it would SIGKILL Firecracker right after the
@@ -212,7 +212,7 @@ func (s *Sandbox) stopFCUntilPauseBurst(ctx context.Context, burst <-chan struct
 		return false, s.process.Stop(ctx)
 	}
 
-	waitExit, err := s.process.StopNoWait(ctx)
+	waitExit, err := s.stopNoWait(ctx)
 	if waitExit == nil {
 		return false, err
 	}
@@ -262,7 +262,7 @@ func (s *Sandbox) finishFCExit(ctx context.Context, waitExit func() error) {
 			// hand the slot, tap and NBD device to the next sandbox while
 			// this Firecracker still holds them, so wait for the real exit.
 			logger.L().Warn(ctx, "background wait for fc exit failed, waiting for the process to exit", zap.Error(err), logger.WithSandboxID(s.Runtime.SandboxID))
-			<-s.process.Exit.Done()
+			<-s.process.Exit().Done()
 		}
 	}
 
@@ -277,4 +277,14 @@ func gateRootfsOnFCExit(p rootfs.Provider, cleanup *Cleanup) {
 	if g, ok := p.(interface{ SetExitWait(func(context.Context)) }); ok {
 		g.SetExitWait(cleanup.waitFCExit)
 	}
+}
+
+// stopNoWait signals the VMM to stop and returns the wait for its exit; nil
+// when it has already stopped. A VMM other than Firecracker stops fully here.
+func (s *Sandbox) stopNoWait(ctx context.Context) (func() error, error) {
+	if p := s.fcProcess(); p != nil {
+		return p.StopNoWait(ctx)
+	}
+
+	return nil, s.process.Stop(ctx)
 }

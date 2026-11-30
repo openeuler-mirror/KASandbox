@@ -28,7 +28,7 @@ func TestConfigureReturnsWhenFirecrackerIsKilled(t *testing.T) {
 		firecrackerSocketPath: filepath.Join(dir, "fc.sock"),
 		metricsPath:           filepath.Join(dir, "metrics.fifo"),
 		files:                 &storage.SandboxFiles{SandboxID: "test"},
-		Exit:                  utils.NewErrorOnce(),
+		exit:                  utils.NewErrorOnce(),
 	}
 
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Millisecond)

@@ -742,7 +742,7 @@ func (p *Process) StopNoWait(ctx context.Context) (func() error, error) {
 		// stop, like the sandbox stop with a context that is never canceled,
 		// waits forever.
 		err := errors.New("fc process not started")
-		p.Exit.SetError(err)
+		p.exit.SetError(err)
 
 		return nil, err
 	}
@@ -806,7 +806,7 @@ func (p *Process) StopNoWait(ctx context.Context) (func() error, error) {
 			defer killDeadline.Stop()
 
 			select {
-			case <-p.Exit.Done():
+			case <-p.exit.Done():
 				return nil
 			case <-killDeadline.C:
 				return fmt.Errorf("fc process %d still exists after SIGKILL", pid)

@@ -14,5 +14,7 @@ func (s *Sandbox) FirecrackerSupportsCheckpoints() bool {
 // TrackDirtyPages reports whether the sandbox's VM was started with dirty page
 // tracking armed, which an incremental checkpoint needs.
 func (s *Sandbox) TrackDirtyPages() bool {
-	return s.process != nil && s.process.TrackDirtyPages()
+	p := s.fcProcess()
+
+	return p != nil && p.TrackDirtyPages()
 }

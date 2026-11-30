@@ -175,6 +175,7 @@ func (p *Process) ExportMemory(
 	_ *utils.SetOnce[*header.DiffMetadata],
 	_ bool,
 	_ bool,
+	_ block.ReadonlyDevice,
 ) (block.DiffSource, error) {
 	mappings, err := p.queryMemoryMappings(ctx)
 	if err != nil {
