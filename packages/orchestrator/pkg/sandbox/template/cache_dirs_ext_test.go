@@ -82,15 +82,14 @@ func TestEvictionRemovesTheTemplateCacheDirectories(t *testing.T) {
 func TestGetTemplateOfACachedBuildCreatesNoDirectory(t *testing.T) {
 	t.Parallel()
 
-	if os.Geteuid() == 0 {
-		t.Skip("directory permissions do not apply to root")
-	}
-
 	c, config := newDirsTestCache(t)
 	buildID := uuid.NewString()
 	tmpl := cachedTemplate(t, c, config, buildID, templateExpiration)
 
 	cacheDir := filepath.Join(config.StorageConfig.TemplateCacheDir, buildID, "cache")
+	// Without root a directory that cannot be written makes a creation fail
+	// loudly; root ignores the mode, and the entries checked below still show
+	// a directory that was created.
 	require.NoError(t, os.Chmod(cacheDir, 0o500))
 	t.Cleanup(func() { _ = os.Chmod(cacheDir, 0o700) })
 

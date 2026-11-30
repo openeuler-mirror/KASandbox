@@ -81,16 +81,10 @@ func TestStoreFileLinkFailsBack(t *testing.T) {
 	dir := t.TempDir()
 	src := filepath.Join(dir, "cache-diff")
 	require.NoError(t, os.WriteFile(src, []byte("x"), 0o644))
-	objDir := filepath.Join(dir, "build-id")
-	require.NoError(t, os.Mkdir(objDir, 0o755))
-	dst := filepath.Join(objDir, MemfileName)
+	// A directory the link cannot be made in makes the caller copy: one that
+	// does not exist, which fails for root too, where a mode would not.
+	dst := filepath.Join(dir, "build-id-not-created", MemfileName)
 
-	// A directory the link cannot be made in makes the caller copy.
-	require.NoError(t, os.Chmod(objDir, 0o555))
-	t.Cleanup(func() { _ = os.Chmod(objDir, 0o755) })
-	if os.Geteuid() == 0 {
-		t.Skip("root ignores the directory mode")
-	}
 	_, linked := storeFileLink(src, dst)
 	require.False(t, linked)
 	require.NoFileExists(t, dst)

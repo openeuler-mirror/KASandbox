@@ -49,30 +49,11 @@ func connectNetlink(idx uint32, socks []*os.File, size uint64, cf nbdnl.ClientFl
 		return 0, err
 	}
 
-	e := netlink.NewAttributeEncoder()
-	if idx != nbdnl.IndexAny {
-		e.Uint32(nbdGenlAttrIndex, idx)
+	fds := make([]uint32, len(socks))
+	for i, s := range socks {
+		fds[i] = uint32(s.Fd())
 	}
-	e.Uint64(nbdGenlAttrSizeBytes, size)
-	e.Do(nbdGenlAttrSockets, func() ([]byte, error) {
-		se := netlink.NewAttributeEncoder()
-		for _, s := range socks {
-			se.Do(nbdGenlSockItem, func() ([]byte, error) {
-				fe := netlink.NewAttributeEncoder()
-				fe.Uint32(nbdGenlSockFD, uint32(s.Fd()))
-
-				return fe.Encode()
-			})
-		}
-
-		return se.Encode()
-	})
-	e.Uint64(nbdGenlAttrClientFlags, uint64(cf))
-	e.Uint64(nbdGenlAttrServerFlags, uint64(sf))
-	for _, o := range opts {
-		o(e)
-	}
-	body, err := e.Encode()
+	body, err := connectBody(idx, fds, size, cf, sf, opts...)
 	if err != nil {
 		return 0, err
 	}
@@ -104,4 +85,35 @@ func connectNetlink(idx uint32, socks []*os.File, size uint64, cf nbdnl.ClientFl
 	}
 
 	return idx, nil
+}
+
+// connectBody encodes the attributes of an NBD_CMD_CONNECT request as
+// nbdnl.Connect does: the index unless any, the size, the sockets nested as
+// items holding one descriptor each, the client and server flags, then opts.
+func connectBody(idx uint32, fds []uint32, size uint64, cf nbdnl.ClientFlags, sf nbdnl.ServerFlags, opts ...nbdnl.ConnectOption) ([]byte, error) {
+	e := netlink.NewAttributeEncoder()
+	if idx != nbdnl.IndexAny {
+		e.Uint32(nbdGenlAttrIndex, idx)
+	}
+	e.Uint64(nbdGenlAttrSizeBytes, size)
+	e.Do(nbdGenlAttrSockets, func() ([]byte, error) {
+		se := netlink.NewAttributeEncoder()
+		for _, fd := range fds {
+			se.Do(nbdGenlSockItem, func() ([]byte, error) {
+				fe := netlink.NewAttributeEncoder()
+				fe.Uint32(nbdGenlSockFD, fd)
+
+				return fe.Encode()
+			})
+		}
+
+		return se.Encode()
+	})
+	e.Uint64(nbdGenlAttrClientFlags, uint64(cf))
+	e.Uint64(nbdGenlAttrServerFlags, uint64(sf))
+	for _, o := range opts {
+		o(e)
+	}
+
+	return e.Encode()
 }

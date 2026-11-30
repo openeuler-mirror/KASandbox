@@ -20,7 +20,7 @@ func ReclaimLeakedSlots(netnsDir string, config Config, egressProxy EgressProxy)
 		failures = append(failures, err)
 	}
 
-	reclaimed := 0
+	leaked := make([]*Slot, 0, len(slots))
 	for _, idx := range slots {
 		slot, err := NewSlot(fmt.Sprintf("startup-reclaim-%d", idx), idx, config, egressProxy)
 		if err != nil {
@@ -29,14 +29,10 @@ func ReclaimLeakedSlots(netnsDir string, config Config, egressProxy EgressProxy)
 			continue
 		}
 
-		if err := slot.RemoveNetwork(); err != nil {
-			failures = append(failures, fmt.Errorf("failed to remove network slot %d: %w", idx, err))
-
-			continue
-		}
-
-		reclaimed++
+		leaked = append(leaked, slot)
 	}
 
-	return reclaimed, failures
+	reclaimed, removeFailures := removeLeakedSlots(leaked)
+
+	return reclaimed, append(failures, removeFailures...)
 }

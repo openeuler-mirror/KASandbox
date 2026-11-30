@@ -242,6 +242,22 @@ remains (`pgrep -x firecracker`), no NBD device is connected
 (`cat /sys/block/nbd*/pid` finds nothing), and `HugePages_Free` in
 `/proc/meminfo` is back to `HugePages_Total` once no sandbox runs.
 
+The node serves again only once this reclaim is done. `startup resource
+reclaim completed` gives what it took back and how long each step took
+(`took`). On Kunpeng 950, after a SIGKILL with 60 sandboxes, the reclaim took
+9 s, most of it the network slots of the whole pool (removed with one
+iptables-restore per table, then 16 at a time), and the node was ready 73 s
+after the kill: nomad waits about 16 s before it starts the task again, and
+the api's gRPC connection to the node reconnects after a backoff that grows
+with the time the node was away.
+
+A graceful stop (SIGTERM, as nomad sends it) first drains: the node reports
+ShuttingDown, so the api places no new sandbox on it, and waits for the live
+ones to end by themselves; it does not stop them. A node with sandboxes running therefore waits until the job's
+`kill_timeout` and is then killed together with them (10 minutes in the
+benchmark job). Before restarting a node, pause or delete its sandboxes; the
+drain then ends within seconds and the restart took about a minute.
+
 ## Benchmark configuration
 
 The Kunpeng 950 benchmarks of this tree ran the orchestrator with the following

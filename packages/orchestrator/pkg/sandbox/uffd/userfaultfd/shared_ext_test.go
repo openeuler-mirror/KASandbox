@@ -4,6 +4,7 @@ package userfaultfd
 
 import (
 	"context"
+	"errors"
 	"os"
 	"syscall"
 	"testing"
@@ -134,6 +135,9 @@ func TestSharedMemoryPrefaultMapsPagesOnce(t *testing.T) {
 	addr := uintptr(unsafe.Pointer(&guest[0]))
 
 	fd, err := newFd(syscall.O_CLOEXEC | syscall.O_NONBLOCK)
+	if errors.Is(err, unix.EPERM) {
+		t.Skipf("userfaultfd is refused (vm.unprivileged_userfaultfd=0 without CAP_SYS_PTRACE): %v", err)
+	}
 	require.NoError(t, err)
 	require.NoError(t, configureApi(fd, pagesize, false, true))
 	if err := register(fd, addr, size, UFFDIO_REGISTER_MODE_MISSING|UFFDIO_REGISTER_MODE_MINOR); err != nil {

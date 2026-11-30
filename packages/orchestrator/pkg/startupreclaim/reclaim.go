@@ -5,6 +5,7 @@ package startupreclaim
 import (
 	"context"
 	"os"
+	"time"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -119,14 +120,19 @@ func Run(ctx context.Context, config Config) Summary {
 		}},
 	}
 
+	// How long each step took: the node serves only after all of them.
+	took := make(map[string]string, len(reclaimers))
 	for _, r := range reclaimers {
+		start := time.Now()
 		reclaimed, failures := r.reclaim(ctx)
+		took[r.resource] = time.Since(start).Round(time.Millisecond).String()
 		record(ctx, &summary, r.resource, reclaimed, failures)
 	}
 
 	fields := []zap.Field{
 		zap.Any("reclaimed", summary.Reclaimed),
 		zap.Any("failed", summary.Failed),
+		zap.Any("took", took),
 		zap.Int("total_reclaimed", summary.totalReclaimed()),
 		zap.Int("total_failed", summary.totalFailed()),
 	}
