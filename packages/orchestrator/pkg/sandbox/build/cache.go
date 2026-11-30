@@ -340,6 +340,9 @@ func (s *DiffStore) deleteOldestFromCache(ctx context.Context) (suc bool, e erro
 			logger.L().Warn(ctx, "failed to get size of deleted item from cache", zap.Error(err))
 			sfSize = fallbackDiffSize
 		}
+		if evictionFreesNothing(sfSize) { // cache_evict_ext.go
+			return true
+		}
 
 		s.scheduleDelete(ctx, item.Key(), sfSize)
 

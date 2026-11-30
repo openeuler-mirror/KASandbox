@@ -21,3 +21,14 @@ var fcCheckpointSupport sync.Map
 func FCSupportsCheckpoints(fcPath string) bool {
 	return firecrackerHas(&fcCheckpointSupport, fcPath, "dirty_bitmap_path")
 }
+
+var fcSyncWPSupport sync.Map
+
+// FCSupportsSyncWP reports whether the Firecracker binary at fcPath takes
+// use_sync_wp in the memory backend of a snapshot load. The Firecracker of this
+// tree does not: fc-versions patch 0001 removes it, and its MemBackendConfig
+// rejects unknown fields, so a load asking for it fails with 400 on every
+// resume. The field name is the marker, as for FCSupportsCheckpoints.
+func FCSupportsSyncWP(fcPath string) bool {
+	return firecrackerHas(&fcSyncWPSupport, fcPath, "use_sync_wp")
+}

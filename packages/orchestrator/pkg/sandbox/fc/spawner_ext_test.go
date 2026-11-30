@@ -5,8 +5,11 @@ package fc
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"slices"
@@ -18,6 +21,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 )
 
 // The spawner is this test binary executed again: its init sees
@@ -319,4 +323,125 @@ func TestSpawnPhasesKeepOrder(t *testing.T) {
 		RecvNS: now.Add(-time.Microsecond).UnixNano(), ForkNS: now.UnixNano(), DoneNS: now.Add(500 * time.Microsecond).UnixNano(),
 	})
 	spawnPhases(context.Background(), now, now, spawnReply{})
+}
+
+// A reply that comes after the start gave up waiting reports a child that
+// nobody waits for any more: it is killed and reaped, not left running.
+func TestSpawnerKillsAChildReportedAfterTheTimeout(t *testing.T) {
+	saved := spawnerReplyTimeout
+	spawnerReplyTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { spawnerReplyTimeout = saved })
+
+	// A spawner of our own that answers only when the test says so.
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET|unix.SOCK_CLOEXEC, 0)
+	require.NoError(t, err)
+	peer := os.NewFile(uintptr(fds[1]), "fc-spawner-peer")
+	defer peer.Close()
+	ours := os.NewFile(uintptr(fds[0]), "fc-spawner-ctl")
+	c, err := net.FileConn(ours)
+	ours.Close()
+	require.NoError(t, err)
+	s := newSpawnerClient(c.(*net.UnixConn))
+	defer s.conn.Close()
+	go s.readReplies()
+
+	devNull, err := os.Open(os.DevNull)
+	require.NoError(t, err)
+	defer devNull.Close()
+	_, sent, err := s.spawn(spawnRequest{Path: "/bin/true", Args: []string{"true"}},
+		[]*os.File{devNull, devNull, devNull})
+	require.True(t, sent)
+	require.EqualError(t, err, "fc spawner did not answer")
+
+	buf := make([]byte, spawnerMaxRequest)
+	oob := make([]byte, unix.CmsgSpace(spawnerMaxFiles*4))
+	n, oobn, _, _, err := unix.Recvmsg(int(peer.Fd()), buf, oob, unix.MSG_CMSG_CLOEXEC)
+	require.NoError(t, err)
+	received, err := receivedFiles(oob[:oobn])
+	require.NoError(t, err)
+	for _, fd := range received {
+		unix.Close(fd)
+	}
+	var req spawnRequest
+	require.NoError(t, json.Unmarshal(buf[:n], &req))
+
+	// The late answer reports a child of this process, as a CLONE_PARENT fork
+	// of the spawner is.
+	sleep, err := exec.LookPath("sleep")
+	require.NoError(t, err)
+	pid, err := syscall.ForkExec(sleep, []string{"sleep", "60"}, &syscall.ProcAttr{})
+	require.NoError(t, err)
+	b, err := json.Marshal(spawnReply{ID: req.ID, Pid: pid})
+	require.NoError(t, err)
+	_, err = unix.Write(int(peer.Fd()), b)
+	require.NoError(t, err)
+
+	// kill(pid, 0) still finds a zombie: ESRCH means killed and reaped.
+	require.Eventually(t, func() bool { return errors.Is(unix.Kill(pid, 0), unix.ESRCH) },
+		10*time.Second, 10*time.Millisecond, "the late child %d is still there", pid)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	require.Empty(t, s.pending)
+	require.Empty(t, s.abandoned)
+}
+
+// A reply the spawner wrote before it exited still reaches its start: the
+// exit is handled once the socket is read to its end, not before.
+func TestSpawnerExitKeepsTheRepliesAlreadySent(t *testing.T) {
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET|unix.SOCK_CLOEXEC, 0)
+	require.NoError(t, err)
+	peer := os.NewFile(uintptr(fds[1]), "fc-spawner-peer")
+	ours := os.NewFile(uintptr(fds[0]), "fc-spawner-ctl")
+	c, err := net.FileConn(ours)
+	ours.Close()
+	require.NoError(t, err)
+	s := newSpawnerClient(c.(*net.UnixConn))
+
+	devNull, err := os.Open(os.DevNull)
+	require.NoError(t, err)
+	defer devNull.Close()
+	type result struct {
+		r   spawnReply
+		err error
+	}
+	got := make(chan result, 1)
+	go func() {
+		r, _, err := s.spawn(spawnRequest{Path: "/bin/true", Args: []string{"true"}}, []*os.File{devNull, devNull, devNull})
+		got <- result{r, err}
+	}()
+
+	// The spawner reads the request, answers it and exits.
+	buf := make([]byte, spawnerMaxRequest)
+	oob := make([]byte, unix.CmsgSpace(spawnerMaxFiles*4))
+	n, oobn, _, _, err := unix.Recvmsg(int(peer.Fd()), buf, oob, unix.MSG_CMSG_CLOEXEC)
+	require.NoError(t, err)
+	received, err := receivedFiles(oob[:oobn])
+	require.NoError(t, err)
+	for _, fd := range received {
+		unix.Close(fd)
+	}
+	var req spawnRequest
+	require.NoError(t, json.Unmarshal(buf[:n], &req))
+	b, err := json.Marshal(spawnReply{ID: req.ID, Pid: 4242})
+	require.NoError(t, err)
+	_, err = unix.Write(int(peer.Fd()), b)
+	require.NoError(t, err)
+	require.NoError(t, peer.Close())
+
+	// Its exit is seen before its replies are read.
+	exited := make(chan struct{})
+	go func() {
+		s.spawnerExited(errors.New("exit status 2"))
+		close(exited)
+	}()
+	time.Sleep(20 * time.Millisecond)
+	go s.readReplies()
+
+	res := <-got
+	require.NoError(t, res.err)
+	require.Equal(t, 4242, res.r.Pid)
+	<-exited
+	_, sent, err := s.spawn(spawnRequest{Path: "/bin/true"}, []*os.File{devNull, devNull, devNull})
+	require.ErrorIs(t, err, errSpawnerGone)
+	require.False(t, sent, "a later start falls back to a local one")
 }

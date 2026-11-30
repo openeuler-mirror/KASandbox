@@ -1,6 +1,7 @@
 package fc
 
 import (
+	"os"
 	"os/exec"
 	"strings"
 	"testing"
@@ -35,4 +36,37 @@ func TestHolderScriptDropsDockerOverlays(t *testing.T) {
 	out, err := cmd.Output()
 	require.NoError(t, err)
 	require.Equal(t, "/var/lib/docker/overlay2/aaa/merged\n/home/docker/overlay2/0b83e99d68d3/merged\n", string(out))
+}
+
+// A Firecracker that is never started still gives back the netns fd and the
+// TAP queue: ReleaseStartFiles closes the parent's copies, once, and does
+// nothing after the start already closed them.
+func TestReleaseStartFilesClosesTheStartChainFiles(t *testing.T) {
+	t.Parallel()
+	for _, withTap := range []bool{false, true} {
+		netnsFile, err := os.Open(os.DevNull)
+		require.NoError(t, err)
+		var tapQueue *os.File
+		if withTap {
+			tapQueue, err = os.Open(os.DevNull)
+			require.NoError(t, err)
+		}
+
+		cmd := exec.Command("true")
+		cmd.ExtraFiles = []*os.File{netnsFile}
+		p := &Process{closeNetnsFD: extendStartCommand(cmd, netnsFile, tapQueue)}
+
+		p.ReleaseStartFiles()
+		require.ErrorIs(t, netnsFile.Close(), os.ErrClosed)
+		if withTap {
+			require.ErrorIs(t, tapQueue.Close(), os.ErrClosed)
+		}
+		// Called again from the cleanup after configure closed them.
+		p.ReleaseStartFiles()
+		p.closeNetnsFD()
+	}
+
+	// The fallback start chain has nothing to close.
+	(&Process{closeNetnsFD: func() {}}).ReleaseStartFiles()
+	(&Process{}).ReleaseStartFiles()
 }

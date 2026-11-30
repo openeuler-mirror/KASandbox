@@ -1734,6 +1734,9 @@ func (f *Factory) resumeSandbox(
 			zap.String("proxy_addr", androidServices.ADBAddress),
 		)
 	}
+	// Before the slot returns: a resume failing before Firecracker starts
+	// must not keep its netns fd and TAP queue (sandbox_ext.go).
+	cleanup.AddNoContext(ctx, func() error { releaseStartFiles(fcHandle); return nil })
 
 	// "resume VM" covers the time from the FC process object being ready until
 	// the VM runs again; the phases in fcHandle.Resume nest under it through
@@ -1816,7 +1819,7 @@ func (f *Factory) resumeSandbox(
 	// The operator must only enable the flag where the deployed FC accepts
 	// use_sync_wp: FC's MemBackendConfig is deny_unknown_fields, so a mismatch
 	// fails the snapshot load loudly instead of silently downgrading.
-	useSyncWP := f.featureFlags.BoolFlag(ctx, featureflags.UseSyncWPFlag, sandboxLDContext(runtime, config))
+	useSyncWP := f.resumeSyncWP(ctx, f.featureFlags.BoolFlag(ctx, featureflags.UseSyncWPFlag, sandboxLDContext(runtime, config)), config) // sandbox_ext.go
 	// Throwaway resumes (e.g. the pause-resume prefetch harvest) promise "no
 	// per-sandbox metrics" and never pause, so counting them would inflate the
 	// wp_mode denominator with resumes that can never contribute wp_resolve or

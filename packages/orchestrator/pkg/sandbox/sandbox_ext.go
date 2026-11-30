@@ -192,6 +192,31 @@ func (f *Factory) resumeMemfd(ctx context.Context, runtime RuntimeMetadata, conf
 	return useMemfd
 }
 
+var syncWPUnsupportedWarned sync.Once
+
+// resumeSyncWP is the use-sync-wp flag of a resume, kept only when the
+// Firecracker binary takes use_sync_wp (fc.FCSupportsSyncWP). The Firecracker of
+// this tree has none, and a snapshot load that asks for it fails, every resume
+// of every sandbox the flag reaches; without it the resume uses WP_ASYNC, the
+// default, and so do the features built on it (in-place checkpoint, tracker
+// dirty pages, deferred memory export). The binary is read only when the flag
+// is on.
+func (f *Factory) resumeSyncWP(ctx context.Context, flagOn bool, config *Config) bool {
+	if !flagOn {
+		return false
+	}
+	fcPath := config.FirecrackerConfig.FirecrackerPath(f.config)
+	if fc.FCSupportsSyncWP(fcPath) {
+		return true
+	}
+	syncWPUnsupportedWarned.Do(func() {
+		logger.L().Warn(ctx, "use-sync-wp is on but the Firecracker binary has no use_sync_wp, resuming with WP_ASYNC",
+			zap.String("firecracker", fcPath))
+	})
+
+	return false
+}
+
 // fcExitDeferral reports whether a stop leaves the Firecracker exit to the
 // background right away, and otherwise the channel closed when a burst of
 // pauses starts (E2B_PAUSE_DEFER_FC_EXIT); a sandbox without cleanup does not
@@ -245,4 +270,14 @@ type memorySnapshotExt struct {
 	// export stop queueing for the slots it shares with other exports; see
 	// ExpediteExport.
 	expedite func()
+}
+
+// releaseStartFiles closes the parent's copies of the descriptors a VM process
+// was to be started with (fc.Process.ReleaseStartFiles), for a process that
+// never started. Taken as any, so that it also serves a VMM interface whose
+// other implementations have no such descriptors and nothing to close.
+func releaseStartFiles(process any) {
+	if p, ok := process.(interface{ ReleaseStartFiles() }); ok {
+		p.ReleaseStartFiles()
+	}
 }

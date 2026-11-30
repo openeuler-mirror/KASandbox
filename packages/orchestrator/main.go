@@ -41,8 +41,9 @@ func applyTestFlagOverrides() {
 
 	// Offline / local overrides when LaunchDarkly is unavailable. use-sync-wp /
 	// in-place / defer-memory-export need an FC that accepts use_sync_wp —
-	// stock v1.14.4 rejects it, so leave those off unless a patched FC is
-	// deployed. Prefetch harvest/consume + pause-wait-* are safe on 6.6.
+	// stock v1.14.4 and the FC of fc-versions (patch 0001) reject it, and a
+	// resume with such an FC uses WP_ASYNC instead (Factory.resumeSyncWP).
+	// Prefetch harvest/consume + pause-wait-* are safe on 6.6.
 	overrideBool := func(env string, flag featureflags.BoolFlag) {
 		switch strings.ToLower(os.Getenv(env)) {
 		case "1", "true", "yes", "on":

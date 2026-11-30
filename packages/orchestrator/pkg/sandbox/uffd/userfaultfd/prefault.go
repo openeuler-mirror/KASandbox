@@ -43,15 +43,14 @@ func (u *Userfaultfd) Prefault(ctx context.Context, offset int64, data []byte) (
 		(*h)(0, faultPhaseBeforePrefaultRLock)
 	}
 
-	// Wait for a slot before settleRequests.RLock, so a waiting prefault does
-	// not hold off Close.
-	if u.shared != nil && minorPrefetchSlots != nil {
-		minorPrefetchSlots <- struct{}{}
-		defer func() { <-minorPrefetchSlots }()
-	}
+	// settleRequests.RLock, and a minor slot before it (prefault_ext.go).
+	unlock, lockErr := u.lockForPrefault(ctx)
+	if lockErr != nil {
+		record = false
 
-	u.settleRequests.RLock()
-	defer u.settleRequests.RUnlock()
+		return false, lockErr
+	}
+	defer unlock()
 
 	// Close() sets closed under Lock(). Seeing it here under RLock means the
 	// fd is already closed and its number may have been recycled by the OS —

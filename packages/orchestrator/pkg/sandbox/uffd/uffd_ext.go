@@ -21,6 +21,15 @@ func (u *Uffd) SetSharedGuestMemory(v bool) {
 	u.sharedGuestMemory.Store(v)
 }
 
+// WaitSettled waits, holding nothing, until no writer holds or wants the
+// handler's settleRequests; see userfaultfd.ErrPrefaultBusy. It returns at
+// once if the handler is not there.
+func (u *Uffd) WaitSettled(ctx context.Context) {
+	if handler, err := u.handler.WaitWithContext(ctx); err == nil {
+		handler.WaitSettled()
+	}
+}
+
 // minorFallbackWarned keeps the warning that Firecracker did not register the
 // guest memory for minor faults to one per process: its cause (the kernel, the
 // Firecracker build or the template's page size) repeats on every resume, so

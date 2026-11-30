@@ -617,9 +617,7 @@ var (
 
 	// MaxStartingInstancesPerNode limits concurrent sandbox start/resume operations on a single orchestrator node.
 	// Must be > 0.
-	// The default is effectively no limit, so a production node never turns
-	// starts away for want of a slot; benchmarks set MAX_STARTING_INSTANCES_PER_NODE.
-	MaxStartingInstancesPerNode = NewIntFlag("max-starting-instances-per-node", 100000)
+	MaxStartingInstancesPerNode = NewIntFlag("max-starting-instances-per-node", 30)
 
 	// MaxConcurrentEvictions caps the number of sandbox evictions that can run
 	// in parallel per API instance. Excess items remain expired in the store

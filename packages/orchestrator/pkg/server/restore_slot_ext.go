@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strconv"
@@ -138,11 +139,42 @@ func (r *restoreSlot) Enter(ctx context.Context) error {
 	if err := r.sem.Acquire(ctx, 1); err != nil {
 		telemetry.ReportEvent(ctx, "too many starting sandboxes on node")
 
-		return status.Errorf(codes.ResourceExhausted, "too many sandboxes starting on this node, please retry")
+		return errNoStartSlot
 	}
 	r.held.Store(true)
 
 	return nil
+}
+
+// errNoStartSlot is the refusal of a restore-scoped slot that did not free up
+// within acquireTimeout. The api tries another node on ResourceExhausted, but
+// takes any other code as a failure of this node.
+var errNoStartSlot = status.Error(codes.ResourceExhausted, "too many sandboxes starting on this node, please retry")
+
+// startSlotRefusal returns errNoStartSlot when err carries it. With
+// MAX_STARTING_INSTANCES_SCOPE=restore the slot is taken inside the resume
+// (fc.Process.Resume), whose errors Create otherwise reports as Internal.
+func startSlotRefusal(err error) error {
+	if errors.Is(err, errNoStartSlot) {
+		return errNoStartSlot
+	}
+
+	return nil
+}
+
+// enterBootSlot takes the starting slot of a filesystem boot with
+// MAX_STARTING_INSTANCES_SCOPE=restore. Such a create boots its VM with
+// fc.Process.Create, which loads no snapshot and so never enters the gate: it
+// would start without a slot at all. The slot is then held until Create
+// returns, as with the create scope. With the other scopes the gate is already
+// held, or absent, and this does nothing.
+func enterBootSlot(ctx context.Context) error {
+	gate := fc.RestoreGateFrom(ctx)
+	if gate == nil {
+		return nil
+	}
+
+	return gate.Enter(ctx)
 }
 
 // Leave releases the slot once; later calls are no-ops.

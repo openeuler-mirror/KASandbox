@@ -537,8 +537,10 @@ func (u *Userfaultfd) Serve(
 		noDataCounter.Log(ctx)
 
 		for _, pf := range pagefaults {
-			if pf.flags&UFFD_PAGEFAULT_FLAG_MINOR != 0 && u.shared == nil { // only the shared guest memory has them
-				return errors.New("unexpected MINOR pagefault event, closing UFFD")
+			if pf.flags&UFFD_PAGEFAULT_FLAG_MINOR != 0 && u.shared == nil { // mapped in place, see userfaultfd_ext.go
+				u.mapUnexpectedMinor(ctx, getPagefaultAddress(pf))
+
+				continue
 			}
 
 			addr := getPagefaultAddress(pf)

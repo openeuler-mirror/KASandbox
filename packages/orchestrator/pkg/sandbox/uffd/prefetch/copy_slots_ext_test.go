@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/uffd"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/uffd/userfaultfd"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 )
 
@@ -138,11 +139,61 @@ func TestCopyQueuedBatchBound(t *testing.T) {
 			}
 
 			var copied, skipped atomic.Uint64
-			stop := p.copyQueued(ctx, cancelRun, prefetchData{}, copyCh, &copied, &skipped)
+			stop, busy := p.copyQueued(ctx, cancelRun, prefetchData{}, copyCh, &copied, &skipped)
 
 			require.False(t, stop)
+			require.Nil(t, busy)
 			require.Equal(t, tc.copied, copied.Load())
 			require.Len(t, copyCh, tc.left)
 		})
 	}
+}
+
+// busyBackend reports the sandbox busy for the first prefault and records how
+// many copy slots were taken while the worker waited for it.
+type busyBackend struct {
+	uffd.MemoryBackend
+
+	calls       atomic.Int64
+	waits       atomic.Int64
+	slotsInWait atomic.Int64
+}
+
+func (b *busyBackend) Prefault(context.Context, int64, []byte) (bool, error) {
+	if b.calls.Add(1) == 1 {
+		return false, userfaultfd.ErrPrefaultBusy
+	}
+
+	return true, nil
+}
+
+func (b *busyBackend) WaitSettled(context.Context) {
+	b.waits.Add(1)
+	b.slotsInWait.Store(int64(len(copySlots)))
+}
+
+// A batch that meets a sandbox being settled waits for it without its copy
+// slot, then copies the page it had not copied.
+//
+//nolint:paralleltest // replaces the package's copySlots
+func TestCopyBatchWaitsForABusySandboxWithoutItsSlot(t *testing.T) {
+	setCopySlots(t, 1)
+	log, err := logger.NewDevelopmentLogger()
+	require.NoError(t, err)
+	b := &busyBackend{}
+	p := &Prefetcher{logger: log, uffd: b}
+
+	ctx, cancelRun := context.WithCancel(t.Context())
+	defer cancelRun()
+
+	var copied, skipped atomic.Uint64
+	stop := p.copyBatch(ctx, cancelRun, prefetchData{offset: 7}, make(chan prefetchData), &copied, &skipped)
+
+	require.False(t, stop)
+	require.EqualValues(t, 2, b.calls.Load(), "the page is tried again")
+	require.EqualValues(t, 1, b.waits.Load())
+	require.Zero(t, b.slotsInWait.Load(), "the wait holds no copy slot")
+	require.EqualValues(t, 1, copied.Load())
+	require.Zero(t, skipped.Load())
+	require.Empty(t, copySlots, "every slot must be given back")
 }

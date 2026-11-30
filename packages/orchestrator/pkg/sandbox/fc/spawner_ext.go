@@ -69,9 +69,11 @@ const (
 	spawnerMaxRequest = 1 << 20
 	// spawnerMaxFiles bounds the descriptors of one request.
 	spawnerMaxFiles = 16
-	// spawnerReplyTimeout bounds the wait for the answer to a sent request.
-	spawnerReplyTimeout = 30 * time.Second
 )
+
+// spawnerReplyTimeout bounds the wait for the answer to a sent request. A
+// variable for the tests.
+var spawnerReplyTimeout = 30 * time.Second
 
 var errSpawnerGone = errors.New("fc spawner is not running")
 
@@ -231,8 +233,14 @@ type spawnerClient struct {
 
 	mu      sync.Mutex
 	pending map[uint64]chan spawnReply
-	dead    bool
-	deadErr error
+	// abandoned holds the requests whose wait for the reply timed out: their
+	// start already failed, so a child that the spawner reports later belongs
+	// to nobody and is killed (see reapLateChild).
+	abandoned map[uint64]struct{}
+	dead      bool
+	deadErr   error
+	// readDone is closed when readReplies returns.
+	readDone chan struct{}
 
 	nextID atomic.Uint64
 }
@@ -299,18 +307,45 @@ func startSpawner() (*spawnerClient, error) {
 		return nil, fmt.Errorf("fc spawner control socket: %w", err)
 	}
 
-	s := &spawnerClient{conn: c.(*net.UnixConn), pending: make(map[uint64]chan spawnReply)}
+	s := newSpawnerClient(c.(*net.UnixConn))
 	go s.readReplies()
 	go func() {
-		err := cmd.Wait()
-		s.fail(fmt.Errorf("fc spawner exited: %v", err))
-		s.conn.Close()
+		s.spawnerExited(cmd.Wait())
 	}()
 
 	return s, nil
 }
 
+func newSpawnerClient(conn *net.UnixConn) *spawnerClient {
+	return &spawnerClient{
+		conn:      conn,
+		pending:   make(map[uint64]chan spawnReply),
+		abandoned: make(map[uint64]struct{}),
+		readDone:  make(chan struct{}),
+	}
+}
+
+// spawnerDrainTimeout bounds how long an exited spawner's replies are read.
+const spawnerDrainTimeout = 5 * time.Second
+
+// spawnerExited ends the client of a spawner that exited with err. Replies it
+// wrote before it exited are still in the socket, and their children run:
+// readReplies takes them first and fails the rest at the end of the socket.
+// Failing right away would drop those replies and leave the children to
+// nobody.
+func (s *spawnerClient) spawnerExited(err error) {
+	zap.L().Warn("fc spawner exited", zap.Error(err))
+	select {
+	case <-s.readDone:
+	case <-time.After(spawnerDrainTimeout):
+	}
+	s.fail(fmt.Errorf("fc spawner exited: %v", err))
+	s.conn.Close()
+}
+
 func (s *spawnerClient) readReplies() {
+	defer close(s.readDone)
+
 	buf := make([]byte, 64<<10)
 	for {
 		n, _, _, _, err := s.conn.ReadMsgUnix(buf, nil)
@@ -330,14 +365,46 @@ func (s *spawnerClient) readReplies() {
 		s.mu.Lock()
 		ch := s.pending[r.ID]
 		delete(s.pending, r.ID)
+		_, late := s.abandoned[r.ID]
+		delete(s.abandoned, r.ID)
 		s.mu.Unlock()
+		if late {
+			reapLateChild(r)
+
+			continue
+		}
 		if ch != nil {
 			ch <- r
 		}
 	}
 }
 
-// fail ends every pending request with err; later requests are not sent.
+// reapLateChild ends the child of a reply that came after its start gave up
+// waiting (spawnerReplyTimeout). That start already failed and its sandbox was
+// cleaned up, but the child runs with its descriptors (TAP, memfd, uffd) and,
+// started with CLONE_PARENT, is the orchestrator's child: nothing else would
+// kill or reap it. It is killed as Process.Stop kills Firecracker.
+func reapLateChild(r spawnReply) {
+	if r.Err != "" || r.Pid <= 0 {
+		return
+	}
+
+	zap.L().Warn("fc spawner answered after the start gave up, killing the child",
+		zap.Uint64("request", r.ID), zap.Int("pid", r.Pid))
+	// Not reaped yet, so the pid is still this child's; FindProcess opens a
+	// pidfd for it.
+	proc, err := os.FindProcess(r.Pid)
+	if err != nil {
+		zap.L().Warn("find late fc spawner child", zap.Int("pid", r.Pid), zap.Error(err))
+
+		return
+	}
+	_ = proc.Kill()
+	go func() { _, _ = proc.Wait() }()
+}
+
+// fail ends every pending request with err; later requests are not sent. The
+// children of abandoned requests, if any, cannot be found any more.
 func (s *spawnerClient) fail(err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -350,6 +417,7 @@ func (s *spawnerClient) fail(err error) {
 		ch <- spawnReply{ID: id, Err: s.deadErr.Error()}
 		delete(s.pending, id)
 	}
+	clear(s.abandoned)
 }
 
 // spawn asks the spawner to start req with files and returns its reply, with
@@ -403,18 +471,26 @@ func (s *spawnerClient) spawn(req spawnRequest, files []*os.File) (r spawnReply,
 
 	select {
 	case r = <-ch:
-		if r.Err != "" {
-			return r, true, fmt.Errorf("fc spawner: %s", r.Err)
-		}
-
-		return r, true, nil
 	case <-timeout.C:
 		s.mu.Lock()
-		delete(s.pending, req.ID)
-		s.mu.Unlock()
+		if _, waiting := s.pending[req.ID]; waiting {
+			// The reply, if it ever comes, is handled by readReplies.
+			delete(s.pending, req.ID)
+			s.abandoned[req.ID] = struct{}{}
+			s.mu.Unlock()
 
-		return r, true, errors.New("fc spawner did not answer")
+			return r, true, errors.New("fc spawner did not answer")
+		}
+		s.mu.Unlock()
+		// The reply was taken off pending as the timer fired and is on its
+		// way into ch (buffered): take the start, so its child is not lost.
+		r = <-ch
 	}
+	if r.Err != "" {
+		return r, true, fmt.Errorf("fc spawner: %s", r.Err)
+	}
+
+	return r, true, nil
 }
 
 // spawnPhases records the spawner's steps of one start as children of the

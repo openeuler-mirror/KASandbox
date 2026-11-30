@@ -109,6 +109,16 @@ func (s *Server) checkpointStartSlot(ctx context.Context, inPlace bool) (context
 		return ctx, true, func() {}, nil
 	}
 	if !inPlace && checkpointSlotAtResume {
+		// Admission as before the switch: a node without a free starting
+		// slot refuses the checkpoint with ResourceExhausted while the
+		// sandbox is still untouched, and the API keeps it running. The slot
+		// is given back at once and taken again for the resume
+		// (checkpointResumeSlot), so the pause half holds none.
+		if err := s.waitForAcquire(ctx); err != nil {
+			return ctx, inPlace, nil, err
+		}
+		s.startingSandboxes.Release(1)
+
 		return ctx, inPlace, func() {}, nil
 	}
 
@@ -167,28 +177,42 @@ func (s *Server) beforeCheckpointResume(ctx context.Context, sbx *sandbox.Sandbo
 	return s.startCheckpointBodies(ctx, res)
 }
 
+// checkpointResumeSlotWait bounds the wait for the slots of a checkpoint's
+// resume, so that the rest of the checkpoint's budget (requestTimeout from the
+// snapshot on) is left to the resume itself. A variable for the tests.
+var checkpointResumeSlotWait = 60 * time.Second
+
 // checkpointResumeSlot takes, with E2B_CHECKPOINT_SLOT_AT_RESUME, the slots of
 // the resume of a resume-fresh checkpoint: an in-flight slot as a create does,
 // then a starting slot. The old sandbox is already snapshotted and being
-// stopped, and the API reads ResourceExhausted as "not checkpointed", so a
-// failure here is reported as Internal.
+// stopped, so failing here would lose the user's sandbox: when a slot does not
+// free up within checkpointResumeSlotWait, the resume goes ahead without it.
+// One start more than the limit for a while is the lesser harm.
 func (s *Server) checkpointResumeSlot(ctx context.Context, in *orchestrator.SandboxCheckpointRequest) (context.Context, func(), error) {
 	if !checkpointSlotAtResume {
 		return ctx, func() {}, nil
 	}
-	releaseInflight, err := s.acquireInflightCreate(ctx)
+	_, endAcquire := perftrace.Phase(ctx, "acquire starting slot")
+	defer endAcquire()
+
+	waitCtx, cancel := context.WithTimeout(ctx, checkpointResumeSlotWait)
+	defer cancel()
+
+	releaseInflight, err := s.acquireInflightCreate(waitCtx)
 	if err != nil {
-		telemetry.ReportCriticalError(ctx, "no in-flight slot after checkpoint snapshot", err, telemetry.WithSandboxID(in.GetSandboxId()))
-
-		return ctx, nil, status.Errorf(codes.Internal, "no in-flight slot to resume sandbox '%s' after checkpoint: %s", in.GetSandboxId(), err)
+		telemetry.ReportCriticalError(ctx, "no in-flight slot after checkpoint snapshot, resuming without one", err, telemetry.WithSandboxID(in.GetSandboxId()))
+		releaseInflight = func() {}
 	}
-	ctx, release, err := s.acquireStartSlot(ctx)
-	if err != nil {
-		releaseInflight()
-		telemetry.ReportCriticalError(ctx, "no starting slot after checkpoint snapshot", err, telemetry.WithSandboxID(in.GetSandboxId()))
+	if err := s.waitForAcquire(waitCtx); err != nil {
+		telemetry.ReportCriticalError(ctx, "no starting slot after checkpoint snapshot, resuming without one", err, telemetry.WithSandboxID(in.GetSandboxId()))
 
-		return ctx, nil, status.Errorf(codes.Internal, "no starting slot to resume sandbox '%s' after checkpoint: %s", in.GetSandboxId(), err)
+		return ctx, releaseInflight, nil
+	}
+	if snapshotSlotScopeVM {
+		ctx, leave := heldRestoreSlot(ctx, s.startingSandboxes)
+
+		return ctx, func() { leave(); releaseInflight() }, nil
 	}
 
-	return ctx, func() { release(); releaseInflight() }, nil
+	return ctx, func() { s.startingSandboxes.Release(1); releaseInflight() }, nil
 }

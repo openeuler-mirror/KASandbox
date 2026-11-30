@@ -5,6 +5,7 @@ package userfaultfd
 import (
 	"context"
 	"errors"
+	"sync"
 
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage/header"
 	"golang.org/x/sys/unix"
@@ -72,6 +73,24 @@ func (u *Userfaultfd) mapWrittenPage(minor bool, addr uintptr) {
 	if err := u.fd.cont(addr, u.pageSize, 0); err != nil {
 		u.fd.wake(addr, u.pageSize) //nolint:errcheck // best-effort; a retried fault is served again
 	}
+}
+
+var unexpectedMinorWarned sync.Once
+
+// mapUnexpectedMinor maps the page of a minor fault that comes while the
+// handler copies pages (no shared guest memory), instead of closing the uffd
+// and with it the sandbox. The Firecracker of this tree registers memfd guest
+// memory for minor faults whenever the kernel can (fc-versions patch 0002), also
+// for the resumes that copy, so a fault on a page that is in the memfd but not
+// mapped comes as minor here too: in the window of a hole punch (MADV_REMOVE)
+// after the page is unmapped and before it leaves the memfd, for one. In this
+// mode only the handler's own UFFDIO_COPY and the guest put pages into the
+// memfd, so the page there is the guest's current one.
+func (u *Userfaultfd) mapUnexpectedMinor(ctx context.Context, addr uintptr) {
+	unexpectedMinorWarned.Do(func() {
+		u.logger.Warn(ctx, "uffd: minor fault without shared guest memory, mapping the page that is in the memfd")
+	})
+	u.mapWrittenPage(true, addr)
 }
 
 // installFromView is the zero-copy fast path of faultPage: install straight

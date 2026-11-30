@@ -460,7 +460,7 @@ func (c *Cache) Close() (e error) {
 		return NewErrCacheClosed(c.filePath)
 	}
 
-	err := c.mmap.Unmap()
+	err := unmapAfterViews(c.mmap) // cache_unmap_ext.go
 	if err != nil {
 		e = errors.Join(e, fmt.Errorf("error unmapping mmap: %w", err))
 	}
@@ -716,11 +716,7 @@ func (c *Cache) FileSize(_ context.Context) (int64, error) {
 		return 0, fmt.Errorf("failed to get file stats: %w", err)
 	}
 
-	// Per POSIX (and Linux man 2 stat), stat.Blocks is always reported in
-	// 512-byte units, regardless of the underlying filesystem's block size.
-	const stBlockSize = 512
-
-	return stat.Blocks * stBlockSize, nil
+	return diskBytesFreed(&stat), nil // cache_size_ext.go
 }
 
 func (c *Cache) address(off int64) (*byte, error) {
@@ -912,7 +908,7 @@ func (c *Cache) CloseKeepFile() error {
 		return NewErrCacheClosed(c.filePath)
 	}
 
-	return c.mmap.Unmap()
+	return unmapAfterViews(c.mmap) // cache_unmap_ext.go
 }
 
 // MoveFile moves the cache's backing file to newPath. Within one filesystem

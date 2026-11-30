@@ -24,8 +24,7 @@ Unless a row says otherwise:
 - A number that does not parse, or is out of the range given, is read as the
   default, without a log line.
 - The default is the behaviour of the packaged release. Every new switch is off
-  by default; `E2B_FC_START_RETRIES` and the new default of
-  `max-starting-instances-per-node` are the exceptions, see their rows.
+  by default; `E2B_FC_START_RETRIES` is the exception, see its row.
 
 The "Needs" column names what a switch has no effect without.
 
@@ -33,11 +32,11 @@ The "Needs" column names what a switch has no effect without.
 
 | Variable | Default | Values | Effect | Needs |
 |---|---|---|---|---|
-| `MAX_STARTING_INSTANCES_PER_NODE` (packaged) | the flag `max-starting-instances-per-node`, 100000 | positive integer | Sandbox starts that may run at once on the node (creates from a template, resumes from a snapshot, checkpoints); the others wait up to the acquire timeout and then fail with ResourceExhausted. A positive value overrides the flag, which is then no longer refreshed. A value that does not parse is logged as an error and the flag is used; 0 or a negative value makes the orchestrator fail at start. The packaged Nomad job sets 30. | |
+| `MAX_STARTING_INSTANCES_PER_NODE` (packaged) | the flag `max-starting-instances-per-node`, 30 | positive integer | Sandbox starts that may run at once on the node (creates from a template, resumes from a snapshot, checkpoints); the others wait up to the acquire timeout and then fail with ResourceExhausted. A positive value overrides the flag, which is then no longer refreshed. A value that does not parse is logged as an error and the flag is used; 0 or a negative value makes the orchestrator fail at start. | |
 | `MAX_STARTING_INSTANCES_SCOPE` | `create` | `create`, `vm`, `restore`; any other value is `create` | How much of a create from a template holds its starting slot: the whole create; from the start until the VM runs, leaving the envd wait outside; or only from the snapshot load until the VM runs. With `restore` the Firecracker starts are not bounded, which was slower on Kunpeng 950. | |
 | `E2B_MAX_INFLIGHT_CREATES` | no cap | integer; 0 or less is no cap; a value that is not a number makes the orchestrator fail at start | Creates and resumes in flight on the node, counted from before the starting slot until Create returns. It bounds the envd wait once the starting slot is given back early (`MAX_STARTING_INSTANCES_SCOPE=vm`, `E2B_SNAPSHOT_SLOT_SCOPE_VM=1`). A checkpoint that resumes a new Firecracker counts from its resume with `E2B_CHECKPOINT_SLOT_AT_RESUME=1`, and as a whole with only `E2B_SNAPSHOT_SLOT_SCOPE_VM=1`; an in-place checkpoint never counts. A create waits for this slot before the starting slot, and holds no starting slot meanwhile. | |
 | `E2B_SNAPSHOT_SLOT_SCOPE_VM` | off | `1` | A resume from a snapshot and a checkpoint hold their starting slot only until the VM runs, as `MAX_STARTING_INSTANCES_SCOPE=vm` does for creates from a template. | |
-| `E2B_CHECKPOINT_SLOT_AT_RESUME` | off | `1` | A checkpoint that resumes a new Firecracker takes its starting slot right before that resume instead of at the beginning, so its pause half holds none. | |
+| `E2B_CHECKPOINT_SLOT_AT_RESUME` | off | `1` | A checkpoint that resumes a new Firecracker takes its starting slot right before that resume instead of at the beginning, so its pause half holds none. It still waits for a free slot before the pause, giving it back at once, so a full node refuses it with ResourceExhausted while the sandbox is untouched. After the snapshot the resume waits at most 60 s for its slots and then goes ahead without them, since failing there would lose the sandbox. | |
 
 ## Start chain
 
@@ -116,7 +115,7 @@ packaged release does.
 | `E2B_CACHE_META_SKIP_FSYNC` | off | `1` | Snapshot metadata written to the node-local cache, and its directory on an atomic replace, is not fsynced. Safe only while each orchestrator process writes into a directory of its own that is never reused. | |
 | `FC_SNAPSHOT_SKIP_FSYNC` | off | `1` | Read by Firecracker: the microVM state file a snapshot writes into the node-local cache is not fsynced. Safe under the same condition as `E2B_CACHE_META_SKIP_FSYNC`, since the state file sits next to the metadata in the directory of one cache entry. See "Environment variables" in `firecracker/fc-source/docs/snapshotting/snapshot-support.md`. | |
 | `FC_PREGROW_STACK_KB` | off | KiB, up to 4096 | Read by Firecracker: before a snapshot load maps guest memory, the main thread's stack is grown by this much, so that restoring the devices does not grow it page by page under the write side of the process mmap_lock while the uffd handler's `UFFDIO_COPY` calls hold the read side. See "Environment variables" in `firecracker/fc-source/docs/snapshotting/snapshot-support.md`. | |
-| `E2B_FS_STORE_LINK` | off | `1` | The local storage backend stores the memory diff of a snapshot (the `memfile` object) as a hard link to its file in the node-local cache instead of a copy: linked under a temporary name and renamed over the object, so an existing object is replaced, never written through. It takes effect only when the storage directory (`LOCAL_TEMPLATE_STORAGE_BASE_PATH`) and the cache directory are on one file system; otherwise, and on any other failure, the file is copied as before. Relies on nothing writing a cache file once its export has ended. | local storage |
+| `E2B_FS_STORE_LINK` | off | `1` | The local storage backend stores the memory diff of a snapshot (the `memfile` object) as a hard link to its file in the node-local cache instead of a copy: linked under a temporary name and renamed over the object, so an existing object is replaced, never written through. It takes effect only when the storage directory (`LOCAL_TEMPLATE_STORAGE_BASE_PATH`) and the cache directory are on one file system; otherwise, and on any other failure, the file is copied as before. Relies on nothing writing a cache file once its export has ended. The disk-pressure eviction of the cache passes over a diff whose file is linked this way, since deleting it frees no space. | local storage |
 | `E2B_HARVEST_MAX_CONCURRENT` | off | positive integer | The prefetch harvest after a pause takes a slot from a semaphore of its own, at most N at once, instead of a starting slot. | `pause-resume-prefetch-harvest` |
 | `E2B_HARVEST_RELEASE_BEFORE_REAP` | off | `1` | The harvest gives its slot back once the trace is collected, before its throwaway sandbox is stopped. | `pause-resume-prefetch-harvest` |
 | `E2B_HARVEST_FAULT_ONLY` | off | `1` | The throwaway resume of the pause-resume prefetch harvest copies no init trace into guest memory, so its guest faults in every block it touches through envd `/init` and the harvested trace, the next resume's init trace, holds exactly those blocks in first-touch order instead of every block of the previous trace. The last-cycle diff is still fetched for it. Other resumes are unchanged. | `pause-resume-prefetch-harvest` |
@@ -148,7 +147,7 @@ Flags added or changed in this tree:
 |---|---|---|
 | `uffd-minor` | false | Backs huge page guest memory with a memfd, as `use-memfd` does, and has the uffd handler write each page into its own mapping of the memfd and map it with `UFFDIO_CONTINUE` instead of `UFFDIO_COPY`. Needs huge pages and the Firecracker of this tree, which registers such memory for minor faults when the kernel supports it; otherwise the handler copies as before. |
 | `memfd-export-skip-unchanged` | false | The memfd export leaves out the dirty blocks equal to the memory the sandbox was resumed from; with `memfd-background-copy` the comparison runs off the pause. Not applied when memfile dedup is on. |
-| `max-starting-instances-per-node` | 100000 (packaged: 30) | Starting slots per node when `MAX_STARTING_INSTANCES_PER_NODE` is not set. |
+| `max-starting-instances-per-node` | 30 | Starting slots per node when `MAX_STARTING_INSTANCES_PER_NODE` is not set. |
 
 ## Set by the orchestrator
 

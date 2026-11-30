@@ -28,3 +28,8 @@ func restoreGateFrom(ctx context.Context) RestoreGate {
 
 	return gate
 }
+
+// RestoreGateFrom returns the gate WithRestoreGate put into ctx, or nil.
+func RestoreGateFrom(ctx context.Context) RestoreGate {
+	return restoreGateFrom(ctx)
+}

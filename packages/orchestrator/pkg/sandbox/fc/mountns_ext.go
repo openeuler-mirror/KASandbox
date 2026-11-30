@@ -178,23 +178,37 @@ func slimStartCommand(execCtx context.Context, cmd *exec.Cmd, pinPath, startScri
 
 // extendStartCommand adds to a start command through the pinned mount
 // namespace the helper's GOMAXPROCS, the slim mount table marker and a taken
-// TAP queue, and returns the function that closes the parent's copies. The
-// queue is fd 4 in the child; fc-netns-exec only closes the netns fd 3 before
-// its exec.
+// TAP queue, and returns the function that closes the parent's copies, once:
+// after the start (configure) or, for a Firecracker never started, from the
+// sandbox cleanup (ReleaseStartFiles). The queue is fd 4 in the child;
+// fc-netns-exec only closes the netns fd 3 before its exec.
 func extendStartCommand(cmd *exec.Cmd, netnsFile, tapQueue *os.File) func() {
 	cmd.Env = append(cmd.Env, helperGoMaxProcsEnv)
 	if slimMountNS {
 		cmd.Env = append(cmd.Env, mountPrivateEnv+"=1")
 	}
 	if tapQueue == nil {
-		return func() { netnsFile.Close() }
+		return sync.OnceFunc(func() { netnsFile.Close() })
 	}
 	cmd.ExtraFiles = append(cmd.ExtraFiles, tapQueue)
 	cmd.Env = append(cmd.Env, fcTapFDEnv+"=4", fmt.Sprintf("FC_TAP_OFFLOAD=%d", network.TapQueueOffload))
 
-	return func() {
+	return sync.OnceFunc(func() {
 		netnsFile.Close()
 		tapQueue.Close()
+	})
+}
+
+// ReleaseStartFiles closes the parent's copies of the descriptors given to the
+// start chain (the netns and a TAP queue taken from the tap keeper) when
+// Firecracker is never started, e.g. a resume that fails between NewProcess
+// and Resume. Left open, the netns fd keeps the namespace alive and the TAP
+// queue stays attached to the slot's multi-queue TAP, where the kernel would
+// steer part of the next sandbox's traffic to a queue nobody reads. After a
+// start the copies are already closed and this does nothing.
+func (p *Process) ReleaseStartFiles() {
+	if p.closeNetnsFD != nil {
+		p.closeNetnsFD()
 	}
 }
 

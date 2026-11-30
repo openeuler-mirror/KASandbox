@@ -310,6 +310,11 @@ func (s *Server) Create(ctx context.Context, req *orchestrator.SandboxCreateRequ
 
 	fsOnly = meta.IsFilesystemOnly()
 	filesystemBooted = filesystemBoot(meta, req)
+	if filesystemBooted {
+		if err := enterBootSlot(ctx); err != nil { // restore_slot_ext.go
+			return nil, err
+		}
+	}
 
 	var sbx *sandbox.Sandbox
 	if filesystemBooted {
@@ -361,6 +366,10 @@ func (s *Server) Create(ctx context.Context, req *orchestrator.SandboxCreateRequ
 			logger.WithKernelVersion(config.FirecrackerConfig.KernelVersion),
 			logger.WithFirecrackerVersion(config.FirecrackerConfig.FirecrackerVersion),
 		)
+
+		if refusal := startSlotRefusal(err); refusal != nil { // restore_slot_ext.go
+			return nil, refusal
+		}
 
 		return nil, status.Errorf(codes.Internal, "failed to create sandbox: %s", err)
 	}

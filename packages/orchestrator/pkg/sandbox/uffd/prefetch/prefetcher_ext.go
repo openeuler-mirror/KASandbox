@@ -62,7 +62,8 @@ func releaseCopySlot() {
 // copyQueued copies d, then every page already waiting in copyCh, without
 // blocking; with copy slots, at most slotBatchPages pages, leaving the rest
 // queued. It reports whether the worker is done: the run is over, the channel
-// is closed, or the uffd is gone.
+// is closed, or the uffd is gone; and the page it did not try because the
+// sandbox's memory is being settled (userfaultfd.ErrPrefaultBusy), if any.
 func (p *Prefetcher) copyQueued(
 	ctx context.Context,
 	cancelRun context.CancelFunc,
@@ -70,10 +71,12 @@ func (p *Prefetcher) copyQueued(
 	copyCh <-chan prefetchData,
 	copiedCount *atomic.Uint64,
 	skippedCount *atomic.Uint64,
-) bool {
+) (bool, *prefetchData) {
 	for n := 1; ; n++ {
 		installed, err := p.prefault(ctx, d)
 		switch {
+		case errors.Is(err, userfaultfd.ErrPrefaultBusy):
+			return false, &d
 		case errors.Is(err, userfaultfd.ErrClosed):
 			// The uffd is gone (sandbox teardown): every remaining queued
 			// page would hit the same path. Cancel the run so the fetch
@@ -82,7 +85,7 @@ func (p *Prefetcher) copyQueued(
 			// per-page prefault metric, which skips this path too.
 			cancelRun()
 
-			return true
+			return true, nil
 		case err != nil:
 			p.logger.Debug(ctx, "prefetch: failed to copy page",
 				zap.Int64("offset", d.offset),
@@ -100,21 +103,27 @@ func (p *Prefetcher) copyQueued(
 		}
 
 		if ctx.Err() != nil {
-			return true
+			return true, nil
 		}
 		if copySlots != nil && n >= slotBatchPages {
-			return false
+			return false, nil
 		}
 		select {
 		case next, ok := <-copyCh:
 			if !ok {
-				return true
+				return true, nil
 			}
 			d = next
 		default:
-			return false
+			return false, nil
 		}
 	}
+}
+
+// settleWaiter is the part of uffd.Uffd that lets a copy worker wait, without
+// its slot, for a sandbox whose memory is being settled.
+type settleWaiter interface {
+	WaitSettled(ctx context.Context)
 }
 
 // prefault installs one page.
@@ -126,14 +135,39 @@ func (p *Prefetcher) prefault(ctx context.Context, d prefetchData) (bool, error)
 // pages taken from the sandbox's home node, by a thread on that node while
 // other nodes are busy too; the thread is let go before the worker waits on the
 // channel again. With E2B_UFFD_PREFETCH_COPIERS the batch waits for a slot
-// first, before the thread is pinned. It reports whether the worker stops.
+// first, before the thread is pinned. A batch that meets a sandbox whose memory
+// is being settled gives its slot back and its thread up, waits for that
+// sandbox without them and goes on from the page it did not copy. It reports
+// whether the worker stops.
 func (p *Prefetcher) copyBatch(ctx context.Context, cancelRun context.CancelFunc, d prefetchData, copyCh <-chan prefetchData, copied, skipped *atomic.Uint64) bool {
-	if !acquireCopySlot(ctx) {
-		return true
+	for {
+		if !acquireCopySlot(ctx) {
+			return true
+		}
+		done, busy := p.copySlotBatch(ctx, cancelRun, d, copyCh, copied, skipped)
+		if busy == nil {
+			return done
+		}
+		d = *busy
+		if w, ok := p.uffd.(settleWaiter); ok {
+			w.WaitSettled(ctx)
+		}
+		if ctx.Err() != nil {
+			return true
+		}
 	}
+}
+
+// copySlotBatch runs one batch with the copy slot taken, on a thread of the
+// sandbox's home node, and gives both back. With copy slots a prefault does
+// not wait for a busy sandbox while it holds one (userfaultfd.WithNodeSlot).
+func (p *Prefetcher) copySlotBatch(ctx context.Context, cancelRun context.CancelFunc, d prefetchData, copyCh <-chan prefetchData, copied, skipped *atomic.Uint64) (bool, *prefetchData) {
 	defer releaseCopySlot()
 	defer numaspread.Prefer(ctx)()
 	defer numaspread.Pin(ctx)()
+	if copySlots != nil {
+		ctx = userfaultfd.WithNodeSlot(ctx)
+	}
 
 	return p.copyQueued(ctx, cancelRun, d, copyCh, copied, skipped)
 }
