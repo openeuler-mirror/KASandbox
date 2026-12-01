@@ -246,7 +246,6 @@ func (d *DirectPathMount) Open(ctx context.Context) (retDeviceIndex uint32, err 
 
 				return math.MaxUint32, errors.Join(err, closeErr, releaseErr)
 			}
-			tuneKernelSocket(sockPair[0])
 
 			client := os.NewFile(uintptr(sockPair[0]), "client")
 			server := os.NewFile(uintptr(sockPair[1]), "server")

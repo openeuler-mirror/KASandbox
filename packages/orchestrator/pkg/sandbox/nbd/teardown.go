@@ -21,13 +21,6 @@ import (
 // Connect uses at resume.
 var asyncTeardown = os.Getenv("E2B_NBD_ASYNC_TEARDOWN") == "1"
 
-// E2B_NBD_DISCONNECT_SHARED_CONN=1 keeps the background disconnects on the
-// shared nbdnl connection, completing one after another. When the nbd module
-// declares parallel_ops, disconnects entering the kernel together contend with
-// the Firecracker exits of the same moment; the Connect at resume opens its own
-// connection (E2B_NBD_CONNECT_OWN_CONN) and does not queue behind them.
-var disconnectSharedConn = os.Getenv("E2B_NBD_DISCONNECT_SHARED_CONN") == "1"
-
 // E2B_NBD_SKIP_FLUSHBUF=1 (effective only with the background teardown) makes
 // the rootfs close only fsync, without BLKFLSBUF. BLKFLSBUF drops the block
 // device cache only after lru_add_drain_all, which queues a work item on every
@@ -50,7 +43,7 @@ func AsyncTeardown() bool {
 }
 
 func disconnectNetlink(idx uint32) error {
-	if !asyncTeardown || disconnectSharedConn {
+	if !asyncTeardown {
 		return nbdnl.Disconnect(idx)
 	}
 

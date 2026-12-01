@@ -86,10 +86,8 @@ set.
 |---|---|---|---|---|
 | `E2B_NBD_ASYNC_TEARDOWN` | off | `1` | The rootfs close waits only for the writeback and the server stop; the NBD disconnect and the device return move to the background, each disconnect on a genetlink connection of its own. | |
 | `E2B_NBD_SKIP_FLUSHBUF` | off | `1` | The rootfs close only fsyncs, without `BLKFLSBUF`, which drains the LRU caches on every CPU. The background disconnect drops the device cache before the device goes back to the pool. | `E2B_NBD_ASYNC_TEARDOWN` |
-| `E2B_NBD_DISCONNECT_SHARED_CONN` | off | `1` | Keeps the background disconnects on the shared genetlink connection, one after another, so they do not enter the kernel together with the Firecracker exits of the same moment. | `E2B_NBD_ASYNC_TEARDOWN`; pair it with `E2B_NBD_CONNECT_OWN_CONN` |
 | `E2B_NBD_CONNECT_OWN_CONN` | off | `1` | Each NBD connect opens its own genetlink connection, so connects reach the kernel together when the nbd module declares `parallel_ops`. | |
 | `E2B_NBD_WRITE_BUF_POOL` | off | `1` | Reuses the payload buffers of NBD write requests (power-of-two classes from 4 KiB to 1 MiB, at most 64 MiB idle per class) and pre-faults the socket read buffer of each dispatcher, so the copy from the NBD socket no longer faults fresh heap pages inside the kernel, which takes the process-wide mmap_lock. Larger requests are allocated as before. | |
-| `E2B_NBD_SOCK_SNDBUF` | system default | positive integer, bytes | Sets the send buffer of the socket end handed to the kernel (`SO_SNDBUFFORCE`, else `SO_SNDBUF` up to `net.core.wmem_max`). The kernel sends each NBD request from the thread that submitted it, a Firecracker thread for a guest disk flush, and that send waits whenever the default buffer (224 KiB on Kunpeng 950) is full; a stop's signal during the wait leaves a half-sent request that the 6.6.0-132 nbd driver can requeue under another tag, so the reply matches nothing and the connection is declared dead. | |
 | `E2B_NBD_FAIL_FAST` | off | `1` | Disconnects an NBD device as soon as every handler serving its connections has stopped on its own, for instance after the kernel gave a connection up on a "Double reply on req". With one connection per device no command can be answered any more and each one fails with EIO after the 90 s I/O timeout, which a sync of the device, such as the rootfs close of a removed sandbox, waits out while holding the device and its pool slot; the disconnect fails them at once with the same error. Does nothing once the mount has started its own teardown. | |
 | `E2B_NBD_CONNECT_CONN_POOL` | off | `1` | With `E2B_NBD_CONNECT_OWN_CONN=1`, keeps the genetlink connection of a finished NBD connect open for the next connect (at most 256 idle) instead of closing it on the resume path. Closing a netlink socket takes the netlink table lock for writing, which waits until no netlink broadcast is in progress on any CPU; while many sandboxes release their network slots at once their rtnetlink notifications overlap without a gap, and on Kunpeng 950 the close after a checkpoint's connect waited about 930 ms. A connection whose request failed, or one beyond the limit, is closed in the background. | |
 | `E2B_NBD_QUIET_DISCONNECT` | off | `1` | When an NBD device is quiesced, stops its handlers with a read deadline instead of closing the server end of each socket pair, and closes that end only after the kernel has been asked to disconnect the device. Closed first, every device released logs two error lines ("Receive control failed (result -32)", "Send disconnect failed -32"); at the default console log level they are written to the console synchronously by the next thread that calls printk, and on Kunpeng 950 a batch of 100 pauses kept an nbd netlink call writing the serial console for about a second while it held genl_mutex. A disconnect still running after 2 s closes the kept ends, as without the switch. | |
@@ -117,9 +115,9 @@ take different mutexes, which can hang vCPUs for good under load.
 | `E2B_MEMFD_COPY_SPLICE_MAX` | no bound | positive integer | At most N exports splice at once; the others use pwrite. | `E2B_MEMFD_COPY_SPLICE` |
 | `E2B_SKIP_UNCHANGED_MAX_BLOCKS` | off | positive integer | At most N blocks are compared at once across the background comparisons of unchanged blocks of all exports, and one export holds at most a quarter of them (2 to 4) at once; many pauses in flight no longer run several hundred comparison goroutines at once. An export that would wait more than 2 s for a slot, or would wait at all while less than a tenth of the huge page pool is free and unreserved, stops comparing and copies the blocks it has not compared: it holds the sandbox's guest memory in the pool until it ends. The synchronous comparison of an in-place snapshot is not bounded. | `memfd-export-skip-unchanged` |
 
-An export uses the populated copy when allowed, then splice, then pwrite when
-any of the three switches is on, and otherwise writes through the mapping as the
-packaged release does.
+An export splices while `E2B_MEMFD_COPY_SPLICE` is on and a splice slot is
+free, and otherwise writes with pwrite when either switch is on; with both off
+it writes through the mapping as the packaged release does.
 
 ## Pause, checkpoint and resume
 
@@ -134,7 +132,6 @@ packaged release does.
 | `FC_SNAPSHOT_SKIP_FSYNC` | off | `1` | Read by Firecracker: the microVM state file a snapshot writes into the node-local cache is not fsynced. Safe under the same condition as `E2B_CACHE_META_SKIP_FSYNC`, since the state file sits next to the metadata in the directory of one cache entry. See "Environment variables" in `firecracker/fc-source/docs/snapshotting/snapshot-support.md`. | |
 | `FC_PREGROW_STACK_KB` | off | KiB, up to 4096 | Read by Firecracker: before a snapshot load maps guest memory, the main thread's stack is grown by this much, so that restoring the devices does not grow it page by page under the write side of the process mmap_lock while the uffd handler's `UFFDIO_COPY` calls hold the read side. See "Environment variables" in `firecracker/fc-source/docs/snapshotting/snapshot-support.md`. | |
 | `E2B_FS_STORE_LINK` | off | `1` | The local storage backend stores the memory diff of a snapshot (the `memfile` object) as a hard link to its file in the node-local cache instead of a copy: linked under a temporary name and renamed over the object, so an existing object is replaced, never written through. It takes effect only when the storage directory (`LOCAL_TEMPLATE_STORAGE_BASE_PATH`) and the cache directory are on one file system; otherwise, and on any other failure, the file is copied as before. Relies on nothing writing a cache file once its export has ended. The cache file's data is written back (fsync) in the background 35 s after the link, once the kernel has written most of it back on its own, so that the write-back does not slow the snapshots that follow: the file is first marked with the host's boot ID (xattr `user.e2b.unsynced`), and the mark is removed once its data is on disk. The next start of the orchestrator writes back the objects still marked with its own boot ID and removes those marked with another one, so that a host crash leaves no object rather than one that reads zeros where the data had not reached the disk; it loses the objects linked in the last 35 s or so. Where the file system keeps no user xattrs the data is written back before the link, which holds a snapshot until it is done. A graceful stop does not wait out the 35 s: it writes the waiting objects back at once. The disk-pressure eviction of the cache passes over a diff whose file is linked this way, since deleting it frees no space. | local storage |
-| `E2B_FS_STORE_LINK_NO_SYNC` | off | `1` | For benchmarks: the linked `memfile` object is not written back at all, neither after the link nor before it, and gets no mark; its data reaches the disk whenever the kernel writes it back. A host crash can then leave an object that reads zeros where its data had not reached the disk, which the next start cannot detect. Not for production. | `E2B_FS_STORE_LINK` |
 | `E2B_HARVEST_MAX_CONCURRENT` | off | positive integer | The prefetch harvest after a pause takes a slot from a semaphore of its own, at most N at once, instead of a starting slot. | `pause-resume-prefetch-harvest` |
 | `E2B_HARVEST_RELEASE_BEFORE_REAP` | off | `1` | The harvest gives its slot back once the trace is collected, before its throwaway sandbox is stopped. | `pause-resume-prefetch-harvest` |
 | `E2B_HARVEST_FAULT_ONLY` | off | `1` | The throwaway resume of the pause-resume prefetch harvest copies no init trace into guest memory, so its guest faults in every block it touches through envd `/init` and the harvested trace, the next resume's init trace, holds exactly those blocks in first-touch order instead of every block of the previous trace. The last-cycle diff is still fetched for it. Other resumes are unchanged. | `pause-resume-prefetch-harvest` |
@@ -207,8 +204,8 @@ starts.
   column): the start check logs `switch misconfigured` for any switch left on
   without one it needs. Groups that go together: the `E2B_FW_*` switches with
   `E2B_FW_PER_OP_CONN` (and `E2B_FW_KEEPER_CLOSE` with `E2B_TAP_HOLD`); the
-  `E2B_NBD_SKIP_FLUSHBUF`, `E2B_NBD_DISCONNECT_SHARED_CONN` and
-  `E2B_PAUSE_DEFER_FC_EXIT*` switches with `E2B_NBD_ASYNC_TEARDOWN`;
+  `E2B_NBD_SKIP_FLUSHBUF` and `E2B_PAUSE_DEFER_FC_EXIT*` switches with
+  `E2B_NBD_ASYNC_TEARDOWN`;
   `E2B_MEMFD_COPY_SPLICE_MAX` and `E2B_INPLACE_SPLICE_UNBOUNDED` with
   `E2B_MEMFD_COPY_SPLICE`; `E2B_CHECKPOINT_EXPEDITE_EXPORT` with
   `E2B_SKIP_UNCHANGED_MAX_BLOCKS`.
@@ -295,7 +292,6 @@ E2B_FW_ASYNC_CLOSE=1
 E2B_FW_KEEPER_CLOSE=1
 E2B_NBD_ASYNC_TEARDOWN=1
 E2B_NBD_CONNECT_OWN_CONN=1
-E2B_NBD_DISCONNECT_SHARED_CONN=1
 E2B_NBD_SKIP_FLUSHBUF=1
 E2B_UFFD_MINOR_MAX_STARTING=1000
 E2B_MINOR_PREFETCH_MAX=16

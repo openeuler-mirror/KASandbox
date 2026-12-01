@@ -170,9 +170,9 @@ func syncedInodes(t *testing.T) func() []uint64 {
 func linkTestFiles(t *testing.T) (dir, src, dst string) {
 	t.Helper()
 
-	oldLink, oldNoSync, oldSync, oldMark, oldDelay := fsStoreLink, fsStoreLinkNoSync, syncFile, markUnsynced, lateSyncDelay
+	oldLink, oldSync, oldMark, oldDelay := fsStoreLink, syncFile, markUnsynced, lateSyncDelay
 	t.Cleanup(func() {
-		fsStoreLink, fsStoreLinkNoSync, syncFile, markUnsynced, lateSyncDelay = oldLink, oldNoSync, oldSync, oldMark, oldDelay
+		fsStoreLink, syncFile, markUnsynced, lateSyncDelay = oldLink, oldSync, oldMark, oldDelay
 	})
 	t.Cleanup(func() { require.NoError(t, WaitLinkWriteBacks(context.Background())) })
 	fsStoreLink = true
@@ -287,28 +287,6 @@ func TestStoreFileLinkWithoutAMarkWritesBackFirst(t *testing.T) {
 			require.NoFileExists(t, dst)
 		})
 	}
-}
-
-// E2B_FS_STORE_LINK_NO_SYNC links without writing anything back and without
-// the mark.
-//
-//nolint:paralleltest // replaces the package's link switches
-func TestStoreFileLinkNoSync(t *testing.T) {
-	dir, src, dst := linkTestFiles(t)
-	xattrsOn(t, dir)
-	fakeBootID(t, "boot-a")
-	fsStoreLinkNoSync = true
-	syncFile = func(*os.File) error {
-		t.Error("written back with E2B_FS_STORE_LINK_NO_SYNC")
-
-		return nil
-	}
-
-	_, linked := storeFileLink(src, dst)
-	require.True(t, linked)
-	require.NoError(t, WaitLinkWriteBacks(t.Context()))
-	require.Empty(t, unsyncedMark(t, dst))
-	require.Equal(t, inode(t, src), inode(t, dst))
 }
 
 // A source marked and then not linked after all is unmarked: the caller

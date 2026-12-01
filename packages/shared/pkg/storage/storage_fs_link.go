@@ -51,12 +51,6 @@ import (
 // boot ID) the data is written back before the link, as before.
 var fsStoreLink = os.Getenv("E2B_FS_STORE_LINK") == "1"
 
-// E2B_FS_STORE_LINK_NO_SYNC=1, for benchmarks, writes nothing back: the source
-// is linked without the mark and without an fsync, before or after the link,
-// and its data reaches the disk whenever the kernel writes it back. A host
-// crash can then leave an object that reads zeros where its data had not.
-var fsStoreLinkNoSync = os.Getenv("E2B_FS_STORE_LINK_NO_SYNC") == "1"
-
 // unsyncedXattr marks an object linked before its data was written back. It
 // holds the boot ID of the host that made the link.
 const unsyncedXattr = "user.e2b.unsynced"
@@ -106,12 +100,9 @@ func storeFileLink(src, dst string) (int64, bool) {
 		return 0, false
 	}
 
-	late := false
-	if !fsStoreLinkNoSync {
-		bootID := hostBootID()
-		late = bootID != "" && markUnsynced(f, bootID) == nil
-	}
-	if !late && !fsStoreLinkNoSync {
+	bootID := hostBootID()
+	late := bootID != "" && markUnsynced(f, bootID) == nil
+	if !late {
 		if err := syncFile(f); err != nil {
 			f.Close()
 			fallback.Note(nil, "storage.fs_link", "fsync_"+fallback.Errno(err)) //nolint:staticcheck // no ctx here
