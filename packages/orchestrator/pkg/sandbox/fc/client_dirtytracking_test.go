@@ -16,24 +16,17 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/fc/models"
 )
 
-// TestAPIClientSendsItsOwnDirtyTracking checks that the machine config and the
-// snapshot load carry the client's per-VM decision, not a host-wide one.
 func TestAPIClientSendsItsOwnDirtyTracking(t *testing.T) {
 	t.Parallel()
-
 	for _, tracking := range []bool{false, true} {
 		t.Run(map[bool]string{false: "off", true: "on"}[tracking], func(t *testing.T) {
 			t.Parallel()
-
-			// Not t.TempDir(): its path embeds the subtest name and can overflow
-			// the 108-char unix sun_path limit.
 			dir, err := os.MkdirTemp("", "fc") //nolint:usetesting // t.TempDir embeds the subtest name and overflows the unix sun_path limit
 			require.NoError(t, err)
 			t.Cleanup(func() { _ = os.RemoveAll(dir) })
 			socket := dir + "/fc.sock"
 			ln, err := new(net.ListenConfig).Listen(t.Context(), "unix", socket)
 			require.NoError(t, err)
-
 			var mu sync.Mutex
 			bodies := map[string]map[string]any{}
 			record := func(w http.ResponseWriter, r *http.Request) {
@@ -56,10 +49,8 @@ func TestAPIClientSendsItsOwnDirtyTracking(t *testing.T) {
 			srv := &http.Server{Handler: mux}
 			go func() { _ = srv.Serve(ln) }()
 			t.Cleanup(func() { _ = srv.Close() })
-
 			c := newApiClient(socket)
 			c.trackDirtyPages = tracking
-
 			require.NoError(t, c.setMachineConfig(t.Context(), 2, 512, false))
 			backendType := models.MemoryBackendBackendTypeUffd
 			backendPath := dir + "/uffd.sock"
@@ -67,7 +58,6 @@ func TestAPIClientSendsItsOwnDirtyTracking(t *testing.T) {
 				BackendPath: &backendPath,
 				BackendType: &backendType,
 			}))
-
 			mu.Lock()
 			defer mu.Unlock()
 			require.Equal(t, tracking, bodies["/machine-config"]["track_dirty_pages"])

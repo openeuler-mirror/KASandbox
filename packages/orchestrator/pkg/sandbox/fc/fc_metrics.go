@@ -115,7 +115,6 @@ func init() {
 	if os.Getenv(spawnerServeEnv) == "1" {
 		return
 	}
-
 	go monitorDirtyPageThrottle()
 }
 

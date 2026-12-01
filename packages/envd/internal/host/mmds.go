@@ -118,11 +118,8 @@ func getMMDSOpts(ctx context.Context, client *http.Client, token string) (*MMDSO
 
 // GetAccessTokenHashFromMMDS reads the access token hash from MMDS.
 // This is used to validate that /init requests come from the orchestrator.
-//
-// A snapshot keeps the pooled keep-alive connection to the MMDS of the
-// Firecracker process that took it; after a resume the new process resets it,
-// so the first request fails. Drop idle connections and retry once on a fresh
-// one, rather than letting the caller fall back to re-pinning the MMDS route.
+// After a resume the pooled keep-alive connection still points at the old Firecracker and the first request
+// fails, so it retries once on a fresh connection before the caller falls back to re-pinning the MMDS route.
 func GetAccessTokenHashFromMMDS(ctx context.Context) (string, error) {
 	hash, err := getAccessTokenHashFromMMDS(ctx)
 	if err != nil && ctx.Err() == nil {

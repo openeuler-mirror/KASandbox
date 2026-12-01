@@ -15,28 +15,19 @@ import (
 	headers "github.com/e2b-dev/infra/packages/shared/pkg/storage/header"
 )
 
-// bodyUpload is the upload of the data objects that StartBodies runs ahead of
-// Run.
+// bodyUpload is the upload of the data objects that StartBodies runs ahead of Run.
 type bodyUpload struct {
 	cancel context.CancelFunc
 	done   chan struct{}
 	err    error
 }
 
-// StartBodies starts uploading the data objects of the snapshot (memfile and
-// rootfs bodies and headers, snapfile) in the background and leaves the
-// metadata object and the final header swap to Run, which then waits for
-// them. A resume-fresh checkpoint uses it to overlap these uploads with the
-// resume of the new sandbox: only the metadata object depends on the resume,
-// which adds the prefetch mapping to the metafile. Only the uncompressed V3
-// layout is split; StartBodies returns false otherwise, and Run uploads
-// everything as before. After a true return the caller must call StopBodies
-// once it no longer needs the upload, also after Run.
+// StartBodies uploads all but the metadata object (the resume of a checkpoint still adds to the metafile) in the
+// background for Run to wait for. Only the uncompressed V3 layout is split; after true, StopBodies must follow.
 func (u *Upload) StartBodies(ctx context.Context) bool {
 	if u.bodies != nil || u.mem.IsCompressionEnabled() || u.root.IsCompressionEnabled() || u.useV4 {
 		return false
 	}
-
 	ctx = featureflags.AddToContext(ctx, featureflags.CompressUseCaseContext(u.useCase))
 	ctx, cancel := context.WithCancel(ctx)
 	b := &bodyUpload{cancel: cancel, done: make(chan struct{})}
@@ -49,20 +40,17 @@ func (u *Upload) StartBodies(ctx context.Context) bool {
 	return true
 }
 
-// StopBodies cancels the upload StartBodies started and waits for it to
-// return. A no-op without one, and harmless after Run has consumed it.
+// StopBodies cancels the upload StartBodies started and waits for it; a no-op without one.
 func (u *Upload) StopBodies() {
 	if u.bodies == nil {
 		return
 	}
-
 	u.bodies.cancel()
 	<-u.bodies.done
 }
 
 func (u *Upload) runV3(ctx context.Context) error {
 	meta := storage.WithMetadata(u.objectMetadata)
-
 	if b := u.bodies; b != nil {
 		select {
 		case <-b.done:
@@ -205,8 +193,7 @@ func (u *Upload) runV3Bodies(ctx context.Context) error {
 	return eg.Wait()
 }
 
-// finishV3 records the ancestor builds and swaps the finalized headers into
-// the local cached devices, once all objects are uploaded.
+// finishV3 records the ancestor builds and swaps the finalized headers into the cached devices once all is uploaded.
 func (u *Upload) finishV3(ctx context.Context) error {
 	// Body uploads done; headers must be ready by now (the per-file Goroutines
 	// above already Wait-ed). Wait() is a fast lookup here.

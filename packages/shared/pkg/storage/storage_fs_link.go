@@ -18,57 +18,24 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 )
 
-// E2B_FS_STORE_LINK=1 makes StoreFile of the local storage hard-link the
-// memory diff of a snapshot (the memfile object) to its source instead of
-// copying it, when both sit under one mount. The source is the node-local
-// cache file of the diff: once its export has ended nothing writes it again,
-// and the cache only ever removes its own name. Both names then share one
-// inode and one page cache, so nothing is copied. The link is made under a
-// temporary name next to the object and renamed over it, so an object that
-// already exists is replaced, never written through. Any failure (EXDEV
-// across mounts, for one) falls back to the copy.
-//
-// The cache file got its full size up front (a truncate, logged at once) and
-// the export writes within it into the page cache: a link alone would make the
-// object complete in name and size while its data may not be on disk yet, and
-// after a host crash it would read as zeros there, without an error. A copy
-// interrupted by a crash leaves no object or a short one instead.
-//
-// So the source is marked first (unsyncedXattr, the boot ID of the host), then
-// linked, and its data is written back lateSyncDelay (35 s) after StoreFile
-// returned, which then removes the mark: writing it back before the link held
-// a snapshot until its whole memory diff was on disk (1.75 s instead of 0.27 s
-// for 100 at once on Kunpeng 950), and writing it back at once slowed the
-// snapshots that followed. The mark is a change of the inode's metadata made
-// before the link, and a journaling file system (ext4, xfs) commits metadata
-// changes in order, so an object that survives a crash still carries a mark
-// that was not removed. The next start of the orchestrator
-// (RecoverLinkedObjects) writes back the objects still marked with its own
-// boot ID, whose data the page cache still holds, and removes those marked
-// with another one, whose data may never have reached the disk: a crash
-// leaves no object or a whole one, and a host crash loses the objects linked
-// in the last 35 s or so. Where the mark cannot be set (no user xattrs, no
-// boot ID) the data is written back before the link, as before.
+// fsStoreLink links the memfile object to its node-local cache file instead of copying it (E2B_FS_STORE_LINK).
+// The source is marked (unsyncedXattr) before the link: a journaling file system commits metadata in order, so an
+// object a crash leaves before its write-back still carries the mark, and RecoverLinkedObjects handles it.
 var fsStoreLink = os.Getenv("E2B_FS_STORE_LINK") == "1"
 
-// unsyncedXattr marks an object linked before its data was written back. It
-// holds the boot ID of the host that made the link.
+// unsyncedXattr marks an object linked before its data was written back; it holds the host's boot ID.
 const unsyncedXattr = "user.e2b.unsynced"
 
 var (
-	// lateSyncSlots bounds the write-backs that run after a link.
 	lateSyncSlots = make(chan struct{}, 8)
 	lateSyncs     sync.WaitGroup
-
 	// bootIDPath and the functions below are variables for the tests.
-	bootIDPath = "/proc/sys/kernel/random/boot_id"
-
+	bootIDPath    = "/proc/sys/kernel/random/boot_id"
 	syncFile      = func(f *os.File) error { return f.Sync() }
 	markUnsynced  = func(f *os.File, bootID string) error { return setUnsyncedXattr(f, bootID) }
 	clearUnsynced = removeUnsyncedXattr
 )
 
-// hostBootID is the boot ID of the host, or "" when it cannot be read.
 func hostBootID() string {
 	b, err := os.ReadFile(bootIDPath)
 	if err != nil {
@@ -78,20 +45,17 @@ func hostBootID() string {
 	return strings.TrimSpace(string(b))
 }
 
-// storeFileLink links src to dst and returns the size of src; when linked is
-// false the caller copies as usual.
+// storeFileLink links src to dst and returns the size of src; when it returns false the caller copies.
 func storeFileLink(src, dst string) (int64, bool) {
 	if !fsStoreLink || filepath.Base(dst) != MemfileName {
 		return 0, false
 	}
-
 	f, err := os.Open(src)
 	if err != nil {
 		fallback.Note(nil, "storage.fs_link", "stat") //nolint:staticcheck // no ctx here
 
 		return 0, false
 	}
-
 	info, err := f.Stat()
 	if err != nil || !info.Mode().IsRegular() {
 		f.Close()
@@ -99,7 +63,6 @@ func storeFileLink(src, dst string) (int64, bool) {
 
 		return 0, false
 	}
-
 	bootID := hostBootID()
 	late := bootID != "" && markUnsynced(f, bootID) == nil
 	if !late {
@@ -110,7 +73,6 @@ func storeFileLink(src, dst string) (int64, bool) {
 			return 0, false
 		}
 	}
-
 	tmp := fmt.Sprintf("%s.link-%016x", dst, rand.Uint64())
 	if err := os.Link(src, tmp); err != nil {
 		unmarkAndClose(f, late)
@@ -118,7 +80,6 @@ func storeFileLink(src, dst string) (int64, bool) {
 
 		return 0, false
 	}
-
 	if err := os.Rename(tmp, dst); err != nil {
 		_ = os.Remove(tmp)
 		unmarkAndClose(f, late)
@@ -126,7 +87,6 @@ func storeFileLink(src, dst string) (int64, bool) {
 
 		return 0, false
 	}
-
 	if late {
 		writeBackLater(f, dst)
 	} else {
@@ -136,8 +96,6 @@ func storeFileLink(src, dst string) (int64, bool) {
 	return info.Size(), true
 }
 
-// unmarkAndClose undoes the mark of a source that was not linked after all;
-// the caller copies it instead.
 func unmarkAndClose(f *os.File, marked bool) {
 	if marked {
 		_ = clearUnsynced(f)
@@ -145,16 +103,10 @@ func unmarkAndClose(f *os.File, marked bool) {
 	f.Close()
 }
 
-// lateSyncDelay is how long a linked object waits before its write-back. The
-// kernel writes dirty pages back on its own once they are 30 s old, looking
-// every 5 s (vm.dirty_expire_centisecs, vm.dirty_writeback_centisecs), so by
-// then the fsync finds little left to write. Written back at once, it competed
-// with the snapshots that followed for the disk and the ext4 journal: on
-// Kunpeng 950, 10 snapshots at once took 254 ms instead of 63 ms. A variable
-// for the tests.
+// lateSyncDelay outlasts the kernel's own write-back of dirty pages (vm.dirty_expire_centisecs, 30 s), so the
+// fsync finds little left and does not compete with the snapshots that follow. A variable for the tests.
 var lateSyncDelay = 35 * time.Second
 
-// lateSyncHurry ends the delay of the write-backs that wait (a graceful stop).
 var lateSyncHurry = struct {
 	sync.Mutex
 	ch     chan struct{}
@@ -177,34 +129,26 @@ func hurryLateSyncs() {
 	}
 }
 
-// writeBackLater writes the data of the object dst, which f was just linked
-// as, back after lateSyncDelay and then removes its mark, on one of
-// lateSyncSlots. It closes f now and opens dst again then, so that the objects
-// waiting hold no descriptor, and leaves alone an object that is gone or was
-// replaced meanwhile by another file: that one has a write-back of its own.
-// If it fails, the mark stays for the next start of the orchestrator.
+// writeBackLater writes dst back after lateSyncDelay and removes its mark. It closes f now and reopens dst then, so
+// waiting objects hold no descriptor; a failure leaves the mark for the next start.
 func writeBackLater(f *os.File, dst string) {
 	linked, err := f.Stat()
 	f.Close()
 	if err != nil {
 		return
 	}
-
 	hurry := lateSyncHurryChan()
 	lateSyncs.Add(1)
 	go func() {
 		defer lateSyncs.Done()
-
 		timer := time.NewTimer(lateSyncDelay)
 		select {
 		case <-timer.C:
 		case <-hurry:
 			timer.Stop()
 		}
-
 		lateSyncSlots <- struct{}{}
 		defer func() { <-lateSyncSlots }()
-
 		if err := writeBackObject(dst, linked); err != nil {
 			fallback.Note(nil, "storage.fs_link", "late_fsync_"+fallback.Errno(err)) //nolint:staticcheck // no ctx here
 			logger.L().Warn(context.Background(), "write-back of a linked memfile object failed; the next start of the orchestrator retries it",
@@ -213,8 +157,7 @@ func writeBackLater(f *os.File, dst string) {
 	}()
 }
 
-// writeBackObject writes dst back and removes its mark, when dst is still the
-// file linked.
+// writeBackObject skips a dst replaced since the link: the new file has a write-back of its own.
 func writeBackObject(dst string, linked os.FileInfo) error {
 	g, err := os.Open(dst)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -224,7 +167,6 @@ func writeBackObject(dst string, linked os.FileInfo) error {
 		return err
 	}
 	defer g.Close()
-
 	now, err := g.Stat()
 	if err != nil {
 		return err
@@ -232,7 +174,6 @@ func writeBackObject(dst string, linked os.FileInfo) error {
 	if !os.SameFile(now, linked) {
 		return nil
 	}
-
 	if err := syncFile(g); err != nil {
 		return err
 	}
@@ -240,18 +181,15 @@ func writeBackObject(dst string, linked os.FileInfo) error {
 	return clearUnsynced(g)
 }
 
-// WaitLinkWriteBacks ends the delay of the write-backs that wait and waits
-// until they are done, or ctx ends. A graceful stop waits for them, so that a
-// reboot after it does not find marked objects to remove.
+// WaitLinkWriteBacks writes back the waiting linked objects at once and waits for them or ctx, so a reboot after a
+// graceful stop finds no marked objects to remove.
 func WaitLinkWriteBacks(ctx context.Context) error {
 	hurryLateSyncs()
-
 	done := make(chan struct{})
 	go func() {
 		lateSyncs.Wait()
 		close(done)
 	}()
-
 	select {
 	case <-done:
 		return nil
@@ -260,18 +198,13 @@ func WaitLinkWriteBacks(ctx context.Context) error {
 	}
 }
 
-// RecoverLinkedObjects goes through the memfile objects under roots that are
-// still marked as linked before their data was written back: one marked with
-// this boot's ID is written back and unmarked (the page cache still holds its
-// data, only the orchestrator stopped before it was done); one marked with
-// another boot's ID is removed, as its data may never have reached the disk
-// before the host went down. It returns how many it wrote back and removed.
+// RecoverLinkedObjects writes back and unmarks the memfile objects under roots marked with this boot's ID, and
+// removes those marked with another one, whose data may never have reached the disk.
 func RecoverLinkedObjects(roots ...string) (writtenBack, removed int, errs []error) {
 	bootID := hostBootID()
 	if bootID == "" {
 		return 0, 0, []error{fmt.Errorf("no boot ID in %s: linked objects not checked", bootIDPath)}
 	}
-
 	for _, root := range roots {
 		walkErr := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 			if err != nil {
@@ -285,14 +218,12 @@ func RecoverLinkedObjects(roots ...string) (writtenBack, removed int, errs []err
 			if d.Name() != MemfileName || !d.Type().IsRegular() {
 				return nil
 			}
-
 			mark, err := getUnsyncedXattr(path)
 			if err != nil {
 				errs = append(errs, fmt.Errorf("read the mark of %s: %w", path, err))
 
 				return nil
 			}
-
 			switch mark {
 			case "":
 				return nil
@@ -330,7 +261,6 @@ func writeBackNow(path string) error {
 		return err
 	}
 	defer f.Close()
-
 	if err := syncFile(f); err != nil {
 		return err
 	}

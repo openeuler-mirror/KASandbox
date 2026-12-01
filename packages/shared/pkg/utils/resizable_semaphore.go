@@ -19,11 +19,9 @@ type AdjustableSemaphore struct {
 
 	used  int64
 	limit int64
-
-	fifo *fifoWaiters // set by NewFIFOAdjustableSemaphore
+	fifo  *fifoWaiters // set by NewFIFOAdjustableSemaphore
 }
 
-// fifoWaiters is the queue of a semaphore made by NewFIFOAdjustableSemaphore.
 type fifoWaiters struct {
 	list.List
 }
@@ -44,12 +42,8 @@ func NewAdjustableSemaphore(limit int64) (*AdjustableSemaphore, error) {
 	return as, nil
 }
 
-// NewFIFOAdjustableSemaphore is NewAdjustableSemaphore for a semaphore that
-// hands its units out in the order they were asked for: an Acquire that has to
-// wait is served before any later one, and TryAcquire fails while one waits.
-// The other semaphore wakes every waiter on each release and lets them race,
-// so under a steady queue a request could lose again and again until its
-// timeout while later ones went through.
+// NewFIFOAdjustableSemaphore is NewAdjustableSemaphore serving waiters in order (TryAcquire fails while one waits):
+// the other wakes every waiter on each release to race, so under a steady queue one could lose until its timeout.
 func NewFIFOAdjustableSemaphore(limit int64) (*AdjustableSemaphore, error) {
 	s, err := NewAdjustableSemaphore(limit)
 	if err != nil {
@@ -65,7 +59,6 @@ func (s *AdjustableSemaphore) Acquire(ctx context.Context, n int64) error {
 		if n <= 0 {
 			return fmt.Errorf("acquiring less than or equal to 0 elements is not supported, got: %d", n)
 		}
-
 		s.mu.Lock()
 		if s.fifo.Len() == 0 && s.used+n <= s.limit {
 			s.used += n
@@ -81,7 +74,6 @@ func (s *AdjustableSemaphore) Acquire(ctx context.Context, n int64) error {
 		w := &fifoWaiter{n: n, ready: make(chan struct{})}
 		e := s.fifo.PushBack(w)
 		s.mu.Unlock()
-
 		select {
 		case <-w.ready:
 			return nil
@@ -100,7 +92,6 @@ func (s *AdjustableSemaphore) Acquire(ctx context.Context, n int64) error {
 			return ctx.Err()
 		}
 	}
-
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -187,8 +178,7 @@ func (s *AdjustableSemaphore) Release(n int64) {
 	s.cond.Broadcast()
 }
 
-// grantLocked hands units to the waiters at the head of the queue while they
-// fit; one that does not fit holds back those behind it. s.mu is held.
+// grantLocked serves the queue from its head while the head fits, holding back those behind it; s.mu is held.
 func (s *AdjustableSemaphore) grantLocked() {
 	for e := s.fifo.Front(); e != nil; e = s.fifo.Front() {
 		w := e.Value.(*fifoWaiter)

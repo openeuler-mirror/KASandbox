@@ -15,16 +15,8 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 )
 
-// The switches of this tree are environment variables, each read where it is
-// used and in its own way (docs/SWITCHES.md): most turn on only with "1",
-// some take an integer and fall back to their default on anything else, a few
-// take 1/true/yes/on. A value such as E2B_TAP_HOLD=true, a switch whose
-// precondition is off, or a misspelled name was silently a switch that is
-// off, and nothing showed which switches a node actually ran with.
-// ReportSwitches checks the environment once at start against the table
-// below, logs each problem, logs the switches that are set, and reports them
-// as orchestrator.config.switch{name,value}.
-
+// switchKind is how the code reading a switch takes its value. A wrong value or a switch whose precondition is off
+// silently leaves it off, so ReportSwitches checks the environment against switchSpecs once at start.
 type switchKind int
 
 const (
@@ -61,8 +53,7 @@ var switchSpecs = map[string]switchSpec{
 	"E2B_FC_EXIT_NETPOLL":         {kind: kindOne},
 	"SOCKET_WAIT_MODE":            {kind: kindEnum, values: []string{"inotify", "poll", "polling"}},
 	"SOCKET_WAIT_TIMEOUT_SECONDS": {kind: kindInt},
-	// Network slots and firewall (the pool sizes are parsed, and refused,
-	// with the rest of the configuration)
+	// Network slots and firewall (the pool sizes are checked with the rest of the configuration)
 	"E2B_NETWORK_POOL_QUIET_MS":     {kind: kindInt},
 	"E2B_SLOT_DISABLE_IPV6":         {kind: kindOne},
 	"E2B_VETH_SINGLE_QUEUE":         {kind: kindOne},
@@ -127,9 +118,8 @@ var switchSpecs = map[string]switchSpec{
 	"E2B_FF_RESUME_PREFETCH_SOURCE":        {kind: kindAny},
 }
 
-// otherE2BVariables are E2B_ variables that are not switches of the
-// orchestrator: set by it for its helpers, read by tools and tests, or by
-// other services. They are neither checked nor reported.
+// otherE2BVariables are the E2B_ variables that are no orchestrator switch: set by it for its helpers, or read by
+// tools, tests or other services.
 var otherE2BVariables = []string{
 	"E2B_FC_SPAWNER_SERVE", "E2B_FC_NETNS_FD", "E2B_FC_MOUNT_PRIVATE", "E2B_FC_START_SCRIPT_DIAG",
 	"E2B_DEBUG", "E2B_API_KEY", "E2B_DOMAIN", "E2B_BENCH_FDS", "E2B_CHRONY_PHC", "E2B_ID_LIKE",
@@ -139,8 +129,7 @@ var otherE2BVariables = []string{
 
 var truthyOn, truthyOff = []string{"1", "true", "yes", "on"}, []string{"0", "false", "no", "off"}
 
-// switchOn reports whether a switch with the given value is on, as the code
-// reading it takes it.
+// switchOn reports whether value turns the switch on, as the code reading it takes it.
 func switchOn(name, value string) bool {
 	spec := switchSpecs[name]
 	v := strings.ToLower(strings.TrimSpace(value))
@@ -192,10 +181,8 @@ func valueProblem(name, value string, spec switchSpec) string {
 	return ""
 }
 
-// checkSwitches returns, for the environment env (KEY=VALUE), the switches
-// that are set as NAME=VALUE in name order, the problems (a value a switch
-// does not take, a switch on without one it needs) and the E2B_ variables
-// that are no switch, by name only.
+// checkSwitches returns the switches set in env as NAME=VALUE in name order, the problems (a value a switch does not
+// take, a switch on without one it needs) and the names of the E2B_ variables that are no switch.
 func checkSwitches(env []string) (set, problems, unknown []string) {
 	values := map[string]string{}
 	for _, kv := range env {
@@ -212,7 +199,6 @@ func checkSwitches(env []string) (set, problems, unknown []string) {
 			unknown = append(unknown, k)
 		}
 	}
-
 	names := make([]string, 0, len(values))
 	for k := range values {
 		names = append(names, k)
@@ -250,7 +236,6 @@ func ReportSwitches(ctx context.Context, meter metric.Meter) {
 		logger.L().Warn(ctx, "E2B_ variables that are no switch of the orchestrator; misspelled?", zap.Strings("names", unknown))
 	}
 	logger.L().Info(ctx, "effective switches", zap.Strings("set", set), zap.Int("problems", len(problems)))
-
 	gauge, err := meter.Int64ObservableGauge("orchestrator.config.switch",
 		metric.WithDescription("Switches set in the orchestrator's environment, 1 each, by name and value"))
 	if err != nil {

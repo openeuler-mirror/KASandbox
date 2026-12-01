@@ -21,16 +21,8 @@ import (
 // OverridesFileEvery is how often WatchOverridesFile reads the file.
 const OverridesFileEvery = 5 * time.Second
 
-// WatchOverridesFile applies, while ctx lasts, the flags of the JSON object in
-// path on top of those set at start (E2B_FF_OVERRIDES and the E2B_FF_*
-// variables), read again every OverridesFileEvery, so that an operator can
-// turn a feature off on a running node without a restart, for example with
-// {"uffd-minor":false,"memfd-export-skip-unchanged":false}. A key removed from
-// the file, or the whole file removed, gives the flag back the value it had
-// before the file set it. A file that does not parse, or sets an unknown flag
-// or a value of the wrong type, is logged as an error and changes nothing.
-// Like E2B_FF_OVERRIDES it only applies without LAUNCH_DARKLY_API_KEY; with
-// it, the file is ignored and that is logged once.
+// WatchOverridesFile applies the JSON object of flags in path on top of the start values, read again every
+// OverridesFileEvery while ctx lasts (E2B_FF_OVERRIDES_FILE in docs/SWITCHES.md).
 func WatchOverridesFile(ctx context.Context, c *Client, path string) {
 	if path == "" {
 		return
@@ -40,10 +32,8 @@ func WatchOverridesFile(ctx context.Context, c *Client, path string) {
 
 		return
 	}
-
 	layer := newOverridesLayer(func(key string) ldvalue.Value {
-		// Every flag is in the offline store from its definition on, and
-		// its value there is the same for every context.
+		// Every flag is in the offline store from its definition on, with one value for all contexts.
 		v, _ := c.ld.JSONVariation(key, ldcontext.New("orchestrator"), ldvalue.Null())
 
 		return v
@@ -60,8 +50,7 @@ func WatchOverridesFile(ctx context.Context, c *Client, path string) {
 	}
 }
 
-// overridesRead is one read of the overrides file: its raw content, nil when
-// the file does not exist, or the error that keeps it from being used.
+// overridesRead is one read of the overrides file; raw is nil when the file does not exist.
 type overridesRead struct {
 	raw []byte
 	err error
@@ -76,7 +65,6 @@ func readOverridesFile(path string) overridesRead {
 	return overridesRead{raw: raw, err: err}
 }
 
-// overridesLayer is what the file set: for each key, the value it had before.
 type overridesLayer struct {
 	mu      sync.Mutex
 	current func(key string) ldvalue.Value
@@ -93,7 +81,6 @@ func newOverridesLayer(current func(key string) ldvalue.Value) *overridesLayer {
 func (l *overridesLayer) apply(ctx context.Context, read overridesRead) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-
 	if read.err == nil && read.raw != nil && bytes.Equal(read.raw, l.last) {
 		return
 	}
@@ -107,7 +94,6 @@ func (l *overridesLayer) apply(ctx context.Context, read overridesRead) {
 		return
 	}
 	l.last, l.lastErr = read.raw, ""
-
 	for _, key := range sortedKeys(want) {
 		value := want[key]
 		if old, ok := l.applied[key]; ok && old.Equal(value) {

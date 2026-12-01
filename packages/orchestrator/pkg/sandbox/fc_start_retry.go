@@ -18,14 +18,8 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 )
 
-// E2B_FC_START_RETRIES=N retries a sandbox resume as a whole, at most N times,
-// when its Firecracker, or the fc-netns-exec helper that execs it, failed by
-// itself before the VM ran (fc.StartExitError). In bursts of starts on Kunpeng 950
-// clone() now and then fails transiently: Firecracker panics when it cannot
-// spawn its API thread, fails the snapshot load when it cannot spawn a vCPU
-// thread, and the helper dies before its exec. Default 1; 0, off, false and
-// no disable; a larger value counts as maxFCStartRetries; any other value
-// keeps the default.
+// E2B_FC_START_RETRIES retries a resume whose Firecracker or helper failed by itself before the VM ran: in bursts of
+// starts clone() fails now and then, and Firecracker panics or fails the snapshot load when it cannot spawn a thread.
 const fcStartRetriesEnv = "E2B_FC_START_RETRIES"
 
 const (
@@ -38,8 +32,7 @@ var (
 	badFCStartRetries                       sync.Once
 )
 
-// fcStartRetries returns E2B_FC_START_RETRIES, logging once how a value that
-// is not taken as it stands was read.
+// fcStartRetries returns E2B_FC_START_RETRIES, logging once how a value not taken as it stands was read.
 func fcStartRetries(ctx context.Context) int {
 	if fcStartRetriesNote != "" {
 		badFCStartRetries.Do(func() {
@@ -51,9 +44,7 @@ func fcStartRetries(ctx context.Context) int {
 	return fcStartRetriesValue
 }
 
-// parseFCStartRetries parses E2B_FC_START_RETRIES. For a value that is not
-// taken as it stands, an invalid one or one above maxFCStartRetries, it also
-// returns a note to log.
+// parseFCStartRetries parses E2B_FC_START_RETRIES, with a note to log for a value invalid or above maxFCStartRetries.
 func parseFCStartRetries(v string) (int, string) {
 	v = strings.ToLower(strings.TrimSpace(v))
 	switch v {
@@ -62,7 +53,6 @@ func parseFCStartRetries(v string) (int, string) {
 	case "off", "false", "no":
 		return 0, ""
 	}
-
 	n, err := strconv.Atoi(v)
 	if err != nil || n < 0 {
 		return defaultFCStartRetries, "invalid " + fcStartRetriesEnv + ", using the default"
@@ -74,11 +64,8 @@ func parseFCStartRetries(v string) (int, string) {
 	return n, ""
 }
 
-// retryFCStart runs start, and runs it again at most retries more times while
-// it fails with an fc.StartExitError and ctx is not done. start must have torn
-// the failed attempt down through its own cleanup before it returns, so each
-// attempt acquires its resources anew; attempt counts from 0. Every such
-// failure is logged with the exit reason and the process output.
+// retryFCStart runs start again, at most retries more times, while it fails with an fc.StartExitError and ctx is not
+// done. start must tear a failed attempt down before it returns, so each attempt acquires its resources anew.
 func retryFCStart(
 	ctx context.Context,
 	sandboxID string,
@@ -87,12 +74,10 @@ func retryFCStart(
 ) (*Sandbox, error) {
 	for attempt := 0; ; attempt++ {
 		sbx, err := start(ctx, attempt)
-
 		var startExit *fc.StartExitError
 		if err == nil || !errors.As(err, &startExit) {
 			return sbx, err
 		}
-
 		retry := attempt < retries && ctx.Err() == nil
 		logger.L().Warn(ctx, "firecracker exited by itself during sandbox start",
 			logger.WithSandboxID(sandboxID),
@@ -109,10 +94,8 @@ func retryFCStart(
 	}
 }
 
-// The wait before retry attempt+1 of a Firecracker start: fcStartRetryBackoff
-// doubling up to fcStartRetryBackoffMax, a random time between half the value
-// and the value. The starts that clone() failed come in bursts; retrying them
-// all at once ran them into the same burst again.
+// The wait before a retry is random, between half and all of fcStartRetryBackoff doubling up to fcStartRetryBackoffMax,
+// so that the starts a burst failed do not retry into the same burst.
 var (
 	fcStartRetryBackoff    = 20 * time.Millisecond
 	fcStartRetryBackoffMax = 200 * time.Millisecond
@@ -125,7 +108,6 @@ func waitFCStartRetry(ctx context.Context, attempt int) bool {
 		return ctx.Err() == nil
 	}
 	d = d/2 + rand.N(d/2+1)
-
 	t := time.NewTimer(d)
 	defer t.Stop()
 	select {

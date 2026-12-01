@@ -21,22 +21,13 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
 )
 
-// keeperRequestTimeout bounds one request to the tap keeper. The requests went
-// without a deadline, all behind one lock, so a keeper that stopped answering
-// held every slot recycle and start behind it for good. A keeper that does not
-// answer in time is killed: a late reply would otherwise be read as the
-// answer to the next request. Opening a tap takes rtnl, which a burst of
-// slot setups and exits can hold for seconds, hence the margin.
+// keeperRequestTimeout bounds one request to the tap keeper; a keeper that misses it is killed, as its late reply
+// would answer the next request. Opening a tap takes rtnl, which a burst of slot setups can hold for seconds.
 var keeperRequestTimeout = 20 * time.Second
 
-// A keeper that is gone, or failed to start, is started again by the first
-// slot operation after keeperBackoff(failures); until then taps are opened by
-// name. One that has run for keeperStableAfter clears its failures. A start
-// that fails for good (pidfd_open or pidfd_getfd refused) is not tried again.
-// The queues the old keeper held are not taken from the new one: a held
-// queue belongs to its keeper (heldTap.owner), and a slot holds a queue of the
-// new keeper again when it is recycled. The pidfd and socket of an old keeper
-// stay open, as a start racing its exit may still use them.
+// A keeper that is gone is started again by the first slot operation after keeperBackoff(failures); one that ran for
+// keeperStableAfter clears its failures. Slots hold queues of the new keeper once recycled (heldTap.owner), and an old
+// keeper's pidfd and socket stay open, as a start racing its exit may still use them.
 var (
 	keeperRestartBase  = time.Second
 	keeperRestartMax   = time.Minute
@@ -45,8 +36,7 @@ var (
 )
 
 var keeperRestart struct {
-	// helper is the fc-netns-exec path, set once StartTapKeeper ran with the
-	// switch on; nil otherwise, and no keeper is ever started.
+	// helper is the fc-netns-exec path once StartTapKeeper ran with the switch on; nil means no keeper is ever started.
 	helper atomic.Pointer[string]
 
 	mu        sync.Mutex
@@ -79,7 +69,6 @@ func keeperStartFailed(ctx context.Context, permanent bool, err error) {
 	keeperRestart.mu.Lock()
 	backoff := noteKeeperFailureLocked(permanent)
 	keeperRestart.mu.Unlock()
-
 	logger.L().Error(ctx, "tap keeper not started, taps are opened by name",
 		zap.Bool("tried_again", !permanent), zap.Duration("retry_in", backoff), zap.Error(err))
 	fallback.Note(ctx, "network.tap_keeper", "start")
@@ -92,20 +81,17 @@ func keeperExited(k *tapKeeper, err error) {
 		backoff = noteKeeperFailureLocked(false)
 	}
 	keeperRestart.mu.Unlock()
-
 	logger.L().Error(context.Background(), "tap keeper exited, slots open the tap by name until it is started again",
 		zap.Duration("retry_in", backoff), zap.Error(err))
 	fallback.Note(context.Background(), "network.tap_keeper", "exited")
 }
 
-// restartKeeper starts a keeper in place of old, which is gone or nil, once
-// the backoff has passed; it returns nil until then.
+// restartKeeper starts a keeper in place of old, which is gone or nil, once the backoff has passed; nil until then.
 func restartKeeper(old *tapKeeper) *tapKeeper {
 	helper := keeperRestart.helper.Load()
 	if helper == nil {
 		return nil
 	}
-
 	keeperRestart.mu.Lock()
 	defer keeperRestart.mu.Unlock()
 	if k := keeper.Load(); k != nil && k != old && k.alive.Load() {
@@ -114,7 +100,6 @@ func restartKeeper(old *tapKeeper) *tapKeeper {
 	if keeperRestart.permanent || time.Now().Before(keeperRestart.retryAt) {
 		return nil
 	}
-
 	ctx := context.Background()
 	k, permanent, err := startTapKeeperFunc(ctx, *helper)
 	if err != nil {
@@ -132,14 +117,12 @@ func restartKeeper(old *tapKeeper) *tapKeeper {
 	return k
 }
 
-// deadline bounds the request about to be made; a keeper made by a test on
-// a blocking socket has none.
+// deadline bounds the request about to be made; a test keeper on a blocking socket has none.
 func (k *tapKeeper) deadline() {
 	_ = k.conn.SetDeadline(time.Now().Add(keeperRequestTimeout))
 }
 
-// failed returns the error of a request; a request that timed out kills the
-// keeper. k.mu is held.
+// failed returns the error of a request and kills the keeper when the request timed out. k.mu is held.
 func (k *tapKeeper) failed(op string, err error) error {
 	if errors.Is(err, os.ErrDeadlineExceeded) && k.alive.CompareAndSwap(true, false) {
 		logger.L().Error(context.Background(), "tap keeper did not answer, killing it",

@@ -24,11 +24,9 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// The spawner is this test binary executed again: its init sees
-// E2B_FC_SPAWNER_SERVE and serves instead of running the tests.
+// testSpawner's spawner is this test binary run again, whose init serves on E2B_FC_SPAWNER_SERVE.
 func testSpawner(t *testing.T) *spawnerClient {
 	t.Helper()
-
 	s, err := getSpawner()
 	require.NoError(t, err)
 
@@ -37,42 +35,35 @@ func testSpawner(t *testing.T) *spawnerClient {
 
 func TestSpawnerChildIsOurChild(t *testing.T) {
 	s := testSpawner(t)
-
 	var stdout, stderr bytes.Buffer
 	cmd := exec.Command("sh", "-c", `echo "$PPID $FOO"; echo oops >&2; exit 3`)
 	cmd.Env = []string{"FOO=a", "FOO=b"}
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-
 	sp, sent, err := startSpawned(s, cmd, context.Background())
 	require.NoError(t, err)
 	require.True(t, sent)
-
 	err = sp.Wait()
 	var exitErr *exec.ExitError
 	require.ErrorAs(t, err, &exitErr)
 	require.Equal(t, 3, exitErr.ExitCode())
 	require.Equal(t, 3, sp.state.ExitCode())
-	// CLONE_PARENT: the parent of the child is this process, not the spawner.
 	require.Equal(t, fmt.Sprintf("%d b\n", os.Getpid()), stdout.String())
 	require.Equal(t, "oops\n", stderr.String())
 }
 
 func TestSpawnerPassesExtraFiles(t *testing.T) {
 	s := testSpawner(t)
-
 	r, w, err := os.Pipe()
 	require.NoError(t, err)
 	defer r.Close()
-
 	cmd := exec.Command("sh", "-c", `echo extra >&3`)
 	cmd.ExtraFiles = []*os.File{w}
 	sp, _, err := startSpawned(s, cmd, context.Background())
 	w.Close()
 	require.NoError(t, err)
 	require.NoError(t, sp.Wait())
-
 	// EOF only comes when neither the spawner nor the child keeps a copy.
 	b, err := io.ReadAll(r)
 	require.NoError(t, err)
@@ -81,28 +72,22 @@ func TestSpawnerPassesExtraFiles(t *testing.T) {
 
 func TestSpawnerChildGetsOnlyItsDescriptors(t *testing.T) {
 	s := testSpawner(t)
-
 	var stdout bytes.Buffer
-	// The trailing ":" keeps the shell from exec'ing ls in place (bash does that for a lone
-	// command), which would make $$ ls itself and list ls's own directory descriptor.
+	// The trailing ":" keeps sh from exec'ing ls in place, which would list ls's own directory descriptor.
 	cmd := exec.Command("sh", "-c", `ls /proc/$$/fd; :`)
 	cmd.Stdout = &stdout
 	sp, _, err := startSpawned(s, cmd, context.Background())
 	require.NoError(t, err)
 	require.NoError(t, sp.Wait())
-
-	// No control socket and no descriptor of another request.
 	require.Equal(t, []string{"0", "1", "2"}, strings.Fields(stdout.String()))
 }
 
 func TestSpawnerKillsWhenContextEnds(t *testing.T) {
 	s := testSpawner(t)
-
 	ctx, cancel := context.WithCancel(context.Background())
 	sp, _, err := startSpawned(s, exec.Command("sleep", "30"), ctx)
 	require.NoError(t, err)
 	cancel()
-
 	err = sp.Wait()
 	var exitErr *exec.ExitError
 	require.ErrorAs(t, err, &exitErr)
@@ -114,7 +99,6 @@ func TestSpawnerKillsWhenContextEnds(t *testing.T) {
 
 func TestSpawnerRefusesMissingBinary(t *testing.T) {
 	s := testSpawner(t)
-
 	cmd := &exec.Cmd{Path: "/nonexistent/fc-start-chain", Args: []string{"fc-start-chain"}}
 	_, sent, err := startSpawned(s, cmd, context.Background())
 	require.Error(t, err)
@@ -124,7 +108,6 @@ func TestSpawnerRefusesMissingBinary(t *testing.T) {
 
 func TestSpawnerConcurrentStarts(t *testing.T) {
 	s := testSpawner(t)
-
 	const n = 64
 	errs := make(chan error, n)
 	var wg sync.WaitGroup
@@ -132,7 +115,6 @@ func TestSpawnerConcurrentStarts(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-
 			var stdout bytes.Buffer
 			cmd := exec.Command("sh", "-c", fmt.Sprintf("echo %d", i))
 			cmd.Stdout = &stdout
@@ -148,7 +130,6 @@ func TestSpawnerConcurrentStarts(t *testing.T) {
 	}
 	wg.Wait()
 	close(errs)
-
 	for err := range errs {
 		require.NoError(t, err)
 	}
@@ -158,18 +139,15 @@ func TestProcessStartCmdThroughSpawner(t *testing.T) {
 	old := fcSpawners
 	fcSpawners = 1
 	t.Cleanup(func() { fcSpawners = old })
-
 	var stdout bytes.Buffer
 	cmd := exec.Command("sh", "-c", "echo hi; exit 7")
 	cmd.Stdout = &stdout
 	p := &Process{cmd: cmd, execCtx: context.Background()}
-
 	require.NoError(t, p.startCmd(context.Background()))
 	require.NotNil(t, p.spawned)
 	require.Nil(t, p.cmd.Process, "exec.Cmd must not have started it")
 	pid := p.osProcess().Pid
 	require.Nil(t, p.processState())
-
 	err := p.waitCmd()
 	var exitErr *exec.ExitError
 	require.ErrorAs(t, err, &exitErr)
@@ -182,7 +160,6 @@ func TestProcessStartCmdWithoutSpawner(t *testing.T) {
 	old := fcSpawners
 	fcSpawners = 0
 	t.Cleanup(func() { fcSpawners = old })
-
 	p := &Process{cmd: exec.Command("true"), execCtx: context.Background()}
 	require.NoError(t, p.startCmd(context.Background()))
 	require.Nil(t, p.spawned)
@@ -191,22 +168,17 @@ func TestProcessStartCmdWithoutSpawner(t *testing.T) {
 	require.Equal(t, 0, p.processState().ExitCode())
 }
 
-// BenchmarkStartWithManyFiles measures the start (not the run) of a child with
-// 2,000 descriptors open in this process (E2B_BENCH_FDS) and 1 to 64 starts at
-// a time, the way the orchestrator starts Firecracker chains during a burst of
-// resumes.
+// BenchmarkStartWithManyFiles measures the start of a child, 1 to 64 at a time, with E2B_BENCH_FDS (2,000) files open.
 func BenchmarkStartWithManyFiles(b *testing.B) {
 	devNull, err := os.Open(os.DevNull)
 	require.NoError(b, err)
 	defer devNull.Close()
-
 	var held []*os.File
 	defer func() {
 		for _, f := range held {
 			f.Close()
 		}
 	}()
-	// E2B_BENCH_FDS overrides the number of held descriptors.
 	heldFiles := 2000
 	if v := os.Getenv("E2B_BENCH_FDS"); v != "" {
 		_, err := fmt.Sscan(v, &heldFiles)
@@ -218,10 +190,8 @@ func BenchmarkStartWithManyFiles(b *testing.B) {
 		syscall.CloseOnExec(fd)
 		held = append(held, os.NewFile(uintptr(fd), "held"))
 	}
-
 	s, err := getSpawner()
 	require.NoError(b, err)
-
 	for _, workers := range []int{1, 8, 32, 64} {
 		for _, mode := range []string{"exec", "spawner"} {
 			b.Run(fmt.Sprintf("%s-%d", mode, workers), func(b *testing.B) {
@@ -233,7 +203,6 @@ func BenchmarkStartWithManyFiles(b *testing.B) {
 
 func benchStarts(b *testing.B, s *spawnerClient, mode string, workers int) {
 	b.Helper()
-
 	var mu sync.Mutex
 	var starts []time.Duration
 	var next atomic.Int64
@@ -272,7 +241,6 @@ func benchStarts(b *testing.B, s *spawnerClient, mode string, workers int) {
 		}()
 	}
 	wg.Wait()
-
 	slices.Sort(starts)
 	var sum time.Duration
 	for _, d := range starts {
@@ -292,13 +260,10 @@ func TestSpawnerCount(t *testing.T) {
 	}
 }
 
-// A reply that comes after the start gave up waiting reports a child that
-// nobody waits for any more: it is killed and reaped, not left running.
 func TestSpawnerKillsAChildReportedAfterTheTimeout(t *testing.T) {
 	saved := spawnerReplyTimeout
 	spawnerReplyTimeout = 50 * time.Millisecond
 	t.Cleanup(func() { spawnerReplyTimeout = saved })
-
 	// A spawner of our own that answers only when the test says so.
 	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET|unix.SOCK_CLOEXEC, 0)
 	require.NoError(t, err)
@@ -311,7 +276,6 @@ func TestSpawnerKillsAChildReportedAfterTheTimeout(t *testing.T) {
 	s := newSpawnerClient(c.(*net.UnixConn))
 	defer s.conn.Close()
 	go s.readReplies()
-
 	devNull, err := os.Open(os.DevNull)
 	require.NoError(t, err)
 	defer devNull.Close()
@@ -319,7 +283,6 @@ func TestSpawnerKillsAChildReportedAfterTheTimeout(t *testing.T) {
 		[]*os.File{devNull, devNull, devNull})
 	require.True(t, sent)
 	require.EqualError(t, err, "fc spawner did not answer")
-
 	buf := make([]byte, spawnerMaxRequest)
 	oob := make([]byte, unix.CmsgSpace(spawnerMaxFiles*4))
 	n, oobn, _, _, err := unix.Recvmsg(int(peer.Fd()), buf, oob, unix.MSG_CMSG_CLOEXEC)
@@ -331,9 +294,7 @@ func TestSpawnerKillsAChildReportedAfterTheTimeout(t *testing.T) {
 	}
 	var req spawnRequest
 	require.NoError(t, json.Unmarshal(buf[:n], &req))
-
-	// The late answer reports a child of this process, as a CLONE_PARENT fork
-	// of the spawner is.
+	// The late answer reports a child of this process, as a CLONE_PARENT fork does.
 	sleep, err := exec.LookPath("sleep")
 	require.NoError(t, err)
 	pid, err := syscall.ForkExec(sleep, []string{"sleep", "60"}, &syscall.ProcAttr{})
@@ -342,7 +303,6 @@ func TestSpawnerKillsAChildReportedAfterTheTimeout(t *testing.T) {
 	require.NoError(t, err)
 	_, err = unix.Write(int(peer.Fd()), b)
 	require.NoError(t, err)
-
 	// kill(pid, 0) still finds a zombie: ESRCH means killed and reaped.
 	require.Eventually(t, func() bool { return errors.Is(unix.Kill(pid, 0), unix.ESRCH) },
 		10*time.Second, 10*time.Millisecond, "the late child %d is still there", pid)
@@ -352,8 +312,6 @@ func TestSpawnerKillsAChildReportedAfterTheTimeout(t *testing.T) {
 	require.Empty(t, s.abandoned)
 }
 
-// A reply the spawner wrote before it exited still reaches its start: the
-// exit is handled once the socket is read to its end, not before.
 func TestSpawnerExitKeepsTheRepliesAlreadySent(t *testing.T) {
 	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET|unix.SOCK_CLOEXEC, 0)
 	require.NoError(t, err)
@@ -363,7 +321,6 @@ func TestSpawnerExitKeepsTheRepliesAlreadySent(t *testing.T) {
 	ours.Close()
 	require.NoError(t, err)
 	s := newSpawnerClient(c.(*net.UnixConn))
-
 	devNull, err := os.Open(os.DevNull)
 	require.NoError(t, err)
 	defer devNull.Close()
@@ -376,7 +333,6 @@ func TestSpawnerExitKeepsTheRepliesAlreadySent(t *testing.T) {
 		r, _, err := s.spawn(spawnRequest{Path: "/bin/true", Args: []string{"true"}}, []*os.File{devNull, devNull, devNull})
 		got <- result{r, err}
 	}()
-
 	// The spawner reads the request, answers it and exits.
 	buf := make([]byte, spawnerMaxRequest)
 	oob := make([]byte, unix.CmsgSpace(spawnerMaxFiles*4))
@@ -394,7 +350,6 @@ func TestSpawnerExitKeepsTheRepliesAlreadySent(t *testing.T) {
 	_, err = unix.Write(int(peer.Fd()), b)
 	require.NoError(t, err)
 	require.NoError(t, peer.Close())
-
 	// Its exit is seen before its replies are read.
 	exited := make(chan struct{})
 	go func() {
@@ -403,7 +358,6 @@ func TestSpawnerExitKeepsTheRepliesAlreadySent(t *testing.T) {
 	}()
 	time.Sleep(20 * time.Millisecond)
 	go s.readReplies()
-
 	res := <-got
 	require.NoError(t, res.err)
 	require.Equal(t, 4242, res.r.Pid)
@@ -413,10 +367,6 @@ func TestSpawnerExitKeepsTheRepliesAlreadySent(t *testing.T) {
 	require.False(t, sent, "a later start falls back to a local one")
 }
 
-// A spawner killed with SIGKILL, as the OOM killer would: the starts that come
-// to it start from the orchestrator until the backoff has passed, then a new
-// spawner process takes them again.
-//
 //nolint:paralleltest // replaces the package's spawners
 func TestSpawnerKilledIsStartedAgain(t *testing.T) {
 	spawner.mu.Lock()
@@ -436,7 +386,6 @@ func TestSpawnerKilledIsStartedAgain(t *testing.T) {
 		spawner.mu.Unlock()
 		fcSpawners, spawnerRestartBase = savedN, savedBase
 	})
-
 	start := func() (*Process, string) {
 		var out bytes.Buffer
 		cmd := exec.Command("sh", "-c", "echo started")
@@ -447,21 +396,17 @@ func TestSpawnerKilledIsStartedAgain(t *testing.T) {
 
 		return p, out.String()
 	}
-
 	first, err := getSpawner()
 	require.NoError(t, err)
 	require.NotNil(t, first.proc)
 	p, out := start()
 	require.NotNil(t, p.spawned, "started through the spawner")
 	require.Equal(t, "started\n", out)
-
 	require.NoError(t, first.proc.Kill())
 	require.Eventually(t, func() bool { dead, _ := first.deadState(); return dead }, 10*time.Second, 10*time.Millisecond)
-
 	p, out = start()
 	require.Nil(t, p.spawned, "within the backoff the start does not wait for a spawner")
 	require.Equal(t, "started\n", out)
-
 	var second *spawnerClient
 	require.Eventually(t, func() bool {
 		second, err = getSpawner()
@@ -476,10 +421,8 @@ func TestSpawnerKilledIsStartedAgain(t *testing.T) {
 	require.Equal(t, int64(1), liveSpawners())
 }
 
-// fakeSpawnerClient is a client on a socket pair, with no process behind it.
 func fakeSpawnerClient(t *testing.T) *spawnerClient {
 	t.Helper()
-
 	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET|unix.SOCK_CLOEXEC, 0)
 	require.NoError(t, err)
 	peer := os.NewFile(uintptr(fds[1]), "peer")
@@ -497,11 +440,8 @@ func fakeSpawnerClient(t *testing.T) *spawnerClient {
 	return s
 }
 
-// withFakeSpawners runs the pool on clients from start, with a short backoff,
-// and puts everything back after the test.
 func withFakeSpawners(t *testing.T, places int, start func() (*spawnerClient, error)) {
 	t.Helper()
-
 	spawner.mu.Lock()
 	savedSlots := spawner.slots
 	spawner.slots = nil
@@ -523,7 +463,6 @@ func TestSpawnerIsStartedAgainAfterABackoff(t *testing.T) {
 
 		return fakeSpawnerClient(t), nil
 	})
-
 	first, err := getSpawner()
 	require.NoError(t, err)
 	again, err := getSpawner()
@@ -531,14 +470,12 @@ func TestSpawnerIsStartedAgainAfterABackoff(t *testing.T) {
 	require.Same(t, first, again)
 	require.Equal(t, 1, starts)
 	require.Equal(t, int64(1), liveSpawners())
-
 	first.fail(errors.New("fc spawner exited: signal: killed"))
 	_, err = getSpawner()
 	require.ErrorIs(t, err, errSpawnerGone, "within the backoff the start falls back")
 	require.Equal(t, "gone", spawnerFallbackReason(err))
 	require.Equal(t, 1, starts)
 	require.Zero(t, liveSpawners())
-
 	time.Sleep(150 * time.Millisecond)
 	second, err := getSpawner()
 	require.NoError(t, err)
@@ -556,13 +493,11 @@ func TestSpawnerStartFailureIsRetriedAfterABackoff(t *testing.T) {
 
 		return fakeSpawnerClient(t), nil
 	})
-
 	_, err := getSpawner()
 	require.ErrorIs(t, err, unix.EAGAIN)
 	_, err = getSpawner()
 	require.Error(t, err)
 	require.Equal(t, 1, starts, "not started again within the backoff")
-
 	time.Sleep(150 * time.Millisecond)
 	_, err = getSpawner()
 	require.NoError(t, err, "a failed start is not cached for good")
@@ -577,13 +512,11 @@ func TestSpawnerTurnPassesOverAGoneSpawner(t *testing.T) {
 
 		return c, nil
 	})
-
 	a, err := getSpawner()
 	require.NoError(t, err)
 	b, err := getSpawner()
 	require.NoError(t, err)
 	require.NotSame(t, a, b)
-
 	a.kill("did not take a request")
 	for range 6 {
 		c, err := getSpawner()

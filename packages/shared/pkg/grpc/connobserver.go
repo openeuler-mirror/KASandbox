@@ -44,13 +44,8 @@ func ObserveConnection(ctx context.Context, conn *grpc.ClientConn, target string
 	observeConnectionAs(ctx, conn, target, true)
 }
 
-// ObserveConnectionState records how long conn spends in each connectivity
-// state under target, like ObserveConnection, but does not register conn for
-// the channelz connection gauge. That gauge labels connections by the address
-// they dial, so registering a second connection to an address under another
-// label would relabel every connection to it. Use this for extra connections
-// to an address that another connection already registers: the gauge counts
-// them under that connection's label.
+// ObserveConnectionState is ObserveConnection without the channelz gauge registration: the gauge labels
+// connections by the address they dial, so an extra connection to a registered address would relabel them all.
 func ObserveConnectionState(ctx context.Context, conn *grpc.ClientConn, target string) {
 	observeConnectionAs(ctx, conn, target, false)
 }

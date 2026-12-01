@@ -361,7 +361,6 @@ func queued(s *AdjustableSemaphore) int {
 	return s.fifo.Len()
 }
 
-// startWaiter starts an Acquire of one unit and waits until it is queued.
 func startWaiter(t *testing.T, s *AdjustableSemaphore, ctx context.Context, got chan<- int, id int) <-chan error {
 	t.Helper()
 	before := queued(s)
@@ -380,17 +379,14 @@ func startWaiter(t *testing.T, s *AdjustableSemaphore, ctx context.Context, got 
 
 func TestFIFOSemaphoreServesWaitersInOrder(t *testing.T) {
 	t.Parallel()
-
 	s, err := NewFIFOAdjustableSemaphore(1)
 	require.NoError(t, err)
 	require.NoError(t, s.Acquire(t.Context(), 1))
-
 	got := make(chan int, 3)
 	for id := range 3 {
 		startWaiter(t, s, t.Context(), got, id)
 	}
 	require.False(t, s.TryAcquire(1), "no overtaking the queue")
-
 	for want := range 3 {
 		s.Release(1)
 		require.Equal(t, want, <-got)
@@ -403,25 +399,19 @@ func TestFIFOSemaphoreServesWaitersInOrder(t *testing.T) {
 
 func TestFIFOSemaphoreCancelledWaiterLeavesTheQueue(t *testing.T) {
 	t.Parallel()
-
 	s, err := NewFIFOAdjustableSemaphore(1)
 	require.NoError(t, err)
 	require.NoError(t, s.Acquire(t.Context(), 1))
-
 	got := make(chan int, 2)
 	ctx, cancel := context.WithCancel(t.Context())
 	first := startWaiter(t, s, ctx, got, 0)
 	startWaiter(t, s, t.Context(), got, 1)
-
 	cancel()
 	require.ErrorIs(t, <-first, context.Canceled)
 	require.Equal(t, 1, queued(s))
-
 	s.Release(1)
 	require.Equal(t, 1, <-got, "the one behind the cancelled waiter is served")
 	s.Release(1)
-
-	// A done ctx is refused before queueing.
 	require.NoError(t, s.Acquire(t.Context(), 1))
 	done, cancelDone := context.WithCancel(t.Context())
 	cancelDone()
@@ -432,29 +422,23 @@ func TestFIFOSemaphoreCancelledWaiterLeavesTheQueue(t *testing.T) {
 
 func TestFIFOSemaphoreSetLimitServesTheQueue(t *testing.T) {
 	t.Parallel()
-
 	s, err := NewFIFOAdjustableSemaphore(1)
 	require.NoError(t, err)
 	require.NoError(t, s.Acquire(t.Context(), 1))
-
 	got := make(chan int, 2)
 	startWaiter(t, s, t.Context(), got, 0)
 	startWaiter(t, s, t.Context(), got, 1)
 	require.NoError(t, s.SetLimit(3))
-	// Both are granted at once; which goroutine reports first is up to the scheduler.
 	require.ElementsMatch(t, []int{0, 1}, []int{<-got, <-got})
 	require.Zero(t, queued(s))
 	used, _ := s.Stats()
 	require.Equal(t, int64(3), used)
 }
 
-// Under load with cancellations every unit comes back.
 func TestFIFOSemaphoreConservesUnits(t *testing.T) {
 	t.Parallel()
-
 	s, err := NewFIFOAdjustableSemaphore(4)
 	require.NoError(t, err)
-
 	var wg sync.WaitGroup
 	for range 64 {
 		wg.Go(func() {
@@ -468,7 +452,6 @@ func TestFIFOSemaphoreConservesUnits(t *testing.T) {
 		})
 	}
 	wg.Wait()
-
 	used, _ := s.Stats()
 	require.Zero(t, used)
 	require.Zero(t, queued(s))
@@ -476,7 +459,6 @@ func TestFIFOSemaphoreConservesUnits(t *testing.T) {
 
 func TestPlainSemaphoreHasNoQueue(t *testing.T) {
 	t.Parallel()
-
 	s, err := NewAdjustableSemaphore(1)
 	require.NoError(t, err)
 	require.Nil(t, s.fifo)

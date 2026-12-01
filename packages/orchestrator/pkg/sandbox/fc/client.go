@@ -26,9 +26,7 @@ const archARM64 = "arm64"
 
 type apiClient struct {
 	client *client.Firecracker
-
-	// trackDirtyPages is TrackDirtyPagesEnabled for this VM's Firecracker
-	// binary, sent in both the machine config and the snapshot load.
+	// trackDirtyPages is decided per VM, by its Firecracker binary.
 	trackDirtyPages bool
 }
 

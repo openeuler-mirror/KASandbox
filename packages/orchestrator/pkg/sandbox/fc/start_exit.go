@@ -11,22 +11,14 @@ import (
 	"syscall"
 )
 
-// StartExitError reports that the Firecracker process, or the launch helper
-// that execs it, failed by itself while the sandbox was starting, before the
-// VM ran, in a way a new start may not repeat: killed by a signal other than
-// the SIGTERM and SIGKILL a stop sends (a Firecracker panic aborts with
-// SIGABRT), or unable to create a thread, as its output or the error of a
-// Firecracker API call says (Firecracker then exits with a status, often
-// after our stop already reached it). Any other exit status, such as that of
-// a restore that would fail the same way again, and an exit caused by our own
-// cancellation, a timeout or a stop are never reported as one, so the caller
-// may retry the whole start.
+// StartExitError reports that Firecracker, or the helper that execs it, failed by itself before the VM ran in a way a
+// new start may not repeat: killed by a signal other than the SIGTERM and SIGKILL of a stop, or unable to create a
+// thread. The caller may retry the whole start; any other exit, such as a restore that fails the same way again, is
+// never one.
 type StartExitError struct {
-	// State is the wait status of the process, or nil when its exit had not
-	// been recorded.
+	// State is the wait status of the process, or nil when its exit had not been recorded.
 	State *os.ProcessState
-	// Output is the tail of what the process wrote to stdout and stderr during
-	// the start, such as the panic message or the Go runtime's fatal error.
+	// Output is the tail of the process output during the start, such as a panic message.
 	Output string
 
 	err error
@@ -51,13 +43,9 @@ func (e *StartExitError) Reason() string {
 	return e.State.String()
 }
 
-// exitedByItself reports whether a process that ended with status did so on
-// its own. SIGTERM and SIGKILL never count: besides a stop they come from the
-// exec context's cancellation, a cgroup kill or the OOM killer, which cannot be
-// told apart here. An exit status counts only with threadFailure, when the
-// process said that it could not create a thread: Firecracker exits with a
-// status on any failed API call that ends the start, most of which fail the
-// same way again, and a process may exit with one on SIGTERM.
+// exitedByItself reports whether a process that ended with status did so on its own. SIGTERM and SIGKILL never count:
+// a stop, a cgroup kill and the OOM killer cannot be told apart. An exit status counts only with threadFailure, since
+// Firecracker exits with one on any failed API call, most of which fail the same way again.
 func exitedByItself(status syscall.WaitStatus, threadFailure bool) bool {
 	switch {
 	case status.Signaled():
@@ -69,20 +57,14 @@ func exitedByItself(status syscall.WaitStatus, threadFailure bool) bool {
 	}
 }
 
-// threadCreateFailed reports whether text, the output of the process or the
-// error of a Firecracker API call, says on one line that a thread could not be
-// created: the panic of a Firecracker that cannot spawn its API thread, a
-// restore that cannot spawn a vCPU thread ("Failed to spawn vCPU thread:
-// Resource temporarily unavailable (os error 11)"), or the Go runtime of the
-// launch helper ("failed to create new OS thread"). On a host short of threads
-// or memory for a moment, a new start may succeed.
+// threadCreateFailed reports whether text, process output or a Firecracker API error, says on one line that a thread
+// could not be created (Firecracker's API or vCPU thread, the helper's Go runtime); a new start may then succeed.
 func threadCreateFailed(text string) bool {
 	for line := range strings.Lines(text) {
 		if strings.Contains(line, "API thread spawn failed") ||
 			strings.Contains(line, "failed to create new OS thread") {
 			return true
 		}
-
 		if !strings.Contains(line, "spawn") {
 			continue
 		}
@@ -96,22 +78,17 @@ func threadCreateFailed(text string) bool {
 	return false
 }
 
-// recordStartExit returns the cause to end the start with for a process that
-// ended with waitErr: a StartExitError wrapping cause when it exited by itself
-// during start, which is also kept for finishStart. Call it before Exit is
-// set, so that whoever saw the exit also sees it.
+// recordStartExit returns the cause to end the start with: a StartExitError wrapping cause, also kept for finishStart,
+// when the process exited by itself during start. Call it before Exit is set, so that whoever saw the exit sees it.
 func (p *Process) recordStartExit(waitErr, cause error) error {
 	if p.startDone.Load() {
 		return cause
 	}
-
-	// Only the process's own status says why it ended; any other wait error
-	// (the exec context, copying its output) does not.
+	// Only the process's own status says why it ended, not another wait error such as copying its output.
 	var exitErr *exec.ExitError
 	if waitErr != nil && !errors.As(waitErr, &exitErr) {
 		return cause
 	}
-
 	state := p.processState()
 	if state == nil {
 		return cause
@@ -120,24 +97,16 @@ func (p *Process) recordStartExit(waitErr, cause error) error {
 	if !ok || !exitedByItself(status, threadCreateFailed(p.startOutput.String())) {
 		return cause
 	}
-
 	startExit := &StartExitError{State: state, Output: p.startOutput.String(), err: cause}
 	p.startExit.Store(startExit)
 
 	return startExit
 }
 
-// finishStart ends the start of the process and returns its error. On
-// success, or once the VM runs, it drops the start output, and an exit from
-// then on is no failed start. On a failure before the VM ran it attaches the
-// StartExitError of a process that exited by itself, unless err already
-// carries it: an API call that met the dead process fails with a connection
-// error that does not tell why. Every failure path stops the process first,
-// so its exit, if any, has been recorded by then. With no such exit, a
-// failure that err or the output reports as a thread that could not be
-// created is wrapped in a StartExitError: Firecracker answers a restore that
-// cannot spawn a vCPU thread with that error and then exits with a status,
-// usually after the stop of the failure path reached it.
+// finishStart ends the start and returns its error; once the VM runs, an exit is no failed start. A failure before
+// gets the StartExitError of a process that exited by itself, recorded by then since every failure path stops the
+// process first; an API call that met the dead process only reports a connection error. Without one, a failure that
+// err or the output reports as a thread that could not be created is wrapped in a StartExitError.
 func (p *Process) finishStart(err error, vmRunning bool) error {
 	if err == nil || vmRunning {
 		p.startDone.Store(true)
@@ -145,7 +114,6 @@ func (p *Process) finishStart(err error, vmRunning bool) error {
 
 		return err
 	}
-
 	startExit := p.startExit.Load()
 	if startExit == nil {
 		output := p.startOutput.String()
@@ -156,7 +124,6 @@ func (p *Process) finishStart(err error, vmRunning bool) error {
 
 		return err
 	}
-
 	var carried *StartExitError
 	if errors.As(err, &carried) {
 		return err
@@ -165,8 +132,7 @@ func (p *Process) finishStart(err error, vmRunning bool) error {
 	return errors.Join(err, startExit)
 }
 
-// exitState returns the wait status of the process once its exit has been
-// recorded, else nil.
+// exitState returns the wait status of the process once its exit is recorded, else nil.
 func (p *Process) exitState() *os.ProcessState {
 	select {
 	case <-p.exit.Done():
@@ -176,8 +142,7 @@ func (p *Process) exitState() *os.ProcessState {
 	}
 }
 
-// startOutputMax bounds the start output kept for a StartExitError: enough for
-// a Firecracker panic or a Go runtime fatal error with its stack.
+// startOutputMax holds a Firecracker panic or a Go runtime fatal error with its stack.
 const startOutputMax = 4 << 10
 
 // outputTail keeps the last startOutputMax bytes written to it until drop.
@@ -190,17 +155,14 @@ type outputTail struct {
 func (t *outputTail) Write(p []byte) (int, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-
 	if t.dropped {
 		return len(p), nil
 	}
-
 	if len(p) >= startOutputMax {
 		t.buf = append(t.buf[:0], p[len(p)-startOutputMax:]...)
 
 		return len(p), nil
 	}
-
 	if over := len(t.buf) + len(p) - startOutputMax; over > 0 {
 		t.buf = append(t.buf[:0], t.buf[over:]...)
 	}
@@ -220,7 +182,6 @@ func (t *outputTail) String() string {
 func (t *outputTail) drop() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-
 	t.dropped = true
 	t.buf = nil
 }

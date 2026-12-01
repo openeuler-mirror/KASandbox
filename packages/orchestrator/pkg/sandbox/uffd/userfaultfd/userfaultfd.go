@@ -86,9 +86,7 @@ type PageReader interface {
 	ReadAt(ctx context.Context, p []byte, off int64) (int, error)
 }
 
-// pageSlicer is implemented by sources that can hand out a resident view of a
-// page (the mmap'd template cache, or bytes the prefetcher already fetched),
-// letting faultPage install it without copying it into a scratch buffer first.
+// pageSlicer is a source that hands out a view of a page, which faultPage installs without a scratch copy.
 type pageSlicer interface {
 	Slice(ctx context.Context, off, length int64) ([]byte, error)
 }
@@ -111,11 +109,8 @@ type Userfaultfd struct {
 	pageSize    uintptr
 	pageTracker *block.Tracker
 
-	// shared is set when the guest memory is a memfd shared with the
-	// handler and registered for minor faults: pages are written into it and
-	// mapped with UFFDIO_CONTINUE.
+	// shared is the memfd guest memory, set when it is registered for minor faults; see install.
 	shared *sharedMemory
-
 	// settleRequests guards the pageTracker / prefetchTracker. Workers take
 	// RLock for the lookup→install→SetRange sequence; the REMOVE batch takes
 	// Lock so a concurrent worker can't overwrite a removed state. The lock
@@ -549,16 +544,8 @@ func (u *Userfaultfd) Serve(
 		noDataCounter.Log(ctx)
 
 		for _, pf := range pagefaults {
-			// A minor fault that comes while the handler copies pages (no
-			// shared guest memory) maps the page in place, instead of closing
-			// the uffd and with it the sandbox. The Firecracker of this tree
-			// registers memfd guest memory for minor faults whenever the kernel
-			// can (fc-versions patch 0002), also for the resumes that copy, so a
-			// fault on a page that is in the memfd but not mapped comes as minor
-			// here too: in the window of a hole punch (MADV_REMOVE) after the
-			// page is unmapped and before it leaves the memfd, for one. In this
-			// mode only the handler's own UFFDIO_COPY and the guest put pages
-			// into the memfd, so the page there is the guest's current one.
+			// Firecracker registers memfd memory for minor faults whenever it can, also when the handler copies pages.
+			// Map the page in place instead of closing the uffd: only UFFDIO_COPY and the guest fill the memfd then.
 			if pf.flags&UFFD_PAGEFAULT_FLAG_MINOR != 0 && u.shared == nil {
 				unexpectedMinorWarned.Do(func() {
 					u.logger.Warn(ctx, "uffd: minor fault without shared guest memory, mapping the page that is in the memfd")
@@ -1046,11 +1033,8 @@ func (u *Userfaultfd) faultPage(
 		// never retried because the deferred re-serve hits EEXIST.
 		writeErr = u.install(addr, offset, nil, copySize, mode)
 	default:
-		// Zero-copy fast path: install straight from the source's view. Any
-		// failure to get a full view, or EFAULT because the view's mapping went
-		// away, falls through to the ReadAt path with its retries. The view
-		// covers copySize, the unit UFFDIO_COPY takes on this host, as the
-		// ReadAt path below does.
+		// Install straight from the source's view; a short view, or EFAULT because its mapping went away, falls through
+		// to the ReadAt path with its retries.
 		if slicer, ok := source.(pageSlicer); ok {
 			if view, sErr := slicer.Slice(ctx, offset, int64(copySize)); sErr == nil && len(view) == int(copySize) {
 				writeErr = u.install(addr, offset, view, copySize, mode)
@@ -1059,7 +1043,6 @@ func (u *Userfaultfd) faultPage(
 				}
 			}
 		}
-
 		var b []byte
 		if u.pageSize == header.HugepageSize {
 			bufPtr := pagePool.Get().(*[]byte)
@@ -1089,8 +1072,7 @@ func (u *Userfaultfd) faultPage(
 				break
 			}
 
-			// A memory fault reads the same broken mapping again; retrying
-			// only holds the prefetch slot and the settle lock longer.
+			// A memory fault would read the same broken mapping again; a retry only holds the slot and lock longer.
 			var fault *block.MemoryFaultError
 			if attempt >= sliceMaxRetries || ctx.Err() != nil || errors.As(dataErr, &fault) {
 				break
@@ -1234,16 +1216,12 @@ func (u *Userfaultfd) Close() error {
 	return err
 }
 
-// UseSharedMemory makes the handler write the pages into the guest memory
-// memfd fd and map them with UFFDIO_CONTINUE instead of copying them with
-// UFFDIO_COPY. The memory must be registered for minor faults. It takes
-// ownership of fd and must be called before Serve.
+// UseSharedMemory takes ownership of fd, the guest memory memfd registered for minor faults; call it before Serve.
 func (u *Userfaultfd) UseSharedMemory(fd int) error {
 	var size int64
 	for _, r := range u.ma.Regions {
 		size = max(size, int64(r.Offset+r.Size))
 	}
-
 	shared, err := newSharedMemory(fd, size, int64(u.pageSize))
 	if err != nil {
 		return err
@@ -1253,9 +1231,8 @@ func (u *Userfaultfd) UseSharedMemory(fd int) error {
 	return nil
 }
 
-// install puts size bytes of data, or a zero page for nil data, at addr. With the shared
-// guest memory the page is written once into the memfd and mapped with
-// UFFDIO_CONTINUE, which reports EEXIST for a mapped page like UFFDIO_COPY.
+// install puts size bytes of data, or a zero page for nil data, at addr. UFFDIO_CONTINUE reports EEXIST for a mapped
+// page as UFFDIO_COPY does.
 func (u *Userfaultfd) install(addr uintptr, offset int64, data []byte, size uintptr, mode CULong) error {
 	if u.shared == nil || mode&UFFDIO_COPY_MODE_WP != 0 {
 		if data == nil {
@@ -1264,7 +1241,6 @@ func (u *Userfaultfd) install(addr uintptr, offset int64, data []byte, size uint
 
 		return u.fd.copy(addr, size, data, mode)
 	}
-
 	if err := u.shared.write(offset, data); err != nil {
 		return err
 	}
@@ -1274,9 +1250,8 @@ func (u *Userfaultfd) install(addr uintptr, offset int64, data []byte, size uint
 
 var unexpectedMinorWarned sync.Once
 
-// mapWrittenPage maps a page that a minor fault reports: it is in the memfd
-// but not mapped for this access. EEXIST means it was mapped meanwhile; wake
-// then, as a failed UFFDIO_CONTINUE does not.
+// mapWrittenPage maps the memfd page of a minor fault; when that fails, as with EEXIST for a page mapped meanwhile, it
+// wakes the faulting thread, which a failed UFFDIO_CONTINUE does not.
 func (u *Userfaultfd) mapWrittenPage(minor bool, addr uintptr) {
 	if !minor {
 		return

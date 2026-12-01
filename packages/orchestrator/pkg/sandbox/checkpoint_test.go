@@ -15,11 +15,8 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
 )
 
-// The check reads the binary the sandbox was started with, resolved the same
-// way as for the start.
 func TestFirecrackerSupportsCheckpointsReadsTheSandboxBinary(t *testing.T) {
 	t.Parallel()
-
 	dir := t.TempDir()
 	install := func(version, content string) {
 		versionDir := filepath.Join(dir, version, utils.TargetArch())
@@ -28,7 +25,6 @@ func TestFirecrackerSupportsCheckpointsReadsTheSandboxBinary(t *testing.T) {
 	}
 	install("v1.14.4_stock", "a build without the checkpoint API")
 	install("v1.14.4_checkpoints", "a build that takes dirty_bitmap_path")
-
 	newSandbox := func(version string) *Sandbox {
 		return &Sandbox{
 			config: cfg.BuilderConfig{FirecrackerVersionsDir: dir},
@@ -37,7 +33,6 @@ func TestFirecrackerSupportsCheckpointsReadsTheSandboxBinary(t *testing.T) {
 			},
 		}
 	}
-
 	require.False(t, newSandbox("v1.14.4_stock").FirecrackerSupportsCheckpoints())
 	require.True(t, newSandbox("v1.14.4_checkpoints").FirecrackerSupportsCheckpoints())
 	require.False(t, newSandbox("v1.14.4_missing").FirecrackerSupportsCheckpoints())

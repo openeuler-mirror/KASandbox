@@ -22,8 +22,7 @@ func removeUnsyncedXattr(f *os.File) error {
 	return err
 }
 
-// getUnsyncedXattr returns the mark of the file at path, or "" when it has
-// none or its file system keeps no user xattrs.
+// getUnsyncedXattr returns the mark of the file at path, or "" without one or without user xattrs.
 func getUnsyncedXattr(path string) (string, error) {
 	buf := make([]byte, 128)
 	n, err := unix.Lgetxattr(path, unsyncedXattr, buf)

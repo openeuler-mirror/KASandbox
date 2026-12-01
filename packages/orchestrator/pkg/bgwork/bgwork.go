@@ -1,10 +1,5 @@
-// Package bgwork counts the work the sandbox packages hand to the background
-// after their caller has returned: a rootfs device torn down once Firecracker
-// has exited (E2B_NBD_ASYNC_TEARDOWN), a sandbox cleanup deferred until
-// Firecracker exits (E2B_PAUSE_DEFER_FC_EXIT). That work holds NBD devices,
-// network slots and cache files; a node stopped while it runs leaves them to
-// the cleanup of its next start. It counts in the outstanding work the node
-// reports, and in orchestrator.background.inflight{kind}.
+// Package bgwork counts the sandbox work that outlives its caller (NBD teardown, deferred cleanup) as outstanding work:
+// it holds NBD devices, network slots and cache files, which a node stopped meanwhile leaves to the next start.
 package bgwork
 
 import (

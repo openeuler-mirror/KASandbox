@@ -41,9 +41,7 @@ const (
 	// are intercepted, so this service enforces it itself.
 	trafficAccessTokenHeader = "e2b-traffic-access-token"
 
-	// envdAccessTokenHeader is the header envd reads its access token from.
 	envdAccessTokenHeader = "X-Access-Token"
-
 	// envdRestoreTimeout bounds waiting for the guest's envd to answer after
 	// a restore, same role as the resume path's envd timeout.
 	//
@@ -57,15 +55,11 @@ const (
 	// A healthy restore answers in ~2ms, so 45s is not a real constraint on
 	// the guest; it only decides who reports the failure.
 	envdRestoreTimeout = 45 * time.Second
-
-	// maxRequestBody bounds the body of a request that takes one. Create,
-	// restore and delete carry a single short string, a checkpoint name or a
-	// store-generated ID, so no client comes anywhere near it.
+	// maxRequestBody bounds a request body; create, restore and delete carry only a checkpoint name or ID.
 	maxRequestBody = 64 << 10
 )
 
-// requestReadTimeout bounds reading a request's body, which a client sends
-// right behind the headers. A variable so tests can shorten it.
+// requestReadTimeout bounds reading a request's body; a variable so tests can shorten it.
 var requestReadTimeout = 30 * time.Second
 
 type Service struct {
@@ -127,8 +121,7 @@ func (s *Service) ServeCheckpoint(w http.ResponseWriter, r *http.Request, sandbo
 	}
 
 	// The proxy validates the traffic access token below the point where this
-	// service intercepts, so the same check happens here, along with the envd
-	// access token the RPCs require.
+	// service intercepts, so the same check happens here, along with the envd access token.
 	if err := authorize(r, sbx); err != nil {
 		writeError(w, http.StatusUnauthorized, "unauthenticated", err.Error())
 
@@ -179,27 +172,18 @@ func (s *Service) ServeCheckpoint(w http.ResponseWriter, r *http.Request, sandbo
 	record(context.WithoutCancel(r.Context()), operation, start, err, stats)
 }
 
-// readRequestBody reads the body of a request that takes one, before the
-// handler takes any lock, and answers the client itself when that fails.
-//
-// The proxy sets no read timeouts, as everything else it serves is streamed
-// through to the sandbox, so neither the size nor the pace of a body is
-// bounded unless it is bounded here. Unbounded, an endless body would grow the
-// heap without limit; read inside the handlers, a trickled one would hold the
-// sandbox's update and checkpoint locks (create, restore) or its store lock
-// (delete) for as long as it lasted.
+// readRequestBody reads a request body before the handler takes any lock, and answers the client itself on failure.
+// The proxy sets no read timeouts, so size and pace are bounded here: an endless body would grow the heap, and a
+// trickled one read in the handlers would hold the sandbox's update and checkpoint locks or its store lock.
 func readRequestBody(w http.ResponseWriter, r *http.Request) ([]byte, error) {
 	rc := http.NewResponseController(w)
 	if err := rc.SetReadDeadline(time.Now().Add(requestReadTimeout)); err != nil && !errors.Is(err, http.ErrNotSupported) {
 		return nil, writeError(w, http.StatusBadRequest, "invalid_argument", fmt.Sprintf("failed to read request: %s", err))
 	}
-
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxRequestBody))
 	if err != nil {
-		// The deadline stays in place: once the handler returns, the server
-		// reads what is left of the body before it answers or closes the
-		// connection, and the deadline keeps a stalled client from holding
-		// that up too.
+		// The deadline stays: after the handler returns, the server reads the rest of the body before it answers or
+		// closes the connection, and a stalled client must not hold that up.
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
 			return nil, writeError(w, http.StatusRequestEntityTooLarge, "resource_exhausted", fmt.Sprintf("request is larger than %d bytes", maxRequestBody))
@@ -207,11 +191,8 @@ func readRequestBody(w http.ResponseWriter, r *http.Request) ([]byte, error) {
 
 		return nil, writeError(w, http.StatusBadRequest, "invalid_argument", fmt.Sprintf("failed to read request: %s", err))
 	}
-
-	// The whole body is in; disarm the deadline, as the rest of the call can
-	// take longer. Without a body net/http is already reading the connection
-	// to notice the client going away, and the deadline would fail that read
-	// and cancel the request's context.
+	// Disarm the deadline: with the body read, net/http reads the connection to notice the client going away, and the
+	// deadline would fail that read and cancel the request's context.
 	_ = rc.SetReadDeadline(time.Time{})
 
 	return body, nil
@@ -224,10 +205,8 @@ func authorize(r *http.Request, sbx *sandbox.Sandbox) error {
 			return fmt.Errorf("invalid or missing traffic access token")
 		}
 	}
-
-	// The checkpoint RPCs pause the VM and roll it back: control operations
-	// like envd's own API, so they take the envd access token the same way.
-	// The health probe stays open, as it is on envd.
+	// The checkpoint RPCs are control operations like envd's own API, so they take the envd access token the same way;
+	// the health probe stays open, as it is on envd.
 	if r.URL.Path == healthRoute {
 		return nil
 	}

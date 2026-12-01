@@ -9,8 +9,7 @@ import (
 	nooplog "go.opentelemetry.io/otel/log/noop"
 )
 
-// stuckLogProvider stands for a log batch processor whose collector does not
-// answer: its Shutdown returns only when its context ends.
+// stuckLogProvider's Shutdown returns only when its context ends, as with a collector that does not answer.
 type stuckLogProvider struct {
 	nooplog.LoggerProvider
 	hadDeadline bool
@@ -32,15 +31,11 @@ func stuckClient() (*Client, *stuckLogProvider) {
 	}, p
 }
 
-// A caller without a deadline (every service passes its run context) gets
-// shutdownTimeout, instead of waiting for a collector that does not answer.
-//
 //nolint:paralleltest // replaces shutdownTimeout
 func TestShutdownWithoutADeadlineIsBounded(t *testing.T) {
 	old := shutdownTimeout
 	shutdownTimeout = 50 * time.Millisecond
 	t.Cleanup(func() { shutdownTimeout = old })
-
 	c, p := stuckClient()
 	start := time.Now()
 	err := c.Shutdown(context.Background())
@@ -49,14 +44,11 @@ func TestShutdownWithoutADeadlineIsBounded(t *testing.T) {
 	require.Less(t, time.Since(start), 5*time.Second)
 }
 
-// A caller's own deadline is kept.
-//
 //nolint:paralleltest // replaces shutdownTimeout
 func TestShutdownKeepsTheCallersDeadline(t *testing.T) {
 	old := shutdownTimeout
 	shutdownTimeout = time.Hour
 	t.Cleanup(func() { shutdownTimeout = old })
-
 	c, _ := stuckClient()
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()

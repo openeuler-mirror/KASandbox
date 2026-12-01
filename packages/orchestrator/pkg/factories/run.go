@@ -728,8 +728,7 @@ func run(config cfg.Config, opts Options) (success bool) {
 	}
 	checkpointService := checkpoint.NewService(checkpointStore, sandboxes)
 	sandboxes.Subscribe(checkpointService)
-	// Whether a VM gets dirty page tracking also depends on its Firecracker
-	// binary, so only the host side of the decision is known here.
+	// Dirty page tracking also depends on each VM's Firecracker binary; only the host side is known here.
 	dirtyTracking := fc.TrackDirtyPagesHost()
 	logger.L().Info(ctx, "checkpoint capabilities", zap.String("store", checkpointDir),
 		zap.Bool("fc_track_dirty_pages_set", dirtyTracking.EnvSet),
@@ -873,8 +872,7 @@ func run(config cfg.Config, opts Options) (success bool) {
 		// mount table is minimal and references no netns. A failure only logs,
 		// and sandboxes start with plain unshare -m as before.
 		fc.WarmupPinnedMountNS(ctx, config.BuilderConfig)
-		// The tap keeper (E2B_TAP_HOLD) likewise has to start before the
-		// network pool starts filling.
+		// The tap keeper (E2B_TAP_HOLD) likewise has to start before the network pool fills.
 		network.StartTapKeeper(ctx, config.BuilderConfig.FirecrackerNetnsExecHelper)
 		startService("network pool", func() error {
 			v1Pool.Populate(ctx)
@@ -1306,18 +1304,14 @@ func setupBuildStorage(ctx context.Context, limiter *limit.Limiter, orchConfig c
 	return provider, uploadHandler, nil
 }
 
-// recoverLinkedObjects runs before the node serves: the memfile objects that
-// E2B_FS_STORE_LINK linked before their data was on disk and that a stop left
-// marked are written back, or removed when the host rebooted since
-// (storage.RecoverLinkedObjects). It looks at the local template and build
-// cache storage whatever E2B_FS_STORE_LINK says now, as a previous run may
-// have had it on.
+// recoverLinkedObjects writes back, before the node serves, the memfile objects E2B_FS_STORE_LINK linked before their
+// data was on disk and a stop left marked, or removes them after a reboot (storage.RecoverLinkedObjects). It checks
+// the local caches whatever the switch says now, as a previous run may have had it on.
 func recoverLinkedObjects(ctx context.Context, template storage.Spec) {
 	specs := []storage.Spec{template}
 	if build, err := cfg.BuildCacheStorage(); err == nil {
 		specs = append(specs, build)
 	}
-
 	var roots []string
 	for _, s := range specs {
 		if s.Provider == storage.LocalStorageProvider && s.BasePath != "" && !slices.Contains(roots, s.BasePath) {
@@ -1327,7 +1321,6 @@ func recoverLinkedObjects(ctx context.Context, template storage.Spec) {
 	if len(roots) == 0 {
 		return
 	}
-
 	start := time.Now()
 	writtenBack, removed, errs := storage.RecoverLinkedObjects(roots...)
 	fields := []zap.Field{

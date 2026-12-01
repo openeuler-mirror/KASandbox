@@ -133,16 +133,11 @@ type DirectPathMount struct {
 	dispatchers []*Dispatch
 	socksClient []*os.File
 	socksServer []io.Closer
-	// keptServer holds the server ends Quiesce left open with
-	// E2B_NBD_QUIET_DISCONNECT; Teardown closes them after the disconnect.
+	// keptServer holds the server ends Quiesce left open; Teardown closes them after the disconnect.
 	keptServer *keptEnds
-
-	// disconnectSent is set by SendDisconnect; Teardown then only waits for
-	// the device to be released.
+	// disconnectSent is set by SendDisconnect; Teardown then only waits for the device to be released.
 	disconnectSent bool
-
-	// watch disconnects the device early when no handler serves it any more
-	// (E2B_NBD_FAIL_FAST); nil when the flag is off or before Open succeeds.
+	// watch is nil unless failFastDeadConn is set and Open has succeeded.
 	watch *connWatch
 
 	handlersWg sync.WaitGroup
@@ -212,7 +207,6 @@ func (d *DirectPathMount) Open(ctx context.Context) (retDeviceIndex uint32, err 
 	var deviceIndex uint32
 
 	var watch *connWatch
-
 	for {
 		deviceIndex, err = d.devicePool.GetDevice(ctx)
 		if err != nil {
@@ -234,11 +228,8 @@ func (d *DirectPathMount) Open(ctx context.Context) (retDeviceIndex uint32, err 
 		// One watch per attempt: the handlers of a failed attempt never arm it.
 		watch = &connWatch{}
 		attemptWatch := watch
-
 		for i := range connections {
-			// Create the socket pairs. Close-on-exec keeps them out of the
-			// Firecracker processes started later, which would otherwise hold
-			// the client end of every NBD device in use.
+			// Close-on-exec: a Firecracker started later would otherwise hold the client end of every device in use.
 			sockPair, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, 0)
 			if err != nil {
 				closeErr := closeSocketPairs(d.socksClient, d.socksServer)
@@ -344,10 +335,8 @@ func (d *DirectPathMount) Open(ctx context.Context) (retDeviceIndex uint32, err 
 
 		telemetry.ReportEvent(ctx, "waiting for NBD connection")
 
-		// The kernel adds the pid attribute while it starts the device and removes it
-		// when the last config reference goes, i.e. it tracks the same state as the
-		// netlink status. Reading it keeps the process-wide netlink connection, whose
-		// lock every Connect and Status of every sandbox queues on, for the connects.
+		// The sysfs pid attribute tracks the same state as the netlink status, and reading it leaves the shared netlink
+		// connection, whose lock every Connect and Status queues on, to the connects.
 		if connected, err := isDeviceConnectedIn(sysBlockDir, deviceIndex); err == nil && connected {
 			break
 		}
@@ -383,8 +372,7 @@ func (d *DirectPathMount) Open(ctx context.Context) (retDeviceIndex uint32, err 
 	return deviceIndex, nil
 }
 
-// DeviceIndex is the NBD device index of the mount, 0 before it is connected,
-// for the logs of the work done on it in the background.
+// DeviceIndex is the NBD device index of the mount, 0 before it is connected.
 func (d *DirectPathMount) DeviceIndex() uint32 {
 	return d.deviceIndex
 }
@@ -477,13 +465,11 @@ func (d *DirectPathMount) Flush(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
-// SyncDevice only writes the device back, without dropping its cache, for the
-// rootfs close under E2B_NBD_SKIP_FLUSHBUF.
+// SyncDevice writes the device back without dropping its cache, for the rootfs close under E2B_NBD_SKIP_FLUSHBUF.
 func (d *DirectPathMount) SyncDevice(_ context.Context) error {
 	if d.deviceFile == nil {
 		return errors.New("no NBD device open to flush")
 	}
-
 	if err := d.deviceFile.Sync(); err != nil {
 		return fmt.Errorf("sync NBD device: %w", err)
 	}
@@ -499,7 +485,6 @@ func invalidateDevice(file *os.File) error {
 	return unix.IoctlSetInt(int(file.Fd()), unix.BLKFLSBUF, 0)
 }
 
-// Close runs Quiesce and then Teardown.
 func (d *DirectPathMount) Close(ctx context.Context) error {
 	ctx, span := tracer.Start(ctx, "direct-path-mount-close")
 	defer span.End()
@@ -507,13 +492,10 @@ func (d *DirectPathMount) Close(ctx context.Context) error {
 	return errors.Join(d.Quiesce(withinClose(ctx)), d.Teardown(ctx))
 }
 
-// Quiesce writes back and closes the device descriptor and stops the server:
-// once it returns, no read or write reaches the backend any more, and the
-// content of the backend cache is final.
+// Quiesce closes the device descriptor and stops the server; once it returns, the backend cache content is final.
 func (d *DirectPathMount) Quiesce(ctx context.Context) error {
 	ctx, span, endSpan := startQuiesceSpan(ctx)
 	defer endSpan()
-
 	var errs []error
 
 	idx := d.deviceIndex
@@ -595,7 +577,6 @@ func (d *DirectPathMount) Quiesce(ctx context.Context) error {
 
 	// The handlers are stopped below on purpose: no early disconnect from here on.
 	d.watch.disarm()
-
 	// Cancel the context, which will stop waiting on pending readAt/writeAt...
 	telemetry.ReportEvent(ctx, "canceling context")
 	if d.cancelfn != nil {
@@ -627,12 +608,8 @@ func (d *DirectPathMount) Quiesce(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
-// SendDisconnect asks the kernel to disconnect the device after Quiesce,
-// without waiting for the device to be released. The server side no longer
-// answers by then, so requests still in flight, such as the readahead of a Firecracker
-// that is exiting, would wait for the NBD timeout of about two minutes while
-// the exit holds the device; the disconnect fails them at once. The device is
-// not handed out again before Teardown: it stays in use while it is open.
+// SendDisconnect asks the kernel to disconnect the device after Quiesce without waiting for its release, so requests
+// no server answers fail at once instead of after the I/O timeout; the device stays out of the pool until Teardown.
 func (d *DirectPathMount) SendDisconnect(ctx context.Context) {
 	if d.deviceIndex == math.MaxUint32 || d.disconnectSent {
 		return
@@ -643,8 +620,7 @@ func (d *DirectPathMount) SendDisconnect(ctx context.Context) {
 	if err != nil {
 		logger.L().Warn(ctx, "early NBD disconnect failed, disconnecting in teardown",
 			zap.Uint32("device_index", d.deviceIndex), zap.Error(err))
-		// Requests sent to a kept server end would otherwise wait for the
-		// disconnect in Teardown, which comes after Firecracker exits.
+		// Otherwise requests sent to a kept server end wait for Teardown's disconnect, after Firecracker exits.
 		d.keptServer.close()
 
 		return
@@ -652,17 +628,12 @@ func (d *DirectPathMount) SendDisconnect(ctx context.Context) {
 	d.disconnectSent = true
 }
 
-// Teardown disconnects the NBD device in the kernel, closes the client sockets
-// and then returns the device to the device pool; call it after Quiesce. The
-// pool does not hand the device out again before it is returned.
+// Teardown disconnects the device, closes the client sockets and returns the device to the pool; call it after Quiesce.
 func (d *DirectPathMount) Teardown(ctx context.Context) error {
 	var errs []error
-
 	idx := d.deviceIndex
-
 	// The device goes back to the pool below; nothing may disconnect it after.
 	d.watch.disarm()
-
 	// Disconnect NBD
 	if idx != math.MaxUint32 {
 		var err error
@@ -685,11 +656,9 @@ func (d *DirectPathMount) Teardown(ctx context.Context) error {
 		}
 	}
 
-	// The server ends Quiesce kept open go only now that the disconnect has
-	// been requested.
+	// The server ends Quiesce kept open close only now that the disconnect has been requested.
 	errs = append(errs, d.keptServer.close()...)
 	d.keptServer = nil
-
 	// Close all client socket pairs...
 	telemetry.ReportEvent(ctx, "closing socket pairs client")
 	for _, v := range d.socksClient {
@@ -728,7 +697,6 @@ func disconnectNBDWithTimeout(ctx context.Context, deviceIndex uint32, timeout t
 	return waitDisconnected(ctx, deviceIndex, timeout)
 }
 
-// waitDisconnected waits until the device no longer shows as connected.
 func waitDisconnected(ctx context.Context, deviceIndex uint32, timeout time.Duration) error {
 	// Wait until it's completely disconnected...
 	telemetry.ReportEvent(ctx, "waiting for complete disconnection")

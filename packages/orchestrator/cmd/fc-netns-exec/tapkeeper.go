@@ -15,30 +15,17 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// tapKeeperMain handles the `--tap-keeper` sub-mode: it stays up and holds the
-// TAP queues of the network slots.
+// The tap keeper (`--tap-keeper`) holds the tap queue of every network slot. The last close of a queue, as in a
+// Firecracker exit, runs tun_detach, which waits for an expedited RCU grace period under rtnl; with the queue held
+// here, the exit only drops a reference and the next Firecracker of the slot reuses the queue.
 //
-// When Firecracker exits, the kernel closes its TAP file and tun_detach waits
-// for an RCU expedited grace period inside the global rtnl lock, so when a
-// hundred sandboxes pause at once these exits can only complete one by one; the
-// link goes down with them, and the link watch thread later handles each one
-// under rtnl as well. With the queues held by this process, a Firecracker exit
-// only drops its own reference, the queue stays attached to the device, and the
-// next Firecracker duplicates the same queue and carries on with it.
+// Each request on the SOCK_SEQPACKET connection at fd 3 gets one reply, "ERR <reason>" on error:
 //
-// The orchestrator sends requests over a SOCK_SEQPACKET connection on fd 3, and
-// each request gets one reply:
+//	O <slot> <netns path> <tap name>  open and configure a queue in that netns, reply "OK <fd>" (for pidfd_getfd)
+//	C <slot>                          close the slot's queue, reply "OK"
+//	R                                 with SCM_RIGHTS: close the passed sockets after passedFDCloseDelay, reply "OK"
 //
-//	O <slot> <netns path> <tap name>  enter that netns, open and configure a TAP
-//	                                  queue, reply "OK <fd>"; fd is the
-//	                                  descriptor number in this process, which
-//	                                  the orchestrator copies with pidfd_getfd;
-//	C <slot>                          close the queue held for the slot, reply "OK".
-//	R                                 (with SCM_RIGHTS) hold the passed sockets and close
-//	                                  them after passedFDCloseDelay, reply "OK".
-//
-// On error the reply is "ERR <reason>". When the connection closes (the
-// orchestrator exits), this process exits, closing the queues it holds.
+// The keeper exits, closing what it holds, when the connection closes.
 const (
 	tapKeeperSockFD = 3
 	tapQueueFlags   = unix.IFF_TAP | unix.IFF_NO_PI | unix.IFF_VNET_HDR
@@ -54,7 +41,6 @@ func tapKeeperMain(args []string) {
 		fmt.Fprintf(os.Stderr, "fc-netns-exec: tap-keeper: %v\n", err)
 		os.Exit(2)
 	}
-
 	held := map[int]int{}
 	buf := make([]byte, 4096)
 	oob := make([]byte, unix.CmsgSpace(4*maxPassedFDs))
@@ -66,7 +52,6 @@ func tapKeeperMain(args []string) {
 		if err != nil || n == 0 {
 			os.Exit(0)
 		}
-
 		passed := passedFDs(oob[:oobn])
 		var reply string
 		if string(buf[:n]) == "R" {
@@ -81,19 +66,12 @@ func tapKeeperMain(args []string) {
 	}
 }
 
-// maxPassedFDs bounds the descriptors accepted with one "R" request.
 const maxPassedFDs = 8
 
-// passedFDCloseDelay is how long the keeper holds a socket passed with "R".
-// Firecracker is forked straight from the orchestrator, so a start forked
-// while the orchestrator still has the socket open copies it and closes the
-// copy when it execs. Holding the socket past every such fork-to-exec window
-// makes the keeper's close the last one, so the release (for a netfilter
-// socket, nf_tables flushing its destroy work behind an RCU grace period)
-// never runs in a Firecracker start. The keeper itself never forks.
+// passedFDCloseDelay outlasts the fork-to-exec window of a Firecracker start that copied a passed socket, so the
+// keeper's close is the last one and the release (for netfilter, an RCU grace period) never runs in a start.
 const passedFDCloseDelay = time.Second
 
-// passedFDs returns the descriptors carried in SCM_RIGHTS control messages.
 func passedFDs(oob []byte) []int {
 	if len(oob) == 0 {
 		return nil
@@ -102,7 +80,6 @@ func passedFDs(oob []byte) []int {
 	if err != nil {
 		return nil
 	}
-
 	var fds []int
 	for i := range msgs {
 		if rights, err := unix.ParseUnixRights(&msgs[i]); err == nil {
@@ -113,8 +90,6 @@ func passedFDs(oob []byte) []int {
 	return fds
 }
 
-// closeLater closes fds after delay without blocking the request loop: the
-// close of a netfilter socket can wait seconds for an RCU grace period.
 func closeLater(fds []int, delay time.Duration) string {
 	if len(fds) == 0 {
 		return "ERR no descriptor passed"
@@ -139,12 +114,10 @@ func handleTapKeeperRequest(held map[int]int, req string, offload int) string {
 	if err != nil {
 		return "ERR malformed slot"
 	}
-
 	if old, ok := held[slot]; ok {
 		unix.Close(old)
 		delete(held, slot)
 	}
-
 	switch fields[0] {
 	case "C":
 		return "OK"
@@ -164,11 +137,8 @@ func handleTapKeeperRequest(held map[int]int, req string, offload int) string {
 	}
 }
 
-// openTapQueue opens a queue of the TAP device name in the netns at nsPath and
-// configures it the way Firecracker does. tun records the current netns when
-// /dev/net/tun is opened, so it setns first (main has called LockOSThread; the
-// thread then stays in the last netns it entered, which does not affect queues
-// already open).
+// openTapQueue opens and configures a queue of tap name in the netns at nsPath as Firecracker does. tun keeps the
+// netns of the opener, hence the setns on this locked thread, which then stays in the last netns entered.
 func openTapQueue(nsPath, name string, offload int) (int, error) {
 	nsFD, err := unix.Open(nsPath, unix.O_RDONLY|unix.O_CLOEXEC, 0)
 	if err != nil {
@@ -179,12 +149,10 @@ func openTapQueue(nsPath, name string, offload int) (int, error) {
 	if err != nil {
 		return -1, fmt.Errorf("setns %s: %w", nsPath, err)
 	}
-
 	fd, err := unix.Open("/dev/net/tun", unix.O_RDWR|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return -1, fmt.Errorf("open /dev/net/tun: %w", err)
 	}
-
 	ifr, err := unix.NewIfreq(name)
 	if err == nil {
 		ifr.SetUint16(tapQueueFlags)

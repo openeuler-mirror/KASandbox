@@ -30,13 +30,7 @@ const (
 	ReturnDelay = 3 * time.Second
 )
 
-// E2B_NETWORK_POOL_QUIET_MS=N makes the refill workers, while the new-slot pool
-// still holds at least a quarter of its capacity, wait until no slot has been
-// taken or returned for the last N milliseconds before building another.
-// Building a slot creates a netns, a veth and a tap and moves the devices into
-// the netns, all waiting for RCU grace periods under rtnl; run alongside a
-// burst of starts and pauses, it puts every other operation that needs rtnl
-// behind it. 0 or unset refills on every take, as before.
+// poolQuiet makes the refill wait for slot activity to pause, as building a slot holds rtnl across RCU grace periods.
 var poolQuiet = func() time.Duration {
 	ms, err := strconv.Atoi(os.Getenv("E2B_NETWORK_POOL_QUIET_MS"))
 	if err != nil || ms < 0 {
@@ -46,22 +40,7 @@ var poolQuiet = func() time.Duration {
 	return time.Duration(ms) * time.Millisecond
 }()
 
-// E2B_HARVEST_DENIED_SLOTS=1 keeps the slots of the prefetch harvest
-// throwaways in their deny-egress state from one throwaway to the next. A
-// throwaway denies egress on its slot, and recycle resets the rules as soon as
-// it has exited: two nftables commits per harvest, three when the original
-// sandbox had rules, and with E2B_FW_PER_OP_CONN as many socket closes, in a
-// netns that the next throwaway commits to moments later. A close holds that
-// netns's commit_mutex across an RCU grace period, and a commit to it waits
-// for the mutex holding the global nfnl_lock, so every nftables commit on the
-// node stopped for seconds while Firecracker exits piled up. With the switch
-// the throwaway takes its slot without the original's rules, recycle puts a
-// slot that still denies egress into a queue of its own instead of resetting
-// it, and the next throwaway takes it from there without any nftables commit
-// or socket close. Get never takes from the queue, and a queued slot keeps
-// firewallCustomRules, so it is still reset when it goes back to the reused
-// pool. The queue holds E2B_HARVEST_MAX_CONCURRENT slots, or 64 when that is
-// not set. Only the v1 pool has the queue.
+// harvestDeniedSlots keeps the slots of harvest throwaways in their deny-egress state from one throwaway to the next.
 var harvestDeniedSlots = os.Getenv("E2B_HARVEST_DENIED_SLOTS") == "1"
 
 // HarvestDeniedSlots reports whether E2B_HARVEST_DENIED_SLOTS is on.
@@ -69,8 +48,7 @@ func HarvestDeniedSlots() bool { return harvestDeniedSlots }
 
 const defaultDeniedSlotsSize = 64
 
-// deniedSlotsSize is the capacity of the deny-egress queue: one slot for each
-// harvest that may run at once.
+// deniedSlotsSize is the capacity of the deny-egress queue: one slot per harvest that may run at once.
 func deniedSlotsSize() int {
 	n, err := strconv.Atoi(os.Getenv("E2B_HARVEST_MAX_CONCURRENT"))
 	if err != nil || n <= 0 {
@@ -80,9 +58,8 @@ func deniedSlotsSize() int {
 	return n
 }
 
-// lastSlotActivity is the last slot take or return time, in nanoseconds since
-// slotActivityBase on the monotonic clock, so that a step of the wall clock
-// does not move the quiet period; 0 means none yet.
+// lastSlotActivity is the time of the last slot take or return in nanoseconds since slotActivityBase, on the monotonic
+// clock so that a wall clock step does not move the quiet period; 0 means none yet.
 var (
 	slotActivityBase = time.Now()
 	lastSlotActivity atomic.Int64
@@ -94,14 +71,11 @@ func markSlotActivity() {
 	}
 }
 
-// poolQuietRecheck bounds each sleep of waitQuiet, so that a burst that drains
-// the new-slot pool while the refill waits is noticed within this time instead
-// of after the whole quiet period.
+// poolQuietRecheck bounds each sleep of waitQuiet, so that a burst draining the new-slot pool meanwhile is noticed.
 const poolQuietRecheck = 50 * time.Millisecond
 
-// waitQuiet waits before a refill until slot takes and returns on the node die
-// down; it does not wait when the new-slot pool is empty or below a quarter of
-// its capacity. It returns false when the pool closes or ctx is done.
+// waitQuiet waits before a refill until slot takes and returns die down while the new-slot pool is at least a quarter
+// full. It returns false when the pool closes or ctx is done.
 func (p *Pool) waitQuiet(ctx context.Context) bool {
 	for poolQuiet > 0 && len(p.newSlots) > 0 && len(p.newSlots) >= cap(p.newSlots)/4 {
 		last := lastSlotActivity.Load()
@@ -109,7 +83,6 @@ func (p *Pool) waitQuiet(ctx context.Context) bool {
 		if last == 0 || idle >= poolQuiet {
 			break
 		}
-
 		select {
 		case <-p.done:
 			return false
@@ -220,8 +193,7 @@ type Config struct {
 	// recommended for CNI-only deployments where sandboxes bring their own
 	// external netns and never acquire a slot from this pool; otherwise startup
 	// eagerly creates `size` netns/veth/iptables rule sets that nothing uses.
-	// Template builds and prefetch harvest throwaways still take pool slots
-	// there; with pre-warming off, Get creates each such slot on demand.
+	// Template builds and harvest throwaways still take pool slots there; Get then creates each on demand.
 	NewSlotsPoolSize    int `env:"NETWORK_POOL_NEW_SLOTS_SIZE"    envDefault:"300"`
 	ReusedSlotsPoolSize int `env:"NETWORK_POOL_REUSED_SLOTS_SIZE" envDefault:"1000"`
 }
@@ -342,10 +314,8 @@ type Pool struct {
 	newSlots    chan *Slot
 	reusedSlots chan *Slot
 
-	// deniedSlots holds slots that still deny egress, for the next throwaway
-	// (E2B_HARVEST_DENIED_SLOTS); nil without the switch.
+	// deniedSlots holds slots that still deny egress, for the next throwaway; nil without E2B_HARVEST_DENIED_SLOTS.
 	deniedSlots chan *Slot
-
 	// returnsWG tracks in-flight asynchronous slot returns; Close waits for
 	// it before draining the pool.
 	returnsWG sync.WaitGroup
@@ -446,7 +416,6 @@ func (p *Pool) populateLoop(ctx context.Context) {
 			if !p.waitQuiet(ctx) {
 				return
 			}
-
 			if !p.reserveWarmSlot() {
 				// The pool is full; check again once a slot may have been taken.
 				select {
@@ -533,14 +502,10 @@ func (p *Pool) Get(ctx context.Context, network *orchestrator.SandboxNetworkConf
 	return p.get(ctx, network, class, true)
 }
 
-// get is Get. With releaseIdle a slot handed to a tenant without rules
-// releases its sticky firewall socket (E2B_FW_STICKY_CONN): nothing was
-// committed for the tenant, and the slot is not reset when it comes back, so
-// the next commit to its namespace is the tenant's own update or the next
-// tenant's Get, ReturnDelay later at the earliest.
+// get is Get; with releaseIdle, a slot handed to a tenant without rules releases its sticky firewall socket: the
+// next commit to its namespace is at the earliest the tenant's own update or the next tenant's Get.
 func (p *Pool) get(ctx context.Context, network *orchestrator.SandboxNetworkConfig, class EgressClass, releaseIdle bool) (*Slot, error) {
 	markSlotActivity()
-
 	var slot *Slot
 
 	select {
@@ -554,33 +519,28 @@ func (p *Pool) get(ctx context.Context, network *orchestrator.SandboxNetworkConf
 		slot = s
 	default:
 		if p.newSlotsSize == 0 {
-			// Pre-warming is off and Populate closed newSlots without filling
-			// it. Template builds and the prefetch harvest throwaways still
-			// take pool slots on CNI nodes, so build the slot here.
+			// Pre-warming is off and Populate closed newSlots without filling it, but template builds and harvest
+			// throwaways still take pool slots on CNI nodes.
 			s, err := p.createNetworkSlot(ctx)
 			if err != nil {
 				return nil, err
 			}
 			acquiredSlots.Add(ctx, 1, metric.WithAttributes(attribute.String("pool", "new")))
 			telemetry.ReportEvent(ctx, "new network slot")
-
 			slot = s
 
 			break
 		}
-
 		select {
 		case <-p.done:
 			return nil, ErrClosed
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		case s, ok := <-p.newSlots:
-			// Populate closes the channel on its way out, and a closed channel
-			// wins this select as readily as done does.
+			// Populate closes the channel on its way out, and a closed channel wins this select as readily as done.
 			if !ok {
 				return nil, ErrClosed
 			}
-
 			newSlotsAvailableCounter.Add(ctx, -1)
 			acquiredSlots.Add(ctx, 1, metric.WithAttributes(attribute.String("pool", "new")))
 			telemetry.ReportEvent(ctx, "new network slot")
@@ -620,11 +580,8 @@ func (p *Pool) configureSlot(ctx context.Context, slot *Slot, network *orchestra
 	return nil
 }
 
-// GetDenied gets a slot for a throwaway that denies all egress. It takes a
-// slot that still denies egress from the deny-egress queue when there is one
-// (E2B_HARVEST_DENIED_SLOTS), touching no nftables state; otherwise it gets a
-// slot without user rules like Get, and the caller denies egress on it (see
-// Slot.EgressDenied).
+// GetDenied gets a slot for a throwaway that denies all egress: one from the deny-egress queue if any, which needs no
+// nftables commit, or else one without user rules like Get, on which the caller denies egress (see Slot.EgressDenied).
 func (p *Pool) GetDenied(ctx context.Context, class EgressClass) (*Slot, error) {
 	select {
 	case <-p.done:
@@ -633,7 +590,6 @@ func (p *Pool) GetDenied(ctx context.Context, class EgressClass) (*Slot, error) 
 		markSlotActivity()
 		acquiredSlots.Add(ctx, 1, metric.WithAttributes(attribute.String("pool", "denied")))
 		telemetry.ReportEvent(ctx, "deny-egress network slot")
-
 		// The rules stay; only the DSCP class can differ between tenants.
 		if err := slot.applyEgressDSCP(ctx, p.config.EgressDSCP(class)); err != nil {
 			// Never handed out, so nobody listens for the release notification.
@@ -648,8 +604,7 @@ func (p *Pool) GetDenied(ctx context.Context, class EgressClass) (*Slot, error) 
 	default:
 	}
 
-	// The caller denies egress on the slot right away, a commit to its
-	// namespace, so the slot keeps its sticky firewall socket.
+	// The caller commits the deny-egress rules right away, so the slot keeps its sticky firewall socket.
 	return p.get(ctx, nil, class, false)
 }
 
@@ -700,7 +655,6 @@ func (p *Pool) tryTrackReturn() bool {
 // pool. If the pool is already closed the slot is cleaned up synchronously.
 func (p *Pool) ReturnAsync(ctx context.Context, slot *Slot, releasedFn ReleaseNotify, returnDelay time.Duration) error {
 	markSlotActivity()
-
 	if !p.tryTrackReturn() {
 		return p.returnSlot(ctx, slot, releasedFn, returnDelay)
 	}
@@ -730,8 +684,7 @@ func (p *Pool) recycle(ctx context.Context, slot *Slot) error {
 		return p.cleanupWith(ctx, slot, fmt.Errorf("error resetting slot egress DSCP: %w", err))
 	}
 
-	// A slot that still denies egress waits for the next throwaway instead of
-	// being reset (E2B_HARVEST_DENIED_SLOTS); a full queue resets it as usual.
+	// A slot that still denies egress waits for the next throwaway; a full queue resets it as usual.
 	queued, cause := p.tryQueueDenied(ctx, slot)
 	if queued {
 		return nil
@@ -739,12 +692,10 @@ func (p *Pool) recycle(ctx context.Context, slot *Slot) error {
 	if cause != nil {
 		return p.cleanupWith(ctx, slot, cause)
 	}
-
 	if err := slot.ResetInternet(ctx); err != nil {
 		return p.cleanupWith(ctx, slot, fmt.Errorf("error resetting slot internet access: %w", err))
 	}
-	// Starts that open the TAP by name, such as template builds, drop the held
-	// queue first; hold it again on the way back into the pool.
+	// Starts that open the TAP by name, such as template builds, drop the held queue; hold it again on the way back.
 	slot.holdTap(ctx)
 
 	reused, cause := p.tryReuse(ctx, slot)
@@ -783,24 +734,19 @@ func (p *Pool) tryReuse(ctx context.Context, slot *Slot) (reused bool, cause err
 	}
 }
 
-// tryQueueDenied puts a slot that still denies egress into the deny-egress
-// queue, under the same lock as tryReuse. It reports false with a nil cause
-// when the switch is off, the slot does not deny egress or the queue is full.
+// tryQueueDenied puts a slot that still denies egress into the deny-egress queue, under the same lock as tryReuse; a
+// full queue or a slot that no longer denies egress gives false with a nil cause.
 func (p *Pool) tryQueueDenied(ctx context.Context, slot *Slot) (queued bool, cause error) {
 	if p.deniedSlots == nil || !slot.EgressDenied() {
 		return false, nil
 	}
-
 	// Once queued, the slot can be taken at once.
 	slot.holdTap(ctx)
-
 	p.closeMu.RLock()
 	defer p.closeMu.RUnlock()
-
 	if p.closed {
 		return false, ErrClosed
 	}
-
 	select {
 	case <-ctx.Done():
 		return false, ctx.Err()
@@ -847,7 +793,6 @@ func (p *Pool) cleanupSlot(ctx context.Context, slot *Slot, deleteHostRules bool
 	var errs []error
 
 	slot.ReleaseHeldTap(ctx)
-
 	err := slot.removeNetwork(deleteHostRules)
 	if err != nil {
 		errs = append(errs, fmt.Errorf("cannot remove network when releasing slot '%d': %w", slot.Idx, err))
@@ -897,7 +842,6 @@ drain:
 	}
 
 	slots = append(slots, p.drainDenied()...)
-
 	var errs []error
 
 	// Every host iptables delete rewrites the whole table under the xtables

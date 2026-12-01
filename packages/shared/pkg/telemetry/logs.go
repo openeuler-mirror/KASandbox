@@ -13,10 +13,8 @@ import (
 	"google.golang.org/grpc/encoding/gzip"
 )
 
-// logQueueSize is the queue of the log batch processor. The SDK's 2048 records
-// fill in a burst of a few hundred starts or pauses, each of which logs a few
-// dozen lines, and records that do not fit are dropped with only a warning of
-// the OTEL SDK itself. OTEL_BLRP_MAX_QUEUE_SIZE, when set, still decides.
+// logQueueSize replaces the SDK's 2048-record queue, which a burst of starts or pauses fills, dropping records with
+// only an SDK warning; OTEL_BLRP_MAX_QUEUE_SIZE, when set, still decides.
 const logQueueSize = 32768
 
 // LogProvider extends log.LoggerProvider with a Shutdown method
@@ -50,7 +48,6 @@ func NewLogProvider(ctx context.Context, res *resource.Resource, extraOpts ...ot
 	if os.Getenv("OTEL_BLRP_MAX_QUEUE_SIZE") == "" {
 		batchOpts = append(batchOpts, sdklog.WithMaxQueueSize(logQueueSize))
 	}
-
 	p := sdklog.NewLoggerProvider(
 		sdklog.WithResource(res),
 		sdklog.WithProcessor(sdklog.NewBatchProcessor(exporter, batchOpts...)),

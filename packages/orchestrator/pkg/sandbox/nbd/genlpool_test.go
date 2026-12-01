@@ -12,7 +12,6 @@ import (
 
 func withConnPool(t *testing.T, on bool) {
 	t.Helper()
-
 	old := connectConnPool
 	connectConnPool = on
 	t.Cleanup(func() {
@@ -36,7 +35,6 @@ func idleConns() int {
 
 func TestGenlConnPoolOffCloses(t *testing.T) {
 	withConnPool(t, false)
-
 	c, err := getGenlConn()
 	require.NoError(t, err)
 	putGenlConn(c, true)
@@ -45,18 +43,14 @@ func TestGenlConnPoolOffCloses(t *testing.T) {
 
 func TestGenlConnPoolReuses(t *testing.T) {
 	withConnPool(t, true)
-
 	c, err := getGenlConn()
 	require.NoError(t, err)
 	putGenlConn(c, true)
 	require.Equal(t, 1, idleConns())
-
 	again, err := getGenlConn()
 	require.NoError(t, err)
 	assert.Same(t, c, again)
 	assert.Equal(t, 0, idleConns())
-
-	// The reused connection still works.
 	_, err = again.GetFamily("nlctrl")
 	require.NoError(t, err)
 	putGenlConn(again, true)
@@ -64,7 +58,6 @@ func TestGenlConnPoolReuses(t *testing.T) {
 
 func TestGenlConnPoolDropsUnclean(t *testing.T) {
 	withConnPool(t, true)
-
 	c, err := getGenlConn()
 	require.NoError(t, err)
 	putGenlConn(c, false)
@@ -73,7 +66,6 @@ func TestGenlConnPoolDropsUnclean(t *testing.T) {
 
 func TestGenlConnPoolBounded(t *testing.T) {
 	withConnPool(t, true)
-
 	conns := make([]*genetlink.Conn, 0, genlPoolMax+2)
 	for range genlPoolMax + 2 {
 		c, err := genetlink.Dial(nil)

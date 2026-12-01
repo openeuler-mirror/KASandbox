@@ -82,18 +82,14 @@ type Slot struct {
 	// firewallCustomRules is used to track if custom firewall rules are set for the slot and need a cleanup.
 	firewallCustomRules atomic.Bool
 
-	// egressDenied is set while the last committed chain is the DenyEgress
-	// one, so recycle can keep the slot for the next throwaway
-	// (E2B_HARVEST_DENIED_SLOTS).
+	// egressDenied is set while the DenyEgress chain is committed, so recycle can keep the slot for a throwaway.
 	egressDenied atomic.Bool
-
 	// egressDSCP is the class the slot's rule currently stamps (0 = no rule).
 	// Not a synchronization point: callers need exclusive slot ownership,
 	// which the pool guarantees between Get and the recycle give-back.
 	egressDSCP atomic.Uint32
 
-	// tap is the TAP queue the tap keeper holds for this slot (E2B_TAP_HOLD,
-	// see tap_keeper.go).
+	// tap is the TAP queue the tap keeper holds for this slot (E2B_TAP_HOLD).
 	tap heldTap
 
 	vPeerIp net.IP
@@ -379,11 +375,8 @@ func (s *Slot) CloseFirewall() error {
 		return nil
 	}
 
-	// A lasting socket is bound to the slot namespace since it was opened, so
-	// the table delete needs no namespace switch. Close closes the socket even
-	// when the delete fails, and the firewall is dropped then too: a namespace
-	// that cannot be entered must not keep the socket open, or it leaks and
-	// pins that namespace.
+	// A lasting socket is already bound to the slot namespace, so no setns is needed. The firewall is dropped even when
+	// the delete fails: Close closes the socket anyway, and keeping it would leak it and pin the namespace.
 	if s.Firewall.inSlotNamespace() {
 		err := s.Firewall.Close()
 		s.Firewall = nil
@@ -393,11 +386,8 @@ func (s *Slot) CloseFirewall() error {
 
 		return nil
 	}
-
-	// A per-operation socket, or the transient one a failed reset of the
-	// lasting socket falls back to, is opened in the calling thread's
-	// namespace, so the table delete runs inside the slot namespace. A
-	// namespace that is already gone took the table with it.
+	// A per-operation socket (or the transient fallback of a failed lasting-socket reset) opens in the calling thread's
+	// namespace, so the delete runs inside the slot namespace. A namespace already gone took the table with it.
 	n, err := ns.GetNS(s.NamespacePath())
 	if err != nil {
 		var notExist ns.NSPathNotExistErr
@@ -414,7 +404,6 @@ func (s *Slot) CloseFirewall() error {
 		return fmt.Errorf("error closing firewall: failed to get slot network namespace '%s': %w", s.NamespaceID(), err)
 	}
 	defer n.Close()
-
 	if err := n.Do(func(_ ns.NetNS) error { return s.Firewall.Close() }); err != nil {
 		return fmt.Errorf("error closing firewall: %w", err)
 	}
@@ -637,9 +626,7 @@ func (s *Slot) DenyEgress(ctx context.Context) error {
 	return nil
 }
 
-// EgressDenied reports whether the slot still has the DenyEgress chain. Only
-// a slot from the pool's deny-egress queue (E2B_HARVEST_DENIED_SLOTS) is
-// handed out that way; every other slot is reset before reuse.
+// EgressDenied reports whether the slot still has the DenyEgress chain (only slots from the deny-egress queue do).
 func (s *Slot) EgressDenied() bool {
 	return s.egressDenied.Load()
 }

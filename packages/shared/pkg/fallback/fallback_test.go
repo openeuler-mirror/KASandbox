@@ -15,7 +15,6 @@ import (
 
 func TestErrno(t *testing.T) {
 	t.Parallel()
-
 	require.Equal(t, "EINVAL", Errno(fmt.Errorf("madvise: %w", unix.EINVAL)))
 	require.Equal(t, "ENOSPC", Errno(errors.Join(errors.New("x"), unix.ENOSPC)))
 	require.Equal(t, "error", Errno(errors.New("plain")))
@@ -34,10 +33,8 @@ func TestNoteCounts(t *testing.T) {
 		otel.SetMeterProvider(saved)
 		_ = provider.Shutdown(context.Background())
 	})
-
 	Note(t.Context(), "test.path", "EINVAL")
 	Note(nil, "test.path", "EINVAL") //nolint:staticcheck // a nil ctx is allowed
-
 	var rm metricdata.ResourceMetrics
 	require.NoError(t, reader.Collect(t.Context(), &rm))
 	var total int64

@@ -21,16 +21,13 @@ func TestEjectAndStopSandboxRefusesAnUnflushedRootfs(t *testing.T) {
 	cache, err := block.NewCache(4*4096, 4096, filepath.Join(t.TempDir(), "cache"), false)
 	require.NoError(t, err)
 	o := &NBDProvider{overlay: block.NewOverlay(blockSizeOnly{}, cache), finishedOperations: make(chan error, 1)}
-
-	// The device flush failed with EIO: the cache lacks writes the guest was
-	// told had completed.
+	// The device flush fails with EIO.
 	eio := errors.New("input/output error")
 	got, err := o.ejectAndStopSandbox(context.Background(), func(context.Context) error {
 		o.finishedOperations <- eio
 
 		return eio
 	})
-
 	require.ErrorIs(t, err, eio)
 	require.Nil(t, got)
 }

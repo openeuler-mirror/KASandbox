@@ -192,13 +192,10 @@ func (c *Cache) GetTemplate(
 	if len(opts) > 0 {
 		maxLen = opts[0].MaxSandboxLengthHours
 	}
-
-	// On a cache hit, return the cached template before creating a new one,
-	// and with it a cache directory, that would only be dropped.
+	// On a cache hit return the cached template before creating a new one with a cache directory that would be dropped.
 	if t := c.getCachedTemplate(ctx, storage.Paths{BuildID: buildID}.CacheKey(), templateTTL(maxLen)); t != nil {
 		return t, nil
 	}
-
 	storageTemplate, err := newTemplateFromStorage(
 		c.config.BuilderConfig,
 		buildID,
@@ -217,8 +214,7 @@ func (c *Cache) GetTemplate(
 
 	t := c.getTemplateWithFetch(ctx, storageTemplate, maxLen)
 	if t != Template(storageTemplate) {
-		// A concurrent request cached the build first; the new template is
-		// dropped unfetched, so its cache directory is empty and used by no one.
+		// A concurrent request cached the build first; the dropped template's cache directory is empty and unused.
 		if err := storageTemplate.Files().Close(); err != nil {
 			logger.L().Warn(ctx, "failed to remove the cache directory of an unused template", logger.WithBuildID(storageTemplate.Files().BuildID), zap.Error(err))
 		}
@@ -241,8 +237,7 @@ func (c *Cache) AddSnapshot(
 	rootfsHeader *utils.SetOnce[*header.Header],
 	localSnapfile File,
 	localMetafile File,
-	// localFiles, when non-nil, is the cache directory of the snapshot files;
-	// the cached template takes it over and removes it on eviction.
+	// localFiles, when non-nil, is the cache directory of the snapshot files; the cached template takes it over.
 	localFiles *storage.CachePaths,
 	memfileDiff build.Diff,
 	rootfsDiff build.Diff,
@@ -300,8 +295,7 @@ func (c *Cache) AddSnapshot(
 		return fmt.Errorf("failed to create template cache from storage: %w", err)
 	}
 
-	// Take the diffs only now that nothing below fails: on an error the caller
-	// still owns them and closes them with the snapshot.
+	// Take the diffs only now that nothing below fails: on an error the caller still owns and closes them.
 	switch memfileDiff.(type) {
 	case *build.NoDiff:
 	default:
@@ -309,23 +303,16 @@ func (c *Cache) AddSnapshot(
 	}
 	if provisionalMemfileDiff != nil {
 		if _, ok := provisionalMemfileDiff.(*build.NoDiff); !ok {
-			// This provisional entry must stay resident until the SwapHeader below
-			// (the provisional window). It is keyed by a synthetic build id with no
-			// GCS object, so if it were evicted mid-window a resume read routed to
-			// it would miss and couldn't be rebuilt (createDiff has nothing to
-			// fetch), failing the read. It is pinned below (with the main memfile
-			// diff) so disk-pressure eviction skips it for the window; TTL eviction
-			// (hours) can't fire within the window (seconds).
+			// This entry must stay resident until the SwapHeader below: keyed by a synthetic build id with no object,
+			// it cannot be fetched back. It is pinned below, and the TTL (hours) outlasts the window (seconds).
 			c.buildStore.Add(provisionalMemfileDiff)
 		}
 	}
-
 	switch rootfsDiff.(type) {
 	case *build.NoDiff:
 	default:
 		c.buildStore.Add(rootfsDiff)
 	}
-
 	// Use the template that is actually resident in the cache, not the local
 	// storageTemplate: on a cache hit getTemplateWithFetch discards the local one
 	// (never fetching it, so its memfile future never resolves) and returns the
@@ -513,8 +500,7 @@ func cleanDir(path string) error {
 	return nil
 }
 
-// templateTTL is how long a template stays cached after its last access when
-// its sandboxes may run for up to maxSandboxLengthHours.
+// templateTTL is how long a template stays cached after its last access for sandboxes of up to maxSandboxLengthHours.
 func templateTTL(maxSandboxLengthHours int64) time.Duration {
 	ttl := templateExpiration
 	if maxSandboxLengthHours > 0 {
@@ -524,8 +510,7 @@ func templateTTL(maxSandboxLengthHours int64) time.Duration {
 	return ttl
 }
 
-// getCachedTemplate returns the template cached under key, or nil. Like a hit
-// in getTemplateWithFetch, it touches the entry and extends its TTL to ttl.
+// getCachedTemplate returns the template cached under key, or nil, extending its TTL as getTemplateWithFetch does.
 func (c *Cache) getCachedTemplate(ctx context.Context, key string, ttl time.Duration) Template {
 	c.extendMu.Lock()
 	item := c.cache.Get(key)
@@ -534,11 +519,9 @@ func (c *Cache) getCachedTemplate(ctx context.Context, key string, ttl time.Dura
 		c.cache.Set(key, item.Value(), ttl)
 	}
 	c.extendMu.Unlock()
-
 	if item == nil {
 		return nil
 	}
-
 	hitsMetric.Add(ctx, 1)
 
 	return item.Value()
@@ -546,7 +529,6 @@ func (c *Cache) getCachedTemplate(ctx context.Context, key string, ttl time.Dura
 
 func (c *Cache) getTemplateWithFetch(ctx context.Context, tmpl *storageTemplate, maxSandboxLengthHours int64) Template {
 	ttl := templateTTL(maxSandboxLengthHours)
-
 	key := tmpl.Files().CacheKey()
 
 	c.extendMu.Lock()

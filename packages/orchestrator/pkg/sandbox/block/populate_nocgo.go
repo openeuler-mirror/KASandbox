@@ -2,9 +2,7 @@
 
 package block
 
-// PopulateCopy faults in the pages of dst for writing and copies src into it,
-// or only faults them in for an empty src. A memory fault in the copy is
-// returned as EFAULT.
+// PopulateCopy faults dst in for writing and copies src, if any, into it; a memory fault in the copy is EFAULT.
 func PopulateCopy(dst, src []byte) error {
 	return populateCopyGo(dst, src)
 }

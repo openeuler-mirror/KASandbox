@@ -35,7 +35,6 @@ func (f *fakeDevice) Slice(_ context.Context, off, length int64) ([]byte, error)
 
 func enableMirrorForTest(t *testing.T) {
 	t.Helper()
-
 	mirrorOnce.Do(func() {})
 	mirrorEnabled = true
 	t.Cleanup(func() {
@@ -47,11 +46,8 @@ func enableMirrorForTest(t *testing.T) {
 	})
 }
 
-// waitMirror waits for the mirror of buildID, or skips the test when the host
-// cannot build one.
 func waitMirror(t *testing.T, buildID string) *deviceMirror {
 	t.Helper()
-
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
 		if mir := mirrorState.Load(); mir != nil && mir.buildID == buildID {
@@ -66,25 +62,19 @@ func waitMirror(t *testing.T, buildID string) *deviceMirror {
 
 func TestNodeMirrorServesOnlyItsOwnBuild(t *testing.T) {
 	enableMirrorForTest(t)
-
 	ctx := context.Background()
 	size := int64(4 << 20)
 	a := &fakeDevice{data: bytes.Repeat([]byte{0xaa}, int(size))}
 	b := &fakeDevice{data: bytes.Repeat([]byte{0xbb}, int(size))}
 	ma, mb := WrapNodeMirror(a, "a"), WrapNodeMirror(b, "b")
-
-	// The first read starts the mirror of build a and fills it in the background.
 	got, err := ma.Slice(ctx, 0, 4096)
 	require.NoError(t, err)
 	require.Equal(t, a.data[:4096], got)
 	waitMirror(t, "a")
-
 	got, err = mb.Slice(ctx, 0, 4096)
 	require.NoError(t, err)
 	require.Equal(t, b.data[:4096], got, "a build must never be served another build's mirror")
-
-	// Build a loaded again, e.g. after an eviction, is a new device of the
-	// same content. The data differs here only to show where the read came from.
+	// Build a loaded again is a new device; its data differs only to show that the read comes from the mirror.
 	reloaded := WrapNodeMirror(&fakeDevice{data: bytes.Repeat([]byte{0xcc}, int(size))}, "a")
 	got, err = reloaded.Slice(ctx, size-4096, 4096)
 	require.NoError(t, err)
@@ -93,27 +83,22 @@ func TestNodeMirrorServesOnlyItsOwnBuild(t *testing.T) {
 
 func TestNodeMirrorReplacesOnlyAnIdleMirror(t *testing.T) {
 	enableMirrorForTest(t)
-
 	ctx := context.Background()
 	size := int64(4 << 20)
 	ma := WrapNodeMirror(&fakeDevice{data: bytes.Repeat([]byte{0xaa}, int(size))}, "a")
 	b := &fakeDevice{data: bytes.Repeat([]byte{0xbb}, int(size))}
 	mb := WrapNodeMirror(b, "b")
-
 	_, err := ma.Slice(ctx, 0, 4096)
 	require.NoError(t, err)
 	mirA := waitMirror(t, "a")
-
 	_, err = mb.Slice(ctx, 0, 4096)
 	require.NoError(t, err)
 	time.Sleep(50 * time.Millisecond)
 	require.Same(t, mirA, mirrorState.Load(), "a mirror in use is kept")
-
 	mirA.lastUse.Store(mirrorNow() - int64(2*mirrorIdle))
 	_, err = mb.Slice(ctx, 0, 4096)
 	require.NoError(t, err)
 	waitMirror(t, "b")
-
 	got, err := mb.Slice(ctx, 0, 4096)
 	require.NoError(t, err)
 	require.Equal(t, b.data[:4096], got)
@@ -129,7 +114,6 @@ func (s *shortReadDevice) ReadAt(_ context.Context, p []byte, off int64) (int, e
 
 func TestFillMirrorRejectsShortReads(t *testing.T) {
 	src := &shortReadDevice{fakeDevice{data: make([]byte, 8192)}}
-
 	require.ErrorIs(t, fillMirror(src, make([]byte, 8192)), io.ErrUnexpectedEOF)
 }
 
@@ -152,7 +136,6 @@ func TestFillMirrorCopiesInBoundedChunks(t *testing.T) {
 		data[i] = byte(i * 7)
 	}
 	src := &chunkCountingDevice{fakeDevice: fakeDevice{data: data}}
-
 	buf := make([]byte, size)
 	require.NoError(t, fillMirror(src, buf))
 	require.Equal(t, data, buf)
@@ -174,20 +157,15 @@ func TestSkipUnchangedBlocksComparesAgainstTheMirror(t *testing.T) {
 		mirrorState.Store(nil)
 		mirrorEnabled = false
 	})
-
 	const blockSize = 4096
 	parent := bytes.Repeat([]byte{0xaa}, 4*blockSize)
 	guest := append([]byte(nil), parent...)
 	guest[2*blockSize] ^= 0xff
 	mirrorState.Store(&deviceMirror{buildID: "a", size: int64(len(parent)), bufs: [][]byte{parent}})
-
-	// The device itself cannot be read, so only the mirror can show a block
-	// as unchanged.
+	// The device cannot be read, so only the mirror can show a block as unchanged.
 	base := WithMirrorView(&unreadableDevice{}, "a")
 	kept := SkipUnchangedBlocks(context.Background(), sliceView(guest), base, roaring.BitmapOf(0, 1, 2, 3), blockSize)
 	require.Equal(t, []uint32{2}, kept.ToArray())
-
-	// Another build has no mirror and falls back to reading the device.
 	other := WithMirrorView(&unreadableDevice{}, "b")
 	kept = SkipUnchangedBlocks(context.Background(), sliceView(guest), other, roaring.BitmapOf(0, 1, 2, 3), blockSize)
 	require.Equal(t, []uint32{0, 1, 2, 3}, kept.ToArray())
@@ -216,14 +194,12 @@ func TestMirrorSliceUsesAnotherNodesCopy(t *testing.T) {
 	bufs[63] = data
 	saved := mirrorState.Swap(&deviceMirror{buildID: "n", size: int64(len(data)), bufs: bufs})
 	t.Cleanup(func() { mirrorState.Store(saved) })
-
 	got, ok := (&mirrorView{buildID: "n"}).mirrorSlice(4, 4)
 	require.True(t, ok)
 	require.Equal(t, []byte("4567"), got)
 }
 
-// retiredView maps two pages, retires them as a mirror and returns the view a
-// prefetch would still hold, with a page to copy it into.
+// retiredView returns a view into a retired mirror, as a prefetch may still hold one, and a page to copy it into.
 func retiredView(t *testing.T) (view, dst []byte) {
 	t.Helper()
 	page := os.Getpagesize()
@@ -236,7 +212,6 @@ func retiredView(t *testing.T) (view, dst []byte) {
 		retiredMirrors.remove(mir.bufs)
 		_ = unix.Munmap(buf)
 	})
-
 	dst, err = unix.Mmap(-1, 0, page, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_PRIVATE|unix.MAP_ANONYMOUS)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = unix.Munmap(dst) })
@@ -246,15 +221,11 @@ func retiredView(t *testing.T) (view, dst []byte) {
 
 func TestPageFillFromARetiredMirrorFails(t *testing.T) {
 	view, dst := retiredView(t)
-
 	require.ErrorIs(t, populateSourceForRead(view), unix.EFAULT)
-	// Without MADV_POPULATE_WRITE the fill fails on dst before it reaches
-	// the source.
+	// Without MADV_POPULATE_WRITE the fill fails on dst before it reaches the source.
 	if probePopulate() == nil {
 		require.ErrorIs(t, populateCopyGo(dst, view), unix.EFAULT)
 	}
-
-	// The range itself is fenced off too, not only listed.
 	var got byte
 	err := RunFaultSafe(context.Background(), func() error {
 		got = view[0]
@@ -265,33 +236,26 @@ func TestPageFillFromARetiredMirrorFails(t *testing.T) {
 	require.ErrorAs(t, err, &fault, "read %d", got)
 }
 
-// Without MADV_POPULATE_READ the check lets the copy run unchecked, as
-// populateSourceForRead says, so there is nothing to test.
+// Without MADV_POPULATE_READ the check lets the copy run unchecked, so there is nothing to test.
 func TestPageFillFromAnInaccessibleRangeFails(t *testing.T) {
 	requirePopulate(t)
 	buf, err := unix.Mmap(-1, 0, os.Getpagesize(), unix.PROT_NONE, unix.MAP_PRIVATE|unix.MAP_ANONYMOUS)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = unix.Munmap(buf) })
-
 	require.ErrorIs(t, populateSourceForRead(buf), unix.EFAULT)
 }
 
 func TestMemAvailableIn(t *testing.T) {
 	t.Parallel()
-
 	got, err := memAvailableIn("MemTotal:       1000 kB\nMemFree:  10 kB\nMemAvailable:     2048 kB\n")
 	require.NoError(t, err)
 	assert.Equal(t, int64(2048<<10), got)
-
 	_, err = memAvailableIn("MemTotal: 1000 kB\n")
 	require.Error(t, err)
 	_, err = memAvailableIn("MemAvailable: lots kB\n")
 	require.Error(t, err)
 }
 
-// A mirror is released once MemAvailable falls below its size, and no new one
-// is built for a while.
-//
 //nolint:paralleltest // replaces the process-wide mirror and its hooks
 func TestMirrorReleasedUnderMemoryPressure(t *testing.T) {
 	savedState, savedRetry := mirrorState.Load(), mirrorRetryAt.Load()
@@ -301,24 +265,20 @@ func TestMirrorReleasedUnderMemoryPressure(t *testing.T) {
 		mirrorRetryAt.Store(savedRetry)
 		memAvailable, retireMirrorLater = savedAvail, savedRetire
 	})
-
 	const size = 1 << 20
 	mir := &deviceMirror{buildID: "pressure", size: size, bufs: [][]byte{make([]byte, 1), nil, make([]byte, 1)}}
 	mirrorState.Store(mir)
 	var retired []*deviceMirror
 	retireMirrorLater = func(m *deviceMirror) { retired = append(retired, m) }
-
 	var avail int64 = 2 * size
 	memAvailable = func() (int64, error) { return avail, nil }
 	require.False(t, releaseMirrorUnderPressure(mir), "two copies, as much available")
 	require.Same(t, mir, mirrorState.Load())
-
 	avail = 2*size - 1
 	require.True(t, releaseMirrorUnderPressure(mir))
 	require.Nil(t, mirrorState.Load())
 	require.Equal(t, []*deviceMirror{mir}, retired)
 	require.Greater(t, mirrorRetryAt.Load(), mirrorNow(), "no mirror for a while")
-
 	require.False(t, releaseMirrorUnderPressure(mir), "released once")
 	require.Len(t, retired, 1)
 }

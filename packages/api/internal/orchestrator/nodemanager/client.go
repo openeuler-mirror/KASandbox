@@ -24,8 +24,7 @@ var OrchestratorToApiNodeStateMapper = map[orchestratorinfo.ServiceInfoStatus]ap
 	orchestratorinfo.ServiceInfoStatus_ShuttingDown: api.NodeStatusShuttingDown,
 }
 
-// createConnections is the number of connections that carry sandbox creates to a
-// node, the main one included (see clusters.GRPCClient.SandboxForCreate).
+// createConnections counts the connections carrying creates to a node, the main one included.
 const createConnections = 4
 
 func NewClient(tracerProvider trace.TracerProvider, meterProvider metric.MeterProvider, host string) (*clusters.GRPCClient, error) {
@@ -45,7 +44,6 @@ func NewClient(tracerProvider trace.TracerProvider, meterProvider metric.MeterPr
 			},
 		),
 	}
-
 	conn, err := grpc.NewClient(host, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to establish GRPC connection: %w", err)

@@ -13,11 +13,8 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 )
 
-// The early upload and the upload step of one checkpoint get the same answer
-// from PeerToPeerAsyncCheckpointFlag, even when the flag flips in between.
 func TestCheckpointReadsTheAsyncFlagOnce(t *testing.T) {
 	t.Parallel()
-
 	td := ldtestdata.DataSource()
 	set := func(on bool) {
 		td.Update(td.Flag(featureflags.PeerToPeerAsyncCheckpointFlag.Key()).ValueForAll(ldvalue.Bool(on)))
@@ -27,7 +24,6 @@ func TestCheckpointReadsTheAsyncFlagOnce(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = ff.Close(context.WithoutCancel(t.Context())) })
 	s := &Server{featureFlags: ff}
-
 	res := &snapshotResult{}
 	require.False(t, s.checkpointUploadsAsync(t.Context(), res))
 	set(true)

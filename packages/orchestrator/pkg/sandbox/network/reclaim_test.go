@@ -15,7 +15,6 @@ import (
 
 func leakedTestSlots(t *testing.T, idxs ...int) []*Slot {
 	t.Helper()
-
 	slots := make([]*Slot, 0, len(idxs))
 	for _, idx := range idxs {
 		slot, err := NewSlot("test", idx, Config{}, NewNoopEgressProxy())
@@ -29,11 +28,9 @@ func leakedTestSlots(t *testing.T, idxs ...int) []*Slot {
 func TestRemoveLeakedSlotsDeletesHostRulesOnceThenSkipsThemPerSlot(t *testing.T) {
 	slots := leakedTestSlots(t, 1, 2, 3, 4, 5)
 	slots[4].ExternalNetNS = true
-
 	var batches [][]int
 	var mu sync.Mutex
 	removed := map[int]bool{}
-
 	reclaimed, failures := removeLeakedSlotsWith(slots,
 		func(batch []*Slot) error {
 			var idxs []int
@@ -51,7 +48,6 @@ func TestRemoveLeakedSlotsDeletesHostRulesOnceThenSkipsThemPerSlot(t *testing.T)
 
 			return nil
 		})
-
 	assert.Equal(t, 5, reclaimed)
 	assert.Empty(t, failures)
 	assert.Equal(t, [][]int{{1, 2, 3, 4}}, batches, "one batch, the slot in an external netns left out")
@@ -60,10 +56,8 @@ func TestRemoveLeakedSlotsDeletesHostRulesOnceThenSkipsThemPerSlot(t *testing.T)
 
 func TestRemoveLeakedSlotsFallsBackToPerSlotRulesWhenTheBatchFails(t *testing.T) {
 	slots := leakedTestSlots(t, 1, 2, 3)
-
 	var mu sync.Mutex
 	removed := map[int]bool{}
-
 	reclaimed, failures := removeLeakedSlotsWith(slots,
 		func([]*Slot) error { return errors.New("iptables-restore failed") },
 		func(slot *Slot, deleteHostRules bool) error {
@@ -76,7 +70,6 @@ func TestRemoveLeakedSlotsFallsBackToPerSlotRulesWhenTheBatchFails(t *testing.T)
 
 			return nil
 		})
-
 	assert.Equal(t, 2, reclaimed)
 	require.Len(t, failures, 1, "the failed batch is not a failure of its own")
 	assert.ErrorContains(t, failures[0], "failed to remove network slot 2")
@@ -87,9 +80,7 @@ func TestRemoveLeakedSlotsRunsInParallel(t *testing.T) {
 	old := reclaimWorkers
 	reclaimWorkers = 4
 	t.Cleanup(func() { reclaimWorkers = old })
-
 	slots := leakedTestSlots(t, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12)
-
 	var running, peak atomic.Int32
 	start := time.Now()
 	reclaimed, failures := removeLeakedSlotsWith(slots,
@@ -107,7 +98,6 @@ func TestRemoveLeakedSlotsRunsInParallel(t *testing.T) {
 
 			return nil
 		})
-
 	assert.Equal(t, 12, reclaimed)
 	assert.Empty(t, failures)
 	assert.Equal(t, int32(4), peak.Load(), "at most reclaimWorkers slots at once, and that many")
@@ -119,7 +109,6 @@ func TestRemoveLeakedSlotsWithNoSlotsDoesNothing(t *testing.T) {
 	reclaimed, failures := removeLeakedSlotsWith(nil,
 		func([]*Slot) error { called = true; return nil },
 		func(*Slot, bool) error { called = true; return nil })
-
 	assert.Zero(t, reclaimed)
 	assert.Empty(t, failures)
 	assert.False(t, called)

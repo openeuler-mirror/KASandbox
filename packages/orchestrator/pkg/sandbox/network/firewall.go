@@ -29,127 +29,47 @@ import (
 
 const tableName = "slot-firewall"
 
-// E2B_FW_PER_OP_CONN=1 opens each slot firewall's netlink socket per
-// operation, in the calling thread's namespace, instead of keeping one lasting
-// socket per slot, the default. An idle pooled slot then holds no
-// descriptor in the orchestrator, whose whole fd table every fork copies under
-// its lock, about 800 descriptors on a node with a full pool.
-// E2B_FW_ASYNC_CLOSE and E2B_FW_KEEPER_CLOSE only apply on top of it.
+// fwPerOpConn opens the slot firewall's netlink socket per operation, so an idle pooled slot holds no descriptor.
 var fwPerOpConn = os.Getenv("E2B_FW_PER_OP_CONN") == "1"
 
-// E2B_FW_ASYNC_CLOSE=1 makes ApplyRules and DenyEgress commit through a lasting
-// connection and close it in the background after the commit; it only takes
-// effect together with E2B_FW_PER_OP_CONN=1. A non-lasting connection opens and
-// closes a netfilter netlink socket on every Flush, and the close makes
-// nf_tables wait for the global transaction destroy work, which includes an RCU
-// grace period: 10 to 20 ms each on a Kunpeng 950 host with 384 CPUs and RCU
-// expedited grace periods on, and seconds of queueing when the closes pile up
-// with FC exits. The pause-side prefetch harvest changes the rules twice per
-// sandbox, so at 100 concurrent hundreds of threads get stuck here, holding up
-// the resumes running at the same time. The commit itself does not wait for the
-// grace period, so the rules take effect regardless of the background close.
+// fwAsyncClose commits through a lasting socket closed in the background, after the rules have taken effect.
 var fwAsyncClose = os.Getenv("E2B_FW_ASYNC_CLOSE") == "1"
 
-// E2B_FW_KEEPER_CLOSE=1 (on top of E2B_FW_PER_OP_CONN, with the tap keeper
-// running) passes the lasting socket to the tap keeper before the background
-// close. Firecracker is forked straight from the orchestrator, so a start
-// forked while the socket is open copies it and closes the copy when it
-// execs. When the background close comes first, that exec is the last close:
-// the socket is released in the Firecracker start, which then waits behind
-// the same RCU grace period as every other pending close, seconds when
-// hundreds pile up during a burst of prefetch harvests. The keeper holds its
-// copy past the fork-to-exec window, so the release always runs there.
-// Creating and deleting the slot table (NewFirewall, Close), which otherwise
-// flush through a transient socket closed on the calling thread, take the
-// same route. ApplyRules and DenyEgress only flush through a lasting socket
-// with E2B_FW_ASYNC_CLOSE as well; with both switches on, no firewall socket
-// is ever released by a forked child.
+// fwKeeperClose has the tap keeper close lasting sockets, so a Firecracker forked meanwhile never runs their release.
 var fwKeeperClose = os.Getenv("E2B_FW_KEEPER_CLOSE") == "1"
 
 func keeperCloseActive() bool { return fwPerOpConn && fwKeeperClose && activeKeeper() != nil }
 
-// E2B_FW_STICKY_CONN=1 (on top of E2B_FW_PER_OP_CONN) keeps one lasting socket
-// per slot firewall, opened in the slot namespace by the first rule change,
-// and commits every rule change and the table delete of the slot through it.
-// The last close of a netfilter socket takes the commit_mutex of
-// the socket's namespace and waits for the global nf_tables transaction
-// destroy work, which includes an RCU grace period, while a commit takes the
-// global nfnl_lock before the commit_mutex of its namespace. A commit to a
-// namespace whose socket is still being released therefore stops every
-// nftables commit on the node, for 5 to 8 s when Firecracker exits pile up
-// grace periods. With a socket per operation, a slot's next commit can land in
-// the release of the previous operation's socket: the keeper closes it 1 s
-// after the commit, and a new slot is often taken, or a returned slot reset,
-// about that long after its last commit. With the switch a slot closes its
-// socket only where no commit to its namespace is expected soon: after the
-// table delete, as the namespace goes away next, and when the pool hands the
-// slot to a tenant without rules, whose next commit is its own update or the
-// next tenant's Get, ReturnDelay later at the earliest. Only a slot whose last
-// tenant had rules keeps a descriptor in the orchestrator; a new slot builds
-// its table as before, and E2B_FW_CLOSE_GATE covers a tenant with rules that
-// takes it within the release of that socket. E2B_FW_ASYNC_CLOSE no longer
-// matters while a slot holds its socket. The socket is released the way
-// lasting sockets are, through the tap keeper with E2B_FW_KEEPER_CLOSE.
+// fwStickyConn keeps one lasting socket per slot firewall, so a commit does not land in the previous one's release.
 var fwStickyConn = os.Getenv("E2B_FW_STICKY_CONN") == "1"
 
 func stickyConnActive() bool { return fwPerOpConn && fwStickyConn }
 
-// E2B_FW_STICKY_CT_FLUSH=1 (on top of E2B_FW_STICKY_CONN) empties the conntrack
-// table of a deny-egress throwaway's slot namespace through the slot
-// firewall's sticky connection, instead of through a netfilter socket of its
-// own. Like every netfilter socket, that own socket is released under the
-// namespace's commit_mutex, behind the global nf_tables transaction destroy
-// work and its RCU grace period. A Firecracker start forked while the socket
-// is open copies it, and when the orchestrator closes first, the exec of that
-// start runs the release: on a Kunpeng 950 host a resume of the
-// pause-resume prefetch harvest test waited 610 ms there while Firecracker
-// exits held up grace periods, and eight harvest resumes committing at the
-// same time went on only when it returned. The sticky connection is already
-// open for the throwaway's deny-egress chain and is released the way lasting
-// sockets are, so the flush adds no release.
+// fwStickyCtFlush flushes a deny-egress throwaway's conntrack table through the sticky socket, not one of its own.
 var fwStickyCtFlush = os.Getenv("E2B_FW_STICKY_CT_FLUSH") == "1"
 
-// ipctnlMsgCtDelete is IPCTNL_MSG_CT_DELETE of
-// linux/netfilter/nfnetlink_conntrack.h.
+// ipctnlMsgCtDelete is IPCTNL_MSG_CT_DELETE of linux/netfilter/nfnetlink_conntrack.h.
 const ipctnlMsgCtDelete = 2
 
-// E2B_FW_CLOSE_GATE=1 (on top of E2B_FW_PER_OP_CONN) makes a slot firewall
-// wait, before its next commit, until the kernel has processed the release of
-// the last socket it left to a background close or to the tap keeper. That
-// release holds the namespace's commit_mutex across the destroy work, and a
-// commit queued behind it would hold the global nfnl_lock meanwhile; the
-// firewall waits in user space instead, so commits to other namespaces carry
-// on. The keeper gets a pipe write end in the same message, right after the
-// socket, and closes the descriptors in order, so the read end reports EOF
-// once the keeper's close of the socket, and the release it runs, has
-// returned. A socket passed to the keeper is released passedFDCloseDelay
-// (1 s) later at the earliest, so a commit right after one waits at least
-// that long; with E2B_FW_STICKY_CONN that rarely happens. The wait ends early
-// when the operation's context ends, and after closeGateMaxWait in any case.
+// fwCloseGate makes a slot firewall wait, before its next commit, until the last socket it left behind is released.
 var fwCloseGate = os.Getenv("E2B_FW_CLOSE_GATE") == "1"
 
 func closeGateActive() bool { return fwPerOpConn && fwCloseGate }
 
-// closeGateMaxWait bounds the wait for a pending close: longer than the 5 to
-// 8 s stalls seen when Firecracker exits pile up grace periods, plus the
-// keeper's 1 s delay.
+// closeGateMaxWait bounds the wait for a pending close, past the keeper's 1 s delay.
 var closeGateMaxWait = 10 * time.Second
 
-// closeSignalLimit bounds how long a release waits for the keeper to close the
-// pipe, so that a keeper that never does cannot pin the goroutine and the read
-// end for good.
+// closeSignalLimit bounds the wait for the keeper to close the pipe, so a keeper that never does pins nothing for good.
 const closeSignalLimit = time.Minute
 
 // newNftConn is nftables.New; tests replace it to dial a fake.
 var newNftConn = nftables.New
 
-// lastingRelease closes a lasting connection in the background, see
-// releaseLasting.
+// lastingRelease closes a lasting connection in the background, see releaseLasting.
 type lastingRelease func(track bool, after <-chan struct{}) <-chan struct{}
 
-// newLastingConn opens a lasting netlink connection in the calling thread's
-// namespace. release closes it in the background, passing the socket to the
-// tap keeper first when the keeper close is active.
+// newLastingConn opens a lasting netlink connection in the calling thread's namespace; release closes it in the
+// background, passing the socket to the tap keeper first when the keeper close is active.
 func newLastingConn() (*nftables.Conn, lastingRelease, error) {
 	sockFD := -1
 	opts := []nftables.ConnOption{nftables.AsLasting()}
@@ -172,10 +92,8 @@ func newLastingConn() (*nftables.Conn, lastingRelease, error) {
 	}, nil
 }
 
-// newStickyConn opens the sticky connection of a slot firewall in the calling
-// thread's namespace (E2B_FW_STICKY_CONN). It also returns the netlink socket,
-// so that a release can duplicate it for the tap keeper then instead of
-// holding a duplicate all along.
+// newStickyConn opens a sticky connection in the calling thread's namespace. It also returns the netlink socket,
+// so that a release can duplicate it for the tap keeper then rather than hold a duplicate all along.
 func newStickyConn() (*nftables.Conn, *netlink.Conn, error) {
 	var nl *netlink.Conn
 	conn, err := newNftConn(nftables.AsLasting(), nftables.WithSockOptions(func(c *netlink.Conn) error {
@@ -190,8 +108,7 @@ func newStickyConn() (*nftables.Conn, *netlink.Conn, error) {
 	return conn, nl, nil
 }
 
-// releaseStickyConn releases a sticky connection with releaseLasting,
-// duplicating its socket for the tap keeper when the keeper close is active.
+// releaseStickyConn releases a sticky connection with releaseLasting, duplicating its socket for the keeper close.
 func releaseStickyConn(conn *nftables.Conn, nl *netlink.Conn, track bool, after <-chan struct{}) <-chan struct{} {
 	sockFD := -1
 	if nl != nil && keeperCloseActive() {
@@ -201,11 +118,9 @@ func releaseStickyConn(conn *nftables.Conn, nl *netlink.Conn, track bool, after 
 	return releaseLasting(conn, sockFD, track, after)
 }
 
-// releaseLasting closes conn in the background. When sockFD is a duplicate of
-// its socket, the socket is passed to the tap keeper first and sockFD closed.
-// With track and the close gate active it returns a channel that is closed
-// once the kernel has processed the release of the socket and after, when not
-// nil, is closed as well; otherwise it returns nil.
+// releaseLasting closes conn in the background, first passing sockFD, a duplicate of its socket if >= 0, to the tap
+// keeper. With track and the close gate active it returns a channel closed once the kernel has processed the release
+// and after, when not nil, is closed too; otherwise nil.
 func releaseLasting(conn *nftables.Conn, sockFD int, track bool, after <-chan struct{}) <-chan struct{} {
 	if !track || !closeGateActive() {
 		go func() {
@@ -221,11 +136,9 @@ func releaseLasting(conn *nftables.Conn, sockFD int, track bool, after <-chan st
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-
 		var signal *os.File
 		if sockFD >= 0 {
-			// The keeper closes the pipe write end after the socket. Without
-			// a pipe the gate only waits for the close below.
+			// The keeper closes the pipe write end after the socket; without a pipe the gate waits for the close below.
 			var w int
 			var err error
 			if signal, w, err = newCloseSignal(); err == nil {
@@ -234,11 +147,8 @@ func releaseLasting(conn *nftables.Conn, sockFD int, track bool, after <-chan st
 				handOffToKeeper(sockFD)
 			}
 		}
-
-		// Unless the keeper took a copy, this close is the last one and
-		// returns once the kernel has processed the release.
+		// Unless the keeper took a copy, this close is the last and returns once the kernel has processed the release.
 		_ = conn.CloseLasting()
-
 		if signal != nil {
 			waitCloseSignal(signal)
 		}
@@ -250,9 +160,7 @@ func releaseLasting(conn *nftables.Conn, sockFD int, track bool, after <-chan st
 	return done
 }
 
-// newCloseSignal returns the read end and the write end of a pipe for the
-// close gate: the read end reports EOF once every copy of the write end is
-// closed.
+// newCloseSignal returns a close-gate pipe: the read end reports EOF once every copy of the write end is closed.
 func newCloseSignal() (*os.File, int, error) {
 	var p [2]int
 	if err := unix.Pipe2(p[:], unix.O_CLOEXEC|unix.O_NONBLOCK); err != nil {
@@ -262,35 +170,27 @@ func newCloseSignal() (*os.File, int, error) {
 	return os.NewFile(uintptr(p[0]), "fw-close-signal"), p[1], nil
 }
 
-// waitCloseSignal reads the pipe until EOF, or for closeSignalLimit at most,
-// and closes it.
+// waitCloseSignal reads the pipe until EOF, or for closeSignalLimit at most, and closes it.
 func waitCloseSignal(r *os.File) {
 	defer r.Close()
-
 	_ = r.SetReadDeadline(time.Now().Add(closeSignalLimit))
 	_, _ = io.Copy(io.Discard, r)
 }
 
-// recordPendingClose records the channel of a tracked release for the close
-// gate. The caller holds fw.mu.
+// recordPendingClose records the channel of a tracked release for the close gate. The caller holds fw.mu.
 func (fw *Firewall) recordPendingClose(done <-chan struct{}) {
 	if done != nil {
 		fw.pendingClose = done
 	}
 }
 
-// waitPendingClose waits until the kernel has processed the release of the
-// last socket this firewall left to the background or the keeper
-// (E2B_FW_CLOSE_GATE), so that the commit that follows does not wait for the
-// namespace's commit_mutex holding the global nfnl_lock. It returns an error
-// when ctx ends first, and nil with a warning after closeGateMaxWait. The
-// caller holds fw.mu.
+// waitPendingClose waits until the kernel has processed the release of the last socket the firewall left, so that the
+// next commit does not wait for the namespace's commit_mutex holding the global nfnl_lock. The caller holds fw.mu.
 func (fw *Firewall) waitPendingClose(ctx context.Context) error {
 	pending := fw.pendingClose
 	if pending == nil {
 		return nil
 	}
-
 	select {
 	case <-pending:
 		fw.pendingClose = nil
@@ -298,10 +198,8 @@ func (fw *Firewall) waitPendingClose(ctx context.Context) error {
 		return nil
 	default:
 	}
-
 	timer := time.NewTimer(closeGateMaxWait)
 	defer timer.Stop()
-
 	select {
 	case <-pending:
 		fw.pendingClose = nil
@@ -317,10 +215,8 @@ func (fw *Firewall) waitPendingClose(ctx context.Context) error {
 	}
 }
 
-// useSticky returns the sticky connection (E2B_FW_STICKY_CONN), opening it in
-// the calling thread's namespace, the slot namespace callers have entered,
-// when none is held. It returns nil when the connection cannot be opened. The
-// caller holds fw.mu.
+// useSticky returns the sticky connection, opening it in the calling thread's namespace, which is the slot's, when none
+// is held; nil when it cannot be opened. The caller holds fw.mu.
 func (fw *Firewall) useSticky() *nftables.Conn {
 	if fw.sticky == nil {
 		conn, nl, err := newStickyConn()
@@ -335,47 +231,35 @@ func (fw *Firewall) useSticky() *nftables.Conn {
 	return fw.sticky
 }
 
-// releaseStickyLocked drops the sticky connection, if one is held, and closes
-// it the way lasting connections are closed. With track the release is
-// recorded for the close gate. The caller holds fw.mu.
+// releaseStickyLocked releases the sticky connection, if any, like lasting ones; with track the gate waits for it.
 func (fw *Firewall) releaseStickyLocked(track bool) {
 	if fw.sticky == nil {
 		return
 	}
-
 	done := releaseStickyConn(fw.sticky, fw.stickyNL, track, fw.pendingClose)
 	fw.sticky, fw.stickyNL = nil, nil
 	fw.recordPendingClose(done)
 }
 
-// releaseSticky releases the sticky connection of a slot that is handed to a
-// tenant without rules, see E2B_FW_STICKY_CONN.
+// releaseSticky releases the sticky connection of a slot handed to a tenant without rules.
 func (fw *Firewall) releaseSticky() {
 	fw.mu.Lock()
 	defer fw.mu.Unlock()
-
 	fw.releaseStickyLocked(true)
 }
 
-// flushConntrack empties the conntrack table of the slot namespace through the
-// sticky connection (E2B_FW_STICKY_CT_FLUSH), opening it in the calling
-// thread's namespace, the slot namespace the caller has entered, when none is
-// held. It sends the request netlink.ConntrackTableFlush sends. It reports
-// false when the switch is off, when no sticky connection can be opened, or
-// when the request fails, which also releases the connection as a failed
-// commit does; the caller then flushes through a socket of its own.
+// flushConntrack empties the conntrack table of the slot namespace through the sticky connection, sending the request
+// netlink.ConntrackTableFlush sends. It reports false when the switch is off, no sticky connection opens or the request
+// fails, which also releases the connection as a failed commit does.
 func (fw *Firewall) flushConntrack(ctx context.Context) bool {
 	if !fwStickyCtFlush || !stickyConnActive() {
 		return false
 	}
-
 	fw.mu.Lock()
 	defer fw.mu.Unlock()
-
 	if fw.useSticky() == nil || fw.stickyNL == nil {
 		return false
 	}
-
 	_, err := fw.stickyNL.Execute(netlink.Message{
 		Header: netlink.Header{
 			Type:  netlink.HeaderType(unix.NFNL_SUBSYS_CTNETLINK<<8 | ipctnlMsgCtDelete),
@@ -395,11 +279,8 @@ func (fw *Firewall) flushConntrack(ctx context.Context) bool {
 	return true
 }
 
-// lastingConnForFlush swaps in a lasting connection for this operation: the
-// sticky one under E2B_FW_STICKY_CONN, which stays open, or under fwAsyncClose
-// a new one (opened in the slot namespace the calling thread is in). It
-// returns a finish function that swaps the original connection back and
-// closes a new lasting connection in the background. The caller holds fw.mu.
+// lastingConnForFlush swaps in a lasting connection for this operation: the sticky one, which stays open, or with
+// fwAsyncClose a new one, closed in the background by the returned finish function. The caller holds fw.mu.
 func (fw *Firewall) lastingConnForFlush() func() {
 	if stickyConnActive() {
 		if sticky := fw.useSticky(); sticky != nil {
@@ -409,16 +290,13 @@ func (fw *Firewall) lastingConnForFlush() func() {
 			return func() { fw.conn = orig }
 		}
 	}
-
 	if !fwAsyncClose || !fwPerOpConn {
 		return func() {}
 	}
-
 	conn, release, err := newLastingConn()
 	if err != nil {
 		return func() {}
 	}
-
 	orig := fw.conn
 	fw.conn = conn
 
@@ -428,8 +306,7 @@ func (fw *Firewall) lastingConnForFlush() func() {
 	}
 }
 
-// dupSocketFD returns a socket option that stores a close-on-exec duplicate
-// of the netlink socket in *fd, leaving *fd unchanged if that fails.
+// dupSocketFD returns a socket option that stores a close-on-exec duplicate of the netlink socket in *fd, if it can.
 func dupSocketFD(fd *int) nftables.SockOption {
 	return func(c *netlink.Conn) error {
 		rc, err := c.SyscallConn()
@@ -453,24 +330,14 @@ type Firewall struct {
 	conn  *nftables.Conn
 	table *nftables.Table
 
-	// lasting is set while conn is a lasting socket, opened in the slot
-	// namespace by NewFirewall or resetLastingConn. A transient conn dials
-	// each operation in the calling thread's namespace.
+	// lasting is set while conn is a lasting socket opened in the slot namespace; a transient conn dials per operation.
 	lasting bool
-
-	// sticky is the lasting connection kept across operations with
-	// E2B_FW_STICKY_CONN, opened in the slot namespace; nil while none is
-	// held. conn stays the transient connection, and each operation swaps
-	// sticky in. stickyNL is its netlink socket, duplicated for the tap
-	// keeper when it is released.
+	// sticky is the lasting connection kept across operations, opened in the slot namespace and swapped in for conn by
+	// each operation; nil while none is held. stickyNL is its netlink socket, duplicated for the tap keeper on release.
 	sticky   *nftables.Conn
 	stickyNL *netlink.Conn
-
-	// pendingClose is closed once the kernel has processed the release of the
-	// last socket the firewall left to a background close or the tap keeper
-	// (E2B_FW_CLOSE_GATE); nil when there is nothing to wait for.
+	// pendingClose is closed once the kernel has released the last socket the firewall left; nil if there is none.
 	pendingClose <-chan struct{}
-
 	// Filter chain in PREROUTING
 	filterChain *nftables.Chain
 
@@ -493,9 +360,7 @@ type Firewall struct {
 }
 
 func NewFirewall(tapIf string, orchestratorInternalIP string, extraAllowedCIDRs, extraDeniedCIDRs []string, userRulesAllProtocols bool) (_ *Firewall, err error) {
-	// With E2B_FW_PER_OP_CONN the conn is not lasting: the netlink socket is
-	// opened per operation in the calling thread's namespace. Callers run all
-	// firewall operations inside the slot namespace either way.
+	// A per-operation conn dials in the calling thread's namespace; callers run all firewall operations in the slot's.
 	var opts []nftables.ConnOption
 	if !fwPerOpConn {
 		opts = append(opts, nftables.AsLasting())
@@ -511,12 +376,8 @@ func NewFirewall(tapIf string, orchestratorInternalIP string, extraAllowedCIDRs,
 		}
 	}()
 
-	// With the keeper close, build and flush the table through a lasting conn
-	// released through the tap keeper; the firewall keeps the transient conn.
-	// A new slot does not keep it as its sticky conn (E2B_FW_STICKY_CONN): the
-	// pool keeps hundreds of new slots, and each would hold a descriptor that
-	// every fork copies. The close gate covers a tenant with rules that gets
-	// the slot before that release is done.
+	// With the keeper close, the table is built through a lasting conn released through the tap keeper, not kept as
+	// the sticky conn: each of the hundreds of pooled new slots would hold a descriptor that every fork copies.
 	build := conn
 	var release lastingRelease
 	if keeperCloseActive() {
@@ -529,7 +390,6 @@ func NewFirewall(tapIf string, orchestratorInternalIP string, extraAllowedCIDRs,
 			}()
 		}
 	}
-
 	table := build.AddTable(&nftables.Table{
 		Name:   tableName,
 		Family: nftables.TableFamilyINet,
@@ -608,10 +468,8 @@ func (fw *Firewall) Close() error {
 
 	// No context here; the wait is bounded.
 	_ = fw.waitPendingClose(context.Background())
-
-	// The release of the sticky conn, or of the lasting conn for the delete,
-	// is not tracked: the firewall is dropped after Close, and a pooled
-	// slot's namespace is deleted next.
+	// The release of the sticky or lasting conn for the delete is not tracked: the firewall is dropped after Close,
+	// and a pooled slot's namespace is deleted next.
 	orig := fw.conn
 	del := orig
 	if fw.sticky != nil {
@@ -623,7 +481,6 @@ func (fw *Firewall) Close() error {
 			defer release(false, nil)
 		}
 	}
-
 	del.DelTable(&nftables.Table{
 		Name:   tableName,
 		Family: nftables.TableFamilyINet,
@@ -636,9 +493,7 @@ func (fw *Firewall) Close() error {
 	return errors.Join(deleteErr, orig.CloseLasting())
 }
 
-// inSlotNamespace reports whether the conn is still the lasting socket opened
-// in the slot namespace, or a sticky one is held, so that deleting the table
-// needs no namespace switch.
+// inSlotNamespace reports whether the firewall holds a socket of the slot namespace, so deleting needs no setns.
 func (fw *Firewall) inSlotNamespace() bool {
 	fw.mu.Lock()
 	defer fw.mu.Unlock()
@@ -646,13 +501,10 @@ func (fw *Firewall) inSlotNamespace() bool {
 	return fw.lasting || fw.sticky != nil
 }
 
-// closeConn closes the lasting netlink socket only, for a slot namespace that
-// is already gone and took the table with it. Left open, the socket would keep
-// that namespace alive.
+// closeConn closes only the sockets, for a slot namespace already gone with its table, which they would keep alive.
 func (fw *Firewall) closeConn() error {
 	fw.mu.Lock()
 	defer fw.mu.Unlock()
-
 	fw.releaseStickyLocked(false)
 
 	return fw.conn.CloseLasting()
@@ -665,20 +517,16 @@ func (fw *Firewall) resetConn(ctx context.Context) error {
 	if !fwPerOpConn {
 		return fw.resetLastingConn(ctx)
 	}
-
 	// The sticky conn may hold the failed batch or its error as well.
 	fw.releaseStickyLocked(true)
-
 	conn, err := newNftConn()
 	if err != nil {
-		// Keep the old conn rather than storing nil and panicking on next use;
-		// the firewall is left in a degraded state.
+		// Keep the old conn rather than storing nil and panicking on next use; the firewall is left degraded.
 		logger.L().Error(ctx, "firewall nftables conn reset failed; reusing the old conn",
 			zap.String("tap_interface", fw.tapInterface), zap.Error(err))
 
 		return fmt.Errorf("open nftables conn: %w", err)
 	}
-
 	fw.conn = conn
 	logger.L().Warn(ctx, "firewall nftables conn reset after apply failure",
 		zap.String("tap_interface", fw.tapInterface))
@@ -800,21 +648,17 @@ func (fw *Firewall) addNonTCPSetFilterRule(ipSet *nftables.Set, drop bool) {
 
 // addEstablishedAcceptRule buffers a rule that accepts ESTABLISHED/RELATED
 // return traffic from the tap interface, so response packets are allowed even
-// when the source sits in a deny set. With replyOnly it accepts only packets
-// in the reply direction, that is, of connections opened into the guest.
-// Buffer-only; the caller flushes.
+// when the source sits in a deny set; with replyOnly, only replies on
+// connections opened into the guest. Buffer-only; the caller flushes.
 func (fw *Firewall) addEstablishedAcceptRule(replyOnly bool) {
 	const ctDirReply = 1 // IP_CT_DIR_REPLY
-
 	match := fw.tapIfaceMatch()
 	if replyOnly {
 		match = append(match,
-			// Load CT direction and check it is the reply direction
 			&expr.Ct{Key: expr.CtKeyDIRECTION, Register: 1},
 			&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{ctDirReply}},
 		)
 	}
-
 	fw.conn.AddRule(&nftables.Rule{
 		Table: fw.table,
 		Chain: fw.filterChain,
@@ -943,12 +787,10 @@ func (fw *Firewall) ApplyRules(ctx context.Context, byop bool, allowedCIDRs, den
 	fw.mu.Lock()
 	defer fw.mu.Unlock()
 
-	// Before anything is buffered, so that a context ending in the wait
-	// leaves nothing to discard.
+	// Before anything is buffered, so that a context ending in the wait leaves nothing to discard.
 	if err = fw.waitPendingClose(ctx); err != nil {
 		return err
 	}
-
 	defer func() {
 		if err != nil {
 			err = errors.Join(err, fw.resetConn(ctx))
@@ -977,12 +819,8 @@ func (fw *Firewall) ApplyRules(ctx context.Context, byop bool, allowedCIDRs, den
 // this way cannot reach the network at all, including the orchestrator's own
 // in-sandbox IP (which also fronts the NFS proxy, portmapper and hyperloop).
 // The orchestrator still drives the resume because it connects INTO the guest
-// (envd /init, health probes) and those replies match ESTABLISHED/RELATED in
-// the reply direction; nothing about the resume needs the guest to open a
-// connection outward. What the guest sends on connections it opened is in the
-// original direction and dropped, including connections a previous tenant of
-// the slot opened that conntrack still tracks, which a throwaway resumed from
-// that tenant's memory would otherwise carry on. It backs the throwaway
+// (envd /init, health probes); connections the guest, or a previous tenant of
+// the slot, opened stay dropped. It backs the throwaway
 // pause-resume prefetch harvest sandbox, whose envd init must not egress — the
 // throwaway is also resumed with its volume mounts suppressed so /init does not
 // attempt the (now-blocked) NFS mount.
@@ -997,7 +835,6 @@ func (fw *Firewall) DenyEgress(ctx context.Context) (err error) {
 	if err = fw.waitPendingClose(ctx); err != nil {
 		return err
 	}
-
 	defer func() {
 		if err != nil {
 			err = errors.Join(err, fw.resetConn(ctx))
@@ -1008,8 +845,7 @@ func (fw *Firewall) DenyEgress(ctx context.Context) (err error) {
 	fw.conn.FlushChain(fw.filterChain)
 
 	// Rule 1: ESTABLISHED/RELATED in the reply direction → accept (lets the
-	// orchestrator-driven control path, which connects into the guest, get its
-	// replies back).
+	// control path, which connects into the guest, get its replies back).
 	fw.addEstablishedAcceptRule(true)
 	// Rule 2: everything else from the tap → drop, all protocols. No
 	// guest-initiated egress is allowed, not even to the orchestrator IP.

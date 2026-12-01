@@ -57,7 +57,6 @@ func main() {
 
 		return
 	}
-
 	if len(os.Args) < 3 {
 		fmt.Fprintf(os.Stderr, "usage: %s [--prepare-vm <flags>] <netns-name-or-path> <command> [args...]\n", os.Args[0])
 		os.Exit(2)
@@ -128,7 +127,6 @@ func prepareVMMain(args []string) {
 			os.Exit(1)
 		}
 	}
-
 	if err := prep.run(); err != nil {
 		fmt.Fprintf(os.Stderr, "fc-netns-exec: prepare-vm: %v\n", err)
 		os.Exit(1)
@@ -168,10 +166,8 @@ func (p *prepareVMArgs) validate() error {
 // failure names its step, as the bash && chain shows the failing command on
 // stderr.
 func (p *prepareVMArgs) run() error {
-	// mount --make-rprivate /: when the orchestrator copied this namespace
-	// from the private pinned mount namespace (E2B_FC_MOUNT_PRIVATE=1), all
-	// mounts are already private, so skip this recursive change under the
-	// global write lock.
+	// mount --make-rprivate /, unless the namespace is a copy of the private pinned one (E2B_FC_MOUNT_PRIVATE=1):
+	// the recursive change walks the mount table under the global namespace_sem.
 	if os.Getenv("E2B_FC_MOUNT_PRIVATE") != "1" {
 		if err := unix.Mount("", "/", "", unix.MS_REC|unix.MS_PRIVATE, ""); err != nil {
 			return fmt.Errorf("mount --make-rprivate /: %w", err)
@@ -209,28 +205,20 @@ func (p *prepareVMArgs) run() error {
 	return nil
 }
 
-// enterMountNS moves the current thread (main has called LockOSThread) into the
-// mount namespace at path and then copies a private one from it, the same as an
-// outer `nsenter --mount=<path> unshare -m --propagation unchanged`. The kernel
-// only lets a thread whose fs_struct is not shared setns into a mount
-// namespace, so it first calls unshare(CLONE_FS). The rest of the prepare chain
-// and the exec run on this thread, and firecracker runs in the copied mount
-// namespace.
+// enterMountNS joins the mount namespace at path on this locked thread and copies a private one from it, like
+// `nsenter --mount=<path> unshare -m`. setns(CLONE_NEWNS) refuses a thread sharing its fs_struct, hence CLONE_FS.
 func enterMountNS(path string) error {
 	if err := unix.Unshare(unix.CLONE_FS); err != nil {
 		return fmt.Errorf("unshare(CLONE_FS): %w", err)
 	}
-
 	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return fmt.Errorf("open mount namespace %q: %w", path, err)
 	}
 	defer unix.Close(fd)
-
 	if err := unix.Setns(fd, unix.CLONE_NEWNS); err != nil {
 		return fmt.Errorf("setns(%q, CLONE_NEWNS): %w", path, err)
 	}
-
 	if err := unix.Unshare(unix.CLONE_NEWNS); err != nil {
 		return fmt.Errorf("unshare(CLONE_NEWNS): %w", err)
 	}

@@ -28,8 +28,7 @@ func WriteToFileFromReader(path string, r io.Reader) (err error) {
 	return f.Sync()
 }
 
-// WriteToFileFromReaderNoSync is WriteToFileFromReader without the fsync, for
-// files that need not survive a crash (e.g. a node-local cache cleared on start).
+// WriteToFileFromReaderNoSync is WriteToFileFromReader without the fsync, for files that need not survive a crash.
 func WriteToFileFromReaderNoSync(path string, r io.Reader) (err error) {
 	f, err := os.Create(path)
 	if err != nil {
@@ -100,8 +99,7 @@ func WriteToFileFromReaderAtomically(path string, r io.Reader) (err error) {
 	return nil
 }
 
-// WriteToFileFromReaderAtomicallyNoSync is WriteToFileFromReaderAtomically
-// without the file and parent-directory fsyncs.
+// WriteToFileFromReaderAtomicallyNoSync is WriteToFileFromReaderAtomically without the fsyncs.
 func WriteToFileFromReaderAtomicallyNoSync(path string, r io.Reader) (err error) {
 	info, err := os.Lstat(path)
 	if err != nil {
@@ -110,7 +108,6 @@ func WriteToFileFromReaderAtomicallyNoSync(path string, r io.Reader) (err error)
 	if !info.Mode().IsRegular() {
 		return fmt.Errorf("atomic write target %q is not a regular file", path)
 	}
-
 	f, err := os.CreateTemp(filepath.Dir(path), ".atomic-write-*")
 	if err != nil {
 		return err

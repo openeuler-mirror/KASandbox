@@ -150,7 +150,6 @@ func (o *fsObject) StoreFile(ctx context.Context, path string, opts ...PutOption
 		return ft, checksum, err
 	}
 
-	// Store the file by a hard link (E2B_FS_STORE_LINK) when that applies.
 	if n, linked := storeFileLink(path, o.path); linked {
 		logger.L().Debug(ctx, "Stored file to filesystem",
 			zap.String("object", o.path),
@@ -162,7 +161,6 @@ func (o *fsObject) StoreFile(ctx context.Context, path string, opts ...PutOption
 
 		return nil, [32]byte{}, nil
 	}
-
 	r, err := os.Open(path)
 	if err != nil {
 		return nil, [32]byte{}, fmt.Errorf("failed to open file %s: %w", path, err)

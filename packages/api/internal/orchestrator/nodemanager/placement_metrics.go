@@ -13,9 +13,7 @@ type SandboxResources struct {
 
 type PlacementMetrics struct {
 	sandboxesInProgress *smap.Map[SandboxResources]
-	// inProgressCPUs is the CPU sum of sandboxesInProgress, kept up to date under
-	// the map's shard lock so placement scoring does not copy the whole map for
-	// every candidate node.
+	// inProgressCPUs sums sandboxesInProgress under the map's shard lock, so scoring a node does not copy the map.
 	inProgressCPUs atomic.Int64
 
 	createSuccess atomic.Uint64

@@ -20,10 +20,9 @@ import (
 // sandbox must not be able to reach the network at all, not even the
 // orchestrator's own in-sandbox IP (which fronts the NFS proxy/portmapper/
 // hyperloop). The ONLY accept is ESTABLISHED/RELATED return traffic in the
-// reply direction, so the orchestrator can still drive the resume by
-// connecting INTO the guest; there must be no destination/set accept that
-// would let the guest open a connection outward, nor an accept of connections
-// it, or a previous tenant of the slot, opened before.
+// reply direction, so the orchestrator can still drive the resume by connecting
+// INTO the guest; no accept may let the guest open a connection outward or pass
+// one that it, or a previous tenant of the slot, opened before.
 //
 // It builds a real slot netns + nftables ruleset, so it needs root; it skips
 // otherwise — same gating as the other privileged integration tests in this
@@ -93,8 +92,7 @@ type filterChainSummary struct {
 	hasProtocolQualifiedRule bool
 	// hasEstablishedAccept is a conntrack-state accept (return traffic).
 	hasEstablishedAccept bool
-	// hasReplyDirectionAccept is a conntrack accept that also matches the
-	// direction, which only the reply-only accept of DenyEgress does.
+	// hasReplyDirectionAccept is a conntrack accept that also matches the direction (only DenyEgress has one).
 	hasReplyDirectionAccept bool
 	// hasAllowSetAccept is a set-lookup accept (the predefined allow set).
 	hasAllowSetAccept bool

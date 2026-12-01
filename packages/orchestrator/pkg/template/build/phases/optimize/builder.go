@@ -218,7 +218,6 @@ func (pb *OptimizeBuilder) collectMemoryPrefetchMapping(
 		allPrefetchData = append(allPrefetchData, prefetchData)
 	}
 
-	// Merge the runs into their union with average order
 	mergedEntries := mergePrefetchEntries(allPrefetchData)
 
 	if len(mergedEntries) == 0 {

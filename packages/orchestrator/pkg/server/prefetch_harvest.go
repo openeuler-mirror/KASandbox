@@ -167,17 +167,13 @@ type prefetchHarvester struct {
 	persistBudget time.Duration
 }
 
-// E2B_HARVEST_MAX_CONCURRENT=N (N>0) gives the prefetch harvest after a pause a
-// semaphore of its own, at most N at once, instead of taking the starting slots
-// of real starts. A harvest's throwaway resume holds its starting slot from the
-// start until it is stopped, so the resumes right after 100 concurrent pauses
-// used to queue behind this batch of throwaway resumes.
+// E2B_HARVEST_MAX_CONCURRENT=N gives the prefetch harvest a semaphore of its own instead of the starting slots, which
+// its throwaway resume would hold until stopped, queueing the resumes after a burst of pauses behind it.
 var harvestSem = func() *utils.AdjustableSemaphore {
 	n, err := strconv.Atoi(os.Getenv("E2B_HARVEST_MAX_CONCURRENT"))
 	if err != nil || n <= 0 {
 		return nil
 	}
-
 	sem, err := utils.NewAdjustableSemaphore(int64(n))
 	if err != nil {
 		return nil
@@ -186,11 +182,8 @@ var harvestSem = func() *utils.AdjustableSemaphore {
 	return sem
 }()
 
-// E2B_HARVEST_RELEASE_BEFORE_REAP=1 gives the start slot back once the trace
-// is collected, before the throwaway is stopped. Stopping waits for
-// Firecracker to exit, which on a busy node now and then takes seconds when
-// many exits wait on the same RCU grace periods; holding the slot through it
-// lets a burst of harvests block every real start behind their teardown.
+// E2B_HARVEST_RELEASE_BEFORE_REAP=1 gives the slot back once the trace is collected, before the throwaway is stopped:
+// a Firecracker exit can take seconds on a busy node (RCU grace periods), blocking real starts meanwhile.
 var harvestReleaseBeforeReap = os.Getenv("E2B_HARVEST_RELEASE_BEFORE_REAP") == "1"
 
 func (s *Server) newPrefetchHarvester() *prefetchHarvester {
@@ -248,8 +241,7 @@ func (s *Server) harvestResumePrefetchAsync(
 	// with no customer-visible change before enabling prefetch on resume.
 	consume := s.featureFlags.BoolFlag(ctx, featureflags.PauseResumePrefetchConsumeFlag)
 	harvester := s.newPrefetchHarvester()
-	// Count the harvest in harvestSlotWaiting while it waits for its slot, for
-	// orchestrator.sandbox.start_slots.
+	// Count the waiting harvest for orchestrator.sandbox.start_slots.
 	acquire := harvester.acquire
 	harvester.acquire = func(ctx context.Context) error {
 		harvestSlotWaiting.Add(1)

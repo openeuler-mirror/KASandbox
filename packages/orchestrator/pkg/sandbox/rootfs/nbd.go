@@ -37,19 +37,14 @@ type NBDProvider struct {
 	cachePath string
 	sealGen   atomic.Int64
 
-	// finishedOperations carries the error of flushing the device to the
-	// cache once the device is released.
+	// finishedOperations carries the error of flushing the device to the cache once it is released.
 	finishedOperations chan error
 	devicePool         *nbd.DevicePool
-
-	// exitWait is set by the sandbox (E2B_PAUSE_DEFER_FC_EXIT): wait for FC to
-	// exit before disconnecting and returning the device, so the device is not
-	// reused while the old FC still has it open.
+	// exitWait waits for FC to exit, so the device is not returned and reused while the old FC still has it open.
 	exitWait func(context.Context)
 }
 
-// SetExitWait sets the FC exit gate to wait for before the device is
-// disconnected and returned.
+// SetExitWait sets the FC exit gate to wait for before the device is disconnected and returned.
 func (o *NBDProvider) SetExitWait(wait func(context.Context)) {
 	o.exitWait = wait
 }
@@ -123,9 +118,7 @@ func (o *NBDProvider) ejectAndStopSandbox(
 	select {
 	case flushErr := <-o.finishedOperations:
 		if flushErr != nil {
-			// Refuse to export a cache whose device could not be flushed to
-			// it: the cache lacks writes the guest was told had completed, so
-			// a diff of it would be a rootfs that silently lost them.
+			// The cache lacks writes the guest was told had completed: a diff of it would silently lose them.
 			if closeErr := cache.Close(); closeErr != nil {
 				logger.L().Warn(ctx, "error closing cache", zap.Error(closeErr))
 			}
@@ -273,15 +266,10 @@ func (o *NBDProvider) Close(ctx context.Context) error {
 	var errs []error
 
 	async := nbd.AsyncTeardown()
-
 	var err error
 	if async && nbd.SkipFlushBuf() {
-		// With the background teardown and E2B_NBD_SKIP_FLUSHBUF only fsync,
-		// without BLKFLSBUF. Wait for Open first, as o.sync does through Path:
-		// Quiesce and the background teardown read the device fields Open
-		// writes, so a close that ran alongside Open could tear the device
-		// down twice, and one that ran before Open had finished would leave
-		// the device Open then connects in use for good.
+		// Wait for Open first, as o.sync does through Path: the teardown reads the device fields Open writes, so a
+		// close alongside Open could tear the device down twice, or leave the one Open connects in use.
 		if _, err = o.Path(); err == nil {
 			err = o.mnt.SyncDevice(ctx)
 		}
@@ -294,9 +282,7 @@ func (o *NBDProvider) Close(ctx context.Context) error {
 	}
 
 	if async {
-		// With the background teardown (E2B_NBD_ASYNC_TEARDOWN) the export only
-		// depends on the detached cache: go on once the device is quiesced, and
-		// disconnect and return the device in the background below.
+		// The export depends only on the detached cache: go on once the device is quiesced and tear it down below.
 		err = o.mnt.Quiesce(ctx)
 	} else {
 		o.waitFCExit(ctx)
@@ -307,7 +293,6 @@ func (o *NBDProvider) Close(ctx context.Context) error {
 	}
 
 	o.finishedOperations <- flushErr
-
 	if async {
 		done := bgwork.Track(bgwork.NBDTeardown)
 		go func() {

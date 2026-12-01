@@ -17,9 +17,7 @@ type PoolInterface interface {
 	Close(ctx context.Context) error
 }
 
-// DeniedSlotPool is a pool that keeps deny-egress slots for throwaways
-// (E2B_HARVEST_DENIED_SLOTS, see Pool.GetDenied). The v2 pool does not
-// implement it, and its throwaways take slots with Get.
+// DeniedSlotPool is a pool that keeps deny-egress slots for throwaways; the v2 pool does not implement it.
 type DeniedSlotPool interface {
 	PoolInterface
 	GetDenied(ctx context.Context, class EgressClass) (*Slot, error)

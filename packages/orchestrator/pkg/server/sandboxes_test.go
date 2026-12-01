@@ -282,14 +282,6 @@ func TestRecordExecutionDuration(t *testing.T) {
 	assert.Equal(t, time.Minute.Milliseconds(), sum[string(sandbox.StopReasonKilled)])
 }
 
-// Every way a request takes its starting and in-flight slots gives them back
-// exactly once, whatever the scope, the switches and the cancellations: a
-// slot lost would shrink the node for good, a slot given back twice would
-// panic or let more starts run than the limit. Many goroutines take slots in
-// random ways on small FIFO semaphores, with random deadlines, and run the
-// start the way fc.Process.Resume does (Enter the gate, Leave it once the VM
-// runs); at the end every slot is back and nobody counts as waiting.
-//
 //nolint:paralleltest // replaces package switches and reads the shared waiting counts
 func TestSlotsAreConserved(t *testing.T) {
 	savedScope, savedAtResume := snapshotSlotScopeVM, checkpointSlotAtResume
@@ -299,15 +291,12 @@ func TestSlotsAreConserved(t *testing.T) {
 		startSlotWait, checkpointAdmissionWait, checkpointResumeSlotWait = savedWait, savedAdmission, savedResumeWait
 	})
 	startSlotWait, checkpointAdmissionWait, checkpointResumeSlotWait = 30*time.Millisecond, 20*time.Millisecond, 20*time.Millisecond
-
 	for _, scope := range []string{startingScopeCreate, startingScopeVM, startingScopeRestore} {
 		for _, flags := range []struct{ scopeVM, atResume bool }{{false, false}, {true, false}, {true, true}} {
 			snapshotSlotScopeVM, checkpointSlotAtResume = flags.scopeVM, flags.atResume
-
 			starting := utils.Must(utils.NewFIFOAdjustableSemaphore(3))
 			inflight := utils.Must(utils.NewFIFOAdjustableSemaphore(4))
 			s := &Server{info: &service.ServiceInfo{}, startingSandboxes: starting, inflightCreates: inflight, startingScope: scope}
-
 			var wg sync.WaitGroup
 			for g := range 16 {
 				wg.Go(func() {
@@ -318,7 +307,6 @@ func TestSlotsAreConserved(t *testing.T) {
 				})
 			}
 			wg.Wait()
-
 			used, _ := starting.Stats()
 			require.Zero(t, used, "starting slots, scope %s %+v", scope, flags)
 			used, _ = inflight.Stats()
@@ -329,13 +317,10 @@ func TestSlotsAreConserved(t *testing.T) {
 	}
 }
 
-// runRandomStart takes the slots of one random request and gives them back as
-// the request would.
 func runRandomStart(s *Server, r *rand.Rand) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(r.IntN(40))*time.Millisecond)
 	defer cancel()
 	work := func() { time.Sleep(time.Duration(r.IntN(3)) * time.Millisecond) }
-
 	switch r.IntN(4) {
 	case 0, 1: // a create, from a template or a snapshot
 		ctx, release, err := s.acquireCreateSlots(ctx, r.IntN(2) == 0)
@@ -369,8 +354,7 @@ func runRandomStart(s *Server, r *rand.Rand) {
 	}
 }
 
-// resumeLikeFirecracker enters and leaves the restore gate of ctx as
-// fc.Process.Resume does; a resume whose Enter fails gives up.
+// resumeLikeFirecracker enters and leaves the restore gate of ctx as fc.Process.Resume does.
 func resumeLikeFirecracker(ctx context.Context, r *rand.Rand, work func()) {
 	gate := fc.RestoreGateFrom(ctx)
 	if gate == nil {
@@ -388,31 +372,23 @@ func resumeLikeFirecracker(ctx context.Context, r *rand.Rand, work func()) {
 	work()
 }
 
-// A node that drains or shuts down makes every Pause wait for its upload and
-// starts no harvest; a healthy one keeps the flag's choice.
 func TestNodeLeavingMakesPausesWaitForTheirUpload(t *testing.T) {
 	t.Parallel()
-
 	s := &Server{info: &service.ServiceInfo{}}
 	require.False(t, s.nodeLeaving())
-
 	s.info.SetStatus(context.Background(), orchestratorinfo.ServiceInfoStatus_Draining)
 	require.True(t, s.nodeLeaving())
 	require.True(t, s.pauseWaitsForUpload(context.Background()))
-
 	s = &Server{info: &service.ServiceInfo{}}
 	s.info.SetStatus(context.Background(), orchestratorinfo.ServiceInfoStatus_ShuttingDown)
 	require.True(t, s.nodeLeaving())
 }
 
-// The shutdown names the builds whose upload has not ended.
-//
 //nolint:paralleltest // shares the package's upload tracking
 func TestPendingUploadsNameTheBuildsLeftBehind(t *testing.T) {
 	a := trackUpload("build-pending-a")
 	b := trackUpload("build-pending-b")
 	again := trackUpload("build-pending-a")
-
 	require.Subset(t, pendingUploads(), []string{"build-pending-a", "build-pending-b"})
 	a()
 	a()

@@ -11,13 +11,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// The NBD_CMD_CONNECT request of E2B_NBD_CONNECT_OWN_CONN carries what the
-// kernel ABI (include/uapi/linux/nbd-netlink.h) expects, as nbdnl.Connect
-// sends it: an index, the size, every socket as an item holding one
-// descriptor, the flags, and the options the path sets.
 func TestConnectBody(t *testing.T) {
 	t.Parallel()
-
 	// The numbers of the uapi header.
 	const (
 		attrIndex          = 1
@@ -38,11 +33,9 @@ func TestConnectBody(t *testing.T) {
 	require.Equal(t, attrSockets, nbdGenlAttrSockets)
 	require.Equal(t, sockItem, nbdGenlSockItem)
 	require.Equal(t, sockFD, nbdGenlSockFD)
-
 	body, err := connectBody(7, []uint32{11, 12, 13}, 4<<30, nbdnl.ClientFlags(3), nbdnl.ServerFlags(1),
 		nbdnl.WithBlockSize(4096), nbdnl.WithTimeout(30*time.Second), nbdnl.WithDeadconnTimeout(10*time.Second))
 	require.NoError(t, err)
-
 	got := map[uint16]uint64{}
 	var fds []uint32
 	d, err := netlink.NewAttributeDecoder(body)
@@ -72,7 +65,6 @@ func TestConnectBody(t *testing.T) {
 		}
 	}
 	require.NoError(t, d.Err())
-
 	require.Equal(t, []uint32{11, 12, 13}, fds)
 	require.Equal(t, uint64(7), got[attrIndex])
 	require.Equal(t, uint64(4<<30), got[attrSizeBytes])
@@ -81,8 +73,6 @@ func TestConnectBody(t *testing.T) {
 	require.Equal(t, uint64(4096), got[attrBlockSizeBytes])
 	require.Equal(t, uint64(30), got[attrTimeout])
 	require.Equal(t, uint64(10), got[attrDeadConnTimout])
-
-	// Any index is left to the kernel.
 	body, err = connectBody(nbdnl.IndexAny, []uint32{11}, 1<<20, 0, 0)
 	require.NoError(t, err)
 	d, err = netlink.NewAttributeDecoder(body)

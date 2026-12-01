@@ -14,8 +14,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// pair returns the kernel's end of a Unix stream pair as a raw non-blocking fd
-// and the server end as a net.Conn, the way DirectPathMount.Open builds them.
+// pair returns the kernel's end of a socket pair as a raw non-blocking fd, and the server end as Open builds it.
 func pair(t *testing.T) (int, net.Conn) {
 	t.Helper()
 	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
@@ -59,7 +58,6 @@ func waitRead(t *testing.T, done <-chan error) error {
 	}
 }
 
-// requireEOF checks that the kernel's end sees the server end closed.
 func requireEOF(t *testing.T, kfd int) {
 	t.Helper()
 	n, err := unix.Read(kfd, make([]byte, 16))
@@ -70,26 +68,18 @@ func requireEOF(t *testing.T, kfd int) {
 func TestStopServingQuietKeepsTheKernelEndConnected(t *testing.T) {
 	kfd, conn := pair(t)
 	done := reader(conn)
-
 	kept, errs := stopServing([]io.Closer{conn}, true)
 	require.Empty(t, errs)
 	require.NotNil(t, kept)
 	require.Len(t, kept.conns, 1)
-
 	err := waitRead(t, done)
 	require.True(t, errors.Is(err, os.ErrDeadlineExceeded), "read ended with %v", err)
-
-	// The kernel's NBD_CMD_DISC still goes through, and its receive side sees
-	// no end-of-file: nothing to log before the disconnect is requested.
 	n, err := unix.SendmsgN(kfd, make([]byte, 28), nil, nil, unix.MSG_NOSIGNAL)
 	require.NoError(t, err)
 	require.Equal(t, 28, n)
 	_, err = unix.Read(kfd, make([]byte, 16))
 	require.ErrorIs(t, err, unix.EAGAIN)
-
-	// Teardown closes the kept end after the disconnect, once. The unread
-	// command resets the connection instead of ending it; the kernel has shut
-	// its end down and stopped receiving before the disconnect returns.
+	// The unread command resets the connection instead of ending it.
 	require.Empty(t, kept.close())
 	require.Empty(t, kept.close())
 	_, err = unix.Read(kfd, make([]byte, 16))
@@ -99,16 +89,11 @@ func TestStopServingQuietKeepsTheKernelEndConnected(t *testing.T) {
 func TestStopServingDefaultClosesTheServerEnd(t *testing.T) {
 	kfd, conn := pair(t)
 	done := reader(conn)
-
 	kept, errs := stopServing([]io.Closer{conn}, false)
 	require.Empty(t, errs)
 	require.Nil(t, kept)
-
 	err := waitRead(t, done)
 	require.True(t, errors.Is(err, net.ErrClosed), "read ended with %v", err)
-
-	// What the kernel meets without quiet disconnect: end-of-file on receive,
-	// EPIPE on the disconnect command.
 	requireEOF(t, kfd)
 	_, err = unix.SendmsgN(kfd, make([]byte, 28), nil, nil, unix.MSG_NOSIGNAL)
 	require.ErrorIs(t, err, unix.EPIPE)
@@ -130,12 +115,8 @@ func TestKeptEndsGuardClosesAStuckDisconnect(t *testing.T) {
 	kfd, conn := pair(t)
 	kept, errs := stopServing([]io.Closer{conn}, true)
 	require.Empty(t, errs)
-
 	stop := kept.guard(50 * time.Millisecond)
 	defer stop()
-
-	// A disconnect that has not returned within the grace: the kept end is
-	// closed, so a kernel send blocked on a full socket fails at once.
 	require.Eventually(t, func() bool {
 		n, err := unix.Read(kfd, make([]byte, 16))
 
@@ -148,11 +129,9 @@ func TestKeptEndsGuardStoppedInTimeKeepsTheEnd(t *testing.T) {
 	kfd, conn := pair(t)
 	kept, errs := stopServing([]io.Closer{conn}, true)
 	require.Empty(t, errs)
-
 	stop := kept.guard(50 * time.Millisecond)
 	stop()
 	time.Sleep(150 * time.Millisecond)
-
 	_, err := unix.Read(kfd, make([]byte, 16))
 	require.ErrorIs(t, err, unix.EAGAIN)
 	require.Empty(t, kept.close())

@@ -235,14 +235,12 @@ func classifyCopyResult(bytesCopied, pagesize int64) error {
 	return nil
 }
 
-// cont maps the page that is already in the page cache of the shared guest
-// memory. The mode bits match UFFDIO_COPY's, so DONTWAKE carries over.
+// cont maps a page already in the page cache of the shared guest memory; DONTWAKE has the same bit as for UFFDIO_COPY.
 func (f Fd) cont(addr, pagesize uintptr, mode CULong) error {
 	cont := UffdioContinue{
 		_range: newUffdioRange(CULong(addr)&^CULong(pagesize-1), CULong(pagesize)),
 		mode:   mode & UFFDIO_COPY_MODE_DONTWAKE,
 	}
-
 	if _, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uintptr(f), UFFDIO_CONTINUE, uintptr(unsafe.Pointer(&cont))); errno != 0 {
 		return errno
 	}

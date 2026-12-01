@@ -28,26 +28,18 @@ type Cleanup struct {
 
 	hasRun atomic.Bool
 	mu     sync.Mutex
-
-	// FC exit gate (E2B_PAUSE_DEFER_FC_EXIT): a stop that does not wait for the
-	// FC exit arms the gate, and it opens once FC has exited and uffd is
-	// stopped. While it is armed, cleanups that need FC to let go first
-	// (removing the cgroup, returning the network slot, disconnecting and
-	// returning the NBD device) move to the background and run once it opens.
+	// FC exit gate (E2B_PAUSE_DEFER_FC_EXIT): armed by a stop that does not wait for the FC exit, open once FC has
+	// exited and uffd stopped. While armed, cleanups that need FC gone (cgroup, network slot, NBD device) wait for it.
 	fcExitArmed atomic.Bool
 	fcExitMu    sync.Mutex
 	fcExitDone  chan struct{}
 	fcExitOnce  sync.Once
-	// fcExitSandboxID names the sandbox in the gate's warnings. Set with
-	// fcExitDone, before the gate is first armed.
+	// fcExitSandboxID names the sandbox in the gate's warnings; set with fcExitDone, before the gate is first armed.
 	fcExitSandboxID string
 }
 
-// fcExitGateTimeout is how long the deferred cleanup waits for Firecracker to
-// exit before it first warns; the interval then doubles up to
-// fcExitGateMaxWarnInterval. It never gives up: releasing the slot, tap and
-// NBD device while Firecracker is alive would hand them to the next sandbox,
-// so a stuck exit keeps them, as the non-deferred stop does.
+// The deferred cleanup warns after fcExitGateTimeout and then at intervals doubling up to fcExitGateMaxWarnInterval.
+// It never gives up: releasing the slot, tap and NBD device while Firecracker is alive hands them to the next sandbox.
 const (
 	fcExitGateTimeout         = 30 * time.Second
 	fcExitGateMaxWarnInterval = 30 * time.Minute
@@ -64,7 +56,6 @@ func (c *Cleanup) armFCExit(sandboxID string) {
 		c.fcExitSandboxID = sandboxID
 	}
 	c.fcExitMu.Unlock()
-
 	c.fcExitArmed.Store(true)
 }
 
@@ -72,18 +63,14 @@ func (c *Cleanup) fcExited() {
 	c.fcExitOnce.Do(func() { close(c.fcExitDone) })
 }
 
-// waitFCExit returns at once when the gate is not armed; otherwise it waits
-// for Firecracker to exit, warning after fcExitGateTimeout and then at
-// doubling intervals.
+// waitFCExit waits for the FC exit if the gate is armed, warning after fcExitGateTimeout and at doubling intervals.
 func (c *Cleanup) waitFCExit(ctx context.Context) {
 	if !c.fcExitArmed.Load() {
 		return
 	}
-
 	interval := fcExitGateTimeout
 	timer := time.NewTimer(interval)
 	defer timer.Stop()
-
 	for waited := interval; ; waited += interval {
 		select {
 		case <-c.fcExitDone:
@@ -96,19 +83,16 @@ func (c *Cleanup) waitFCExit(ctx context.Context) {
 	}
 }
 
-// deferUntilFCExit runs f right away when the gate is not armed; once it is
-// armed, f moves to the background and runs after FC exits.
+// deferUntilFCExit runs f right away when the gate is not armed, and otherwise in the background after FC exits.
 func (c *Cleanup) deferUntilFCExit(ctx context.Context, f func(ctx context.Context) error) error {
 	if !c.fcExitArmed.Load() {
 		return f(ctx)
 	}
-
 	ctx = context.WithoutCancel(ctx)
 	done := bgwork.Track(bgwork.DeferredCleanup)
 	go func() {
 		defer done()
 		c.waitFCExit(ctx)
-
 		if err := f(ctx); err != nil {
 			logger.L().Warn(ctx, "deferred sandbox cleanup failed", logger.WithSandboxID(c.fcExitSandboxID), zap.Error(err))
 		}

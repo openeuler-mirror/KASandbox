@@ -14,21 +14,16 @@ import (
 
 func TestFirecrackerTakesTapFDNoticesAReplacedBinary(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "firecracker")
-
 	require.NoError(t, os.WriteFile(path, []byte("an older build"), 0o755))
 	require.False(t, firecrackerTakesTapFD(path))
-
-	// Replaced in place by a build that reads the inherited tap queue.
 	require.NoError(t, os.WriteFile(path, []byte("a newer build that reads "+fcTapFDEnv), 0o755))
 	require.True(t, firecrackerTakesTapFD(path))
-
 	require.False(t, firecrackerTakesTapFD(filepath.Join(t.TempDir(), "missing")))
 }
 
 func TestFirecrackerTakesTapFDSharesOneProbe(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "firecracker")
 	require.NoError(t, os.WriteFile(path, []byte("a build that reads "+fcTapFDEnv), 0o755))
-
 	var wg sync.WaitGroup
 	for range 16 {
 		wg.Add(1)
@@ -38,7 +33,6 @@ func TestFirecrackerTakesTapFDSharesOneProbe(t *testing.T) {
 		}()
 	}
 	wg.Wait()
-
 	entries := 0
 	fcTapFDSupport.Range(func(k, _ any) bool {
 		if k.(fcBinaryKey).path == path {
@@ -48,8 +42,7 @@ func TestFirecrackerTakesTapFDSharesOneProbe(t *testing.T) {
 		return true
 	})
 	require.Equal(t, 1, entries)
-
-	// A binary that cannot be read is not remembered.
+	// A directory passes the stat but not the read, so it is not remembered.
 	dir := t.TempDir()
 	require.False(t, firecrackerTakesTapFD(dir))
 	fcTapFDSupport.Range(func(k, _ any) bool {
@@ -65,7 +58,6 @@ func TestFCSupportsMemfdChecksTheBinary(t *testing.T) {
 	require.NoError(t, os.WriteFile(reverted, []byte("a v1.14.4 build without the field"), 0o755))
 	withMemfd := filepath.Join(dir, "memfd")
 	require.NoError(t, os.WriteFile(withMemfd, []byte("a v1.14.4 build that reads use_memfd"), 0o755))
-
 	require.False(t, FCSupportsMemfd("v1.14.4", reverted))
 	require.True(t, FCSupportsMemfd("v1.14.4", withMemfd))
 	require.False(t, FCSupportsMemfd("v1.14.4", filepath.Join(dir, "missing")))

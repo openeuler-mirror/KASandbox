@@ -130,9 +130,7 @@ func (o *DirectProvider) FoldSealed(_ context.Context) (*block.Cache, error) {
 	return nil, nil
 }
 
-// SetExitWait sets the FC exit gate to wait for before the close
-// (E2B_PAUSE_DEFER_FC_EXIT): FC writes this file directly, so the close must
-// wait for it to exit.
+// SetExitWait sets the FC exit gate the close waits for: FC writes this file directly.
 func (o *DirectProvider) SetExitWait(wait func(context.Context)) {
 	o.exitWait = wait
 }
@@ -141,7 +139,6 @@ func (o *DirectProvider) Close(ctx context.Context) error {
 	if o.exitWait != nil {
 		o.exitWait(ctx)
 	}
-
 	o.finishedOperations <- struct{}{}
 
 	if !o.closed.CompareAndSwap(false, true) {

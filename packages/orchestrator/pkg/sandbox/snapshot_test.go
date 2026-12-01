@@ -8,10 +8,7 @@ import (
 
 func TestMemorySnapshotExpediteExport(t *testing.T) {
 	t.Parallel()
-
-	// No export comparing in the background, e.g. a filesystem-only pause.
 	MemorySnapshot{}.ExpediteExport()
-
 	calls := 0
 	m := MemorySnapshot{expedite: func() { calls++ }}
 	m.ExpediteExport()

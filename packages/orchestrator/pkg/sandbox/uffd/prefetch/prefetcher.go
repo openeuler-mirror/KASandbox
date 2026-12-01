@@ -29,18 +29,10 @@ import (
 
 var tracer = otel.Tracer("github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/uffd/prefetch")
 
-// copySlots, set by E2B_UFFD_PREFETCH_COPIERS=K with K > 0, lets at most K
-// prefetch copy batches run at once in the process. A demand-fault worker
-// runs only once a P picks it up, and with many resumes in flight the copy
-// workers (8 per sandbox by default) otherwise keep every P busy from one
-// UFFDIO_COPY to the next. A worker takes a slot before it pins its thread
-// and waits for one parked, so a waiting worker holds no P and no thread.
-// Nil when the switch is off: no bound, as before.
+// copySlots bounds the prefetch copy batches running at once in the process; nil means no bound.
 var copySlots = newCopySlots(os.Getenv("E2B_UFFD_PREFETCH_COPIERS"))
 
-// slotBatchPages bounds a batch while copySlots is set, so that the slots
-// pass between the resumes in flight instead of staying with whichever
-// sandbox has the longest queue.
+// slotBatchPages bounds a batch under copySlots, so the slots pass between resumes, not stay with the longest queue.
 const slotBatchPages = 16
 
 func newCopySlots(v string) chan struct{} {
@@ -52,13 +44,10 @@ func newCopySlots(v string) chan struct{} {
 	return make(chan struct{}, n)
 }
 
-// acquireCopySlot waits for a copy slot when they are bounded. It is false
-// only if ctx ends first.
 func acquireCopySlot(ctx context.Context) bool {
 	if copySlots == nil {
 		return true
 	}
-
 	select {
 	case copySlots <- struct{}{}:
 		return true
@@ -446,20 +435,13 @@ func (p *Prefetcher) copyWorker(
 	}
 }
 
-// settleWaiter is the part of uffd.Uffd that lets a copy worker wait, without
-// its slot, for a sandbox whose memory is being settled.
+// settleWaiter lets a copy worker wait, without its slot, for a sandbox whose memory is being settled.
 type settleWaiter interface {
 	WaitSettled(ctx context.Context)
 }
 
-// copyBatch copies the page and those already queued behind it in one go into
-// pages taken from the sandbox's home node, by a thread on that node while
-// other nodes are busy too; the thread is let go before the worker waits on the
-// channel again. With E2B_UFFD_PREFETCH_COPIERS the batch waits for a slot
-// first, before the thread is pinned. A batch that meets a sandbox whose memory
-// is being settled gives its slot back and its thread up, waits for that
-// sandbox without them and goes on from the page it did not copy. It reports
-// whether the worker stops.
+// copyBatch copies d and the pages queued behind it, taking the copy slot before the thread is pinned. A batch that
+// meets a sandbox being settled gives both back, waits for it and goes on from that page. It reports whether to stop.
 func (p *Prefetcher) copyBatch(ctx context.Context, cancelRun context.CancelFunc, d prefetchData, copyCh <-chan prefetchData, copied, skipped *atomic.Uint64) bool {
 	for {
 		if !acquireCopySlot(ctx) {
@@ -479,9 +461,8 @@ func (p *Prefetcher) copyBatch(ctx context.Context, cancelRun context.CancelFunc
 	}
 }
 
-// copySlotBatch runs one batch with the copy slot taken, on a thread of the
-// sandbox's home node, and gives both back. With copy slots a prefault does
-// not wait for a busy sandbox while it holds one (userfaultfd.WithNodeSlot).
+// copySlotBatch runs one batch on a thread of the sandbox's home node; holding a copy slot, a prefault must not wait
+// for a busy sandbox.
 func (p *Prefetcher) copySlotBatch(ctx context.Context, cancelRun context.CancelFunc, d prefetchData, copyCh <-chan prefetchData, copied, skipped *atomic.Uint64) (bool, *prefetchData) {
 	defer releaseCopySlot()
 	defer numaspread.Prefer(ctx)()
@@ -493,11 +474,8 @@ func (p *Prefetcher) copySlotBatch(ctx context.Context, cancelRun context.Cancel
 	return p.copyQueued(ctx, cancelRun, d, copyCh, copied, skipped)
 }
 
-// copyQueued copies d, then every page already waiting in copyCh, without
-// blocking; with copy slots, at most slotBatchPages pages, leaving the rest
-// queued. It reports whether the worker is done: the run is over, the channel
-// is closed, or the uffd is gone; and the page it did not try because the
-// sandbox's memory is being settled (userfaultfd.ErrPrefaultBusy), if any.
+// copyQueued copies d, then the pages already queued, without blocking (at most slotBatchPages under copySlots). It
+// reports whether the worker is done, and the page left untried because its sandbox is being settled, if any.
 func (p *Prefetcher) copyQueued(
 	ctx context.Context,
 	cancelRun context.CancelFunc,
@@ -535,7 +513,6 @@ func (p *Prefetcher) copyQueued(
 			// stage="copied" matches prefault{result="installed"} exactly.
 			skippedCount.Add(1)
 		}
-
 		if ctx.Err() != nil {
 			return true, nil
 		}
@@ -554,7 +531,6 @@ func (p *Prefetcher) copyQueued(
 	}
 }
 
-// prefault installs one page, unless it waited in the queue too long (stale).
 func (p *Prefetcher) prefault(ctx context.Context, d prefetchData) (bool, error) {
 	if d.stale() {
 		return false, nil
@@ -563,12 +539,8 @@ func (p *Prefetcher) prefault(ctx context.Context, d prefetchData) (bool, error)
 	return p.uffd.Prefault(ctx, d.offset, d.data)
 }
 
-// stale reports a page queued for longer than a view of a block cache stays
-// safe to read (block.ViewMaxAge). Its data is often such a view, and a cache
-// closed meanwhile (the disk-pressure eviction) keeps the view's addresses
-// reserved only for a while; after that another mapping may take them and the
-// install would copy it into the guest. A stale page is not installed but
-// counted as skipped: the guest's fault on it is served from the source then.
+// stale reports a page queued longer than a block cache view stays safe to read: a cache closed meanwhile keeps the
+// view's addresses reserved only for a while, after which another mapping may take them.
 func (d prefetchData) stale() bool {
 	return !d.fetchedAt.IsZero() && time.Since(d.fetchedAt) > block.ViewMaxAge()
 }

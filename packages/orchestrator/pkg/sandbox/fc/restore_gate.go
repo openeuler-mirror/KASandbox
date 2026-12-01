@@ -2,15 +2,9 @@ package fc
 
 import "context"
 
-// RestoreGate bounds how many sandboxes restore their snapshot at the same
-// time. When the server limits only the restore stage, it puts a gate into the
-// create context; Process.Resume enters it right before loading the snapshot
-// and leaves it once the VM runs, so starting the Firecracker processes of the
-// next sandboxes overlaps with the restores in flight. A Resume that fails
-// with a StartExitError does not leave it, so that the retry of the start
-// keeps the slot. Whoever puts a gate into the context must therefore leave
-// it once the start is over; Enter must pass at once while the slot is held,
-// and Leave must be a no-op once the slot is given back.
+// RestoreGate bounds how many sandboxes load their snapshot at once: Process.Resume enters it right before the load
+// and leaves it once the VM runs. After a StartExitError it stays entered for the retry of the start, so whoever puts
+// a gate into the context leaves it in the end; Enter passes at once while the slot is held, and Leave is idempotent.
 type RestoreGate interface {
 	Enter(ctx context.Context) error
 	Leave()

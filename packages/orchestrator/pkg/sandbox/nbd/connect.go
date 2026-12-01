@@ -9,18 +9,10 @@ import (
 	"github.com/mdlayher/netlink"
 )
 
-// E2B_NBD_CONNECT_OWN_CONN=1 opens a new genetlink connection per Connect.
-//
-// All nbdnl requests share one connection and Execute holds its lock until the
-// reply arrives, so during concurrent resumes the NBD connects can only reach
-// the kernel one after another. Once the nbd module declares parallel_ops, the
-// kernel no longer serializes these commands with genl_mutex, and separate
-// connections let them enter the kernel at the same time; when the module does
-// not declare it, this behaves the same as the shared connection.
+// connectOwnConn opens a genetlink connection per connect; nbdnl's shared one serializes them in Execute.
 var connectOwnConn = os.Getenv("E2B_NBD_CONNECT_OWN_CONN") == "1"
 
-// nbd genetlink command and attribute numbers, the same as in nbdnl
-// (include/uapi/linux/nbd-netlink.h).
+// nbd genetlink numbers of include/uapi/linux/nbd-netlink.h, as in nbdnl.
 const (
 	nbdGenlCmdConnect      = 1
 	nbdGenlAttrSizeBytes   = 2
@@ -36,19 +28,16 @@ func connectNetlink(idx uint32, socks []*os.File, size uint64, cf nbdnl.ClientFl
 	if !connectOwnConn {
 		return nbdnl.Connect(idx, socks, size, cf, sf, opts...)
 	}
-
 	c, err := getGenlConn()
 	if err != nil {
 		return 0, err
 	}
 	clean := false
 	defer func() { putGenlConn(c, clean) }()
-
 	family, err := nbdFamilyID(c)
 	if err != nil {
 		return 0, err
 	}
-
 	fds := make([]uint32, len(socks))
 	for i, s := range socks {
 		fds[i] = uint32(s.Fd())
@@ -57,7 +46,6 @@ func connectNetlink(idx uint32, socks []*os.File, size uint64, cf nbdnl.ClientFl
 	if err != nil {
 		return 0, err
 	}
-
 	msgs, err := c.Execute(genetlink.Message{
 		Header: genetlink.Header{Command: nbdGenlCmdConnect},
 		Data:   body,
@@ -87,9 +75,7 @@ func connectNetlink(idx uint32, socks []*os.File, size uint64, cf nbdnl.ClientFl
 	return idx, nil
 }
 
-// connectBody encodes the attributes of an NBD_CMD_CONNECT request as
-// nbdnl.Connect does: the index unless any, the size, the sockets nested as
-// items holding one descriptor each, the client and server flags, then opts.
+// connectBody encodes the NBD_CMD_CONNECT attributes as nbdnl.Connect does.
 func connectBody(idx uint32, fds []uint32, size uint64, cf nbdnl.ClientFlags, sf nbdnl.ServerFlags, opts ...nbdnl.ConnectOption) ([]byte, error) {
 	e := netlink.NewAttributeEncoder()
 	if idx != nbdnl.IndexAny {

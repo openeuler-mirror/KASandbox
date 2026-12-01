@@ -80,12 +80,8 @@ func appendUnlessExpectedAbsentf(errs *[]error, err error, isExpected func(error
 
 var slotDisableIPv6 = os.Getenv("E2B_SLOT_DISABLE_IPV6") == "1"
 
-// disableIPv6 turns IPv6 off on the given interfaces of the network namespace
-// the calling thread is in ("all" and "default" cover the whole namespace).
-// Sandbox networking is IPv4 only. With IPv6 on, every slot interface gets a
-// link-local address and neighbour entries, and attaching a tap scans the whole,
-// host-wide neighbour table while holding the rtnl lock.
-// Only with E2B_SLOT_DISABLE_IPV6=1; by default IPv6 stays on.
+// disableIPv6 turns IPv6 off on the given interfaces of the calling thread's namespace ("all" and "default" cover the
+// whole namespace) when E2B_SLOT_DISABLE_IPV6 is set.
 func disableIPv6(ifaces ...string) error {
 	if !slotDisableIPv6 {
 		return nil
@@ -100,11 +96,7 @@ func disableIPv6(ifaces ...string) error {
 	return nil
 }
 
-// E2B_VETH_SINGLE_QUEUE=1 creates the veth with one TX and one RX queue on each
-// end. Without it the kernel gives each end a queue per CPU (384 on Kunpeng 950)
-// and shrinks them back to 1 after registration; shrinking the queues runs a
-// synchronize_net under rtnl, that is, one RCU expedited grace period, which
-// every slot waits for when slots are refilled and the pool is populated.
+// vethSingleQueue creates each veth end with one TX and one RX queue rather than one per CPU.
 var vethSingleQueue = os.Getenv("E2B_VETH_SINGLE_QUEUE") == "1"
 
 func (s *Slot) CreateNetwork(ctx context.Context) (retErr error) {
@@ -167,12 +159,10 @@ func (s *Slot) CreateNetwork(ctx context.Context) (retErr error) {
 
 	defer ns.Close()
 
-	// Devices created below inherit "default"; the veth is re-initialised with
-	// the host defaults when it moves and is handled after the move.
+	// Devices created below inherit "default"; the veth is reset to the host defaults by its move and handled after it.
 	if err := disableIPv6("all", "default"); err != nil {
 		logger.L().Warn(ctx, "cannot disable IPv6 in the sandbox namespace", zap.String("namespace", s.NamespaceID()), zap.Error(err))
 	}
-
 	// Create the Veth and Vpeer
 	vethAttrs := netlink.NewLinkAttrs()
 	vethAttrs.Name = s.VethName()
@@ -229,7 +219,6 @@ func (s *Slot) CreateNetwork(ctx context.Context) (retErr error) {
 	if err := disableIPv6(s.VethName()); err != nil {
 		logger.L().Warn(ctx, "cannot disable IPv6 on the host veth", zap.String("veth", s.VethName()), zap.Error(err))
 	}
-
 	err = netlink.LinkSetUp(vethInHost)
 	if err != nil {
 		return fmt.Errorf("error setting veth device up: %w", err)
@@ -532,8 +521,7 @@ func (s *Slot) removeNetwork(deleteHostRules bool) error {
 // prepared by the CRI shim: the tap device for Firecracker, NAT between the
 // pod IP and the guest, forwarding between the pod interface and the tap, and
 // the slot firewall. The pod netns already has its interface, address and
-// default route from CNI. On failure it removes what it created, so the pod
-// can network a sandbox again.
+// default route from CNI. On failure it removes what it created, so the pod can network a sandbox again.
 func (s *Slot) CreateExternalNetNSNetwork(ctx context.Context) (retErr error) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
@@ -542,16 +530,13 @@ func (s *Slot) CreateExternalNetNSNetwork(ctx context.Context) (retErr error) {
 	if err != nil {
 		return fmt.Errorf("cannot get current (host) namespace: %w", err)
 	}
-
-	// Set once the tap is created here: a tap that already exists belongs to
-	// another sandbox of the pod and must be left alone.
+	// Set once the tap is created here: a tap that already exists belongs to another sandbox of the pod.
 	cleanupNeeded := false
 	defer func() {
 		setErr := netns.Set(hostNS)
 		if setErr != nil {
 			logger.L().Error(ctx, "error resetting network namespace back to the host namespace", zap.Error(setErr))
 		}
-
 		if retErr != nil && cleanupNeeded {
 			if setErr != nil {
 				retErr = errors.Join(retErr, fmt.Errorf("error resetting network namespace back to the host namespace before cleanup: %w", setErr))
@@ -559,7 +544,6 @@ func (s *Slot) CreateExternalNetNSNetwork(ctx context.Context) (retErr error) {
 				retErr = errors.Join(retErr, fmt.Errorf("error cleaning up partially created external netns network: %w", cleanupErr))
 			}
 		}
-
 		if closeErr := hostNS.Close(); closeErr != nil {
 			logger.L().Error(ctx, "error closing host network namespace", zap.Error(closeErr))
 		}
@@ -698,8 +682,7 @@ func (s *Slot) appendExternalNetNSRules(tables *iptables.IPTables) error {
 }
 
 // RemoveExternalNetNSNetwork undoes CreateExternalNetNSNetwork. The netns
-// itself belongs to the CRI shim and is left in place. Rules and a tap that
-// are already gone are not errors, so it also rolls back a partial setup.
+// itself belongs to the CRI shim and stays. Missing rules and tap are not errors, so it also undoes a partial setup.
 func (s *Slot) RemoveExternalNetNSNetwork() error {
 	var errs []error
 
@@ -740,13 +723,10 @@ func (s *Slot) RemoveExternalNetNSNetwork() error {
 	} else {
 		err = tables.Delete("nat", "PREROUTING", "-d", s.HostIPString(), "-j", "DNAT", "--to-destination", s.NamespaceIP())
 		appendUnlessExpectedAbsentf(&errs, err, isIPTablesNotExist, "error deleting external netns dnat rule: %w")
-
 		err = tables.Delete("nat", "POSTROUTING", "-s", s.NamespaceIP(), "-j", "SNAT", "--to-source", s.HostIPString())
 		appendUnlessExpectedAbsentf(&errs, err, isIPTablesNotExist, "error deleting external netns snat rule: %w")
-
 		err = tables.Delete("filter", "FORWARD", "-i", s.VpeerName(), "-o", s.TapName(), "-j", "ACCEPT")
 		appendUnlessExpectedAbsentf(&errs, err, isIPTablesNotExist, "error deleting external netns forward rule to tap: %w")
-
 		err = tables.Delete("filter", "FORWARD", "-i", s.TapName(), "-o", s.VpeerName(), "-j", "ACCEPT")
 		appendUnlessExpectedAbsentf(&errs, err, isIPTablesNotExist, "error deleting external netns forward rule from tap: %w")
 	}

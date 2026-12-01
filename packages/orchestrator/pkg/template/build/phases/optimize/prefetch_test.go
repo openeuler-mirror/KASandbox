@@ -298,7 +298,6 @@ func TestComputeCommonPrefetchEntries(t *testing.T) {
 
 func TestMergePrefetchEntries(t *testing.T) {
 	t.Parallel()
-
 	r, w := block.Read, block.Write
 	run := func(entries ...block.PrefetchBlockEntry) block.PrefetchData {
 		m := make(map[uint64]block.PrefetchBlockEntry, len(entries))
@@ -311,7 +310,6 @@ func TestMergePrefetchEntries(t *testing.T) {
 	e := func(idx, order uint64, a block.AccessType) block.PrefetchBlockEntry {
 		return block.PrefetchBlockEntry{Index: idx, Order: order, AccessType: a}
 	}
-
 	tests := []struct {
 		name string
 		runs []block.PrefetchData

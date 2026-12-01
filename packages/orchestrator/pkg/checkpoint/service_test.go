@@ -15,7 +15,6 @@ import (
 
 func TestAuthorizeRequiresTheEnvdAccessToken(t *testing.T) {
 	t.Parallel()
-
 	ptr := func(s string) *string { return &s }
 	newSandbox := func(envdToken, trafficToken *string) *sandbox.Sandbox {
 		return &sandbox.Sandbox{
@@ -29,10 +28,8 @@ func TestAuthorizeRequiresTheEnvdAccessToken(t *testing.T) {
 			},
 		}
 	}
-
 	listPath := rpcPrefix + listMethod
 	createPath := rpcPrefix + createMethod
-
 	tests := []struct {
 		name         string
 		envdToken    *string
@@ -57,16 +54,13 @@ func TestAuthorizeRequiresTheEnvdAccessToken(t *testing.T) {
 		},
 		{name: "health keeps the traffic token", envdToken: ptr("secret"), trafficToken: ptr("traffic"), path: healthRoute, wantErr: true},
 	}
-
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-
 			r := httptest.NewRequest(http.MethodPost, "http://sandbox"+tt.path, nil)
 			for k, v := range tt.headers {
 				r.Header.Set(k, v)
 			}
-
 			err := authorize(r, newSandbox(tt.envdToken, tt.trafficToken))
 			if tt.wantErr {
 				assert.Error(t, err)

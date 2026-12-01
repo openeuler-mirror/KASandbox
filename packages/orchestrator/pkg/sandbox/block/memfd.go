@@ -155,38 +155,19 @@ func newCacheFromMemfd(
 	return cache, nil
 }
 
-// copyMemfdWorkers and copyMemfdSegment split the copy of the memfd into the
-// cache: the pages of the cache file fault in one by one, so a few copies at
-// once finish sooner than one.
+// The pages of the cache file fault in one by one, so a few copies at once finish sooner than one.
 const (
 	copyMemfdWorkers = 4
 	copyMemfdSegment = 16 << 20
 )
 
-// E2B_MEMFD_COPY_PWRITE=1 copies the memfd into the cache file with pwrite.
-// Writing through the mapping faults on every 4K page of the cache file, and
-// XFS's page_mkwrite also takes the ilock for delayed allocation: 4096 times
-// per 16 MiB segment, contending with the page-filling threads of resumes
-// during concurrent pauses. A 16 MiB memmove also cannot be preempted by the Go
-// runtime and holds up the GC stop-the-world. pwrite enters the kernel only
-// once per segment and writes the same page cache, so what the mapping reads is
-// unchanged.
+// memfdCopyPwrite writes with pwrite: through the mapping each 4K page faults and takes XFS's ilock in page_mkwrite.
 var memfdCopyPwrite = os.Getenv("E2B_MEMFD_COPY_PWRITE") == "1"
 
-// E2B_MEMFD_COPY_SPLICE=1 replaces the pwrite into the cache file with a
-// vmsplice of the memfd mapping into a pipe and a splice from the pipe into
-// the file. The pipe only references the memfd pages and the splice copies
-// them into the page cache with the kernel's memcpy, skipping the copy from
-// user memory that pwrite does: on Kunpeng 950 one thread moves ~12.8 GB/s into
-// a fresh XFS file that way against ~3.2 GB/s with pwrite. A segment that
-// fails is written again with pwrite, also when E2B_MEMFD_COPY_PWRITE is off.
+// memfdCopySplice moves pages into the cache file with vmsplice and splice, skipping pwrite's copy from user memory.
 var memfdCopySplice = os.Getenv("E2B_MEMFD_COPY_SPLICE") == "1"
 
-// E2B_MEMFD_COPY_SPLICE_MAX bounds how many exports splice at once (0, the
-// default, means no bound). Splicing moves the pages four times faster than
-// pwrite, so the exports that start during a burst of pauses run alongside
-// the pauses still in flight: 100 concurrent pauses got about 30% slower.
-// Exports above the bound stay on pwrite.
+// memfdCopySpliceMax bounds the exports that splice at once (0: no bound); the others use pwrite.
 var memfdCopySpliceMax = func() int64 {
 	if n, err := strconv.ParseInt(os.Getenv("E2B_MEMFD_COPY_SPLICE_MAX"), 10, 64); err == nil && n > 0 {
 		return n
@@ -195,17 +176,14 @@ var memfdCopySpliceMax = func() int64 {
 	return 0
 }()
 
-// spliceAllowed reports whether an export that is the n-th in flight may splice.
 func spliceAllowed(n int64) bool {
 	return memfdCopySplice && (memfdCopySpliceMax == 0 || n <= memfdCopySpliceMax)
 }
 
 type spliceUnboundedKey struct{}
 
-// WithSpliceUnbounded marks ctx so a memfd export under it splices whenever E2B_MEMFD_COPY_SPLICE is
-// on, regardless of E2B_MEMFD_COPY_SPLICE_MAX. It still counts as in flight, so the exports that
-// are bounded (pause) fall back to pwrite sooner. Meant for an export the guest waits on, such as
-// the synchronous copy of an in-place checkpoint.
+// WithSpliceUnbounded lets a memfd export under ctx splice past E2B_MEMFD_COPY_SPLICE_MAX, for an export the guest
+// waits on; it still counts as in flight.
 func WithSpliceUnbounded(ctx context.Context) context.Context {
 	return context.WithValue(ctx, spliceUnboundedKey{}, true)
 }
@@ -216,8 +194,6 @@ func spliceUnbounded(ctx context.Context) bool {
 	return v
 }
 
-// splicePipeSize is the pipe capacity asked for per spliced segment; the
-// kernel's default 64 KiB pipe still works, with more syscalls.
 const splicePipeSize = 1 << 20
 
 var (
@@ -226,8 +202,6 @@ var (
 	copySpliceFailLogged sync.Once
 )
 
-// spliceWriteAt writes src to f at off through a pipe and reports whether
-// all of it was written.
 func spliceWriteAt(ctx context.Context, f *os.File, src []byte, off int64) bool {
 	err := spliceCopy(f, src, off)
 	if err != nil {
@@ -252,23 +226,17 @@ func spliceCopy(f *os.File, src []byte, off int64) error {
 	}
 	defer unix.Close(p[0])
 	defer unix.Close(p[1])
-
 	size := 64 << 10
 	if n, err := unix.FcntlInt(uintptr(p[1]), unix.F_SETPIPE_SZ, splicePipeSize); err == nil {
 		size = n
 	}
-
 	rc, err := f.SyscallConn()
 	if err != nil {
 		return fmt.Errorf("raw conn: %w", err)
 	}
 	var copyErr error
-	// RawWrite holds the write lock of f for the whole callback, so the splices
-	// of copyFromMemfd's workers into one cache file run one at a time. The
-	// kernel serializes buffered writes to one inode (i_rwsem) anyway, so
-	// rc.Control would not make them parallel: the workers only copy in
-	// parallel through the mapping; on this path and with pwrite they overlap
-	// only on slicing the memfd and marking segments cached.
+	// rc.Write holds f's write lock through the callback, so the workers' splices into one file run one at a time;
+	// the kernel's i_rwsem would serialize them anyway.
 	if err := rc.Write(func(out uintptr) bool {
 		copyErr = spliceLoop(int(out), p, size, src, off)
 
@@ -305,13 +273,9 @@ func spliceLoop(out int, p [2]int, size int, src []byte, off int64) error {
 	return nil
 }
 
-// copyMemfdChunk bounds one memmove so a GC stop-the-world does not wait for a
-// whole segment, same reason as the NUMA mirror fill.
+// copyMemfdChunk bounds one memmove so a GC stop-the-world does not wait for a whole segment.
 const copyMemfdChunk = 4 << 20
 
-// copyFromMemfd copies the dirty blocks of memfd into cache in segments of
-// copyMemfdSegment on copyMemfdWorkers workers, writing with vmsplice or
-// pwrite where those are on (E2B_MEMFD_COPY_*), on the sandbox's home node.
 func copyFromMemfd(ctx context.Context, cache *Cache, memfd *Memfd, dirty *roaring.Bitmap, blockSize int64) error {
 	maxSize := max(1, copyMemfdSegment/blockSize) * blockSize
 
@@ -335,9 +299,6 @@ func copyFromMemfd(ctx context.Context, cache *Cache, memfd *Memfd, dirty *roari
 			fallback.Note(ctx, "block.memfd_splice", "busy")
 		}
 	}
-
-	// SPLICE also writes through the file and falls back to pwrite, so it
-	// needs the file even when PWRITE is not set.
 	var out *os.File
 	if (memfdCopyPwrite || memfdCopySplice) && len(segments) > 0 {
 		f, err := os.OpenFile(cache.filePath, os.O_WRONLY, 0)
@@ -351,19 +312,16 @@ func copyFromMemfd(ctx context.Context, cache *Cache, memfd *Memfd, dirty *roari
 
 	eg, ctx := errgroup.WithContext(ctx)
 	eg.SetLimit(copyMemfdWorkers)
-
 	for _, seg := range segments {
 		eg.Go(func() error {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
 			defer numaspread.Pin(ctx)()
-
 			src, err := memfd.Slice(seg.from, seg.size)
 			if err != nil {
 				return fmt.Errorf("memfd slice [%d,%d): %w", seg.from, seg.from+seg.size, err)
 			}
-
 			switch {
 			case out != nil && splice && spliceWriteAt(ctx, out, src, seg.to):
 			case out != nil:
@@ -387,28 +345,19 @@ func copyFromMemfd(ctx context.Context, cache *Cache, memfd *Memfd, dirty *roari
 // closes the memfd (releasing the hugetlb pages — potentially tens of GB)
 // and reads delegate to the embedded Cache.
 type MemfdCache struct {
-	// cache is set before ready resolves: up front, or after the comparison
-	// when unchanged blocks are skipped on the copy goroutine.
+	// cache is set before ready resolves: up front, or by the copy goroutine after the comparison.
 	cache     *Cache
 	blockSize int64
 	cancel    context.CancelFunc
 	ready     *utils.SetOnce[struct{}]
 	done      *utils.SetOnce[struct{}]
-
-	// urgent is closed by Expedite once a resume waits for this export; the
-	// background comparison then takes the slots of the expedited ones
-	// instead of those it shares with other exports. Nil unless unchanged blocks are skipped on
-	// the copy goroutine.
+	// urgent is closed by Expedite; nil unless the copy goroutine skips unchanged blocks.
 	urgent     chan struct{}
 	urgentOnce sync.Once
 }
 
-// Expedite moves the rest of the background comparison from the comparison
-// slots shared with other exports (E2B_SKIP_UNCHANGED_MAX_BLOCKS) to those of
-// the expedited comparisons (skipUrgentSlots), for a resume from this
-// snapshot waits until the comparison is done. It does nothing for an export that compares
-// nothing in the background, and it is safe to call more than once and after
-// the export ended.
+// Expedite moves the rest of the background comparison to the expedited slots (skipUrgentSlots), as a resume from
+// this snapshot waits for it. Safe to call more than once, after the export ended, and with no background comparison.
 func (m *MemfdCache) Expedite() {
 	if m == nil || m.urgent == nil {
 		return
@@ -459,11 +408,8 @@ func NewCacheFromMemfdAsync(
 	return m, nil
 }
 
-// NewCacheFromMemfdAsyncSkipUnchanged is NewCacheFromMemfdAsync that first
-// leaves out the dirty blocks still matching base, on the same goroutine, so
-// the comparison does not hold the Pause. metaOut resolves with the remaining
-// blocks once the comparison is done, before the copy; reads still wait for
-// the copy.
+// NewCacheFromMemfdAsyncSkipUnchanged is NewCacheFromMemfdAsync that first leaves out the dirty blocks still matching
+// base, off the Pause; metaOut resolves with the kept blocks after the comparison, before the copy.
 func NewCacheFromMemfdAsyncSkipUnchanged(
 	ctx context.Context,
 	base baseReader,
@@ -482,7 +428,6 @@ func NewCacheFromMemfdAsyncSkipUnchanged(
 		done:      utils.NewSetOnce[struct{}](),
 		urgent:    make(chan struct{}),
 	}
-
 	go m.runSkipCopy(copyCtx, base, filePath, memfd, input, metaOut)
 
 	return m
@@ -503,10 +448,8 @@ func (m *MemfdCache) runSkipCopy(
 		),
 	)
 	defer span.End()
-
 	err := func() error {
 		kept := SkipUnchangedBlocksInBackground(ctx, memfd, base, input.Dirty, m.blockSize, m.urgent)
-
 		cache, err := NewCache(int64(kept.GetCardinality())*m.blockSize, m.blockSize, filePath, false)
 		if err != nil {
 			logSetOnceErr(ctx, "skip-unchanged metaOut", metaOut.SetError(err))
@@ -538,21 +481,15 @@ func (m *MemfdCache) runCopy(ctx context.Context, memfd *Memfd, dirty *roaring.B
 	_ = m.done.SetResult(struct{}{}, exportFailure(ctx, m.cache.filePath, err))
 }
 
-// ErrMemoryExportFailed marks a failed background export of the guest memory
-// from the memfd into the node-local cache file (ENOSPC, EIO, a failed
-// comparison read). The export runs once and its result is latched: every
-// later read of the diff and every upload attempt gets the same error, so a
-// retry cannot help.
+// ErrMemoryExportFailed marks a failed background export of guest memory into the local cache file. The result is
+// latched: every later read of the diff and upload gets the same error, so a retry cannot help.
 var ErrMemoryExportFailed = errors.New("memory export to the local cache failed")
 
 var exportFailedCounter = utils.Must(otel.Meter("github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/block").
 	Int64Counter("orchestrator.memfd.export_failed",
 		metric.WithDescription("Background memory exports from the memfd into the local cache that failed")))
 
-// exportFailure marks err, the result of a background memory export into
-// path, as ErrMemoryExportFailed, and logs and counts it when it happens. A
-// cancelled export (the cache was closed) is not a failure and is returned as
-// it is.
+// exportFailure wraps err in ErrMemoryExportFailed; a cancelled export (the cache was closed) is no failure.
 func exportFailure(ctx context.Context, path string, err error) error {
 	if err == nil || errors.Is(err, context.Canceled) {
 		return err
@@ -570,8 +507,7 @@ func (m *MemfdCache) Wait(ctx context.Context) error {
 	return err
 }
 
-// Ready reports, without waiting, whether the background copy into the cache
-// file is over, so that Wait (and FileSize) would return at once.
+// Ready reports, without waiting, whether the background copy is over, so that Wait and FileSize return at once.
 func (m *MemfdCache) Ready() bool {
 	if m == nil || m.done == nil {
 		return true

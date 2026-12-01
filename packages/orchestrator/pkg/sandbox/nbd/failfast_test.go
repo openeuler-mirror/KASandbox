@@ -24,31 +24,25 @@ func record(fired *[]uint32) func(uint32) {
 
 func TestConnWatchFiresWhenLastHandlerStops(t *testing.T) {
 	t.Parallel()
-
 	w, fired := newWatch(2)
 	w.arm(7, record(fired))
-
 	w.done(false)
 	assert.Empty(t, *fired, "one connection is still served")
-
 	w.done(false)
 	assert.Equal(t, []uint32{7}, *fired)
 }
 
 func TestConnWatchFiresOnArmWhenAllStopped(t *testing.T) {
 	t.Parallel()
-
 	w, fired := newWatch(1)
 	w.done(false)
 	assert.Empty(t, *fired, "not armed yet")
-
 	w.arm(3, record(fired))
 	assert.Equal(t, []uint32{3}, *fired)
 }
 
 func TestConnWatchNotArmed(t *testing.T) {
 	t.Parallel()
-
 	w, fired := newWatch(1)
 	w.done(false)
 	assert.Empty(t, *fired)
@@ -56,7 +50,6 @@ func TestConnWatchNotArmed(t *testing.T) {
 
 func TestConnWatchDisarmed(t *testing.T) {
 	t.Parallel()
-
 	w, fired := newWatch(1)
 	w.arm(5, record(fired))
 	w.disarm()
@@ -66,7 +59,6 @@ func TestConnWatchDisarmed(t *testing.T) {
 
 func TestConnWatchDeliberateStop(t *testing.T) {
 	t.Parallel()
-
 	w, fired := newWatch(2)
 	w.arm(5, record(fired))
 	w.done(true)
@@ -76,7 +68,6 @@ func TestConnWatchDeliberateStop(t *testing.T) {
 
 func TestConnWatchFiresOnce(t *testing.T) {
 	t.Parallel()
-
 	w, fired := newWatch(1)
 	w.arm(9, record(fired))
 	w.done(false)
@@ -86,7 +77,6 @@ func TestConnWatchFiresOnce(t *testing.T) {
 
 func TestConnWatchNilDisarm(t *testing.T) {
 	t.Parallel()
-
 	var w *connWatch
 	assert.NotPanics(t, w.disarm)
 }

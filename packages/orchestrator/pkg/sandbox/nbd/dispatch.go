@@ -401,8 +401,7 @@ func (d *Dispatch) cmdWrite(ctx context.Context, cmdHandle uint64, cmdFrom uint6
 
 				return writeErr
 			})
-			// WriteAt has copied the payload; only this goroutine still held
-			// it (a cancelled wait below does not touch its contents).
+			// WriteAt has copied data; nothing else holds it, a cancelled wait below included.
 			putWriteBuf(data)
 			errchan <- err
 		}()

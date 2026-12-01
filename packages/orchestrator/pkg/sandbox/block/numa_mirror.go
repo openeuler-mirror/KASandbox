@@ -22,68 +22,35 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/numaspread"
 )
 
-// A resume installs the template's memory into the guest with UFFDIO_COPY, and
-// every serving thread — the uffd loop and all of a sandbox's prefetch copy
-// workers — reads from the one shared mapping of the template cache. Measured
-// on a Kunpeng 950 host (2 sockets, 4 NUMA nodes), 64 concurrent 2 MiB copies
-// out of a single shared source run at 14~50 GiB/s and swing widely between
-// runs, while the same copies out of one source copy per node run at
-// 72~101 GiB/s and are stable. The host itself is not the limit: 64 threads
-// copying from private buffers reach 245 GiB/s.
-//
-// WrapNodeMirror keeps one copy of a read-only device's content per NUMA node
-// and serves Slice from the copy on the node the caller runs on, so the shared
-// read stops funnelling through one memory controller. It is opt-in
-// (E2B_NUMA_TEMPLATE_MIRROR=1), costs one device-sized buffer per node, and
-// every failure path falls back to the underlying device.
+// The per-node template mirror (E2B_NUMA_TEMPLATE_MIRROR): one copy of the template's memory per NUMA node, so the
+// page fills of concurrent resumes do not all read through one memory controller.
 var (
 	mirrorOnce    sync.Once
 	mirrorEnabled bool
-
-	// One template is mirrored at a time: a host creates most sandboxes from
-	// the same base template, so one set of buffers serves them all while the
-	// memory cost stays bounded. The mirror belongs to a build ID, not to a
-	// device, so a template that was evicted and loaded again keeps using it;
-	// a build's memory never changes.
+	// One template is mirrored at a time, as most sandboxes of a host share one. The mirror belongs to a build ID, not
+	// a device: a build's memory never changes, so a template evicted and loaded again keeps it.
 	mirrorState   atomic.Pointer[deviceMirror]
 	mirrorFilling atomic.Bool
-	// mirrorRetryAt is when a fill may start again after one failed, in
-	// mirrorNow time.
-	mirrorRetryAt atomic.Int64
-
-	// mirrorClockBase is the origin of mirrorNow.
+	// mirrorRetryAt is when a fill may start again after one failed, in mirrorNow time.
+	mirrorRetryAt   atomic.Int64
 	mirrorClockBase = time.Now()
 )
 
-// mirrorNow returns the nanoseconds since mirrorClockBase on the monotonic
-// clock, so that a step of the wall clock does not move the idle and retry
-// times.
+// mirrorNow is on the monotonic clock, so a step of the wall clock does not move the idle and retry times.
 func mirrorNow() int64 { return int64(time.Since(mirrorClockBase)) }
 
 const (
 	mirrorMaxBytes = int64(8) << 30
 	mpolPreferred  = 1
-
-	// mirrorChunk bounds each read into a mirror buffer. Reading the whole
-	// device at once ends in a single memmove of gigabytes, which the Go
-	// runtime cannot preempt, so a GC stop-the-world that starts meanwhile
-	// stalls every goroutine of the process until the copy is done. On a
-	// freshly started orchestrator the first burst of creates both triggers
-	// the mirror and grows the heap through several GCs.
+	// mirrorChunk bounds each read into a mirror buffer: the runtime cannot preempt a memmove of gigabytes, which would
+	// stall a GC stop-the-world, and with it every goroutine, until it ends.
 	mirrorChunk = int64(4) << 20
-
-	// mirrorIdle is how long a mirror must have served no read before a
-	// create from another template may replace it.
+	// mirrorIdle is how long a mirror must have served no read before another template's mirror may replace it.
 	mirrorIdle = 10 * time.Minute
-	// mirrorReleaseDelay is how long a replaced mirror stays readable. Slice
-	// hands out views of the mirror without learning when the caller is done
-	// with them; a page copy takes far less than this, and a mirror is only
-	// replaced after mirrorIdle without reads.
+	// mirrorReleaseDelay keeps a replaced mirror readable for the views Slice handed out; a page copy takes far less.
 	mirrorReleaseDelay = time.Minute
-	// mirrorUnmapDelay is how long the address range of a released mirror
-	// stays reserved, after its memory is given back, before it is unmapped.
-	mirrorUnmapDelay = time.Hour
-	// mirrorRetireChunk is how much of a retired mirror is freed per call.
+	// mirrorUnmapDelay is how long a retired mirror's address range stays reserved before it is unmapped.
+	mirrorUnmapDelay  = time.Hour
 	mirrorRetireChunk = 64 << 20
 	mirrorRetry       = time.Minute
 )
@@ -91,11 +58,9 @@ const (
 type deviceMirror struct {
 	buildID string
 	size    int64
-	// bufs holds the copy of each node by node number, nil for a node
-	// without one.
+	// bufs holds the copy of each node by node number, nil for a node without one.
 	bufs [][]byte
-	// lastUse is when the mirror last served a read, in mirrorNow time,
-	// kept to within a second.
+	// lastUse is when the mirror last served a read, in mirrorNow time, kept to within a second.
 	lastUse atomic.Int64
 }
 
@@ -113,23 +78,17 @@ func (mir *deviceMirror) unmap() {
 	}
 }
 
-// retire gives the memory of a replaced mirror back and keeps its address
-// range reserved but inaccessible for mirrorUnmapDelay, so the kernel cannot
-// map anything else, such as another sandbox's memory, where a view handed
-// out before the swap still points. Until the range is unmapped a page fill
-// from such a view fails before it copies, as from a bad source.
+// retire frees a replaced mirror's memory but keeps its range reserved for mirrorUnmapDelay, so nothing else, such as
+// another sandbox's memory, is mapped where an old view points; page fills refuse such views (retiredMirrors).
 func (mir *deviceMirror) retire() {
-	// Listed first: page fills check the list before anything else, so the
-	// steps below may leave the pages resident but unreadable for a while.
+	// Listed first: page fills check the list before anything else, and the steps below make the pages unreadable.
 	retiredMirrors.add(mir.bufs)
 	for _, b := range mir.bufs {
 		if b == nil {
 			continue
 		}
-		// Freeing gigabytes in one call holds the mmap lock of the process
-		// for long, and a writer queued on it stalls every fault behind it.
-		// Chunks let the queue move in between. The mapping over the then
-		// empty range only returns the commit charge.
+		// Chunks: freeing gigabytes in one call holds the mmap lock long, and a writer queued on it stalls every
+		// fault behind it. The final mapping over the emptied range only returns the commit charge.
 		var err error
 		for off := 0; off < len(b) && err == nil; off += mirrorRetireChunk {
 			chunk := b[off:min(off+mirrorRetireChunk, len(b))]
@@ -151,9 +110,8 @@ func (mir *deviceMirror) retire() {
 	})
 }
 
-// retiredMirrors holds the buffers of the retired mirrors that are still
-// mapped. Every page fill looks them up, so the list is replaced, not changed,
-// and read without a lock.
+// retiredMirrors lists the buffers of retired mirrors still mapped. Every page fill reads it without a lock, so the
+// list is replaced, never changed.
 var retiredMirrors retiredBufs
 
 type retiredBufs struct {
@@ -189,7 +147,6 @@ func (r *retiredBufs) remove(bufs [][]byte) {
 	r.bufs.Store(&next)
 }
 
-// holds reports whether p overlaps a retired buffer.
 func (r *retiredBufs) holds(p []byte) bool {
 	cur := r.bufs.Load()
 	if cur == nil || len(*cur) == 0 || len(p) == 0 {
@@ -207,7 +164,6 @@ func (r *retiredBufs) holds(p []byte) bool {
 	return false
 }
 
-// copies counts the nodes that hold a copy.
 func (mir *deviceMirror) copies() int {
 	n := 0
 	for _, b := range mir.bufs {
@@ -219,10 +175,8 @@ func (mir *deviceMirror) copies() int {
 	return n
 }
 
-// WithMirrorView returns d for SkipUnchangedBlocks, which then compares the
-// dirty blocks against the per-node mirror of buildID, the build d holds,
-// instead of copying the blocks out of d, while that mirror is ready. d is
-// returned unchanged when the mirror is off.
+// WithMirrorView lets SkipUnchangedBlocks compare against the mirror of buildID, d's build, instead of reading d,
+// while that mirror is ready.
 func WithMirrorView(d ReadonlyDevice, buildID string) ReadonlyDevice {
 	if !numaMirrorEnabled() || d == nil || buildID == "" {
 		return d
@@ -237,23 +191,17 @@ type mirrorView struct {
 	buildID string
 }
 
-// mirrorViewer is a base that can show its content from the mirror.
 type mirrorViewer interface {
 	mirrorSlice(off, length int64) ([]byte, bool)
 }
 
-// mirrorSlice returns [off, off+length) of the device from the mirror of its
-// build, if that mirror is ready. The mirror is anonymous memory filled before
-// it was published and stays readable for mirrorReleaseDelay after it is
-// replaced, so a comparison that reads the slice at once neither raises
-// SIGBUS for a disk error nor meets the retirement, unlike a slice of the
-// device's own cache.
+// mirrorSlice returns [off, off+length) of the ready mirror of v's build. Unlike a slice of the device's cache, it
+// cannot SIGBUS on a disk error and stays readable for mirrorReleaseDelay after a swap.
 func (v *mirrorView) mirrorSlice(off, length int64) ([]byte, bool) {
 	mir := mirrorState.Load()
 	if mir == nil || mir.buildID != v.buildID || off < 0 || length <= 0 || off+length > mir.size {
 		return nil, false
 	}
-	// Any copy will do when this node has none.
 	buf := []byte(nil)
 	if node := currentNode(); node >= 0 && node < len(mir.bufs) {
 		buf = mir.bufs[node]
@@ -269,7 +217,6 @@ func (v *mirrorView) mirrorSlice(off, length int64) ([]byte, bool) {
 	return buf[off : off+length], true
 }
 
-// mirrorHolds reports whether p lies in a buffer of the current mirror.
 func mirrorHolds(p []byte) bool {
 	mir := mirrorState.Load()
 	if mir == nil {
@@ -292,10 +239,8 @@ func numaMirrorEnabled() bool {
 	return mirrorEnabled
 }
 
-// WrapNodeMirror returns d unchanged unless the per-node mirror is enabled, in
-// which case reads of d, the memory of build buildID, go through node-local
-// copies of its content. Wrap the memory of the templates sandboxes are created
-// from, not of snapshots, which are resumed once each.
+// WrapNodeMirror serves reads of d, the memory of build buildID, from node-local copies when the mirror is on. Wrap
+// the templates sandboxes are created from, not snapshots, which are resumed once each.
 func WrapNodeMirror(d ReadonlyDevice, buildID string) ReadonlyDevice {
 	if !numaMirrorEnabled() || d == nil || buildID == "" {
 		return d
@@ -315,8 +260,7 @@ func (m *mirroredDevice) Slice(ctx context.Context, off, length int64) ([]byte, 
 	if mir != nil && mir.buildID == m.buildID {
 		end := off + length
 		if off >= 0 && length > 0 && end <= mir.size {
-			// The copy on the sandbox's home node while the prefetch copy
-			// workers are bound to it, else the one on the caller's node.
+			// The copy on the home node while the prefetch workers are bound to it, else the one on the caller's node.
 			node, ok := numaspread.Spreading(ctx)
 			if !ok || node >= len(mir.bufs) || mir.bufs[node] == nil {
 				node = currentNode()
@@ -334,9 +278,6 @@ func (m *mirroredDevice) Slice(ctx context.Context, off, length int64) ([]byte, 
 	return m.ReadonlyDevice.Slice(ctx, off, length)
 }
 
-// startMirror fills the per-node copies of this device in the background, so
-// the create that triggers it is not delayed. It replaces cur, the mirror of
-// another build, only once cur has been idle for mirrorIdle.
 func (m *mirroredDevice) startMirror(cur *deviceMirror) {
 	now := mirrorNow()
 	if cur != nil && now-cur.lastUse.Load() < int64(mirrorIdle) {
@@ -345,11 +286,9 @@ func (m *mirroredDevice) startMirror(cur *deviceMirror) {
 	if now < mirrorRetryAt.Load() || !mirrorFilling.CompareAndSwap(false, true) {
 		return
 	}
-
 	src, buildID := m.ReadonlyDevice, m.buildID
 	go func() {
 		defer mirrorFilling.Store(false)
-
 		mir, err := buildMirror(src, buildID)
 		if err != nil {
 			logger.L().Warn(context.Background(), "numa template mirror not built, pages are filled from the template cache",
@@ -381,13 +320,10 @@ func buildMirror(src ReadonlyDevice, buildID string) (*deviceMirror, error) {
 	if err := checkMemoryFor(int64(len(nodes)) * size); err != nil {
 		return nil, err
 	}
-
 	mir := &deviceMirror{buildID: buildID, size: size, bufs: make([][]byte, nodes[len(nodes)-1]+1)}
 	for _, node := range nodes {
 		buf, err := allocOnNode(size, node)
 		if err != nil {
-			// A node the kernel will not place memory on gets no copy, and
-			// the other nodes keep theirs.
 			logger.L().Warn(context.Background(), "numa template mirror: no copy on a node",
 				zap.String("build_id", buildID), zap.Int("node", node), zap.Error(err))
 
@@ -408,8 +344,6 @@ func buildMirror(src ReadonlyDevice, buildID string) (*deviceMirror, error) {
 	return mir, nil
 }
 
-// checkMemoryFor refuses a mirror of total bytes unless MemAvailable is at
-// least twice as much, so the mirror never takes more than half of it.
 func checkMemoryFor(total int64) error {
 	avail, err := memAvailable()
 	if err != nil {
@@ -422,24 +356,16 @@ func checkMemoryFor(total int64) error {
 	return nil
 }
 
-// The template mirror is anonymous memory, up to mirrorMaxBytes per NUMA node,
-// that the kernel cannot reclaim; it was checked against MemAvailable only
-// when it was built. watchMirrorMemory gives it back once the node needs the
-// memory more: when MemAvailable falls below the mirror's own size, the
-// mirror is released as a replaced one is (readable for mirrorReleaseDelay,
-// then retired), reads go to the template cache again, and no mirror is
-// built for mirrorPressureBackoff.
+// The mirror's memory cannot be reclaimed and was checked against MemAvailable only when built, so it is released
+// once MemAvailable falls below its size, and no mirror is built for mirrorPressureBackoff.
 var (
 	mirrorPressureEvery   = 10 * time.Second
 	mirrorPressureBackoff = 10 * time.Minute
-
 	// memAvailable and retireMirrorLater are replaced by tests.
 	memAvailable      = readMemAvailable
 	retireMirrorLater = func(mir *deviceMirror) { time.AfterFunc(mirrorReleaseDelay, mir.retire) }
 )
 
-// watchMirrorMemory checks the memory of the node every mirrorPressureEvery
-// while mir is the mirror.
 func watchMirrorMemory(mir *deviceMirror) {
 	t := time.NewTicker(mirrorPressureEvery)
 	defer t.Stop()
@@ -450,8 +376,6 @@ func watchMirrorMemory(mir *deviceMirror) {
 	}
 }
 
-// releaseMirrorUnderPressure releases mir when MemAvailable is below its
-// size and reports whether it did.
 func releaseMirrorUnderPressure(mir *deviceMirror) bool {
 	avail, err := memAvailable()
 	total := int64(mir.copies()) * mir.size
@@ -472,7 +396,6 @@ func releaseMirrorUnderPressure(mir *deviceMirror) bool {
 	return true
 }
 
-// readMemAvailable returns MemAvailable of /proc/meminfo in bytes.
 func readMemAvailable() (int64, error) {
 	data, err := os.ReadFile("/proc/meminfo")
 	if err != nil {
@@ -499,7 +422,6 @@ func memAvailableIn(meminfo string) (int64, error) {
 	return 0, errors.New("no MemAvailable in /proc/meminfo")
 }
 
-// fillMirror copies src into buf mirrorChunk bytes at a time.
 func fillMirror(src ReadonlyDevice, buf []byte) error {
 	for off := int64(0); off < int64(len(buf)); off += mirrorChunk {
 		end := min(off+mirrorChunk, int64(len(buf)))
@@ -515,18 +437,14 @@ func fillMirror(src ReadonlyDevice, buf []byte) error {
 	return nil
 }
 
-// allocOnNode maps size bytes preferring one NUMA node, asking for hugepages
-// so the copy source is walked through as few page table levels as possible.
-// Preferred, not bound: when the node runs short the kernel takes pages from
-// another node, and the copy is only slower, instead of invoking the OOM
-// killer, whose likeliest victim is the orchestrator.
+// allocOnNode prefers node rather than binding to it: a short node then lends pages from another and the copy is
+// only slower, where binding would invoke the OOM killer. Huge pages keep the copy's page walks short.
 func allocOnNode(size int64, node int) ([]byte, error) {
 	buf, err := unix.Mmap(-1, 0, int(size), unix.PROT_READ|unix.PROT_WRITE,
 		unix.MAP_PRIVATE|unix.MAP_ANONYMOUS)
 	if err != nil {
 		return nil, err
 	}
-
 	// mbind before the first touch so every page lands on the target node.
 	mask := make([]uint64, (node/64)+1)
 	mask[node/64] = 1 << (uint(node) % 64)
@@ -543,9 +461,7 @@ func allocOnNode(size int64, node int) ([]byte, error) {
 	return buf, nil
 }
 
-// mirrorNodes returns the nodes to hold a copy: those with CPUs, as only
-// they are ever the current node, and with memory this process may use.
-// Without the sysfs and procfs lists it falls back to every node.
+// mirrorNodes returns the nodes with CPUs, as only they are ever the current node, and memory this process may use.
 func mirrorNodes() []int {
 	cpus, err1 := readNodeList("/sys/devices/system/node/has_cpu")
 	mems, err2 := readNodeList("/sys/devices/system/node/has_memory")
@@ -553,7 +469,6 @@ func mirrorNodes() []int {
 	if err1 != nil || err2 != nil || err3 != nil {
 		return onlineNodes()
 	}
-
 	var nodes []int
 	for _, n := range cpus {
 		if slices.Contains(mems, n) && slices.Contains(allowed, n) {

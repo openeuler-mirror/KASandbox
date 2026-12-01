@@ -47,9 +47,8 @@ func applyTestFlagOverrides() {
 
 	// Offline / local overrides when LaunchDarkly is unavailable. use-sync-wp /
 	// in-place / defer-memory-export need an FC that accepts use_sync_wp —
-	// stock v1.14.4 and the FC of fc-versions (patch 0001) reject it, and a
-	// resume with such an FC uses WP_ASYNC instead (Factory.resumeSandbox).
-	// Prefetch harvest/consume + pause-wait-* are safe on 6.6.
+	// stock v1.14.4 and the FC of fc-versions (patch 0001) reject it; a resume with such an FC uses WP_ASYNC instead
+	// (Factory.resumeSandbox). Prefetch harvest/consume + pause-wait-* are safe on 6.6.
 	overrideBool := func(env string, flag featureflags.BoolFlag) {
 		switch strings.ToLower(os.Getenv(env)) {
 		case "1", "true", "yes", "on":
@@ -69,9 +68,7 @@ func applyTestFlagOverrides() {
 	if src := os.Getenv("E2B_FF_RESUME_PREFETCH_SOURCE"); src != "" {
 		featureflags.OverrideStringFlag(featureflags.ResumePrefetchSourceFlag, src)
 	}
-
-	// E2B_FF_OVERRIDES sets any flag by key, applied last, e.g.
-	// {"use-memfd":true,"memory-prefetch-coalesce-max-mb":8}.
+	// E2B_FF_OVERRIDES, a JSON object of flag key to value, is applied last.
 	if raw := os.Getenv("E2B_FF_OVERRIDES"); raw != "" {
 		var overrides map[string]ldvalue.Value
 		if err := json.Unmarshal([]byte(raw), &overrides); err != nil {

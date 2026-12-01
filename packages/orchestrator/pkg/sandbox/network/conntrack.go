@@ -35,12 +35,8 @@ func (s *Slot) FlushConntrack(ctx context.Context) error {
 	return errors.Join(s.flushNamespaceConntrack(ctx, false), s.deleteHostConntrack())
 }
 
-// FlushNamespaceConntrack empties the conntrack table of the slot's namespace
-// for a throwaway resumed with egress denied. The throwaway holds the guest
-// sockets of the sandbox it was copied from, and its slot may be the one that
-// sandbox used, whose connections the table still tracks; the deny-egress chain
-// accepts the reply direction of tracked connections, such as those the host
-// opened into the original. Call it before the VM runs.
+// FlushNamespaceConntrack empties the slot namespace's conntrack table before a deny-egress throwaway runs: the deny
+// chain accepts replies of tracked connections, and the slot may still track those of the sandbox it was copied from.
 func (s *Slot) FlushNamespaceConntrack(ctx context.Context) error {
 	_, span := tracer.Start(ctx, "slot-namespace-conntrack-flush", trace.WithAttributes(
 		attribute.String("namespace_id", s.NamespaceID()),
@@ -51,10 +47,8 @@ func (s *Slot) FlushNamespaceConntrack(ctx context.Context) error {
 }
 
 // flushNamespaceConntrack empties the table inside the sandbox's namespace,
-// which tracks nothing but this sandbox's flows. The namespace of an external
-// netns slot is the CRI one, which need not be under NetNamespacesDir. With
-// viaFirewall the request goes through the slot firewall's sticky connection
-// when E2B_FW_STICKY_CT_FLUSH allows it.
+// which tracks nothing but this sandbox's flows. viaFirewall sends the request over the slot firewall's sticky
+// connection when E2B_FW_STICKY_CT_FLUSH allows it.
 func (s *Slot) flushNamespaceConntrack(ctx context.Context, viaFirewall bool) error {
 	n, err := ns.GetNS(s.NamespacePath())
 	if err != nil {

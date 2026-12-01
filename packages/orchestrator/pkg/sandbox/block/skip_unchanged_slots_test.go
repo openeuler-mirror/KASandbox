@@ -13,7 +13,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// countingBase is a baseView that records how many ReadAt calls run at once.
 type countingBase struct {
 	baseView
 	inflight, peak atomic.Int64
@@ -36,7 +35,6 @@ func (b *countingBase) ReadAt(ctx context.Context, p []byte, off int64) (int, er
 
 func TestNewSkipBlockSlots(t *testing.T) {
 	t.Parallel()
-
 	for _, v := range []string{"", "0", "-3", "x"} {
 		assert.Nil(t, newSkipBlockSlots(v), "%q", v)
 	}
@@ -45,7 +43,6 @@ func TestNewSkipBlockSlots(t *testing.T) {
 
 func TestSkipUnchangedBlocksBoundedAcrossExports(t *testing.T) {
 	t.Parallel()
-
 	const blockSize = 4096
 	const blocks = 24
 	base := make([]byte, blocks*blockSize)
@@ -54,14 +51,10 @@ func TestSkipUnchangedBlocksBoundedAcrossExports(t *testing.T) {
 	}
 	guest := append([]byte(nil), base...)
 	guest[5*blockSize] ^= 0xff // block 5 changed, the rest did not
-
 	dirty := roaring.New()
 	dirty.AddRange(0, blocks)
-
 	slots := make(chan struct{}, 2)
 	cb := &countingBase{baseView: baseView{data: base}, delay: time.Millisecond}
-
-	// Four exports at once, eight workers each, share two slots.
 	var wg sync.WaitGroup
 	results := make([][]uint32, 4)
 	for i := range results {
@@ -70,7 +63,6 @@ func TestSkipUnchangedBlocksBoundedAcrossExports(t *testing.T) {
 		})
 	}
 	wg.Wait()
-
 	for _, r := range results {
 		assert.Equal(t, []uint32{5}, r, "the bound does not change the result")
 	}
@@ -80,84 +72,67 @@ func TestSkipUnchangedBlocksBoundedAcrossExports(t *testing.T) {
 
 func TestSkipUnchangedBlocksBoundedStopsOnCancel(t *testing.T) {
 	t.Parallel()
-
 	const blockSize = 4096
 	base := make([]byte, 4*blockSize)
 	guest := append([]byte(nil), base...)
-
 	// The only slot is taken, so no comparison can start until ctx ends.
 	slots := make(chan struct{}, 1)
 	slots <- struct{}{}
-
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan []uint32, 1)
 	go func() {
 		done <- skipUnchangedBlocks(ctx, sliceView(guest), baseView{data: base}, roaring.BitmapOf(0, 1, 2, 3), blockSize, testSkipSlots(slots, nil, nil)).ToArray()
 	}()
-
 	time.Sleep(20 * time.Millisecond)
 	cancel()
-
 	select {
 	case kept := <-done:
 		assert.Equal(t, []uint32{0, 1, 2, 3}, kept, "blocks not compared stay dirty")
 	case <-time.After(5 * time.Second):
 		t.Fatal("the export did not stop after ctx was cancelled")
 	}
-
 	<-slots
 	assert.Empty(t, slots, "no slot is left taken")
 }
 
-// Not parallel: it swaps the process-wide slots and puts them back.
 func TestSkipUnchangedBlocksBoundOnlyInBackground(t *testing.T) { //nolint:paralleltest // swaps skipBlockSlots
 	const blockSize = 4096
 	base := make([]byte, 3*blockSize)
 	guest := append([]byte(nil), base...)
 	guest[blockSize] ^= 0xff // block 1 changed
-
 	saved := skipBlockSlots
 	t.Cleanup(func() { skipBlockSlots = saved })
 	skipBlockSlots = make(chan struct{}, 1)
 	skipBlockSlots <- struct{}{} // every slot taken
-
-	// The synchronous comparison (in-place snapshot, VM paused) does not wait.
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	kept := SkipUnchangedBlocks(ctx, sliceView(guest), baseView{data: base}, roaring.BitmapOf(0, 1, 2), blockSize)
 	require.NoError(t, ctx.Err(), "the synchronous comparison must not wait for a slot")
 	assert.Equal(t, []uint32{1}, kept.ToArray())
-
-	// The background one waits for a slot; cancelled, its blocks stay dirty.
 	bctx, bcancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer bcancel()
 	kept = SkipUnchangedBlocksInBackground(bctx, sliceView(guest), baseView{data: base}, roaring.BitmapOf(0, 1, 2), blockSize, nil)
 	assert.Equal(t, []uint32{0, 1, 2}, kept.ToArray())
-
 	<-skipBlockSlots
 	assert.Empty(t, skipBlockSlots)
 }
 
 func TestCompareBlockBoundedGivesBackSlotOnPanic(t *testing.T) {
 	t.Parallel()
-
 	slots := make(chan struct{}, 1)
 	require.Panics(t, func() {
 		compareBlockBounded(context.Background(), testSkipSlots(slots, nil, nil), func() bool { panic("compare failed") })
 	})
 	assert.Empty(t, slots)
-
 	assert.True(t, compareBlockBounded(context.Background(), nil, func() bool { return true }), "nil slots run at once")
 }
 
 func TestCompareBlockBoundedUrgentSkipsSlots(t *testing.T) {
 	t.Parallel()
-
 	slots := make(chan struct{}, 1)
 	slots <- struct{}{} // every slot taken
 	urgent := make(chan struct{})
 	close(urgent)
-
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	assert.True(t, compareBlockBounded(ctx, testSkipSlots(slots, nil, urgent), func() bool { return true }))
@@ -167,29 +142,24 @@ func TestCompareBlockBoundedUrgentSkipsSlots(t *testing.T) {
 
 func TestSkipUnchangedBlocksExpeditedWhileWaiting(t *testing.T) {
 	t.Parallel()
-
 	const blockSize = 4096
 	base := make([]byte, 4*blockSize)
 	guest := append([]byte(nil), base...)
 	guest[2*blockSize] ^= 0xff // block 2 changed
-
 	slots := make(chan struct{}, 1)
 	slots <- struct{}{} // every slot taken: the comparison queues
 	urgent := make(chan struct{})
-
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	done := make(chan []uint32, 1)
 	go func() {
 		done <- skipUnchangedBlocks(ctx, sliceView(guest), baseView{data: base}, roaring.BitmapOf(0, 1, 2, 3), blockSize, testSkipSlots(slots, nil, urgent)).ToArray()
 	}()
-
 	select {
 	case <-done:
 		t.Fatal("the comparison ran although every slot was taken")
 	case <-time.After(20 * time.Millisecond):
 	}
-
 	close(urgent)
 	select {
 	case kept := <-done:
@@ -203,11 +173,9 @@ func TestSkipUnchangedBlocksExpeditedWhileWaiting(t *testing.T) {
 
 func TestMemfdCacheExpedite(t *testing.T) {
 	t.Parallel()
-
 	var nilCache *MemfdCache
 	nilCache.Expedite()
 	(&MemfdCache{}).Expedite() // no background comparison: nothing to do
-
 	m := &MemfdCache{urgent: make(chan struct{})}
 	m.Expedite()
 	m.Expedite() // a second call must not close the channel again
@@ -218,7 +186,6 @@ func TestMemfdCacheExpedite(t *testing.T) {
 	}
 }
 
-// testSkipSlots is newSkipSlots on a node whose huge page pool is never short.
 func testSkipSlots(global, urgentPool chan struct{}, urgent <-chan struct{}) *skipSlots {
 	s := newSkipSlots(global, urgentPool, urgent)
 	if s != nil {
@@ -230,7 +197,6 @@ func testSkipSlots(global, urgentPool chan struct{}, urgent <-chan struct{}) *sk
 
 func TestSkipSlotsPerExport(t *testing.T) {
 	t.Parallel()
-
 	for n, want := range map[int]int{1: 2, 4: 2, 8: 2, 12: 3, 16: 4, 64: 4} {
 		assert.Equal(t, want, skipSlotsPerExport(make(chan struct{}, n)), "%d slots", n)
 	}
@@ -239,40 +205,31 @@ func TestSkipSlotsPerExport(t *testing.T) {
 	assert.Equal(t, 16, cap(newSkipUrgentSlots(make(chan struct{}, 16))))
 }
 
-// One export holds at most its share of the slots, however many are free.
 func TestSkipUnchangedBlocksHoldAtMostTheExportsShare(t *testing.T) {
 	t.Parallel()
-
 	const blockSize = 4096
 	const blocks = 32
 	base := make([]byte, blocks*blockSize)
 	guest := append([]byte(nil), base...)
 	dirty := roaring.New()
 	dirty.AddRange(0, blocks)
-
 	slots := make(chan struct{}, 16)
 	cb := &countingBase{baseView: baseView{data: base}, delay: 2 * time.Millisecond}
 	kept := skipUnchangedBlocks(t.Context(), sliceView(guest), cb, dirty, blockSize, testSkipSlots(slots, nil, nil))
-
 	assert.True(t, kept.IsEmpty(), "every block is unchanged")
 	assert.LessOrEqual(t, cb.peak.Load(), int64(4), "a quarter of 16 slots")
 	assert.Empty(t, slots)
 }
 
-// A comparison that waits too long for a slot gives up: the blocks it did not
-// compare stay dirty, and the export goes on to copy them.
 func TestSkipUnchangedBlocksGiveUpAfterTheSlotWait(t *testing.T) {
 	t.Parallel()
-
 	const blockSize = 4096
 	base := make([]byte, 4*blockSize)
 	guest := append([]byte(nil), base...)
-
 	slots := make(chan struct{}, 1)
 	slots <- struct{}{} // every slot taken, for good
 	s := testSkipSlots(slots, nil, nil)
 	s.maxWait = 30 * time.Millisecond
-
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	start := time.Now()
@@ -285,22 +242,17 @@ func TestSkipUnchangedBlocksGiveUpAfterTheSlotWait(t *testing.T) {
 	assert.Empty(t, s.mine)
 }
 
-// While the huge page pool is short a comparison does not queue at all.
 func TestSkipUnchangedBlocksDoNotQueueWhileHugePagesAreShort(t *testing.T) {
 	t.Parallel()
-
 	const blockSize = 4096
 	base := make([]byte, 2*blockSize)
 	guest := append([]byte(nil), base...)
-
-	// Free slots are still used: one for each of the two workers, so that
-	// neither has to wait.
+	// One free slot per worker, so neither has to wait.
 	free := make(chan struct{}, 2)
 	s := testSkipSlots(free, nil, nil)
 	s.short = func() bool { return true }
 	assert.True(t, skipUnchangedBlocks(t.Context(), sliceView(guest), baseView{data: base}, roaring.BitmapOf(0, 1), blockSize, s).IsEmpty())
 	assert.Empty(t, s.gaveUpReason())
-
 	full := make(chan struct{}, 1)
 	full <- struct{}{}
 	s = testSkipSlots(full, nil, nil)
@@ -311,17 +263,13 @@ func TestSkipUnchangedBlocksDoNotQueueWhileHugePagesAreShort(t *testing.T) {
 	assert.Equal(t, "huge pages short", s.gaveUpReason())
 }
 
-// Expedited comparisons leave the shared slots for a pool of their own, which
-// is bounded too.
 func TestExpeditedComparisonsAreBounded(t *testing.T) {
 	t.Parallel()
-
 	urgent := make(chan struct{})
 	close(urgent)
 	global := make(chan struct{}, 1)
 	global <- struct{}{}
 	pool := make(chan struct{}, 2)
-
 	var inflight, peak atomic.Int64
 	compare := func() bool {
 		n := inflight.Add(1)
@@ -336,7 +284,6 @@ func TestExpeditedComparisonsAreBounded(t *testing.T) {
 
 		return true
 	}
-
 	var wg sync.WaitGroup
 	for range 4 {
 		s := testSkipSlots(global, pool, urgent)
@@ -348,8 +295,6 @@ func TestExpeditedComparisonsAreBounded(t *testing.T) {
 	assert.LessOrEqual(t, peak.Load(), int64(2))
 	assert.Empty(t, pool)
 	assert.Len(t, global, 1, "no shared slot was taken")
-
-	// A full pool of its own makes it wait; it gives up only with ctx.
 	pool <- struct{}{}
 	pool <- struct{}{}
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
@@ -359,7 +304,6 @@ func TestExpeditedComparisonsAreBounded(t *testing.T) {
 
 func TestHugePagesShortIn(t *testing.T) {
 	t.Parallel()
-
 	const meminfo = "MemTotal: 1000 kB\nHugePages_Total:   %d\nHugePages_Free:    %d\nHugePages_Rsvd:    %d\nHugepagesize: 2048 kB\n"
 	for _, tc := range []struct {
 		total, free, rsvd int

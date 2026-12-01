@@ -18,12 +18,10 @@ func TestTapKeeperPass(t *testing.T) {
 	k := &tapKeeper{conn: os.NewFile(uintptr(sp[0]), "tap-keeper")}
 	defer k.conn.Close()
 	defer unix.Close(sp[1])
-
 	var pipe [2]int
 	require.NoError(t, unix.Pipe2(pipe[:], unix.O_CLOEXEC))
 	defer unix.Close(pipe[0])
 	defer unix.Close(pipe[1])
-
 	got := make(chan []int, 1)
 	go func() {
 		buf := make([]byte, 16)
@@ -38,13 +36,10 @@ func TestTapKeeperPass(t *testing.T) {
 		got <- fds
 		_, _ = unix.Write(sp[1], []byte("OK"))
 	}()
-
 	require.NoError(t, k.pass(pipe[1]))
-
 	fds := <-got
 	require.Len(t, fds, 1)
 	defer unix.Close(fds[0])
-
 	_, err = unix.Write(fds[0], []byte("x"))
 	require.NoError(t, err)
 	buf := make([]byte, 1)
@@ -53,15 +48,12 @@ func TestTapKeeperPass(t *testing.T) {
 	assert.Equal(t, 1, n)
 }
 
-// Several descriptors go in one message, in the order given, which the keeper
-// closes them in.
 func TestTapKeeperPassSeveral(t *testing.T) {
 	sp, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET|unix.SOCK_CLOEXEC, 0)
 	require.NoError(t, err)
 	k := &tapKeeper{conn: os.NewFile(uintptr(sp[0]), "tap-keeper")}
 	defer k.conn.Close()
 	defer unix.Close(sp[1])
-
 	var first, second [2]int
 	require.NoError(t, unix.Pipe2(first[:], unix.O_CLOEXEC))
 	defer unix.Close(first[0])
@@ -69,7 +61,6 @@ func TestTapKeeperPassSeveral(t *testing.T) {
 	require.NoError(t, unix.Pipe2(second[:], unix.O_CLOEXEC))
 	defer unix.Close(second[0])
 	defer unix.Close(second[1])
-
 	got := make(chan []int, 1)
 	go func() {
 		buf := make([]byte, 16)
@@ -84,14 +75,11 @@ func TestTapKeeperPassSeveral(t *testing.T) {
 		got <- fds
 		_, _ = unix.Write(sp[1], []byte("OK"))
 	}()
-
 	require.NoError(t, k.pass(first[1], second[1]))
-
 	fds := <-got
 	require.Len(t, fds, 2)
 	defer unix.Close(fds[0])
 	defer unix.Close(fds[1])
-
 	for i, read := range []int{first[0], second[0]} {
 		_, err = unix.Write(fds[i], []byte{byte('a' + i)})
 		require.NoError(t, err)
@@ -109,7 +97,6 @@ func TestTapKeeperPassError(t *testing.T) {
 	k := &tapKeeper{conn: os.NewFile(uintptr(sp[0]), "tap-keeper")}
 	defer k.conn.Close()
 	defer unix.Close(sp[1])
-
 	go func() {
 		buf := make([]byte, 16)
 		oob := make([]byte, unix.CmsgSpace(4))
@@ -125,7 +112,6 @@ func TestTapKeeperPassError(t *testing.T) {
 		}
 		_, _ = unix.Write(sp[1], []byte("ERR no descriptor passed"))
 	}()
-
 	assert.Error(t, k.pass(0))
 }
 
@@ -135,12 +121,10 @@ func TestCheckTapQueueNetns(t *testing.T) {
 	defer unix.Close(pipe[0])
 	defer unix.Close(pipe[1])
 	require.Error(t, checkTapQueueNetns(pipe[0], "/proc/self/ns/net"))
-
 	if os.Geteuid() != 0 {
 		t.Skip("creating a tap needs root")
 	}
-	// A container without the tun device or CAP_NET_ADMIN, such as the CI
-	// gate, cannot create a tap even as root.
+	// A container without the tun device or CAP_NET_ADMIN, such as the CI gate, cannot create a tap even as root.
 	fd, err := unix.Open("/dev/net/tun", unix.O_RDWR|unix.O_CLOEXEC, 0)
 	if errors.Is(err, unix.ENOENT) || errors.Is(err, unix.EACCES) || errors.Is(err, unix.EPERM) {
 		t.Skipf("cannot open /dev/net/tun: %v", err)
@@ -155,15 +139,12 @@ func TestCheckTapQueueNetns(t *testing.T) {
 		t.Skipf("creating a tap needs CAP_NET_ADMIN: %v", err)
 	}
 	require.NoError(t, err)
-
 	require.NoError(t, checkTapQueueNetns(fd, "/proc/self/ns/net"))
-
 	// SIOCGSKNS alone would pass any socket of this namespace.
 	sock, err := unix.Socket(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
 	require.NoError(t, err)
 	defer unix.Close(sock)
 	require.Error(t, checkTapQueueNetns(sock, "/proc/self/ns/net"))
-
 	// Process 1 is in another namespace only under unshare -n.
 	var self, init unix.Stat_t
 	require.NoError(t, unix.Stat("/proc/self/ns/net", &self))

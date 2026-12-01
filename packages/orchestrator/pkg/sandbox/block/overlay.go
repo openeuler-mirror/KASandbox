@@ -78,10 +78,8 @@ func (o *Overlay) ReadAt(ctx context.Context, p []byte, off int64) (int, error) 
 			if !isCacheClosed(err) {
 				return n, fmt.Errorf("error reading from cache: %w", err)
 			}
-			// This read loaded the writable cache before a SwapCache moved it
-			// to the sealing slot, and a fold has since copied its blocks into
-			// the current writable cache and closed it. Reload both layers
-			// and read the block again.
+			// A SwapCache moved the cache this read loaded to the sealing slot, and a fold closed it after copying
+			// its blocks into the current one: reload both layers and read again.
 			cache, sealing = o.cache.Load(), o.sealing.Load()
 			n, err = cache.ReadAt(buf, blockAbsOff)
 			if err == nil {
