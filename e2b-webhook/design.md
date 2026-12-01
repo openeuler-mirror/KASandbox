@@ -152,7 +152,7 @@ metadata.annotations (Pod)
 
 ## 五、注入的注解清单
 
-> 以下注解由 [annotations.go](annotations.go) 的 `toE2BAnnotations()` 生成，共 23 个（`metadata`/`sandbox-id` 为空时省略）。
+> 以下注解由 [transform.go](providers/transform.go) 的 `toE2BAnnotations()` 生成（注解键定义见 [provider/annotations.go](provider/annotations.go)），共 23 个（`metadata`/`sandbox-id` 为空时省略）。
 
 | 注解 key | 来源字段 | 示例值 |
 |----------|----------|--------|

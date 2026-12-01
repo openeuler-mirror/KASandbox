@@ -986,7 +986,7 @@ kubectl get ingressclass nginx
 
 若上述命令均返回有效资源，说明已安装，可跳过部署步骤。
 
-未安装时，使用项目内置的离线清单 [dep/ingress-nginx.yaml](dep/ingress-nginx.yaml) 部署（v1.15.1，镜像源 `k8s.dockerproxy.net`）：
+未安装时，使用项目内置的离线清单 [dep/ingress-nginx.yaml](../../deploy/dep/ingress-nginx.yaml) 部署（v1.15.1，镜像源 `k8s.dockerproxy.net`）：
 
 ```bash
 kubectl apply -f dep/ingress-nginx.yaml
@@ -1543,7 +1543,7 @@ python3 create_template.py --image ubuntu:22.04 --server-ip <SERVER_IP> --harbor
 3. 调用 `Template.build()` 从 Harbor 镜像构建模板（默认 2 vCPU / 2048MB 内存）
 4. 输出所有创建成功的模板别名列表
 
-如需修改资源配置，编辑 [create_template.py](create_template.py) 中的 `CPU_COUNT` / `MEMORY_MB`。
+如需修改资源配置，编辑 [create_template.py](../../deploy/create_template.py) 中的 `CPU_COUNT` / `MEMORY_MB`。
 
 #### 7.3.2 自定义模板构建
 

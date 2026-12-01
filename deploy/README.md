@@ -6,12 +6,12 @@
 
 完整的安装、部署、升级、验证、故障排查和模板操作说明请参阅：
 
-- [USAGE.md](./USAGE.md)
+- [用户指南](../docs/zh/e2b_user_guide.md)
 
 开始使用前：
 
 1. 复制并填写部署环境配置：`.env`
-2. 按 `USAGE.md` 中的部署模式选择 Nomad 或 Kubernetes 流程
+2. 按用户指南中的部署模式选择 Nomad 或 Kubernetes 流程
 3. 不要将包含密码、Token 或 API Key 的本地配置提交到仓库
 
 ## 主要入口
