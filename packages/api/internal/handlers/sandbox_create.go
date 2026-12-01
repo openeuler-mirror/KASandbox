@@ -39,7 +39,6 @@ import (
 	sbxlogger "github.com/e2b-dev/infra/packages/shared/pkg/logger/sandbox"
 	"github.com/e2b-dev/infra/packages/shared/pkg/middleware/otel/metrics"
 	"github.com/e2b-dev/infra/packages/shared/pkg/networktransform"
-	"github.com/e2b-dev/infra/packages/shared/pkg/perftrace"
 	sandbox_network "github.com/e2b-dev/infra/packages/shared/pkg/sandbox-network"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
 	sharedUtils "github.com/e2b-dev/infra/packages/shared/pkg/utils"
@@ -67,13 +66,6 @@ const (
 func (a *APIStore) PostSandboxes(c *gin.Context) {
 	ctx := c.Request.Context()
 
-	// Record the phase times of this create and log a one-line summary when the
-	// request returns (see the perftrace package). The 2026.30 API has no
-	// middleware that records when a request arrived, so the start is the time
-	// this function is entered.
-	ctx, perf := perftrace.Begin(ctx, "api", "CreateSandbox", "", time.Now())
-	defer func() { perf.End(c.Writer.Status() < http.StatusBadRequest) }()
-
 	// Get team from context, use TeamContextKey
 	teamInfo := auth.MustGetTeamInfo(c)
 
@@ -83,9 +75,7 @@ func (a *APIStore) PostSandboxes(c *gin.Context) {
 	traceID := span.SpanContext().TraceID().String()
 	c.Set("traceID", traceID)
 
-	_, endParseBody := perftrace.Phase(ctx, "ParseBody")
 	body, err := ginutils.ParseBody[api.PostSandboxesJSONRequestBody](ctx, c)
-	endParseBody()
 	if err != nil {
 		a.sendAPIStoreError(c, http.StatusBadRequest, fmt.Sprintf("Error when parsing request: %s", err))
 
@@ -105,9 +95,7 @@ func (a *APIStore) PostSandboxes(c *gin.Context) {
 	}
 
 	clusterID := clusters.WithClusterFallback(teamInfo.Team.ClusterID)
-	_, endResolveAlias := perftrace.Phase(ctx, "templateCache.ResolveAlias")
 	aliasInfo, err := a.templateCache.ResolveAlias(ctx, identifier, teamInfo.Team.Slug)
-	endResolveAlias()
 	if err != nil {
 		apiErr := templatecache.ErrorToAPIError(err, identifier)
 		telemetry.ReportErrorByCode(ctx, apiErr.Code, "error when resolving template alias", apiErr.Err, attribute.String("identifier", identifier))
@@ -116,9 +104,7 @@ func (a *APIStore) PostSandboxes(c *gin.Context) {
 		return
 	}
 
-	_, endGetTemplate := perftrace.Phase(ctx, "templateCache.Get")
 	env, build, err := a.templateCache.Get(ctx, aliasInfo.TemplateID, tag, teamInfo.Team.ID, clusterID)
-	endGetTemplate()
 	if err != nil {
 		visible := aliasInfo.TeamID == teamInfo.Team.ID
 		if metadata, mErr := a.templateCache.GetMetadata(ctx, aliasInfo.TemplateID); mErr == nil {
@@ -139,12 +125,10 @@ func (a *APIStore) PostSandboxes(c *gin.Context) {
 
 	telemetry.ReportEvent(ctx, "Checked team access")
 
-	_, endValidate := perftrace.Phase(ctx, "validate request")
 	c.Set("envID", env.TemplateID)
 	setTemplateNameMetric(ctx, c, a.featureFlags, env.TemplateID, env.Names)
 
 	sandboxID := InstanceIDPrefix + id.Generate()
-	perf.SetSandboxID(sandboxID)
 
 	c.Set("instanceID", sandboxID)
 
@@ -331,7 +315,6 @@ func (a *APIStore) PostSandboxes(c *gin.Context) {
 
 		return
 	}
-	endValidate()
 
 	getSandboxData := func(_ context.Context) (apiorch.SandboxMetadata, *api.APIError) {
 		// The data can't be influenced by action on the same sandbox as other operations,
@@ -384,9 +367,7 @@ func (a *APIStore) PostSandboxes(c *gin.Context) {
 		)
 	}
 
-	_, endWriteResponse := perftrace.Phase(ctx, "write response")
 	c.JSON(http.StatusCreated, &sbx)
-	endWriteResponse()
 }
 
 // iamTokenTypeJWTSVID is the only workload token type accepted in this version.

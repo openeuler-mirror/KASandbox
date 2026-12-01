@@ -211,16 +211,12 @@ Key mechanisms (all under `pkg/sandbox/`):
   in-place checkpoint export as well. The memfd needs a Firecracker build that accepts
   `use_memfd` on snapshot load. Builds with memfd reverted keep the version number, so the
   orchestrator also looks for that field name in the Firecracker binary; without it, guest
-  memory stays private and `uffd-minor` has no effect, with nothing logged. On 6.6.0-132.*
-  kernels, which lack the hugetlb fault mutex fix 0217c7fb4de4, the memfd also needs the
-  `klp_uffd_hash` live patch, enabled and past its transition: without it the orchestrator keeps
-  the memfd and `uffd-minor` off and logs a warning on the first resume that asks for them. It
-  checks again before such resumes, at most every 5 s, so the live patch enabled, replaced or
-  disabled while the orchestrator runs takes effect for the later resumes. A rebuilt 6.6.0-132 kernel that carries the fix is declared with
-  `E2B_KERNEL_HAS_UFFD_HASH_FIX=1`, which skips the release check and instead turns them off
-  if the live patch is enabled. The live patch source is `scripts/gongguan/kmod/klp_uffd_hash` in
-  the source repository, fqy_Sandbox/e2b-2026.30-openeuler; the exported packaging patches leave
-  that directory out.
+  memory stays private and `uffd-minor` has no effect, with nothing logged. The memfd and
+  `uffd-minor` also need a kernel with the hugetlb fault mutex fix 0217c7fb4de4; the 6.6.0-132.*
+  kernels lack it and need the `klp_uffd_hash` live patch, enabled and past its transition, before
+  the flags are turned on (`docs/SWITCHES.md`). The orchestrator does not check this. The live
+  patch source is `scripts/gongguan/kmod/klp_uffd_hash` in the source repository,
+  fqy_Sandbox/e2b-2026.30-openeuler; the exported packaging patches leave that directory out.
 - **Copy-on-write rootfs** (`rootfs/`, `nbd/`, `block/`): the template rootfs stays read-only;
   writes go to a per-sandbox COW cache exposed to Firecracker as an NBD block device served by
   an in-process userspace NBD server. On pause, the dirty blocks are exported as a diff.

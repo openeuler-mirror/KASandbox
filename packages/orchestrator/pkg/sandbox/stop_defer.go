@@ -16,7 +16,6 @@ import (
 
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/rootfs"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
-	"github.com/e2b-dev/infra/packages/shared/pkg/perftrace"
 )
 
 // E2B_PAUSE_DEFER_FC_EXIT=1 stops a sandbox without waiting for Firecracker to
@@ -184,9 +183,7 @@ func fcExitDeferral() (deferNow bool, burst <-chan struct{}) {
 func (s *Sandbox) stopDeferringExit(ctx context.Context) error {
 	s.cleanup.armFCExit(s.Runtime.SandboxID)
 
-	_, endFcStop := perftrace.Phase(ctx, "fc stop")
 	waitExit, fcStopErr := s.stopNoWait(ctx)
-	endFcStop()
 
 	// No cgroup kill here: it would SIGKILL Firecracker right after the
 	// SIGTERM where Firecracker runs in the sandbox cgroup, and kills nothing

@@ -14,7 +14,6 @@ import (
 	"github.com/e2b-dev/infra/packages/api/internal/utils"
 	"github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
-	"github.com/e2b-dev/infra/packages/shared/pkg/perftrace"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
 )
 
@@ -153,9 +152,7 @@ func placeSandbox(
 				return failed(NoNodesAvailableError{})
 			}
 
-			_, endChooseNode := perftrace.Phase(ctx, "placement.chooseNode")
 			node, err = algorithm.chooseNode(ctx, clusterNodes, refused.excluded(nodesExcluded), nodemanager.SandboxResources{CPUs: sbxRequest.GetSandbox().GetVcpu(), MiBMemory: sbxRequest.GetSandbox().GetRamMb()}, cpu, features, labelFilteringEnabled, requiredLabels)
-			endChooseNode()
 			if err != nil {
 				// The nodes left cannot take it, but some that refused might.
 				if refused.pending() {
@@ -177,28 +174,19 @@ func placeSandbox(
 			telemetry.ReportEvent(ctx, "Placing sandbox on the node", telemetry.WithNodeID(node.ID))
 		}
 
-		_, endStartPlacing := perftrace.Phase(ctx, "placement.StartPlacing")
 		node.PlacementMetrics.StartPlacing(sbxRequest.GetSandbox().GetSandboxId(), nodemanager.SandboxResources{
 			CPUs:      sbxRequest.GetSandbox().GetVcpu(),
 			MiBMemory: sbxRequest.GetSandbox().GetRamMb(),
 		})
-		endStartPlacing()
 
 		ctx, span := tracer.Start(ctx, "create-sandbox")
 		span.SetAttributes(
 			telemetry.WithNodeID(node.ID),
 			telemetry.WithClusterID(node.ClusterID),
 		)
-		// The collector attaches the orchestrator-side breakdown of the same
-		// sandbox under this phase. The call uses the phase's ctx so that the
-		// client stats handler can record the send and receive times as its
-		// child phases.
-		createCtx, endNodeCreate := perftrace.Phase(ctx, "node.SandboxCreate (gRPC)")
-		resp, err := node.SandboxCreate(createCtx, sbxRequest)
-		endNodeCreate()
+		resp, err := node.SandboxCreate(ctx, sbxRequest)
 		span.End()
 		if err == nil {
-			_, endOptimisticAdd := perftrace.Phase(ctx, "placement.OptimisticAdd")
 			node.PlacementMetrics.Success(sbxRequest.GetSandbox().GetSandboxId())
 
 			// Optimistic update: assume resources are occupied after successful creation.
@@ -208,7 +196,6 @@ func placeSandbox(
 				CPUs:      sbxRequest.GetSandbox().GetVcpu(),
 				MiBMemory: sbxRequest.GetSandbox().GetRamMb(),
 			})
-			endOptimisticAdd()
 
 			return PlacementResult{Node: node, Response: resp}, nil
 		}

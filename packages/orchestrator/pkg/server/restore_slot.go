@@ -15,7 +15,6 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/fc"
-	"github.com/e2b-dev/infra/packages/shared/pkg/perftrace"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
 	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
 )
@@ -96,9 +95,7 @@ func (s *Server) acquireInflightCreate(ctx context.Context) (func(), error) {
 // back; with snapshotSlotScopeVM the slot is given back by fc.Process.Resume
 // when the VM runs instead, and the returned ctx carries that gate.
 func (s *Server) acquireStartSlot(ctx context.Context) (context.Context, func(), error) {
-	_, endAcquire := perftrace.Phase(ctx, "acquire starting slot")
 	err := s.waitForAcquire(ctx)
-	endAcquire()
 	if err != nil {
 		return ctx, nil, err
 	}

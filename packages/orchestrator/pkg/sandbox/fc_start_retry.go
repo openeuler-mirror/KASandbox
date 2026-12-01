@@ -5,7 +5,6 @@ package sandbox
 import (
 	"context"
 	"errors"
-	"fmt"
 	"math/rand/v2"
 	"os"
 	"strconv"
@@ -17,7 +16,6 @@ import (
 
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/fc"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
-	"github.com/e2b-dev/infra/packages/shared/pkg/perftrace"
 )
 
 // E2B_FC_START_RETRIES=N retries a sandbox resume as a whole, at most N times,
@@ -80,8 +78,7 @@ func parseFCStartRetries(v string) (int, string) {
 // it fails with an fc.StartExitError and ctx is not done. start must have torn
 // the failed attempt down through its own cleanup before it returns, so each
 // attempt acquires its resources anew; attempt counts from 0. Every such
-// failure is logged with the exit reason and the process output, and a retry
-// is recorded as a perftrace phase of its own.
+// failure is logged with the exit reason and the process output.
 func retryFCStart(
 	ctx context.Context,
 	sandboxID string,
@@ -89,12 +86,7 @@ func retryFCStart(
 	start func(ctx context.Context, attempt int) (*Sandbox, error),
 ) (*Sandbox, error) {
 	for attempt := 0; ; attempt++ {
-		attemptCtx, endAttempt := ctx, func() {}
-		if attempt > 0 {
-			attemptCtx, endAttempt = perftrace.Phase(ctx, fmt.Sprintf("fc start retry %d", attempt))
-		}
-		sbx, err := start(attemptCtx, attempt)
-		endAttempt()
+		sbx, err := start(ctx, attempt)
 
 		var startExit *fc.StartExitError
 		if err == nil || !errors.As(err, &startExit) {

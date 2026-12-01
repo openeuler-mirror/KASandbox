@@ -17,7 +17,6 @@ import (
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/bgwork"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/cfg"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
-	"github.com/e2b-dev/infra/packages/shared/pkg/perftrace"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
 )
 
@@ -185,18 +184,6 @@ func (c *Cleanup) run(ctx context.Context) {
 	}
 
 	c.error = errors.Join(errs...)
-}
-
-// traced wraps a cleanup function in a perftrace phase: when the cleanup runs
-// within the record of a Pause or Checkpoint, each item's time is recorded
-// under the caller's current phase; without a record it does nothing.
-func traced(name string, f func(ctx context.Context) error) func(ctx context.Context) error {
-	return func(ctx context.Context) error {
-		ctx, end := perftrace.Phase(ctx, name)
-		defer end()
-
-		return f(ctx)
-	}
 }
 
 func cleanupFiles(config cfg.BuilderConfig, files *storage.SandboxFiles) func(context.Context) error {

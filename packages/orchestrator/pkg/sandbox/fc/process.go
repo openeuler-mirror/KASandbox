@@ -34,7 +34,6 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/keys"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	sbxlogger "github.com/e2b-dev/infra/packages/shared/pkg/logger/sandbox"
-	"github.com/e2b-dev/infra/packages/shared/pkg/perftrace"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
 	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
@@ -169,7 +168,6 @@ func NewProcess(
 	}
 	zap.L().Sugar().Debugf("[ResumeSandbox] fc.NewProcess build start-script cost: %.3f ms, kernel=%s, rootfs=%s",
 		time.Since(tScript).Seconds()*1000, startScript.KernelPath, startScript.RootfsPath)
-	perftrace.AddChildPhase(ctx, "fc.NewProcess build start-script", tScript, time.Now())
 
 	telemetry.SetAttributes(ctx,
 		attribute.String("sandbox.cmd", startScript.Value),
@@ -182,7 +180,6 @@ func NewProcess(
 	}
 	zap.L().Sugar().Debugf("[ResumeSandbox] fc.NewProcess stat firecracker binary cost: %.3f ms, path=%s",
 		time.Since(tStatFc).Seconds()*1000, versions.FirecrackerPath(config))
-	perftrace.AddChildPhase(ctx, "fc.NewProcess stat firecracker binary", tStatFc, time.Now())
 
 	tStatKernel := time.Now()
 	_, err = os.Stat(versions.HostKernelPath(config))
@@ -191,7 +188,6 @@ func NewProcess(
 	}
 	zap.L().Sugar().Debugf("[ResumeSandbox] fc.NewProcess stat kernel file cost: %.3f ms, path=%s",
 		time.Since(tStatKernel).Seconds()*1000, versions.HostKernelPath(config))
-	perftrace.AddChildPhase(ctx, "fc.NewProcess stat kernel file", tStatKernel, time.Now())
 
 	tCmd := time.Now()
 	restoredSandbox := rootfsPaths.TemplateID != "" && rootfsPaths.BuildID != ""
@@ -232,7 +228,6 @@ func NewProcess(
 	}
 	zap.L().Sugar().Debugf("[ResumeSandbox] fc.NewProcess build exec.Cmd cost: %.3f ms",
 		time.Since(tCmd).Seconds()*1000)
-	perftrace.AddChildPhase(ctx, "fc.NewProcess build exec.Cmd", tCmd, time.Now())
 
 	return p, nil
 }
@@ -263,7 +258,6 @@ func (p *Process) configure(
 	p.cmd.Stderr = io.MultiWriter(stderrWriters...)
 	zap.L().Sugar().Debugf("[ResumeSandbox] fc.configure setup io-writers cost: %.3f ms",
 		time.Since(tIoWriter).Seconds()*1000)
-	perftrace.AddChildPhase(ctx, "fc.configure setup io-writers", tIoWriter, time.Now())
 
 	// Set up cgroup FD for atomic placement via CLONE_INTO_CGROUP.
 	// The cgroup is created and owned by the caller (Sandbox); Process only
@@ -281,12 +275,10 @@ func (p *Process) configure(
 	}
 
 	tStart := time.Now()
-	startPhaseCtx, endStart := perftrace.Phase(ctx, "fc.configure cmd.Start")
-	err := p.startCmd(startPhaseCtx)
+	err := p.startCmd(ctx)
 	// ExtraFiles were duplicated into the child at fork; the parent's copy can
 	// be closed once the start returned
 	p.closeNetnsFD()
-	endStart()
 	if err != nil {
 		// cmd.Process is nil when Start fails, so Stop() won't reach the FIFO cleanup.
 		// Remove the FIFO here to avoid leaving it behind.
@@ -628,22 +620,18 @@ func (p *Process) Resume(
 	}
 	zap.L().Sugar().Debugf("[ResumeSandbox] fc.Resume symlink /dev/null cost: %.3f ms, link=%s, traceID=%s",
 		time.Since(tSymlink).Seconds()*1000, rootfsLinkPath, traceID)
-	perftrace.AddChildPhase(ctx, "fc.Resume symlink /dev/null", tSymlink, time.Now())
 
 	// create errgroup with context that handled socket wait + rootfs symlink
-	egPhaseCtx, endEg := perftrace.Phase(ctx, "eg.Wait (configure+uffd-socket+rootfs-symlink) total")
-	eg, egCtx := errgroup.WithContext(egPhaseCtx)
+	eg, egCtx := errgroup.WithContext(ctx)
 
 	eg.Go(func() error {
-		configureCtx, endConfigure := perftrace.Phase(egCtx, "configured fc")
 		err := p.configure(
-			configureCtx,
+			egCtx,
 			sbxMetadata,
 			nil,
 			nil,
 			cgroupFD,
 		)
-		endConfigure()
 		if err != nil {
 			return fmt.Errorf("error starting fc process: %w", err)
 		}
@@ -666,7 +654,6 @@ func (p *Process) Resume(
 		telemetry.ReportEvent(egCtx, "uffd socket ready")
 		zap.L().Sugar().Debugf("[ResumeSandbox] wait uffd-socket-ready cost: %.3f ms, uffd=%s, traceID=%s",
 			time.Since(phaseStart).Seconds()*1000, uffdSocketPath, traceID)
-		perftrace.AddChildPhase(egCtx, "wait uffd-socket-ready", phaseStart, time.Now())
 
 		return nil
 	})
@@ -682,7 +669,6 @@ func (p *Process) Resume(
 		}
 		zap.L().Sugar().Debugf("[ResumeSandbox] get rootfs-provider path cost: %.3f ms, path=%s, traceID=%s",
 			time.Since(phaseStart).Seconds()*1000, rootfsPath, traceID)
-		perftrace.AddChildPhase(egCtx, "get rootfs-provider path", phaseStart, time.Now())
 
 		tSymlink2 := time.Now()
 		err = utils.SymlinkForce(rootfsPath, rootfsLinkPath)
@@ -693,14 +679,12 @@ func (p *Process) Resume(
 		telemetry.ReportEvent(egCtx, "symlinked rootfs")
 		zap.L().Sugar().Debugf("[ResumeSandbox] symlink real-rootfs cost: %.3f ms, src=%s, dst=%s, traceID=%s",
 			time.Since(tSymlink2).Seconds()*1000, rootfsPath, rootfsLinkPath, traceID)
-		perftrace.AddChildPhase(egCtx, "symlink real-rootfs", tSymlink2, time.Now())
 
 		return nil
 	})
 
 	tEgWait := time.Now()
 	err = eg.Wait()
-	endEg()
 	if err != nil {
 		fcStopErr := p.Stop(ctx)
 
@@ -712,9 +696,7 @@ func (p *Process) Resume(
 	// Start the metrics reader goroutine before calling setMetrics (same ordering as Create).
 	p.startMetricsReader(ctx)
 
-	_, endSetMetrics := perftrace.Phase(ctx, "setMetrics (FC API)")
 	err = p.client.setMetrics(ctx, p.metricsPath)
-	endSetMetrics()
 	if err != nil {
 		fcStopErr := p.Stop(ctx)
 
@@ -727,16 +709,14 @@ func (p *Process) Resume(
 	}
 
 	phase5Start := time.Now()
-	loadCtx, endLoad := perftrace.Phase(ctx, "load snapshot")
 	err = p.client.loadSnapshot(
-		loadCtx,
+		ctx,
 		uffdSocketPath,
 		uffdReady,
 		snapfile,
 		useMemfd,
 		useSyncWP,
 	)
-	endLoad()
 	if err != nil {
 		fcStopErr := p.Stop(ctx)
 
@@ -747,7 +727,6 @@ func (p *Process) Resume(
 
 	// Always apply/reset rate limits before resuming so any limits
 	// persisted in the snapshot are overwritten by the current config.
-	_, endRateLimits := perftrace.Phase(ctx, "set rate limits (FC API)")
 	if setErr := p.client.setTxRateLimit(ctx, p.slot.VpeerName(), txRateLimit); setErr != nil {
 		fcStopErr := p.Stop(ctx)
 
@@ -761,7 +740,6 @@ func (p *Process) Resume(
 		return errors.Join(fmt.Errorf("error setting drive rate limit: %w", setErr), fcStopErr)
 	}
 	telemetry.ReportEvent(ctx, "configured drive rate limit")
-	endRateLimits()
 
 	phase6Start := time.Now()
 	err = p.client.resumeVM(ctx)
@@ -772,7 +750,6 @@ func (p *Process) Resume(
 	}
 	zap.L().Sugar().Debugf("[ResumeSandbox] resumeVM (FC API) cost: %.3f ms, traceID=%s",
 		time.Since(phase6Start).Seconds()*1000, traceID)
-	perftrace.AddChildPhase(ctx, "resumeVM (FC API)", phase6Start, time.Now())
 	vmRunning = true
 
 	phase7Start := time.Now()
@@ -790,11 +767,8 @@ func (p *Process) Resume(
 	}
 	zap.L().Sugar().Debugf("[ResumeSandbox] hash access token cost: %.3f ms, traceID=%s",
 		time.Since(tHash).Seconds()*1000, traceID)
-	perftrace.AddChildPhase(ctx, "hash access token", tHash, time.Now())
 
-	_, endMmds := perftrace.Phase(ctx, "setMmds (FC API)")
 	err = p.client.setMmds(ctx, meta)
-	endMmds()
 	if err != nil {
 		fcStopErr := p.Stop(ctx)
 
@@ -840,9 +814,7 @@ func (p *Process) enterRestoreGate(ctx context.Context) (func(), error) {
 	if gate == nil {
 		return func() {}, nil
 	}
-	_, endGate := perftrace.Phase(ctx, "acquire restore slot")
 	err := gate.Enter(ctx)
-	endGate()
 	if err != nil {
 		return func() {}, errors.Join(fmt.Errorf("error acquiring restore slot: %w", err), p.Stop(ctx))
 	}

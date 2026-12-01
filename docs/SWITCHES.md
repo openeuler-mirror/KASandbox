@@ -14,12 +14,11 @@ environment.
 Where the code is: what this tree changes in a package of the packaged release
 is in the files it changes, and a new feature is in a file of its own in that
 package (such as `fc/spawner.go`, `block/numa_mirror.go` or
-`network/tap_keeper.go`). `packages/shared/pkg/perftrace` and
-`packages/shared/pkg/numaspread` are new packages. Firecracker is not changed in
-this tree: the prebuilt binary `firecracker/fc-versions/v1.14.4_optimized`
-carries the Firecracker changes, and its README says how it is built and how a
-node selects it (`DEFAULT_FIRECRACKER_VERSION` and the `firecracker-versions`
-flag).
+`network/tap_keeper.go`). `packages/shared/pkg/numaspread` is a new package.
+Firecracker is not changed in this tree: the prebuilt binary
+`firecracker/fc-versions/v1.14.4_optimized` carries the Firecracker changes, and
+its README says how it is built and how a node selects it
+(`DEFAULT_FIRECRACKER_VERSION` and the `firecracker-versions` flag).
 
 Unless a row says otherwise:
 
@@ -97,9 +96,16 @@ set.
 
 ## Guest memory and the memfd export
 
+The flags `use-memfd` and `uffd-minor` need the Firecracker binary
+`v1.14.4_optimized` and a kernel that carries the hugetlb fault mutex fix
+0217c7fb4de4. The 6.6.0-132.* kernels of openEuler 24.03 SP3 lack it; there they
+need the `klp_uffd_hash` live patch, enabled and past its transition, before the
+flags are turned on. The orchestrator does not check the kernel: without the
+fix, a `UFFDIO_COPY` or `UFFDIO_CONTINUE` and a page fault on the same huge page
+take different mutexes, which can hang vCPUs for good under load.
+
 | Variable | Default | Values | Effect | Needs |
 |---|---|---|---|---|
-| `E2B_KERNEL_HAS_UFFD_HASH_FIX` | off | `1` | States that the running kernel carries the hugetlb fault mutex fix 0217c7fb4de4 although its release starts with `6.6.0-132.`, as a rebuilt kernel that keeps the release string does. The orchestrator then skips the release check that keeps the memfd backend and `uffd-minor` off without the `klp_uffd_hash` live patch, and instead keeps them off when that live patch is enabled, since on such a kernel it would hash huge page indexes twice. Checked at start and again before resumes that would share guest memory, at most every 5 s, whatever the start found: a live patch enabled after the start takes effect without a restart, and one replaced or disabled while the orchestrator runs keeps the later resumes on private memory. | |
 | `E2B_UFFD_MINOR_MAX_STARTING` | 1 | integer; 0 or less is no limit; a value that is not a number is 1 | A resume fills its pages through minor faults only when at most N resumes, itself included, are in flight; the others copy them into the memfd with `UFFDIO_COPY`. | `uffd-minor` |
 | `E2B_MINOR_PREFETCH_MAX` | no bound | positive integer | At most N prefetches across the node write into shared guest memory at once; each clears a huge page and copies it in user space. Demand faults are not bounded. | `uffd-minor` |
 | `E2B_UFFD_PREFETCH_COPIERS` | no bound | positive integer | At most N prefetch copy batches run at once across the process, each of at most 16 pages, so that some CPU slots stay free for demand-fault workers. A copy worker waits for a slot parked, before it pins its thread. Demand faults are not bounded. | |
@@ -137,13 +143,6 @@ packaged release does.
 | `E2B_INPLACE_SKIP_UNCHANGED` | off | `1` | The synchronous export of an in-place checkpoint also leaves out the blocks that still match the template, as `memfd-export-skip-unchanged` does for a pause. The guest stays paused for that copy, so fewer blocks shorten its freeze. | `use-memfd`, `memfd-export-skip-unchanged` |
 | `E2B_INPLACE_SPLICE_UNBOUNDED` | off | `1` | The synchronous export of an in-place checkpoint splices even when `E2B_MEMFD_COPY_SPLICE_MAX` exports already do; it still counts towards that bound for the others. | `E2B_MEMFD_COPY_SPLICE` |
 | `E2B_CHECKPOINT_EXPEDITE_EXPORT` | off | `1` | A checkpoint that resumes a fresh sandbox from its new snapshot moves the background comparison of that snapshot's export from the slots of `E2B_SKIP_UNCHANGED_MAX_BLOCKS` to a pool of its own of the same size, shared by the expedited comparisons, as the resume waits for it; it does not stop comparing. Pauses keep the bound. | `E2B_SKIP_UNCHANGED_MAX_BLOCKS` |
-
-## Tracing
-
-| Variable | Default | Values | Effect |
-|---|---|---|---|
-| `PERF_TRACE` (packaged) | on | `0`, `false`, `no`, `off` turn it off | Records the phases of each request and logs them as one `[PerfTrace]` line. |
-| `PERF_TRACE_VERBOSE` | off | `1` | Also logs a line for every phase as it ends. |
 
 ## Feature flags without LaunchDarkly
 

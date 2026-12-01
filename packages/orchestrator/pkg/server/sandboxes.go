@@ -43,7 +43,6 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	sbxlogger "github.com/e2b-dev/infra/packages/shared/pkg/logger/sandbox"
 	"github.com/e2b-dev/infra/packages/shared/pkg/numaspread"
-	"github.com/e2b-dev/infra/packages/shared/pkg/perftrace"
 	"github.com/e2b-dev/infra/packages/shared/pkg/retry"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
@@ -128,7 +127,6 @@ func firecrackerSupports(ctx context.Context, sbx *sandbox.Sandbox, feature stri
 }
 
 func (s *Server) Create(ctx context.Context, req *orchestrator.SandboxCreateRequest) (_ *orchestrator.SandboxCreateResponse, createErr error) {
-	handlerStart := time.Now()
 	releaseWork := s.info.TrackWork()
 	defer releaseWork()
 
@@ -148,11 +146,6 @@ func (s *Server) Create(ctx context.Context, req *orchestrator.SandboxCreateRequ
 
 	traceID := childSpan.SpanContext().TraceID().String()
 	defer childSpan.End()
-
-	// Record the phase times of this create and log a one-line summary when the
-	// request returns (see the perftrace package).
-	ctx, perf := beginPerf(ctx, "ResumeSandbox", req.GetSandbox().GetSandboxId(), handlerStart)
-	defer func() { perf.End(createErr == nil) }()
 
 	isResume := req.GetSandbox().GetSnapshot()
 	// fsOnly reports the ARTIFACT kind (filesystem-only snapshot), mirroring the
@@ -244,17 +237,14 @@ func (s *Server) Create(ctx context.Context, req *orchestrator.SandboxCreateRequ
 
 	// Check if we've reached the max number of starting instances on this node
 	tAcquire := time.Now()
-	_, endAcquire := perftrace.Phase(ctx, "acquire starting slot")
 	ctx, releaseSlots, err := s.acquireCreateSlots(ctx, req.GetSandbox().GetSnapshot())
 	if err != nil {
 		return nil, err
 	}
 	defer releaseSlots()
-	endAcquire()
 	zap.L().Sugar().Debugf("[ResumeSandbox] acquire starting slot cost: %.3f ms, traceID=%s", time.Since(tAcquire).Seconds()*1000, traceID)
 
 	tGetTemplate := time.Now()
-	_, endGetTemplate := perftrace.Phase(ctx, "templateCache.GetTemplate")
 	template, err := s.templateCache.GetTemplate(
 		ctx,
 		req.GetSandbox().GetBuildId(),
@@ -262,7 +252,6 @@ func (s *Server) Create(ctx context.Context, req *orchestrator.SandboxCreateRequ
 		false,
 		sbxtemplate.GetTemplateOpts{MaxSandboxLengthHours: req.GetSandbox().GetMaxSandboxLength()},
 	)
-	endGetTemplate()
 	if err != nil {
 		return nil, fmt.Errorf("failed to get template snapshot data: %w", err)
 	}
@@ -392,7 +381,6 @@ func (s *Server) Create(ctx context.Context, req *orchestrator.SandboxCreateRequ
 	}
 
 	tPost := time.Now()
-	_, endPost := perftrace.Phase(ctx, "post-resume lifecycle setup")
 	s.setupSandboxLifecycle(ctx, sbx)
 
 	// Resume-time envd live-upgrade. The API /resume maps to Create
@@ -455,7 +443,6 @@ func (s *Server) Create(ctx context.Context, req *orchestrator.SandboxCreateRequ
 			EventsTTLDays:      eventsTTLDays,
 		},
 	)
-	endPost()
 
 	zap.L().Sugar().Debugf("[ResumeSandbox] post-resume lifecycle setup cost: %.3f ms, traceID=%s", time.Since(tPost).Seconds()*1000, traceID)
 	return &orchestrator.SandboxCreateResponse{
@@ -870,17 +857,11 @@ func (s *Server) recordPauseAdmission(ctx context.Context, rpc string, outcome s
 }
 
 func (s *Server) Pause(ctx context.Context, in *orchestrator.SandboxPauseRequest) (resp *orchestrator.SandboxPauseResponse, err error) {
-	handlerStart := time.Now()
 	releaseWork := s.info.TrackWork()
 	defer releaseWork()
 
 	ctx, childSpan := tracer.Start(ctx, "sandbox-pause")
 	defer childSpan.End()
-
-	// As in Create, record the phase times of this pause and log a one-line
-	// summary when the request returns (see the perftrace package).
-	ctx, perf := beginPerf(ctx, "PauseSandbox", in.GetSandboxId(), handlerStart)
-	defer func() { perf.End(err == nil) }()
 
 	// Record pause duration split by fs_only vs memory (the gRPC RPC metric
 	// can't distinguish them) and success, so dashboards can scope pause
@@ -930,9 +911,7 @@ func (s *Server) Pause(ctx context.Context, in *orchestrator.SandboxPauseRequest
 	// step while the parent memfile header is still deduplicating.
 	var latchedErr error
 	if graceMs := s.featureFlags.IntFlag(ctx, featureflags.PauseAdmissionGraceMs); graceMs >= 0 {
-		_, endAdmission := perftrace.Phase(ctx, "snapshot admission")
 		outcome, waited, admitErr := sbx.AwaitSnapshotAdmission(ctx, time.Duration(graceMs)*time.Millisecond, !in.GetFilesystemOnly())
-		endAdmission()
 		s.recordPauseAdmission(ctx, "pause", outcome, waited)
 		switch {
 		case errors.Is(admitErr, sandbox.ErrSnapshotAdmissionPending):
@@ -1007,9 +986,7 @@ func (s *Server) Pause(ctx context.Context, in *orchestrator.SandboxPauseRequest
 	ctx = numaspread.Detached(ctx)
 
 	// Fire and forget - upload completes in the background
-	snapCtx, endSnap := perftrace.Phase(ctx, "snapshot and cache")
-	res, err := s.snapshotAndCacheSandbox(snapCtx, sbx, in.GetBuildId(), map[string]string{storage.ObjectMetadataTemplateID: in.GetTemplateId()}, storage.ObjectOriginPause, in.GetFilesystemOnly(), deferRootfsExport, false)
-	endSnap()
+	res, err := s.snapshotAndCacheSandbox(ctx, sbx, in.GetBuildId(), map[string]string{storage.ObjectMetadataTemplateID: in.GetTemplateId()}, storage.ObjectOriginPause, in.GetFilesystemOnly(), deferRootfsExport, false)
 	if err != nil {
 		telemetry.ReportCriticalError(ctx, "error snapshotting sandbox", err, telemetry.WithSandboxID(in.GetSandboxId()))
 
@@ -1020,7 +997,6 @@ func (s *Server) Pause(ctx context.Context, in *orchestrator.SandboxPauseRequest
 		s.inheritParentPrefetch(ctx, sbx, in.GetBuildId())
 	}
 
-	_, endKick := perftrace.Phase(ctx, "start upload and harvest")
 	s.uploadSnapshotAsync(ctx, sbx, res)
 
 	// Best-effort: the local snapshot is now in the cache and the remote upload
@@ -1038,7 +1014,6 @@ func (s *Server) Pause(ctx context.Context, in *orchestrator.SandboxPauseRequest
 	if !in.GetFilesystemOnly() && !s.nodeLeaving() {
 		s.harvestResumePrefetchAsync(ctx, sbx, res, in.GetBuildId(), res.objectMetadata)
 	}
-	endKick()
 
 	// Optional Pause-side waits (off by default). pause-wait-upload restores
 	// 2026.09-like semantics so the customer's resume does not fight in-flight
@@ -1048,8 +1023,6 @@ func (s *Server) Pause(ctx context.Context, in *orchestrator.SandboxPauseRequest
 	// Also always on a node that is leaving, where an upload that did not land
 	// fails the Pause instead of reporting it paused.
 	if s.pauseWaitsForUpload(ctx) {
-		_, endWaitUpload := perftrace.Phase(ctx, "wait upload")
-		defer endWaitUpload()
 		if waitErr := res.upload.Wait(ctx); waitErr != nil {
 			sbxlogger.I(sbx).Warn(ctx, "pause-wait-upload: snapshot upload failed", zap.Error(waitErr))
 			if s.nodeLeaving() {
@@ -1093,18 +1066,12 @@ func (s *Server) Pause(ctx context.Context, in *orchestrator.SandboxPauseRequest
 	}, nil
 }
 
-func (s *Server) Checkpoint(ctx context.Context, in *orchestrator.SandboxCheckpointRequest) (_ *orchestrator.SandboxCheckpointResponse, checkpointErr error) {
-	handlerStart := time.Now()
+func (s *Server) Checkpoint(ctx context.Context, in *orchestrator.SandboxCheckpointRequest) (*orchestrator.SandboxCheckpointResponse, error) {
 	releaseWork := s.info.TrackWork()
 	defer releaseWork()
 
 	ctx, childSpan := tracer.Start(ctx, "sandbox-checkpoint")
 	defer childSpan.End()
-
-	// As in Create, record the phase times of this snapshot and log a one-line
-	// summary when the request returns (see the perftrace package).
-	ctx, perf := beginPerf(ctx, "CheckpointSandbox", in.GetSandboxId(), handlerStart)
-	defer func() { perf.End(checkpointErr == nil) }()
 
 	childSpan.SetAttributes(
 		telemetry.WithSandboxID(in.GetSandboxId()),
@@ -1146,9 +1113,7 @@ func (s *Server) Checkpoint(ctx context.Context, in *orchestrator.SandboxCheckpo
 	// takes a full memory snapshot, on both the in-place and resume-fresh
 	// paths); before waitForAcquire so a grace wait never holds a start slot.
 	if graceMs := s.featureFlags.IntFlag(ctx, featureflags.PauseAdmissionGraceMs); graceMs >= 0 {
-		_, endAdmission := perftrace.Phase(ctx, "snapshot admission")
 		outcome, waited, admitErr := sbx.AwaitSnapshotAdmission(ctx, time.Duration(graceMs)*time.Millisecond, true)
-		endAdmission()
 		s.recordPauseAdmission(ctx, "checkpoint", outcome, waited)
 		switch {
 		case errors.Is(admitErr, sandbox.ErrSnapshotAdmissionPending):
@@ -1422,9 +1387,7 @@ func (s *Server) checkpointResumeFresh(ctx context.Context, sbx *sandbox.Sandbox
 	// Checkpoint resumes a fresh sandbox from the new build immediately, so the
 	// diff must be materialized synchronously — never defer the rootfs export
 	// here, and never maintain the paused sandbox.
-	snapCtx, endSnap := perftrace.Phase(ctx, "snapshot and cache")
-	res, err := s.snapshotAndCacheSandbox(snapCtx, sbx, in.GetBuildId(), in.GetMetadata(), storage.ObjectOriginSnapshotTemplate, false, false, false)
-	endSnap()
+	res, err := s.snapshotAndCacheSandbox(ctx, sbx, in.GetBuildId(), in.GetMetadata(), storage.ObjectOriginSnapshotTemplate, false, false, false)
 	if err != nil {
 		telemetry.ReportCriticalError(ctx, "error snapshotting sandbox for checkpoint", err, telemetry.WithSandboxID(in.GetSandboxId()))
 
@@ -1445,10 +1408,8 @@ func (s *Server) checkpointResumeFresh(ctx context.Context, sbx *sandbox.Sandbox
 	defer stopBodies()
 
 	// Get the template for resume
-	_, endGetTemplate := perftrace.Phase(ctx, "get checkpoint template")
 	template, err := s.templateCache.GetTemplate(ctx, in.GetBuildId(), true, false,
 		sbxtemplate.GetTemplateOpts{MaxSandboxLengthHours: sbx.Config.MaxSandboxLengthHours})
-	endGetTemplate()
 	if err != nil {
 		telemetry.ReportCriticalError(ctx, "error getting template for resume after checkpoint", err, telemetry.WithSandboxID(in.GetSandboxId()))
 
@@ -1465,9 +1426,8 @@ func (s *Server) checkpointResumeFresh(ctx context.Context, sbx *sandbox.Sandbox
 	// the API, routing catalog, and analytics) but with a fresh LifecycleID
 	// so the old sandbox's cleanup goroutine won't
 	// accidentally evict the resumed sandbox from the map.
-	resumeCtx, endResume := perftrace.Phase(ctx, "resume from checkpoint")
 	resumedSbx, err := s.sandboxFactory.ResumeSandbox(
-		resumeCtx,
+		ctx,
 		template,
 		sbx.Config,
 		sandbox.RuntimeMetadata{
@@ -1484,7 +1444,6 @@ func (s *Server) checkpointResumeFresh(ctx context.Context, sbx *sandbox.Sandbox
 		// Defer routing until after the upgrade's post-/init (markSandboxLive below).
 		sandbox.WithDeferredLiveRegistration(),
 	)
-	endResume()
 	if err != nil {
 		telemetry.ReportCriticalError(ctx, "error resuming sandbox after checkpoint", err, telemetry.WithSandboxID(in.GetSandboxId()))
 
@@ -1492,7 +1451,6 @@ func (s *Server) checkpointResumeFresh(ctx context.Context, sbx *sandbox.Sandbox
 	}
 
 	// Collect prefetch data immediately after resume while it's most accurate
-	_, endRegister := perftrace.Phase(ctx, "register resumed sandbox")
 	prefetchData, prefetchErr := resumedSbx.MemoryPrefetchData(ctx)
 	if prefetchErr != nil {
 		sbxlogger.I(resumedSbx).Warn(ctx, "failed to get prefetch data for checkpoint", zap.Error(prefetchErr))
@@ -1520,7 +1478,6 @@ func (s *Server) checkpointResumeFresh(ctx context.Context, sbx *sandbox.Sandbox
 	// Promote to the live registry now that any resume-time upgrade's post-/init
 	// has restored auth — the sandbox was resumed with routing deferred.
 	s.markSandboxLive(ctx, resumedSbx)
-	endRegister()
 
 	// Embed prefetch data into the metadata so it's uploaded with the snapshot files in a single pass.
 	if prefetchErr == nil {
@@ -1538,9 +1495,7 @@ func (s *Server) checkpointResumeFresh(ctx context.Context, sbx *sandbox.Sandbox
 
 	// On upload failure, tear down the resumed sandbox — without a persisted
 	// snapshot it cannot be paused or resumed later.
-	uploadCtx, endUpload := perftrace.Phase(ctx, "checkpoint upload")
-	defer endUpload()
-	if err := s.runCheckpointUpload(uploadCtx, resumedSbx, res, in, codes.Internal, func() {
+	if err := s.runCheckpointUpload(ctx, resumedSbx, res, in, codes.Internal, func() {
 		resumedSbx.SetStopReason(sandbox.StopReasonKilled)
 		s.sandboxFactory.Sandboxes.MarkStopping(ctx, resumedSbx.Runtime.SandboxID, resumedSbx.LifecycleID)
 		s.stopSandboxAsync(context.WithoutCancel(ctx), resumedSbx)
@@ -1660,15 +1615,11 @@ func (s *Server) snapshotAndCacheSandbox(
 		pauseOpts = append(pauseOpts, sandbox.WithMaintainSandbox())
 	}
 
-	pauseCtx, endPause := perftrace.Phase(ctx, "sbx.Pause")
-	snapshot, err := sbx.Pause(pauseCtx, meta, sandbox.SnapshotUseCasePause, pauseOpts...)
-	endPause()
+	snapshot, err := sbx.Pause(ctx, meta, sandbox.SnapshotUseCasePause, pauseOpts...)
 	if err != nil {
 		return nil, fmt.Errorf("error snapshotting sandbox: %w", err)
 	}
 
-	_, endCache := perftrace.Phase(ctx, "add snapshot to cache")
-	defer endCache()
 	err = s.templateCache.AddSnapshot(
 		ctx,
 		meta.Template.BuildID,
@@ -2419,23 +2370,6 @@ func envdUpgradeDeclineReason(sentUser string, workdirWithheld, envdPreserves bo
 	return ""
 }
 
-// beginPerf starts recording the phase times of one orchestrator request: the
-// start is when the gRPC layer began processing the request (see
-// perftrace.NewGRPCServerHandler), and the time until the handler is entered is
-// recorded as "grpc.server pre-handler".
-func beginPerf(ctx context.Context, op, sandboxID string, handlerStart time.Time) (context.Context, *perftrace.Recorder) {
-	perfStart, arrived := perftrace.ArrivalTime(ctx)
-	if !arrived {
-		perfStart = handlerStart
-	}
-	ctx, perf := perftrace.Begin(ctx, "orchestrator", op, sandboxID, perfStart)
-	if arrived {
-		perf.AddPhase("grpc.server pre-handler", perfStart, handlerStart)
-	}
-
-	return ctx, perf
-}
-
 // acquireCreateSlots takes the slots a create holds: an in-flight slot first
 // (E2B_MAX_INFLIGHT_CREATES), so that no request holds a starting slot while it
 // waits for an in-flight one, then a starting slot whose scope
@@ -2580,8 +2514,6 @@ func (s *Server) checkpointResumeSlot(ctx context.Context, in *orchestrator.Sand
 	if !checkpointSlotAtResume {
 		return ctx, func() {}, nil
 	}
-	_, endAcquire := perftrace.Phase(ctx, "acquire starting slot")
-	defer endAcquire()
 
 	waitCtx, cancel := context.WithTimeout(ctx, checkpointResumeSlotWait)
 	defer cancel()

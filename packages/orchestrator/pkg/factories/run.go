@@ -420,11 +420,6 @@ func run(config cfg.Config, opts Options) (success bool) {
 		}()
 	}
 
-	if usesSandboxRuntime {
-		// Checked again before resumes, also when it fails now.
-		sandbox.SetSharedGuestMemoryCheck(checkRunningKernelUffdHashFix, checkRunningKernelUffdHashFix())
-	}
-
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 

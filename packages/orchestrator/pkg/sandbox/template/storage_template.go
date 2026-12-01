@@ -21,7 +21,6 @@ import (
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/metadata"
 	"github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
-	"github.com/e2b-dev/infra/packages/shared/pkg/perftrace"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage/header"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
@@ -199,9 +198,7 @@ func (t *storageTemplate) Fetch(ctx context.Context, buildStore *build.DiffStore
 	})
 
 	wg.Go(func() error {
-		_, endHdr := perftrace.Phase(ctx, "template memfile wait header")
 		memHdr, hdrErr := t.memfileHeader.WaitWithContext(ctx)
-		endHdr()
 		if hdrErr != nil {
 			errMsg := fmt.Errorf("failed to resolve memfile header: %w", hdrErr)
 			if err := t.memfile.SetError(errMsg); err != nil {
@@ -211,7 +208,6 @@ func (t *storageTemplate) Fetch(ctx context.Context, buildStore *build.DiffStore
 			return nil
 		}
 
-		_, endStorage := perftrace.Phase(ctx, "template memfile new storage")
 		memfileStorage, memfileErr := NewStorage(
 			ctx,
 			buildStore,
@@ -221,7 +217,6 @@ func (t *storageTemplate) Fetch(ctx context.Context, buildStore *build.DiffStore
 			t.persistence,
 			t.metrics,
 		)
-		endStorage()
 
 		if memfileErr != nil {
 			errMsg := fmt.Errorf("failed to create memfile storage: %w", memfileErr)

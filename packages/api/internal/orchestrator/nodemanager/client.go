@@ -13,9 +13,7 @@ import (
 
 	"github.com/e2b-dev/infra/packages/api/internal/api"
 	"github.com/e2b-dev/infra/packages/api/internal/clusters"
-	"github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator"
 	orchestratorinfo "github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator-info"
-	"github.com/e2b-dev/infra/packages/shared/pkg/perftrace"
 )
 
 var OrchestratorToApiNodeStateMapper = map[orchestratorinfo.ServiceInfoStatus]api.NodeStatus{
@@ -39,9 +37,6 @@ func NewClient(tracerProvider trace.TracerProvider, meterProvider metric.MeterPr
 				otelgrpc.WithMeterProvider(meterProvider),
 			),
 		),
-		// Timing only: adds the request send and response receive times under
-		// the "node.SandboxCreate (gRPC)" phase (see perftrace).
-		grpc.WithStatsHandler(perftrace.NewGRPCClientHandler(orchestrator.SandboxService_Create_FullMethodName)),
 		grpc.WithKeepaliveParams(
 			keepalive.ClientParameters{
 				Time:                30 * time.Second, // Send ping every 30s

@@ -23,7 +23,6 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/e2b-dev/infra/packages/shared/pkg/fallback"
-	"github.com/e2b-dev/infra/packages/shared/pkg/perftrace"
 )
 
 // E2B_FC_SPAWNER=1 starts the Firecracker start chain from a small spawner
@@ -91,11 +90,6 @@ type spawnReply struct {
 	ID  uint64 `json:"id"`
 	Pid int    `json:"pid"`
 	Err string `json:"err,omitempty"`
-	// When the spawner read the request, started and ended the fork (Unix
-	// nanoseconds, the same clock as the orchestrator's on one host).
-	RecvNS int64 `json:"recv,omitempty"`
-	ForkNS int64 `json:"fork,omitempty"`
-	DoneNS int64 `json:"done,omitempty"`
 }
 
 func init() {
@@ -140,7 +134,6 @@ func serveSpawner(ctl *os.File) int {
 			// The orchestrator closed the socket.
 			return 0
 		}
-		recv := time.Now().UnixNano()
 
 		// Only take the descriptors here; parsing the request (mostly the
 		// environment) happens in its own goroutine, so that concurrent starts
@@ -157,11 +150,9 @@ func serveSpawner(ctl *os.File) int {
 			if err == nil {
 				err = json.Unmarshal(msg, &req)
 			}
-			reply := spawnReply{ID: req.ID, RecvNS: recv}
+			reply := spawnReply{ID: req.ID}
 			if err == nil {
-				reply.ForkNS = time.Now().UnixNano()
 				reply.Pid, err = spawnChild(req, files)
-				reply.DoneNS = time.Now().UnixNano()
 			}
 			for _, fd := range files {
 				unix.Close(fd)
@@ -629,26 +620,6 @@ func (s *spawnerClient) spawn(req spawnRequest, files []*os.File) (r spawnReply,
 	return r, true, nil
 }
 
-// spawnPhases records the spawner's steps of one start as children of the
-// phase ctx is in: from before the request to the spawner reading it, its
-// parsing, the fork and exec, and the reply.
-func spawnPhases(ctx context.Context, sentAt, gotAt time.Time, r spawnReply) {
-	if r.RecvNS == 0 || r.ForkNS == 0 || r.DoneNS == 0 {
-		return
-	}
-
-	marks := []time.Time{sentAt, time.Unix(0, r.RecvNS), time.Unix(0, r.ForkNS), time.Unix(0, r.DoneNS), gotAt}
-	for i := 1; i < len(marks); i++ {
-		if marks[i].Before(marks[i-1]) {
-			marks[i] = marks[i-1]
-		}
-	}
-	names := []string{"fc.spawner send+read", "fc.spawner parse", "fc.spawner fork+exec", "fc.spawner reply"}
-	for i, name := range names {
-		perftrace.AddChildPhase(ctx, name, marks[i], marks[i+1])
-	}
-}
-
 // spawnedCmd is a command started through the spawner: what exec.Cmd keeps
 // after Start, for a child it did not fork itself.
 type spawnedCmd struct {
@@ -666,9 +637,8 @@ type spawnedCmd struct {
 // read /dev/null and write to it, an output that is not an *os.File gets a
 // pipe copied to it, ExtraFiles follow as 3, 4, ..., and the child is killed
 // when execCtx ends. sent is false when the start failed before the request
-// was sent, and cmd can still be started with cmd.Start. The spawner's steps
-// are recorded as children of the phase ctx is in.
-func startSpawned(ctx context.Context, s *spawnerClient, cmd *exec.Cmd, execCtx context.Context) (sp *spawnedCmd, sent bool, err error) {
+// was sent, and cmd can still be started with cmd.Start.
+func startSpawned(s *spawnerClient, cmd *exec.Cmd, execCtx context.Context) (sp *spawnedCmd, sent bool, err error) {
 	if cmd.Err != nil {
 		return nil, false, cmd.Err
 	}
@@ -726,14 +696,12 @@ func startSpawned(ctx context.Context, s *spawnerClient, cmd *exec.Cmd, execCtx 
 		env = os.Environ()
 	}
 
-	sentAt := time.Now()
 	r, sent, err := s.spawn(spawnRequest{
 		Path:   cmd.Path,
 		Args:   cmd.Args,
 		Env:    dedupEnv(env),
 		Setsid: cmd.SysProcAttr != nil && cmd.SysProcAttr.Setsid,
 	}, files)
-	spawnPhases(ctx, sentAt, time.Now(), r)
 	// The child has its own copies now (or never will).
 	closeAll(childEnds)
 	if err != nil {
@@ -816,15 +784,14 @@ func dedupEnv(env []string) []string {
 }
 
 // startCmd starts the Firecracker start chain, through a spawner when
-// E2B_FC_SPAWNER is on and a spawner can be reached; ctx is the phase the
-// spawner's steps are recorded under.
+// E2B_FC_SPAWNER is on and a spawner can be reached.
 func (p *Process) startCmd(ctx context.Context) error {
 	if fcSpawners > 0 {
 		s, err := getSpawner()
 		if err == nil {
 			var sp *spawnedCmd
 			var sent bool
-			sp, sent, err = startSpawned(ctx, s, p.cmd, p.execCtx)
+			sp, sent, err = startSpawned(s, p.cmd, p.execCtx)
 			if err == nil {
 				p.spawned = sp
 

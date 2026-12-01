@@ -92,7 +92,6 @@ var switchSpecs = map[string]switchSpec{
 	"E2B_PAGE_COPY_CGO":             {kind: kindOne},
 	"E2B_NUMA_TEMPLATE_MIRROR":      {kind: kindOne},
 	"E2B_NUMA_SPREAD_WORKERS":       {kind: kindOne},
-	"E2B_KERNEL_HAS_UFFD_HASH_FIX":  {kind: kindOne},
 	"E2B_MEMFD_COPY_PWRITE":         {kind: kindOne},
 	"E2B_MEMFD_COPY_SPLICE":         {kind: kindOne},
 	"E2B_MEMFD_COPY_SPLICE_MAX":     {kind: kindInt, needs: []string{"E2B_MEMFD_COPY_SPLICE"}},
@@ -117,9 +116,6 @@ var switchSpecs = map[string]switchSpec{
 	// Read by Firecracker
 	"FC_SNAPSHOT_SKIP_FSYNC": {kind: kindOne},
 	"FC_PREGROW_STACK_KB":    {kind: kindInt},
-	// Tracing
-	"PERF_TRACE":         {kind: kindTruthy},
-	"PERF_TRACE_VERBOSE": {kind: kindOne},
 	// Feature flags without LaunchDarkly
 	"E2B_FF_OVERRIDES":                     {kind: kindAny},
 	"E2B_FF_OVERRIDES_FILE":                {kind: kindAny},

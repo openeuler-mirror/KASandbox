@@ -28,7 +28,6 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	"github.com/e2b-dev/infra/packages/shared/pkg/middleware/otel/joined"
-	"github.com/e2b-dev/infra/packages/shared/pkg/perftrace"
 	sandbox_network "github.com/e2b-dev/infra/packages/shared/pkg/sandbox-network"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
 	ut "github.com/e2b-dev/infra/packages/shared/pkg/utils"
@@ -195,9 +194,7 @@ func (o *Orchestrator) CreateSandbox(
 	totalConcurrentInstances := team.Limits.SandboxConcurrency
 
 	// Check if team has reached max instances
-	_, endReserve := perftrace.Phase(ctx, "sandboxStore.Reserve")
 	finishStart, waitForStart, err := o.sandboxStore.Reserve(ctx, team.Team.ID, sandboxID, int(totalConcurrentInstances))
-	endReserve()
 	if err != nil {
 		var limitErr *sandbox.LimitExceededError
 
@@ -260,7 +257,6 @@ func (o *Orchestrator) CreateSandbox(
 
 	telemetry.ReportEvent(ctx, "Reserved sandbox for team")
 	defer func() {
-		_, endFinishStart := perftrace.Phase(ctx, "sandboxStore.finishStart")
 		// Don't change this handling
 		// https://go.dev/play/p/4oy02s7BDMc
 		if apiErr != nil {
@@ -268,10 +264,8 @@ func (o *Orchestrator) CreateSandbox(
 		} else {
 			finishStart(sbx, nil)
 		}
-		endFinishStart()
 	}()
 
-	_, endBuildRequest := perftrace.Phase(ctx, "build SandboxCreateRequest")
 	sbxData, fetchErr := getSandboxData(ctx)
 	if fetchErr != nil {
 		return sandbox.Sandbox{}, fetchErr
@@ -368,9 +362,7 @@ func (o *Orchestrator) CreateSandbox(
 		// byte-identical to before the field existed.
 		sbxRequest.FilesystemBoot = new(true)
 	}
-	endBuildRequest()
 
-	_, endPrepare := perftrace.Phase(ctx, "placement.prepare")
 	cpuRequirement := o.resolveCPURequirement(ctx, sandboxID, team, sbxData)
 	// Recorded before placement runs: a placement the pin starved is the case
 	// worth querying.
@@ -392,7 +384,6 @@ func (o *Orchestrator) CreateSandbox(
 	clusterNodes := o.GetClusterNodes(nodeClusterID)
 
 	allLabels, labelFilteringEnabled := o.generateRequiredNodeLabels(ctx, sandboxID, team, sbxData)
-	endPrepare()
 
 	placed, err := placement.PlaceSandbox(ctx, o.placementAlgorithm, clusterNodes, node, sbxRequest, cpuRequirement, labelFilteringEnabled, allLabels)
 	if err != nil {
@@ -503,9 +494,7 @@ func (o *Orchestrator) CreateSandbox(
 		}
 	}
 
-	_, endStoreAdd := perftrace.Phase(ctx, "sandboxStore.Add")
 	err = o.sandboxStore.Add(ctx, sbx, &creationMeta)
-	endStoreAdd()
 	if err != nil {
 		telemetry.ReportError(ctx, "failed to add sandbox to store", err)
 

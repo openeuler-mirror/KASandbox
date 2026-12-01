@@ -51,87 +51,11 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	sbxlogger "github.com/e2b-dev/infra/packages/shared/pkg/logger/sandbox"
 	"github.com/e2b-dev/infra/packages/shared/pkg/numaspread"
-	"github.com/e2b-dev/infra/packages/shared/pkg/perftrace"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage/header"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
 	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
 )
-
-// sharedGuestMemoryWarning logs once that the flags asking for shared guest
-// memory are ignored.
-var sharedGuestMemoryWarning sync.Once
-
-// sharedGuestMemoryRecheck bounds how often the kernel check is run again.
-const sharedGuestMemoryRecheck = 5 * time.Second
-
-var sharedGuestMemoryCheck struct {
-	check atomic.Pointer[func() error]
-
-	mu  sync.Mutex
-	at  time.Time
-	err error
-}
-
-// SetSharedGuestMemoryCheck registers check, the check of the running kernel
-// that a resume sharing guest memory (the memfd backend, uffd-minor) needs,
-// with startErr, what it found at start. On a kernel that lacks the hugetlb
-// fault mutex fix and its live patch, UFFDIO_CONTINUE and a UFFDIO_COPY into
-// the shared memfd can both leave a vCPU asleep on a page cache folio lock;
-// private hugetlb pages never enter the page cache, so a resume there keeps
-// guest memory private and installs pages with UFFDIO_COPY, whatever the
-// flags say. A resume that would share guest memory runs the check again, at
-// most every sharedGuestMemoryRecheck, whatever it found at start: the
-// klp_uffd_hash live patch can be enabled after the start, which no longer
-// takes a restart, or replaced (an atomic-replace cumulative patch without
-// it) or disabled while the orchestrator runs. Sandboxes already resumed keep
-// what they have. Call it before the first resume.
-func SetSharedGuestMemoryCheck(check func() error, startErr error) {
-	c := &sharedGuestMemoryCheck
-	c.mu.Lock()
-	c.at, c.err = time.Now(), startErr
-	c.mu.Unlock()
-	c.check.Store(&check)
-}
-
-// sharedGuestMemoryRecheckErr returns the latest result of the registered
-// check, run again when it is older than sharedGuestMemoryRecheck, and logs
-// when the answer changes.
-func sharedGuestMemoryRecheckErr(ctx context.Context) error {
-	p := sharedGuestMemoryCheck.check.Load()
-	if p == nil {
-		return nil
-	}
-
-	c := &sharedGuestMemoryCheck
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if !c.at.IsZero() && time.Since(c.at) < sharedGuestMemoryRecheck {
-		return c.err
-	}
-	err := (*p)()
-	switch {
-	case err != nil && c.err == nil:
-		logger.L().Error(ctx, "the kernel no longer passes the hugetlb fault mutex check: later resumes keep guest memory private "+
-			"and install pages with UFFDIO_COPY, whatever use-memfd and uffd-minor say", zap.Error(err))
-	case err == nil && c.err != nil:
-		logger.L().Warn(ctx, "the kernel passes the hugetlb fault mutex check again: use-memfd and uffd-minor take effect")
-	}
-	c.at, c.err = time.Now(), err
-
-	return err
-}
-
-// warnSharedGuestMemoryDisabled logs once that the use-memfd and uffd-minor
-// flags are ignored, why, and what lets them take effect.
-func warnSharedGuestMemoryDisabled(ctx context.Context, reason error) {
-	sharedGuestMemoryWarning.Do(func() {
-		logger.L().Warn(ctx, "use-memfd and uffd-minor are ignored: guest memory stays private and pages are "+
-			"installed with UFFDIO_COPY; to use them, run a kernel with the hugetlb fault mutex fix 0217c7fb4de4 "+
-			"or enable a live patch named klp_uffd_hash that carries it (checked again before resumes, at most every 5 s)",
-			zap.Error(reason))
-	})
-}
 
 var (
 	meter                         = otel.Meter("github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox")
@@ -1030,7 +954,7 @@ func (f *Factory) CreateSandbox(
 	ipsPromise := getNetworkSlot(ctx, f.networkPool, f.config.NetworkConfig, cleanup, config.Network, config.RuntimeNetwork, f.Sandboxes.NetworkReleased, runtime.SandboxType.EgressClass())
 
 	sandboxFiles := template.Files().NewSandboxFiles(runtime.SandboxID)
-	cleanup.Add(ctx, traced("cleanup files", cleanupFiles(f.config, sandboxFiles)))
+	cleanup.Add(ctx, cleanupFiles(f.config, sandboxFiles))
 
 	rootFS, err := template.Rootfs()
 	if err != nil {
@@ -1099,9 +1023,9 @@ func (f *Factory) CreateSandbox(
 	cgroupHandle, cgroupFD := createCgroup(ctx, f.cgroupManager, sandboxFiles.SandboxCgroupName())
 	defer releaseCgroupFD(ctx, cgroupHandle, runtime.SandboxID)
 
-	cleanup.Add(ctx, traced("cgroup remove", func(ctx context.Context) error {
+	cleanup.Add(ctx, func(ctx context.Context) error {
 		return cleanup.deferUntilFCExit(ctx, cgroupHandle.Remove)
-	}))
+	})
 
 	vmmConfig := vmm.VMMConfig{
 		Type:           config.VMM.Type,
@@ -1207,11 +1131,11 @@ func (f *Factory) CreateSandbox(
 	}
 
 	f.Sandboxes.AssignNetwork(ctx, sbx)
-	cleanup.Add(ctx, traced("mark stopping", func(ctx context.Context) error {
+	cleanup.Add(ctx, func(ctx context.Context) error {
 		f.Sandboxes.MarkStopping(ctx, runtime.SandboxID, sbx.LifecycleID)
 
 		return nil
-	}))
+	})
 
 	// Do not move this call: it must run after AssignNetwork above and
 	// before fcHandle.Create below, so OnNetworkAssign always runs before
@@ -1221,13 +1145,13 @@ func (f *Factory) CreateSandbox(
 	initializeHostStatsCollector(execCtx, sbx, runtime, config, f.hostStatsDelivery)
 
 	// Collect a final stats sample on cleanup while the cgroup is still alive.
-	cleanup.Add(ctx, traced("host stats stop", func(ctx context.Context) error {
+	cleanup.Add(ctx, func(ctx context.Context) error {
 		if sbx.hostStatsCollector != nil {
 			sbx.hostStatsCollector.Stop(ctx)
 		}
 
 		return nil
-	}))
+	})
 
 	freePageHinting := fc.FCSupportsFreePageHinting(config.FirecrackerConfig.FirecrackerVersion) && config.FreePageHinting
 
@@ -1486,10 +1410,6 @@ func (f *Factory) resumeSandbox(
 	defer span.End()
 	defer handleSpanError(span, &e)
 
-	// The total time of ResumeSandbox; every phase below is a child of it.
-	ctx, endTotal := perftrace.Phase(ctx, "total")
-	defer endTotal()
-
 	var ropts resumeOptions
 	for _, opt := range opts {
 		opt(&ropts)
@@ -1514,10 +1434,9 @@ func (f *Factory) resumeSandbox(
 	tFiles := time.Now()
 	tEnvd := time.Now()
 	sandboxFiles := t.Files().NewSandboxFiles(runtime.SandboxID)
-	cleanup.Add(ctx, traced("cleanup files", cleanupFiles(f.config, sandboxFiles)))
+	cleanup.Add(ctx, cleanupFiles(f.config, sandboxFiles))
 
 	zap.L().Sugar().Debugf("[ResumeSandbox] new sandbox files cost: %.3f ms, traceID=%s", time.Since(tFiles).Seconds()*1000, traceID)
-	perftrace.AddChildPhase(ctx, "new sandbox files", tFiles, time.Now())
 	telemetry.ReportEvent(ctx, "created sandbox files")
 
 	// Identity shared by everything this resume logs on the sandbox's behalf:
@@ -1535,7 +1454,6 @@ func (f *Factory) resumeSandbox(
 		memfile = ropts.mirror(memfile, t)
 
 		zap.L().Sugar().Debugf("[ResumeSandbox] t.Memfile cost: %.3f ms, traceID=%s", time.Since(tMemfile).Seconds()*1000, traceID)
-		perftrace.AddChildPhase(ctx, "t.Memfile", tMemfile, time.Now())
 		telemetry.ReportEvent(ctx, "got template memfile")
 
 		return uffd.New(memfile, fcUffdPath, sbxLogger), nil
@@ -1699,7 +1617,6 @@ func (f *Factory) resumeSandbox(
 		}
 
 		zap.L().Sugar().Debugf("[ResumeSandbox] create NBD providers cost: %.3f ms, traceID=%s", time.Since(tNBD).Seconds()*1000, traceID)
-		perftrace.AddChildPhase(ctx, "create NBD providers", tNBD, time.Now())
 		gateRootfsOnFCExit(overlay, cleanup)
 
 		// Start before Add: Add runs the close at once after a failed resume.
@@ -1709,7 +1626,7 @@ func (f *Factory) resumeSandbox(
 				sbxLogger.Error(ctx, "rootfs overlay error", zap.Error(runErr))
 			}
 		}()
-		cleanup.Add(ctx, traced("rootfs close", overlay.Close))
+		cleanup.Add(ctx, overlay.Close)
 
 		telemetry.ReportEvent(ctx, "created rootfs overlay")
 
@@ -1734,16 +1651,13 @@ func (f *Factory) resumeSandbox(
 		}
 
 		zap.L().Sugar().Debugf("[ResumeSandbox] serveMemory (uffd start) cost: %.3f ms, traceID=%s", time.Since(tServe).Seconds()*1000, traceID)
-		perftrace.AddChildPhase(ctx, "serveMemory (uffd start)", tServe, time.Now())
 		telemetry.ReportEvent(ctx, "started serving memory")
 
 		return struct{}{}, nil
 	})
 
 	// Wait for all resources to be initialized
-	_, endWaitSlot := perftrace.Phase(ctx, "wait network slot")
 	ips, err := ipsPromise.Wait(ctx)
-	endWaitSlot()
 	if err != nil {
 		return nil, fmt.Errorf("failed to get network slot: %w", err)
 	}
@@ -1774,31 +1688,23 @@ func (f *Factory) resumeSandbox(
 		telemetry.ReportEvent(ctx, "flushed conntrack for resumed sandbox")
 	}
 
-	_, endWaitOverlay := perftrace.Phase(ctx, "wait rootfs overlay")
 	overlay, err := overlayPromise.Wait(ctx)
-	endWaitOverlay()
 	if err != nil {
 		return nil, err
 	}
 
-	_, endWaitMemory := perftrace.Phase(ctx, "wait memory init")
 	_, err = memoryPromise.Wait(ctx)
-	endWaitMemory()
 	if err != nil {
 		return nil, err
 	}
 	// ==== END of resources initialization ====
 
-	_, endRootfs := perftrace.Phase(ctx, "t.Rootfs")
 	rootfs, err := t.Rootfs()
-	endRootfs()
 	if err != nil {
 		return nil, fmt.Errorf("failed to get rootfs overlay: %w", err)
 	}
 
-	_, endMetadata := perftrace.Phase(ctx, "get template metadata")
 	meta, err := t.Metadata()
-	endMetadata()
 	if err != nil {
 		return nil, fmt.Errorf("failed to get metadata: %w", err)
 	}
@@ -1844,14 +1750,12 @@ func (f *Factory) resumeSandbox(
 	}
 
 	// Create cgroup for sandbox resource accounting
-	_, endCgroup := perftrace.Phase(ctx, "create cgroup")
 	cgroupHandle, cgroupFD := createCgroup(ctx, f.cgroupManager, sandboxFiles.SandboxCgroupName())
-	endCgroup()
 	defer releaseCgroupFD(ctx, cgroupHandle, runtime.SandboxID)
 
-	cleanup.Add(ctx, traced("cgroup remove", func(ctx context.Context) error {
+	cleanup.Add(ctx, func(ctx context.Context) error {
 		return cleanup.deferUntilFCExit(ctx, cgroupHandle.Remove)
-	}))
+	})
 
 	vmmConfig := vmm.VMMConfig{
 		Type:           config.VMM.Type,
@@ -1861,9 +1765,8 @@ func (f *Factory) resumeSandbox(
 		AndroidVersion: config.VMM.AndroidVersion,
 	}
 	vmmFactory := newVMMProcessFactory(vmmConfig.Type)
-	newProcessCtx, endNewProcess := perftrace.Phase(ctx, "fc.NewProcess")
 	fcHandle, fcErr := vmmFactory.NewProcess(
-		newProcessCtx,
+		ctx,
 		execCtx,
 		f.config,
 		ips,
@@ -1877,7 +1780,6 @@ func (f *Factory) resumeSandbox(
 			BuildID:         rootfs.Header().Metadata.BaseBuildId.String(),
 		}),
 	)
-	endNewProcess()
 	if fcErr != nil {
 		return nil, fmt.Errorf("failed to create VMM: %w", fcErr)
 	}
@@ -1919,29 +1821,20 @@ func (f *Factory) resumeSandbox(
 	// must not keep its netns fd and TAP queue.
 	cleanup.AddNoContext(ctx, func() error { releaseStartFiles(fcHandle); return nil })
 
-	// "resume VM" covers the time from the FC process object being ready until
-	// the VM runs again; the phases in fcHandle.Resume nest under it through
-	// resumeCtx.
-	resumeCtx, endResumeVM := perftrace.Phase(ctx, "resume VM")
-
 	resumeThrottleConfig := featureflags.GetTCPFirewallEgressThrottleConfig(ctx, f.featureFlags)
 	resumeDriveThrottleConfig := featureflags.GetBlockDriveThrottleConfig(ctx, f.featureFlags)
 
 	telemetry.ReportEvent(ctx, "created FC process")
 
 	// todo: check if kernel, firecracker, and envd versions exist
-	_, endSnapfile := perftrace.Phase(resumeCtx, "t.Snapfile")
 	snapfile, err := t.Snapfile()
-	endSnapfile()
 	if err != nil {
 		return nil, fmt.Errorf("failed to get snapfile: %w", err)
 	}
 
 	telemetry.ReportEvent(ctx, "got snapfile")
 
-	_, endWaitUffd := perftrace.Phase(resumeCtx, "wait uffd promise")
 	fcUffd, err := uffdPromise.Wait(ctx)
-	endWaitUffd()
 	if err != nil {
 		return nil, fmt.Errorf("failed to get uffd: %w", err)
 	}
@@ -1996,21 +1889,12 @@ func (f *Factory) resumeSandbox(
 	// Back the guest memory with a memfd, and tell fcUffd whether to install
 	// the pages with uffd-minor. uffd-minor needs the memfd as well: the
 	// handler writes the pages into it. A resume started while others are in
-	// flight keeps the memfd but copies the pages (see minorAllowed). A kernel
-	// that fails the check of SetSharedGuestMemoryCheck turns both off. The
-	// flags come first: only then are the kernel and the Firecracker binary
-	// looked at.
+	// flight keeps the memfd but copies the pages (see minorAllowed). The
+	// flags come first: only then is the Firecracker binary looked at.
 	ld := sandboxLDContext(runtime, config)
 	useMinor := f.featureFlags.BoolFlag(ctx, featureflags.UffdMinorFlag, ld)
 	useMemfd := useMinor || f.featureFlags.BoolFlag(ctx, featureflags.UseMemFdFlag, ld)
 	privateBecause := "flags"
-	if useMemfd {
-		if err := sharedGuestMemoryRecheckErr(ctx); err != nil {
-			warnSharedGuestMemoryDisabled(ctx, err)
-			useMinor, useMemfd = false, false
-			privateBecause = "kernel"
-		}
-	}
 	if useMemfd && !fc.FCSupportsMemfd(config.FirecrackerConfig.FirecrackerVersion, config.FirecrackerConfig.FirecrackerPath(f.config)) {
 		useMemfd, privateBecause = false, "firecracker"
 	}
@@ -2065,23 +1949,23 @@ func (f *Factory) resumeSandbox(
 	// This is to prevent race condition of reporting unhealthy sandbox
 	sbx.Checks = NewChecks(sbx)
 
-	cleanup.AddPriority(ctx, traced("stop sandbox", func(ctx context.Context) error {
+	cleanup.AddPriority(ctx, func(ctx context.Context) error {
 		// The prefetch cancel registered earlier runs only after this handler.
 		cancelPrefetch()
 
 		// Stop the sandbox first if it is still running, otherwise do nothing
 		return sbx.Stop(ctx)
-	}))
+	})
 
 	// Register the sandbox IP before Resume so it is findable by source address
 	// during the resume (e.g. for TCP firewall lookups). On failure the deferred cleanup
 	// will remove it.
 	f.Sandboxes.AssignNetwork(ctx, sbx)
-	cleanup.Add(ctx, traced("mark stopping", func(ctx context.Context) error {
+	cleanup.Add(ctx, func(ctx context.Context) error {
 		f.Sandboxes.MarkStopping(ctx, runtime.SandboxID, sbx.LifecycleID)
 
 		return nil
-	}))
+	})
 
 	reason := NetworkAssignReasonResume
 	if ropts.skipLiveRegistration {
@@ -2100,15 +1984,15 @@ func (f *Factory) resumeSandbox(
 	}
 
 	// Collect a final stats sample on cleanup while the cgroup is still alive.
-	cleanup.Add(ctx, traced("host stats stop", func(ctx context.Context) error {
+	cleanup.Add(ctx, func(ctx context.Context) error {
 		if sbx.hostStatsCollector != nil {
 			sbx.hostStatsCollector.Stop(ctx)
 		}
 
 		return nil
-	}))
+	})
 
-	uffdStartCtx, cancelUffdStartCtx := context.WithCancelCause(resumeCtx)
+	uffdStartCtx, cancelUffdStartCtx := context.WithCancelCause(ctx)
 	defer cancelUffdStartCtx(errors.New("uffd finished starting"))
 	go func() {
 		uffdWaitErr := fcUffd.Exit().Wait()
@@ -2138,7 +2022,6 @@ func (f *Factory) resumeSandbox(
 			Bandwidth: fc.TokenBucketConfig(resumeDriveThrottleConfig.Bandwidth),
 		},
 	)
-	endResumeVM()
 
 	if fcStartErr != nil {
 		return nil, fmt.Errorf("failed to start FC: %w", fcStartErr)
@@ -2154,13 +2037,11 @@ func (f *Factory) resumeSandbox(
 	} else {
 		telemetry.ReportEvent(execCtx, "waiting for envd")
 
-		_, endWaitEnvd := perftrace.Phase(ctx, "wait envd ready")
 		err = sbx.WaitForEnvd(
 			ctx,
 			StartTypeResume,
 			f.GetEnvdTimeout(ctx),
 		)
-		endWaitEnvd()
 		if err != nil {
 			return nil, fmt.Errorf("failed to wait for sandbox start: %w", err)
 		}
@@ -2212,8 +2093,8 @@ func (f *Factory) resumeSandbox(
 
 // resumeMemoryModeCounter counts the resumes by how their guest memory is
 // backed, so that a node that quietly runs on another path than its flags
-// ask for (the kernel check fails, the Firecracker lacks the memfd backend,
-// too many resumes in flight for uffd-minor) shows it.
+// ask for (the Firecracker lacks the memfd backend, too many resumes in
+// flight for uffd-minor) shows it.
 var resumeMemoryModeCounter = utils.Must(otel.Meter("github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox").
 	Int64Counter("orchestrator.resume.memory_mode",
 		metric.WithDescription("Resumes by guest memory backing: mode memfd-minor, memfd-copy or private, and why")))
@@ -2222,7 +2103,7 @@ var resumeMemoryModeCounter = utils.Must(otel.Meter("github.com/e2b-dev/infra/pa
 // memfd-minor, memfd-copy or private; reason says why a resume is not on
 // memfd-minor: "flags" (not asked for), "minor-busy" (uffd-minor asked for,
 // too many resumes in flight), or, for private memory asked to be shared,
-// "kernel" or "firecracker".
+// "firecracker".
 func resumeMemoryMode(memfd, wantMinor, minor bool, privateBecause string) (mode, reason string) {
 	switch {
 	case minor:
@@ -2313,9 +2194,7 @@ func (s *Sandbox) doStop(ctx context.Context) error {
 		}
 	}
 
-	_, endFcStop := perftrace.Phase(ctx, "fc stop")
 	deferred, fcStopErr := s.stopFCUntilPauseBurst(ctx, pauseBurst)
-	endFcStop()
 	if fcStopErr != nil {
 		errs = append(errs, fmt.Errorf("failed to stop FC: %w", fcStopErr))
 	}
@@ -2324,9 +2203,7 @@ func (s *Sandbox) doStop(ctx context.Context) error {
 		return errors.Join(errs...)
 	}
 
-	_, endCgroupKill := perftrace.Phase(ctx, "cgroup kill")
 	cgroupKillErr := s.cgroupHandle.Kill(ctx)
-	endCgroupKill()
 	if cgroupKillErr != nil {
 		errs = append(errs, fmt.Errorf("failed to kill sandbox cgroup: %w", cgroupKillErr))
 	}
@@ -2335,17 +2212,13 @@ func (s *Sandbox) doStop(ctx context.Context) error {
 	// must still run if the wait context is canceled so UFFD can exit.
 	// FC's own exit error is reported via the exit waiters, not as a stop
 	// failure, so only a canceled wait counts as an error here.
-	_, endWaitExit := perftrace.Phase(ctx, "wait fc exit")
 	select {
 	case <-s.process.Exit().Done():
 	case <-ctx.Done():
 		errs = append(errs, fmt.Errorf("failed waiting for FC exit: %w", ctx.Err()))
 	}
-	endWaitExit()
 
-	_, endUffdStop := perftrace.Phase(ctx, "uffd stop")
 	uffdStopErr := s.Resources.memory.Stop()
-	endUffdStop()
 	if uffdStopErr != nil {
 		errs = append(errs, fmt.Errorf("failed to stop uffd: %w", uffdStopErr))
 	}
@@ -2507,10 +2380,7 @@ func (s *Sandbox) Pause(
 	// Server.Pause additionally checks this BEFORE arming its teardown, so a
 	// latched error fails a plain pause cleanly instead of destroying the
 	// sandbox with nothing persisted.
-	_, endWaitSeals := perftrace.Phase(ctx, "wait previous seals")
 	if err := s.waitForRootfsSeal(ctx); err != nil {
-		endWaitSeals()
-
 		return nil, fmt.Errorf("previous rootfs seal did not complete: %w", err)
 	}
 
@@ -2526,11 +2396,8 @@ func (s *Sandbox) Pause(
 	// between here and the dirty readout can install a new window (windows
 	// are only installed further down this same function).
 	if err := s.waitForMemorySeal(ctx); err != nil {
-		endWaitSeals()
-
 		return nil, fmt.Errorf("previous memory capture did not complete: %w", err)
 	}
-	endWaitSeals()
 
 	// Stop the health check before pausing the VM
 	s.Checks.Stop()
@@ -2538,9 +2405,7 @@ func (s *Sandbox) Pause(
 	// Best-effort pre-pause guest reclaim (fstrim, sync, drop_caches,
 	// compact_memory) on the live VM via envd. Per-step caps are LD-flag-driven;
 	// all default to 0 which disables the chain entirely. Non-fatal.
-	_, endReclaim := perftrace.Phase(ctx, "stop checks and reclaim")
 	s.bestEffortReclaim(ctx)
-	endReclaim()
 	// reclaim freezes user cgroups; if pause/snapshot fails the sandbox stays
 	// live, so unfreeze on error to avoid a permanently frozen live VM.
 	// Only runs via cleanup.Run on the error path; success leaves the frozen
@@ -2703,9 +2568,7 @@ func (s *Sandbox) Pause(
 		// Destroy path: no resume cleanup exists (resumeOnError is false), so
 		// the ambiguity above has no consumer; keep the plain request-scoped
 		// call.
-		_, endFcPause := perftrace.Phase(ctx, "fc pause vm")
 		err := s.process.Pause(ctx)
-		endFcPause()
 		if err != nil {
 			return nil, fmt.Errorf("failed to pause VM: %w", err)
 		}
@@ -2733,9 +2596,7 @@ func (s *Sandbox) Pause(
 	// CreateSnapshot also drains and flushes the virtio disk in our custom FC, so
 	// it runs even for a filesystem-only pause (which needs the disk flush); the
 	// resulting snapfile is just not uploaded in that case.
-	_, endCreateSnap := perftrace.Phase(ctx, "fc create snapshot")
 	err = s.process.CreateSnapshot(ctx, snapfile.Path())
-	endCreateSnap()
 	if err != nil {
 		return nil, fmt.Errorf("error creating snapshot: %w", err)
 	}
@@ -2759,16 +2620,14 @@ func (s *Sandbox) Pause(
 	// invoked after the guest has resumed in place (next to startSeal).
 	var startMemSeal func(context.Context)
 	if !pauseOpts.filesystemSnapshot {
-		memCtx, endMem := perftrace.Phase(ctx, "process memory")
 		// The memory export of a pause runs on the sandbox's home node, and an
 		// in-place checkpoint splices without the bound
 		// (E2B_INPLACE_SPLICE_UNBOUNDED).
-		memCtx = s.numaHome.With(memCtx)
+		memCtx := s.numaHome.With(ctx)
 		if pauseOpts.maintainSandbox && inPlaceSpliceUnbounded {
 			memCtx = block.WithSpliceUnbounded(memCtx)
 		}
 		mem, startMemSeal, err = s.processMemorySnapshot(memCtx, buildID, pauseOpts.maintainSandbox, cleanup)
-		endMem()
 		if err != nil {
 			return nil, err
 		}
@@ -2783,15 +2642,13 @@ func (s *Sandbox) Pause(
 		startSeal func(context.Context)
 	)
 
-	rootfsCtx, endRootfs := perftrace.Phase(ctx, "process rootfs")
 	rootfsDiff, rootfsHeader, startSeal, err = s.processRootfsSnapshot(
-		rootfsCtx,
+		ctx,
 		buildID,
 		originalRootfs.Header(),
 		&pauseOpts,
 		cleanup,
 	)
-	endRootfs()
 	if err != nil {
 		return nil, fmt.Errorf("error while post processing: %w", err)
 	}
@@ -2812,9 +2669,7 @@ func (s *Sandbox) Pause(
 	metadataFileLink := template.NewLocalFileLink(cachePaths.CacheMetadata())
 	cleanup.AddNoContext(ctx, metadataFileLink.Close)
 
-	_, endMeta := perftrace.Phase(ctx, "write metadata")
 	err = m.ToCacheFile(metadataFileLink.Path())
-	endMeta()
 	if err != nil {
 		return nil, err
 	}
@@ -4685,7 +4540,7 @@ func getNetworkSlot(
 			return nil, fmt.Errorf("failed to get network slot: %w", err)
 		}
 
-		cleanup.Add(ctx, traced("return network slot", func(ctx context.Context) error {
+		cleanup.Add(ctx, func(ctx context.Context) error {
 			ctx, span := tracer.Start(ctx, "clean network-slot")
 			defer span.End()
 
@@ -4694,7 +4549,7 @@ func getNetworkSlot(
 			return cleanup.deferUntilFCExit(ctx, func(ctx context.Context) error {
 				return networkPool.ReturnAsync(ctx, slot, networkReleased, network.ReturnDelay)
 			})
-		}))
+		})
 
 		return slot, nil
 	})

@@ -11,7 +11,6 @@ import (
 
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/build"
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
-	"github.com/e2b-dev/infra/packages/shared/pkg/perftrace"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
 	headers "github.com/e2b-dev/infra/packages/shared/pkg/storage/header"
 )
@@ -44,9 +43,7 @@ func (u *Upload) StartBodies(ctx context.Context) bool {
 	u.bodies = b
 	go func() {
 		defer close(b.done)
-		_, end := perftrace.Phase(ctx, "upload bodies early")
 		b.err = u.runV3Bodies(ctx)
-		end()
 	}()
 
 	return true
@@ -146,9 +143,7 @@ func (u *Upload) runV3Bodies(ctx context.Context) error {
 			return nil
 		}
 
-		_, endHeader := perftrace.Phase(egCtx, "upload wait memfile header")
 		h, err := u.snap.MemorySnapshot.DiffHeader.WaitWithContext(egCtx)
-		endHeader()
 		if err != nil {
 			return fmt.Errorf("wait memfile diff header: %w", err)
 		}
@@ -157,9 +152,7 @@ func (u *Upload) runV3Bodies(ctx context.Context) error {
 		if err != nil {
 			return fmt.Errorf("memfile stat: %w", err)
 		}
-		_, endStore := perftrace.Phase(egCtx, "upload store memfile")
 		_, _, err = storage.UploadFramed(egCtx, u.store, u.paths.Memfile(), memfilePath, storage.WithMetadata(u.layerSizeMetadata(h)))
-		endStore()
 		if err != nil {
 			return err
 		}

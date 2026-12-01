@@ -19,7 +19,6 @@ import (
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/nbd"
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
-	"github.com/e2b-dev/infra/packages/shared/pkg/perftrace"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage/header"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
 	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
@@ -108,20 +107,14 @@ func (o *NBDProvider) ejectAndStopSandbox(
 	ctx context.Context,
 	closeSandbox func(ctx context.Context) error,
 ) (*block.Cache, error) {
-	_, endEject := perftrace.Phase(ctx, "eject cache")
 	cache, err := o.overlay.EjectCache()
-	endEject()
 	if err != nil {
 		return nil, fmt.Errorf("error ejecting cache: %w", err)
 	}
 
-	// The stop runs in another goroutine; its steps go under this phase.
-	stopCtx, endStop := perftrace.Phase(ctx, "stop sandbox and release device")
-	defer endStop()
-
 	// the error is already logged in go routine in SandboxCreate handler
 	go func() {
-		err := closeSandbox(stopCtx)
+		err := closeSandbox(ctx)
 		if err != nil {
 			logger.L().Error(ctx, "error stopping sandbox on cow export", zap.Error(err))
 		}
@@ -167,8 +160,6 @@ func (o *NBDProvider) ExportDiff(
 		return nil, err
 	}
 
-	_, endExport := perftrace.Phase(ctx, "export cache diff")
-	defer endExport()
 	m, err := cache.ExportToDiff(ctx, out)
 	if err != nil {
 		// Close the cache to avoid leaking the mmaped memory. Log an error
@@ -283,7 +274,6 @@ func (o *NBDProvider) Close(ctx context.Context) error {
 
 	async := nbd.AsyncTeardown()
 
-	_, endSync := perftrace.Phase(ctx, "cow sync")
 	var err error
 	if async && nbd.SkipFlushBuf() {
 		// With the background teardown and E2B_NBD_SKIP_FLUSHBUF only fsync,
@@ -298,23 +288,20 @@ func (o *NBDProvider) Close(ctx context.Context) error {
 	} else {
 		err = o.sync(ctx)
 	}
-	endSync()
 	flushErr := err
 	if err != nil {
 		errs = append(errs, fmt.Errorf("error flushing cow device: %w", err))
 	}
 
-	mntCtx, endMnt := perftrace.Phase(ctx, "nbd mount close")
 	if async {
 		// With the background teardown (E2B_NBD_ASYNC_TEARDOWN) the export only
 		// depends on the detached cache: go on once the device is quiesced, and
 		// disconnect and return the device in the background below.
-		err = o.mnt.Quiesce(mntCtx)
+		err = o.mnt.Quiesce(ctx)
 	} else {
-		o.waitFCExit(mntCtx)
-		err = o.mnt.Close(mntCtx)
+		o.waitFCExit(ctx)
+		err = o.mnt.Close(ctx)
 	}
-	endMnt()
 	if err != nil {
 		errs = append(errs, fmt.Errorf("error closing overlay mount: %w", err))
 	}
@@ -334,9 +321,7 @@ func (o *NBDProvider) Close(ctx context.Context) error {
 		}()
 	}
 
-	_, endOverlay := perftrace.Phase(ctx, "overlay close")
 	err = o.overlay.Close()
-	endOverlay()
 	if err != nil {
 		errs = append(errs, fmt.Errorf("error closing overlay cache: %w", err))
 	}

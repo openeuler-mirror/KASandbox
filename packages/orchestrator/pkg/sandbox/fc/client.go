@@ -18,7 +18,6 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/fc/client"
 	"github.com/e2b-dev/infra/packages/shared/pkg/fc/client/operations"
 	"github.com/e2b-dev/infra/packages/shared/pkg/fc/models"
-	"github.com/e2b-dev/infra/packages/shared/pkg/perftrace"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage/header"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
 )
@@ -69,29 +68,23 @@ func (c *apiClient) loadSnapshot(
 		backend.UseSyncWp = &useSyncWP
 	}
 
-	_, endSnapPath := perftrace.Phase(ctx, "fc.loadSnapshot get snapfile-path")
 	snapfilePath := snapfile.Path()
-	endSnapPath()
 
 	telemetry.ReportEvent(ctx, "got snapfile path")
 
-	_, endFcApi := perftrace.Phase(ctx, "fc.loadSnapshot FC API LoadSnapshot")
 	err := c.loadSnapshotWithBackend(ctx, snapfilePath, backend)
-	endFcApi()
 	if err != nil {
 		return err
 	}
 
 	telemetry.ReportEvent(ctx, "loaded snapshot")
 
-	_, endUffdReady := perftrace.Phase(ctx, "fc.loadSnapshot wait uffd-ready")
 	select {
 	case <-ctx.Done():
 		return fmt.Errorf("context canceled while waiting for uffd ready: %w", ctx.Err())
 	case <-uffdReady:
 		// Wait for the uffd to be ready to serve requests
 	}
-	endUffdReady()
 
 	telemetry.ReportEvent(ctx, "uffd ready")
 

@@ -45,7 +45,7 @@ func TestSpawnerChildIsOurChild(t *testing.T) {
 	cmd.Stderr = &stderr
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 
-	sp, sent, err := startSpawned(context.Background(), s, cmd, context.Background())
+	sp, sent, err := startSpawned(s, cmd, context.Background())
 	require.NoError(t, err)
 	require.True(t, sent)
 
@@ -68,7 +68,7 @@ func TestSpawnerPassesExtraFiles(t *testing.T) {
 
 	cmd := exec.Command("sh", "-c", `echo extra >&3`)
 	cmd.ExtraFiles = []*os.File{w}
-	sp, _, err := startSpawned(context.Background(), s, cmd, context.Background())
+	sp, _, err := startSpawned(s, cmd, context.Background())
 	w.Close()
 	require.NoError(t, err)
 	require.NoError(t, sp.Wait())
@@ -87,7 +87,7 @@ func TestSpawnerChildGetsOnlyItsDescriptors(t *testing.T) {
 	// command), which would make $$ ls itself and list ls's own directory descriptor.
 	cmd := exec.Command("sh", "-c", `ls /proc/$$/fd; :`)
 	cmd.Stdout = &stdout
-	sp, _, err := startSpawned(context.Background(), s, cmd, context.Background())
+	sp, _, err := startSpawned(s, cmd, context.Background())
 	require.NoError(t, err)
 	require.NoError(t, sp.Wait())
 
@@ -99,7 +99,7 @@ func TestSpawnerKillsWhenContextEnds(t *testing.T) {
 	s := testSpawner(t)
 
 	ctx, cancel := context.WithCancel(context.Background())
-	sp, _, err := startSpawned(context.Background(), s, exec.Command("sleep", "30"), ctx)
+	sp, _, err := startSpawned(s, exec.Command("sleep", "30"), ctx)
 	require.NoError(t, err)
 	cancel()
 
@@ -116,7 +116,7 @@ func TestSpawnerRefusesMissingBinary(t *testing.T) {
 	s := testSpawner(t)
 
 	cmd := &exec.Cmd{Path: "/nonexistent/fc-start-chain", Args: []string{"fc-start-chain"}}
-	_, sent, err := startSpawned(context.Background(), s, cmd, context.Background())
+	_, sent, err := startSpawned(s, cmd, context.Background())
 	require.Error(t, err)
 	require.True(t, sent)
 	require.Contains(t, err.Error(), "/nonexistent/fc-start-chain")
@@ -136,7 +136,7 @@ func TestSpawnerConcurrentStarts(t *testing.T) {
 			var stdout bytes.Buffer
 			cmd := exec.Command("sh", "-c", fmt.Sprintf("echo %d", i))
 			cmd.Stdout = &stdout
-			sp, _, err := startSpawned(context.Background(), s, cmd, context.Background())
+			sp, _, err := startSpawned(s, cmd, context.Background())
 			if err == nil {
 				err = sp.Wait()
 			}
@@ -248,7 +248,7 @@ func benchStarts(b *testing.B, s *spawnerClient, mode string, workers int) {
 				t0 := time.Now()
 				var wait func() error
 				if mode == "spawner" {
-					sp, _, err := startSpawned(context.Background(), s, cmd, context.Background())
+					sp, _, err := startSpawned(s, cmd, context.Background())
 					if err != nil {
 						b.Error(err)
 
@@ -290,39 +290,6 @@ func TestSpawnerCount(t *testing.T) {
 	for v, want := range map[string]int{"": 0, "0": 0, "-1": 0, "off": 0, "1": 1, " 4 ": 4, "99": 16} {
 		require.Equal(t, want, spawnerCount(v), "E2B_FC_SPAWNER=%q", v)
 	}
-}
-
-func TestSpawnerReplyCarriesTimes(t *testing.T) {
-	s := testSpawner(t)
-
-	devNull, err := os.Open(os.DevNull)
-	require.NoError(t, err)
-	defer devNull.Close()
-
-	before := time.Now().UnixNano()
-	r, sent, err := s.spawn(spawnRequest{Path: "/bin/true", Args: []string{"true"}},
-		[]*os.File{devNull, devNull, devNull})
-	require.NoError(t, err)
-	require.True(t, sent)
-
-	proc, err := os.FindProcess(r.Pid)
-	require.NoError(t, err)
-	_, err = proc.Wait()
-	require.NoError(t, err)
-
-	require.LessOrEqual(t, before, r.RecvNS)
-	require.LessOrEqual(t, r.RecvNS, r.ForkNS)
-	require.LessOrEqual(t, r.ForkNS, r.DoneNS)
-}
-
-func TestSpawnPhasesKeepOrder(t *testing.T) {
-	// Without a recorder in ctx nothing is recorded; the marks of a reply from
-	// a clock slightly behind must not make a phase negative or panic.
-	now := time.Now()
-	spawnPhases(context.Background(), now, now.Add(time.Millisecond), spawnReply{
-		RecvNS: now.Add(-time.Microsecond).UnixNano(), ForkNS: now.UnixNano(), DoneNS: now.Add(500 * time.Microsecond).UnixNano(),
-	})
-	spawnPhases(context.Background(), now, now, spawnReply{})
 }
 
 // A reply that comes after the start gave up waiting reports a child that

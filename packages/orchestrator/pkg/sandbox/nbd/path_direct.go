@@ -28,7 +28,6 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	"github.com/e2b-dev/infra/packages/shared/pkg/hostkernel"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
-	"github.com/e2b-dev/infra/packages/shared/pkg/perftrace"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
 	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
 )
@@ -215,9 +214,7 @@ func (d *DirectPathMount) Open(ctx context.Context) (retDeviceIndex uint32, err 
 	var watch *connWatch
 
 	for {
-		_, endGetDevice := perftrace.Phase(ctx, "nbd get device")
 		deviceIndex, err = d.devicePool.GetDevice(ctx)
-		endGetDevice()
 		if err != nil {
 			return math.MaxUint32, err
 		}
@@ -297,9 +294,7 @@ func (d *DirectPathMount) Open(ctx context.Context) (retDeviceIndex uint32, err 
 		serverFlags := nbdnl.FlagHasFlags | nbdnl.FlagCanMulticonn |
 			nbdnl.FlagSendTrim | flagSendWriteZeroes
 
-		_, endConnect := perftrace.Phase(ctx, "nbd netlink connect")
 		idx, connectErr := connectNetlink(deviceIndex, d.socksClient, uint64(size), 0, serverFlags, opts...)
-		endConnect()
 		if connectErr == nil {
 			// The idx should be the same as deviceIndex, because we are connecting to it,
 			// but we will use the one returned by nbdnl
@@ -339,11 +334,9 @@ func (d *DirectPathMount) Open(ctx context.Context) (retDeviceIndex uint32, err 
 	}
 
 	// Wait until it's connected...
-	_, endWaitConnected := perftrace.Phase(ctx, "nbd wait connected")
 	for {
 		select {
 		case <-ctx.Done():
-			endWaitConnected()
 			closeErr := d.closeConnected(ctx, deviceIndex, "wait_connected")
 
 			return math.MaxUint32, errors.Join(ctx.Err(), closeErr)
@@ -362,7 +355,6 @@ func (d *DirectPathMount) Open(ctx context.Context) (retDeviceIndex uint32, err 
 
 		time.Sleep(nbdStatusPollInterval)
 	}
-	endWaitConnected()
 
 	telemetry.ReportEvent(ctx, "connected to NBD")
 
@@ -564,9 +556,7 @@ func (d *DirectPathMount) Quiesce(ctx context.Context) error {
 		})
 
 		telemetry.ReportEvent(ctx, "flushing NBD device writeback")
-		_, endDevSync := perftrace.Phase(ctx, "device fsync")
 		syncErr := d.deviceFile.Sync()
-		endDevSync()
 		if syncErr != nil {
 			// Mark the span the way Flush does: the backend is missing writes
 			// the guest was told had landed. The error also returns below.
@@ -579,9 +569,7 @@ func (d *DirectPathMount) Quiesce(ctx context.Context) error {
 
 		if !skipFlushBuf {
 			stage.Store("invalidate")
-			_, endInvalidate := perftrace.Phase(ctx, "device flush buffers")
 			invalidateErr := invalidateDevice(d.deviceFile)
-			endInvalidate()
 			if invalidateErr != nil {
 				errs = append(errs, fmt.Errorf("flush NBD device buffers: %w", invalidateErr))
 			}
@@ -589,9 +577,7 @@ func (d *DirectPathMount) Quiesce(ctx context.Context) error {
 
 		stage.Store("descriptor_close")
 		telemetry.ReportEvent(ctx, "closing NBD device descriptor")
-		_, endDevClose := perftrace.Phase(ctx, "device close")
 		err := d.deviceFile.Close()
-		endDevClose()
 		if err != nil {
 			errs = append(errs, fmt.Errorf("error closing NBD device: %w", err))
 		}
@@ -631,7 +617,6 @@ func (d *DirectPathMount) Quiesce(ctx context.Context) error {
 
 	// Now wait until the handlers return
 	telemetry.ReportEvent(ctx, "await handlers return")
-	_, endHandlers := perftrace.Phase(ctx, "wait handlers and drain")
 	d.handlersWg.Wait()
 
 	// Now wait for any pending responses to be sent
@@ -639,7 +624,6 @@ func (d *DirectPathMount) Quiesce(ctx context.Context) error {
 	for _, d := range d.dispatchers {
 		d.Drain()
 	}
-	endHandlers()
 
 	return errors.Join(errs...)
 }
@@ -721,8 +705,6 @@ func (d *DirectPathMount) Teardown(ctx context.Context) error {
 	// Release the device back to the pool, retry if it is in use
 	if idx != math.MaxUint32 {
 		telemetry.ReportEvent(ctx, "releasing device to the pool")
-		_, endRelease := perftrace.Phase(ctx, "release device")
-		defer endRelease()
 		err := d.devicePool.ReleaseDevice(ctx, idx,
 			WithInfiniteRetry(),
 			WithTimeout(mountReleaseTimeout),
@@ -739,9 +721,7 @@ func (d *DirectPathMount) Teardown(ctx context.Context) error {
 func disconnectNBDWithTimeout(ctx context.Context, deviceIndex uint32, timeout time.Duration) error {
 	// Now ask to disconnect
 	telemetry.ReportEvent(ctx, "disconnecting NBD")
-	_, endNetlink := perftrace.Phase(ctx, "netlink disconnect")
 	err := disconnectNetlink(deviceIndex)
-	endNetlink()
 	if err != nil {
 		return err
 	}
@@ -753,8 +733,6 @@ func disconnectNBDWithTimeout(ctx context.Context, deviceIndex uint32, timeout t
 func waitDisconnected(ctx context.Context, deviceIndex uint32, timeout time.Duration) error {
 	// Wait until it's completely disconnected...
 	telemetry.ReportEvent(ctx, "waiting for complete disconnection")
-	_, endWaitDisc := perftrace.Phase(ctx, "wait disconnected")
-	defer endWaitDisc()
 	ctxTimeout, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	for {
