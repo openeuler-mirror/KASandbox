@@ -376,35 +376,9 @@ func (m *CleanupManager) reconcileCNILeases(ctx context.Context) error {
 		return m.android != nil && m.android.cniManager != nil &&
 			m.android.isPendingNetNS(m.android.cniManager.NetNSName(containerID))
 	}
-	inUse := func() (map[string]bool, error) {
-		owners := map[string]bool{}
-		if m.stateStore == nil {
-			return nil, errors.New("no state store")
-		}
-		e2bPods, err := m.stateStore.LoadE2BPods()
-		if err != nil {
-			return nil, err
-		}
-		for _, pod := range e2bPods {
-			if pod.CNIRecord != nil {
-				owners[pod.CNIRecord.SandboxID] = true
-			}
-		}
-		androidPods, err := m.stateStore.LoadAndroidPods()
-		if err != nil {
-			return nil, err
-		}
-		for _, pod := range androidPods {
-			if pod.CNIRecord != nil {
-				owners[pod.CNIRecord.SandboxID] = true
-			}
-		}
-		return owners, nil
-	}
-
 	var errs []error
 	for _, r := range releasers {
-		released, err := r.ReleaseStaleLeases(ctx, pending, inUse, m.cfg.DryRun)
+		released, err := r.ReleaseStaleLeases(ctx, pending, m.cniLeaseOwners, m.cfg.DryRun)
 		if released > 0 {
 			log.Printf("[Cleanup] released %d stale cni leases", released)
 		}
@@ -413,6 +387,50 @@ func (m *CleanupManager) reconcileCNILeases(ctx context.Context) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// cniLeaseOwners returns the container IDs whose CNI lease is in use: those of the pods the engines track and those
+// in the state store. The engines count too because a pod keeps running when persisting its state fails.
+func (m *CleanupManager) cniLeaseOwners() (map[string]bool, error) {
+	if m.stateStore == nil {
+		return nil, errors.New("no state store")
+	}
+	owners := map[string]bool{}
+	if m.e2b != nil && m.e2b.tracker != nil {
+		for _, pod := range m.e2b.tracker.List() {
+			if pod.cniRecord != nil {
+				owners[pod.cniRecord.SandboxID] = true
+			}
+		}
+	}
+	if m.android != nil {
+		m.android.mu.Lock()
+		for _, pod := range m.android.pods {
+			if pod.CNIRecord != nil {
+				owners[pod.CNIRecord.SandboxID] = true
+			}
+		}
+		m.android.mu.Unlock()
+	}
+	e2bPods, err := m.stateStore.LoadE2BPods()
+	if err != nil {
+		return nil, err
+	}
+	for _, pod := range e2bPods {
+		if pod.CNIRecord != nil {
+			owners[pod.CNIRecord.SandboxID] = true
+		}
+	}
+	androidPods, err := m.stateStore.LoadAndroidPods()
+	if err != nil {
+		return nil, err
+	}
+	for _, pod := range androidPods {
+		if pod.CNIRecord != nil {
+			owners[pod.CNIRecord.SandboxID] = true
+		}
+	}
+	return owners, nil
 }
 
 func (m *CleanupManager) scanOrphanNetNS() error {
