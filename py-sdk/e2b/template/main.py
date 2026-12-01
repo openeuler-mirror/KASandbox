@@ -1052,7 +1052,7 @@ class TemplateBase:
 
     def from_base_image(self, os_type: OsType = "linux") -> TemplateBuilder:
         """
-        Start template from the E2B base image (e2bdev/base:latest).
+        Start template from the E2B base image (e2bdev/base).
 
         :param os_type: Guest OS, defaults to ``"linux"``
 

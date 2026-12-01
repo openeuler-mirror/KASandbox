@@ -55,3 +55,19 @@ ENV NODE_ENV=production PORT=8080
 ENV DEBUG=false
 """
     assert dockerfile == expected_dockerfile
+
+
+@pytest.mark.skip_debug()
+async def test_to_dockerfile_from_base_image():
+    template = AsyncTemplate().from_base_image()
+
+    dockerfile = AsyncTemplate.to_dockerfile(template)
+
+    expected_dockerfile = """FROM e2bdev/base
+"""
+    assert dockerfile == expected_dockerfile
+
+    # The generated FROM and the docstring must name the same image reference:
+    # the docstring used to claim e2bdev/base:latest while builds started from
+    # the untagged e2bdev/base.
+    assert "(e2bdev/base)" in AsyncTemplate.from_base_image.__doc__
