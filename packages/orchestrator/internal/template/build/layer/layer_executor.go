@@ -149,6 +149,7 @@ func (lb *LayerExecutor) BuildLayer(
 		VMMType:            string(sbx.Config.VMMConfig.Backend()),
 		OsType:             meta.Template.OsType,
 		AndroidVersion:     meta.Template.AndroidVersion,
+		AndroidBalloon:     sbx.Config.VMMConfig.AndroidBalloon,
 		EnvdVersion:        meta.Template.EnvdVersion,
 	})
 	err = lb.PauseAndUpload(

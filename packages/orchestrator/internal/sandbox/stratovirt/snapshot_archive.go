@@ -2,6 +2,9 @@ package stratovirt
 
 import (
 	"archive/tar"
+	"bytes"
+	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -136,4 +139,69 @@ func isSnapshotFile(name string) bool {
 	}
 	// Archive entries become paths below the restore directory.
 	return strings.HasPrefix(name, gpuImagesFilePrefix) && filepath.Base(name) == name
+}
+
+// SnapshotHasBalloon reads only the migration header and device descriptors.
+func SnapshotHasBalloon(path string) (bool, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return false, err
+	}
+	defer file.Close()
+	archive := tar.NewReader(file)
+	for {
+		entry, err := archive.Next()
+		if err != nil {
+			return false, fmt.Errorf("find snapshot device state: %w", err)
+		}
+		if entry.Name == stateFile && entry.Typeflag == tar.TypeReg {
+			return readBalloonDescriptor(archive)
+		}
+	}
+}
+
+func readBalloonDescriptor(r io.Reader) (bool, error) {
+	var header [4096]byte
+	if _, err := io.ReadFull(r, header[:]); err != nil {
+		return false, err
+	}
+	size := binary.LittleEndian.Uint64(header[:8])
+	if size > uint64(len(header)-8) {
+		return false, fmt.Errorf("invalid StratoVirt migration header size %d", size)
+	}
+	var meta struct {
+		Format  string `json:"format"`
+		DescLen int    `json:"desc_len"`
+	}
+	if err := json.Unmarshal(header[8:8+size], &meta); err != nil {
+		return false, err
+	}
+	// Use the same descriptor size bound as StratoVirt's migration header check.
+	if meta.Format != "Device" || meta.DescLen <= 0 || meta.DescLen > 1<<20 {
+		return false, fmt.Errorf("invalid StratoVirt device descriptor table (format %q, size %d)", meta.Format, meta.DescLen)
+	}
+	table := make([]byte, meta.DescLen)
+	if _, err := io.ReadFull(r, table); err != nil {
+		return false, err
+	}
+	// The table contains consecutive JSON descriptors, optionally padded with NULs.
+	dec := json.NewDecoder(bytes.NewReader(bytes.TrimRight(table, "\x00")))
+	hasBalloon := false
+	for {
+		var desc struct {
+			Name string `json:"name"`
+		}
+		if err := dec.Decode(&desc); err != nil {
+			if err == io.EOF && dec.InputOffset() > 0 {
+				return hasBalloon, nil
+			}
+			return false, fmt.Errorf("read device descriptor: %w", err)
+		}
+		if desc.Name == "" {
+			return false, fmt.Errorf("missing StratoVirt device descriptor name")
+		}
+		if desc.Name == "BalloonState" {
+			hasBalloon = true
+		}
+	}
 }

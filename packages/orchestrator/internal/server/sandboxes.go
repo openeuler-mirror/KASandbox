@@ -646,6 +646,7 @@ func (s *Server) snapshotAndCacheSandbox(
 	snapshotMeta.KernelVersion = sbx.Config.VMMConfig.KernelVersion
 	snapshotMeta.FirecrackerVersion = sbx.Config.VMMConfig.VMMVersion
 	snapshotMeta.VMMType = string(sbx.Config.VMMConfig.Backend())
+	snapshotMeta.AndroidBalloon = sbx.Config.VMMConfig.AndroidBalloon
 	meta = meta.SameVersionTemplate(snapshotMeta)
 
 	snapshot, err := sbx.Pause(ctx, meta)

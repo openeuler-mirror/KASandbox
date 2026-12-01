@@ -379,6 +379,7 @@ func (bb *BaseBuilder) buildLayerFromRaw(
 			VMMVersion:     bb.Config.FirecrackerVersion,
 			OsType:         bb.Config.GuestOS(),
 			AndroidVersion: bb.Config.AndroidVersion,
+			AndroidBalloon: baseMetadata.Template.AndroidBalloon,
 		},
 	}
 
@@ -673,6 +674,9 @@ func (bb *BaseBuilder) Layer(
 
 		if bb.Config.UsesRawImage() {
 			meta.FromImageRaw = &bb.Config.FromImageRaw
+			if bb.Config.IsAndroid() {
+				meta.Template.AndroidBalloon = utils.ToPtr(bb.BuilderConfig.AndroidBuildBalloonEnabled)
+			}
 		} else {
 			meta.FromImage = &bb.Config.FromImage
 		}

@@ -136,6 +136,7 @@ func (sb *StepBuilder) Layer(
 		VMMType:            string(vmm.BackendType(sb.Config.VMMType).OrDefault()),
 		OsType:             sourceLayer.Metadata.Template.OsType,
 		AndroidVersion:     sourceLayer.Metadata.Template.AndroidVersion,
+		AndroidBalloon:     sourceLayer.Metadata.Template.AndroidBalloon,
 		EnvdVersion:        sourceLayer.Metadata.Template.EnvdVersion,
 	}
 
@@ -192,6 +193,7 @@ func (sb *StepBuilder) Build(
 			VMMVersion:     sb.Config.FirecrackerVersion,
 			OsType:         osType,
 			AndroidVersion: sb.Config.AndroidVersion,
+			AndroidBalloon: sourceLayer.Metadata.Template.AndroidBalloon,
 		},
 	}
 

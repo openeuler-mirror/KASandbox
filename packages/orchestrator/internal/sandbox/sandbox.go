@@ -265,6 +265,23 @@ func newVMMFactory(backend vmm.BackendType) (vmm.Factory, error) {
 	}
 }
 
+// Older Android snapshots omit the balloon layout from their metadata.
+func (c *Config) resolveAndroidBalloon(t template.Template) error {
+	if c.VMMConfig.OsType != vmm.OsAndroid || c.VMMConfig.AndroidBalloon != nil {
+		return nil
+	}
+	snap, err := t.Snapfile()
+	if err != nil {
+		return fmt.Errorf("get legacy Android snapshot: %w", err)
+	}
+	enabled, err := stratovirt.SnapshotHasBalloon(snap.Path())
+	if err != nil {
+		return fmt.Errorf("read legacy Android balloon layout: %w", err)
+	}
+	c.VMMConfig.AndroidBalloon = &enabled
+	return nil
+}
+
 // CreateSandbox creates the sandbox.
 // IMPORTANT: You must Close() the sandbox after you are done with it.
 func (f *Factory) CreateSandbox(
@@ -396,6 +413,9 @@ func (f *Factory) CreateSandbox(
 		return nil, fmt.Errorf("failed to start egress proxy: %w", err)
 	}
 
+	if err := config.resolveAndroidBalloon(template); err != nil {
+		return nil, err
+	}
 	vmmFactory, err := newVMMFactory(config.VMMConfig.Backend())
 	if err != nil {
 		return nil, err
@@ -834,6 +854,10 @@ func (f *Factory) ResumeSandbox(
 		return nil, fmt.Errorf("invalid template android version metadata: %w", err)
 	}
 	config.VMMConfig.AndroidVersion = metadataAndroidVersion
+	config.VMMConfig.AndroidBalloon = meta.Template.AndroidBalloon
+	if err := config.resolveAndroidBalloon(t); err != nil {
+		return nil, err
+	}
 	vmmFactory, vmmErr := newVMMFactory(config.VMMConfig.Backend())
 	if vmmErr != nil {
 		return nil, vmmErr

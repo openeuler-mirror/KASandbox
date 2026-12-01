@@ -35,6 +35,7 @@ func (f *Factory) NewProcess(
 		StratoVirtVersion: versions.VMMVersion,
 		OsType:            versions.OsType,
 		AndroidVersion:    versions.AndroidVersion,
+		AndroidBalloon:    versions.AndroidBalloon,
 	}
 	return NewProcess(
 		ctx,

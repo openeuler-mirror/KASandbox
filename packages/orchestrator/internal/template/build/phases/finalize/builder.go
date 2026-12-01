@@ -114,6 +114,7 @@ func (ppb *PostProcessingBuilder) Layer(
 		VMMType:            string(vmm.BackendType(ppb.Config.VMMType).OrDefault()),
 		OsType:             result.Template.OsType,
 		AndroidVersion:     result.Template.AndroidVersion,
+		AndroidBalloon:     result.Template.AndroidBalloon,
 		EnvdVersion:        result.Template.EnvdVersion,
 	}
 
@@ -191,6 +192,7 @@ func (ppb *PostProcessingBuilder) Build(
 			VMMVersion:     ppb.Config.FirecrackerVersion,
 			OsType:         osType,
 			AndroidVersion: ppb.Config.AndroidVersion,
+			AndroidBalloon: sourceLayer.Metadata.Template.AndroidBalloon,
 		},
 	}
 

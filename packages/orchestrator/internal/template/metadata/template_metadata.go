@@ -92,6 +92,7 @@ type TemplateMetadata struct {
 	VMMType            string `json:"vmm_type,omitempty"`
 	OsType             string `json:"os_type,omitempty"`
 	AndroidVersion     string `json:"android_version,omitempty"`
+	AndroidBalloon     *bool   `json:"android_balloon_enabled,omitempty"`
 	EnvdVersion        string `json:"envd_version,omitempty"`
 }
 
