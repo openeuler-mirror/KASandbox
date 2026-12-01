@@ -10,6 +10,7 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
@@ -126,15 +127,57 @@ func fakeBootID(t *testing.T, id string) {
 	t.Cleanup(func() { bootIDPath = old })
 }
 
-// linkTestFiles turns the link on for the test and returns its directory, a
-// source and the memfile object it is to be stored as.
+// resetLateSyncHurry gives the next write-backs their delay again after a
+// WaitLinkWriteBacks ended it.
+func resetLateSyncHurry() {
+	lateSyncHurry.Lock()
+	defer lateSyncHurry.Unlock()
+	lateSyncHurry.ch = make(chan struct{})
+	lateSyncHurry.closed = false
+}
+
+// syncedInodes replaces syncFile with one that records the inode of every file
+// it writes back.
+func syncedInodes(t *testing.T) func() []uint64 {
+	t.Helper()
+
+	var mu sync.Mutex
+	var inodes []uint64
+	writeBack := syncFile
+	syncFile = func(f *os.File) error {
+		info, err := f.Stat()
+		if err != nil {
+			return err
+		}
+		mu.Lock()
+		inodes = append(inodes, info.Sys().(*syscall.Stat_t).Ino)
+		mu.Unlock()
+
+		return writeBack(f)
+	}
+
+	return func() []uint64 {
+		mu.Lock()
+		defer mu.Unlock()
+
+		return append([]uint64(nil), inodes...)
+	}
+}
+
+// linkTestFiles turns the link on for the test, with no delay before the
+// write-back, and returns its directory, a source and the memfile object it
+// is to be stored as.
 func linkTestFiles(t *testing.T) (dir, src, dst string) {
 	t.Helper()
 
-	oldLink, oldNoSync, oldSync, oldMark := fsStoreLink, fsStoreLinkNoSync, syncFile, markUnsynced
-	t.Cleanup(func() { fsStoreLink, fsStoreLinkNoSync, syncFile, markUnsynced = oldLink, oldNoSync, oldSync, oldMark })
+	oldLink, oldNoSync, oldSync, oldMark, oldDelay := fsStoreLink, fsStoreLinkNoSync, syncFile, markUnsynced, lateSyncDelay
+	t.Cleanup(func() {
+		fsStoreLink, fsStoreLinkNoSync, syncFile, markUnsynced, lateSyncDelay = oldLink, oldNoSync, oldSync, oldMark, oldDelay
+	})
 	t.Cleanup(func() { require.NoError(t, WaitLinkWriteBacks(context.Background())) })
 	fsStoreLink = true
+	lateSyncDelay = 0
+	resetLateSyncHurry()
 
 	dir = t.TempDir()
 	src = filepath.Join(dir, "cache-diff")
@@ -335,4 +378,81 @@ func TestRecoverLinkedObjects(t *testing.T) {
 	_, _, errs = RecoverLinkedObjects(root)
 	require.Len(t, errs, 1)
 	require.FileExists(t, again)
+}
+
+// The write-back waits lateSyncDelay: the kernel writes most of the data back
+// meanwhile, and the snapshots that follow do not wait behind the fsync.
+//
+//nolint:paralleltest // replaces the package's link switches
+func TestStoreFileLinkWritesBackAfterTheDelay(t *testing.T) {
+	dir, src, dst := linkTestFiles(t)
+	xattrsOn(t, dir)
+	fakeBootID(t, "boot-a")
+	lateSyncDelay = 300 * time.Millisecond
+	synced := syncedInodes(t)
+
+	start := time.Now()
+	_, linked := storeFileLink(src, dst)
+	require.True(t, linked)
+	time.Sleep(100 * time.Millisecond)
+	require.Empty(t, synced(), "not written back within the delay")
+	require.Equal(t, "boot-a", unsyncedMark(t, dst))
+
+	require.Eventually(t, func() bool { return len(synced()) == 1 }, 5*time.Second, 10*time.Millisecond)
+	require.GreaterOrEqual(t, time.Since(start), lateSyncDelay)
+	require.Eventually(t, func() bool { return unsyncedMark(t, dst) == "" }, 5*time.Second, 10*time.Millisecond)
+	require.Equal(t, []uint64{inode(t, dst)}, synced())
+}
+
+// A graceful stop does not wait out the delay: WaitLinkWriteBacks ends it.
+//
+//nolint:paralleltest // replaces the package's link switches
+func TestWaitLinkWriteBacksEndsTheDelay(t *testing.T) {
+	dir, src, dst := linkTestFiles(t)
+	xattrsOn(t, dir)
+	fakeBootID(t, "boot-a")
+	lateSyncDelay = time.Hour
+
+	_, linked := storeFileLink(src, dst)
+	require.True(t, linked)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	start := time.Now()
+	require.NoError(t, WaitLinkWriteBacks(ctx))
+	require.Less(t, time.Since(start), 5*time.Second)
+	require.Empty(t, unsyncedMark(t, dst))
+}
+
+// An object replaced while its write-back waited is left to the write-back of
+// the file that replaced it, and one removed meanwhile needs none.
+//
+//nolint:paralleltest // replaces the package's link switches
+func TestLateWriteBackOfAReplacedOrRemovedObject(t *testing.T) {
+	dir, src, dst := linkTestFiles(t)
+	xattrsOn(t, dir)
+	fakeBootID(t, "boot-a")
+	lateSyncDelay = time.Hour
+	synced := syncedInodes(t)
+
+	src2 := filepath.Join(dir, "cache-diff-2")
+	require.NoError(t, os.WriteFile(src2, []byte("the next memory diff"), 0o644))
+	_, linked := storeFileLink(src, dst)
+	require.True(t, linked)
+	_, linked = storeFileLink(src2, dst)
+	require.True(t, linked)
+	require.Equal(t, inode(t, src2), inode(t, dst))
+
+	gone := filepath.Join(dir, "build-id-2", MemfileName)
+	require.NoError(t, os.Mkdir(filepath.Dir(gone), 0o755))
+	src3 := filepath.Join(dir, "cache-diff-3")
+	require.NoError(t, os.WriteFile(src3, []byte("a diff whose object goes"), 0o644))
+	_, linked = storeFileLink(src3, gone)
+	require.True(t, linked)
+	require.NoError(t, os.Remove(gone))
+
+	require.NoError(t, WaitLinkWriteBacks(t.Context()))
+	require.Equal(t, []uint64{inode(t, dst)}, synced(), "only the file that is the object now")
+	require.Empty(t, unsyncedMark(t, dst))
+	require.Equal(t, "boot-a", unsyncedMark(t, src), "the replaced file is no object any more")
 }

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"go.uber.org/zap"
 
@@ -34,18 +35,20 @@ import (
 // interrupted by a crash leaves no object or a short one instead.
 //
 // So the source is marked first (unsyncedXattr, the boot ID of the host), then
-// linked, and its data is written back after StoreFile returned, which then
-// removes the mark: writing it back before the link held a snapshot until its
-// whole memory diff was on disk (1.75 s instead of 0.27 s for 100 at once on
-// Kunpeng 950). The mark is a change of the inode's metadata made before the
-// link, and a journaling file system (ext4, xfs) commits metadata changes in
-// order, so an object that survives a crash still carries a mark that was not
-// removed. The next start of the orchestrator (RecoverLinkedObjects) writes
-// back the objects still marked with its own boot ID, whose data the page
-// cache still holds, and removes those marked with another one, whose data
-// may never have reached the disk: a crash leaves no object or a whole one.
-// Where the mark cannot be set (no user xattrs, no boot ID) the data is
-// written back before the link, as before.
+// linked, and its data is written back lateSyncDelay (35 s) after StoreFile
+// returned, which then removes the mark: writing it back before the link held
+// a snapshot until its whole memory diff was on disk (1.75 s instead of 0.27 s
+// for 100 at once on Kunpeng 950), and writing it back at once slowed the
+// snapshots that followed. The mark is a change of the inode's metadata made
+// before the link, and a journaling file system (ext4, xfs) commits metadata
+// changes in order, so an object that survives a crash still carries a mark
+// that was not removed. The next start of the orchestrator
+// (RecoverLinkedObjects) writes back the objects still marked with its own
+// boot ID, whose data the page cache still holds, and removes those marked
+// with another one, whose data may never have reached the disk: a crash
+// leaves no object or a whole one, and a host crash loses the objects linked
+// in the last 35 s or so. Where the mark cannot be set (no user xattrs, no
+// boot ID) the data is written back before the link, as before.
 var fsStoreLink = os.Getenv("E2B_FS_STORE_LINK") == "1"
 
 // E2B_FS_STORE_LINK_NO_SYNC=1, for benchmarks, writes nothing back: the source
@@ -151,24 +154,67 @@ func unmarkAndClose(f *os.File, marked bool) {
 	f.Close()
 }
 
-// writeBackLater writes the data of the linked file f back and then removes
-// its mark, on one of lateSyncSlots. It works on f, not on a name, so an
-// object replaced meanwhile does not get its mark removed by this one. If it
-// fails, the mark stays for the next start of the orchestrator.
+// lateSyncDelay is how long a linked object waits before its write-back. The
+// kernel writes dirty pages back on its own once they are 30 s old, looking
+// every 5 s (vm.dirty_expire_centisecs, vm.dirty_writeback_centisecs), so by
+// then the fsync finds little left to write. Written back at once, it competed
+// with the snapshots that followed for the disk and the ext4 journal: on
+// Kunpeng 950, 10 snapshots at once took 254 ms instead of 63 ms. A variable
+// for the tests.
+var lateSyncDelay = 35 * time.Second
+
+// lateSyncHurry ends the delay of the write-backs that wait (a graceful stop).
+var lateSyncHurry = struct {
+	sync.Mutex
+	ch     chan struct{}
+	closed bool
+}{ch: make(chan struct{})}
+
+func lateSyncHurryChan() chan struct{} {
+	lateSyncHurry.Lock()
+	defer lateSyncHurry.Unlock()
+
+	return lateSyncHurry.ch
+}
+
+func hurryLateSyncs() {
+	lateSyncHurry.Lock()
+	defer lateSyncHurry.Unlock()
+	if !lateSyncHurry.closed {
+		close(lateSyncHurry.ch)
+		lateSyncHurry.closed = true
+	}
+}
+
+// writeBackLater writes the data of the object dst, which f was just linked
+// as, back after lateSyncDelay and then removes its mark, on one of
+// lateSyncSlots. It closes f now and opens dst again then, so that the objects
+// waiting hold no descriptor, and leaves alone an object that is gone or was
+// replaced meanwhile by another file: that one has a write-back of its own.
+// If it fails, the mark stays for the next start of the orchestrator.
 func writeBackLater(f *os.File, dst string) {
+	linked, err := f.Stat()
+	f.Close()
+	if err != nil {
+		return
+	}
+
+	hurry := lateSyncHurryChan()
 	lateSyncs.Add(1)
 	go func() {
 		defer lateSyncs.Done()
-		defer f.Close()
+
+		timer := time.NewTimer(lateSyncDelay)
+		select {
+		case <-timer.C:
+		case <-hurry:
+			timer.Stop()
+		}
 
 		lateSyncSlots <- struct{}{}
 		defer func() { <-lateSyncSlots }()
 
-		err := syncFile(f)
-		if err == nil {
-			err = clearUnsynced(f)
-		}
-		if err != nil {
+		if err := writeBackObject(dst, linked); err != nil {
 			fallback.Note(nil, "storage.fs_link", "late_fsync_"+fallback.Errno(err)) //nolint:staticcheck // no ctx here
 			logger.L().Warn(context.Background(), "write-back of a linked memfile object failed; the next start of the orchestrator retries it",
 				zap.String("object", dst), zap.Error(err))
@@ -176,10 +222,39 @@ func writeBackLater(f *os.File, dst string) {
 	}()
 }
 
-// WaitLinkWriteBacks waits until the write-backs started after links are done,
-// or ctx ends. A graceful stop waits for them, so that a reboot after it does
-// not find marked objects to remove.
+// writeBackObject writes dst back and removes its mark, when dst is still the
+// file linked.
+func writeBackObject(dst string, linked os.FileInfo) error {
+	g, err := os.Open(dst)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer g.Close()
+
+	now, err := g.Stat()
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(now, linked) {
+		return nil
+	}
+
+	if err := syncFile(g); err != nil {
+		return err
+	}
+
+	return clearUnsynced(g)
+}
+
+// WaitLinkWriteBacks ends the delay of the write-backs that wait and waits
+// until they are done, or ctx ends. A graceful stop waits for them, so that a
+// reboot after it does not find marked objects to remove.
 func WaitLinkWriteBacks(ctx context.Context) error {
+	hurryLateSyncs()
+
 	done := make(chan struct{})
 	go func() {
 		lateSyncs.Wait()
