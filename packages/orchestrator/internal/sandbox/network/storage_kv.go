@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	consulApi "github.com/hashicorp/consul/api"
 	"go.uber.org/zap"
@@ -22,11 +23,61 @@ type StorageKV struct {
 	slotsSize    int
 	consulClient *consulApi.Client
 	nodeID       string
-	self         processIdentity
+	owner        kvSlotOwner
 }
 
 // removeKVSlotNetwork tears down the host network of a reclaimed slot; tests replace it.
 var removeKVSlotNetwork = (*Slot).RemoveNetwork
+
+// kvReclaimListTimeout bounds the listing of the slot keys when looking for orphaned slots.
+const kvReclaimListTimeout = 30 * time.Second
+
+// kvSlotOwner identifies the orchestrator holding a slot key and is stored as the key's value. The CAS that creates
+// the key writes it, and deleting the key removes it, so a held key always names its holder. The boot ID tells
+// owners of an earlier boot apart: their pid and start time may match a process of this boot.
+type kvSlotOwner struct {
+	proc   processIdentity
+	bootID string
+}
+
+func (o kvSlotOwner) String() string {
+	return fmt.Sprintf("%s %s", o.proc, o.bootID)
+}
+
+// alive reports whether the owner can still hold slots: it was started in this boot and its process still exists.
+func (o kvSlotOwner) alive(bootID string) bool {
+	return o.bootID == bootID && o.proc.alive()
+}
+
+func parseKVSlotOwner(value []byte) (kvSlotOwner, bool) {
+	fields := strings.Fields(string(value))
+	if len(fields) != 3 {
+		return kvSlotOwner{}, false
+	}
+	pid, err := strconv.Atoi(fields[0])
+	if err != nil {
+		return kvSlotOwner{}, false
+	}
+	startTime, err := strconv.ParseUint(fields[1], 10, 64)
+	if err != nil {
+		return kvSlotOwner{}, false
+	}
+
+	return kvSlotOwner{proc: processIdentity{pid: pid, startTime: startTime}, bootID: fields[2]}, true
+}
+
+func currentKVSlotOwner() (kvSlotOwner, error) {
+	proc, err := currentProcessIdentity()
+	if err != nil {
+		return kvSlotOwner{}, err
+	}
+	bootID, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	if err != nil {
+		return kvSlotOwner{}, err
+	}
+
+	return kvSlotOwner{proc: proc, bootID: strings.TrimSpace(string(bootID))}, nil
+}
 
 func (s *StorageKV) getKVKey(slotIdx int) string {
 	return fmt.Sprintf("%s/%d", s.nodeID, slotIdx)
@@ -40,7 +91,7 @@ func NewStorageKV(ctx context.Context, nodeID string, config Config) (*StorageKV
 		return nil, fmt.Errorf("failed to init StorageKV consul client: %w", err)
 	}
 
-	self, err := currentProcessIdentity()
+	owner, err := currentKVSlotOwner()
 	if err != nil {
 		return nil, fmt.Errorf("error reading own process identity: %w", err)
 	}
@@ -50,37 +101,28 @@ func NewStorageKV(ctx context.Context, nodeID string, config Config) (*StorageKV
 		slotsSize:    vrtSlotsSize,
 		consulClient: consulClient,
 		nodeID:       nodeID,
-		self:         self,
+		owner:        owner,
 	}
 
 	// A slot key stays in Consul until it is released, so slots of an orchestrator that died without releasing them
-	// (for example it was killed) would stay reserved for good. Reclaim those whose owner process is gone.
-	keys, _, err := consulClient.KV().Keys(nodeID+"/", "", nil)
-	if err != nil {
-		logger.L().Warn(ctx, "Cannot list Consul slot keys, orphaned slots are not reclaimed", zap.Error(err))
-
-		return s, nil
-	}
-	orphaned, unowned := orphanedKVSlots(keys, nodeID, readSlotOwner)
-	if unowned > 0 {
-		logger.L().Warn(ctx, "Consul slot keys without an owner marker are kept; delete them by hand if no orchestrator on this node holds them",
-			zap.Int("count", unowned), zap.String("prefix", nodeID+"/"))
-	}
-	if len(orphaned) > 0 {
-		// Each reclaim runs a dozen iptables commands; do it in the background like StorageLocal. Until a key is
-		// deleted its slot cannot be acquired, so nothing races with the reclaim.
-		go s.reclaimOrphanedSlots(ctx, orphaned)
-	}
+	// (it was killed or the host rebooted) would stay reserved for good. Reclaim those whose owner is gone. Each
+	// reclaim runs a dozen iptables commands, so it runs in the background like StorageLocal; it only deletes keys of
+	// dead owners, which nothing else can acquire until they are deleted.
+	go s.reclaimOrphanedSlots(ctx)
 
 	return s, nil
 }
 
-// orphanedKVSlots returns the indexes of the slot keys under nodeID whose owner marker names a process that no longer
-// exists, and the number of keys without an owner marker. Such keys were written by a version without markers or by a
-// process that died before writing one; their owner cannot be told, so they are left alone.
-func orphanedKVSlots(keys []string, nodeID string, readOwner func(string) (processIdentity, bool, error)) (orphaned []int, unowned int) {
-	for _, key := range keys {
-		idxStr, ok := strings.CutPrefix(key, nodeID+"/")
+type orphanedKVSlot struct {
+	idx         int
+	modifyIndex uint64
+}
+
+// orphanedKVSlots returns the slot keys under nodeID whose owner is gone, and the number of keys without a readable
+// owner. Those were written by a version that did not store the owner; they are left alone.
+func orphanedKVSlots(pairs consulApi.KVPairs, nodeID, bootID string) (orphaned []orphanedKVSlot, unowned int) {
+	for _, pair := range pairs {
+		idxStr, ok := strings.CutPrefix(pair.Key, nodeID+"/")
 		if !ok {
 			continue
 		}
@@ -88,38 +130,54 @@ func orphanedKVSlots(keys []string, nodeID string, readOwner func(string) (proce
 		if err != nil {
 			continue
 		}
-		owner, found, err := readOwner(getSlotName(idx))
-		if err != nil {
-			continue
-		}
-		if !found {
+		owner, ok := parseKVSlotOwner(pair.Value)
+		if !ok {
 			unowned++
 
 			continue
 		}
-		if owner.alive() {
+		if owner.alive(bootID) {
 			continue
 		}
-		orphaned = append(orphaned, idx)
+		orphaned = append(orphaned, orphanedKVSlot{idx: idx, modifyIndex: pair.ModifyIndex})
 	}
 
 	return orphaned, unowned
 }
 
-// reclaimOrphanedSlots removes the host network of slots left by a dead orchestrator, then deletes their keys and
-// owner markers so the slots can be acquired again.
-func (s *StorageKV) reclaimOrphanedSlots(ctx context.Context, orphaned []int) {
+// reclaimOrphanedSlots removes the host network of slots left by a dead orchestrator, then deletes their keys so the
+// slots can be acquired again.
+func (s *StorageKV) reclaimOrphanedSlots(ctx context.Context) {
+	kv := s.consulClient.KV()
+
+	listCtx, cancel := context.WithTimeout(ctx, kvReclaimListTimeout)
+	pairs, _, err := kv.List(s.nodeID+"/", (&consulApi.QueryOptions{}).WithContext(listCtx))
+	cancel()
+	if err != nil {
+		logger.L().Warn(ctx, "Cannot list Consul slot keys, orphaned slots are not reclaimed", zap.Error(err))
+
+		return
+	}
+
+	orphaned, unowned := orphanedKVSlots(pairs, s.nodeID, s.owner.bootID)
+	if unowned > 0 {
+		logger.L().Warn(ctx, "Consul slot keys without an owner are kept; delete them by hand if no orchestrator on this node holds them",
+			zap.Int("count", unowned), zap.String("prefix", s.nodeID+"/"))
+	}
+	if len(orphaned) == 0 {
+		return
+	}
+
 	logger.L().Info(ctx, "Reclaiming orphaned network slots left by a previous orchestrator instance", zap.Int("count", len(orphaned)))
 
-	kv := s.consulClient.KV()
 	reclaimed := 0
-	for _, idx := range orphaned {
+	for _, o := range orphaned {
 		if ctx.Err() != nil {
 			return
 		}
 
-		key := s.getKVKey(idx)
-		slot, err := NewSlot(key, idx, s.config)
+		key := s.getKVKey(o.idx)
+		slot, err := NewSlot(key, o.idx, s.config)
 		if err != nil {
 			logger.L().Warn(ctx, "Cannot rebuild orphaned slot for reclaim", zap.String("key", key), zap.Error(err))
 
@@ -135,22 +193,12 @@ func (s *StorageKV) reclaimOrphanedSlots(ctx context.Context, orphaned []int) {
 			continue
 		}
 
-		pair, _, err := kv.Get(key, nil)
-		if err != nil {
-			logger.L().Warn(ctx, "Cannot read orphaned slot key", zap.String("key", key), zap.Error(err))
+		// Delete the key only as it was listed, with the dead owner.
+		deleted, _, err := kv.DeleteCAS(&consulApi.KVPair{Key: key, ModifyIndex: o.modifyIndex}, (&consulApi.WriteOptions{}).WithContext(ctx))
+		if err != nil || !deleted {
+			logger.L().Warn(ctx, "Cannot delete orphaned slot key", zap.String("key", key), zap.Bool("deleted", deleted), zap.Error(err))
 
 			continue
-		}
-		if pair != nil {
-			deleted, _, err := kv.DeleteCAS(&consulApi.KVPair{Key: key, ModifyIndex: pair.ModifyIndex}, nil)
-			if err != nil || !deleted {
-				logger.L().Warn(ctx, "Cannot delete orphaned slot key", zap.String("key", key), zap.Bool("deleted", deleted), zap.Error(err))
-
-				continue
-			}
-		}
-		if err := removeSlotOwner(slot.NamespaceID()); err != nil {
-			logger.L().Warn(ctx, "Failed to remove slot owner marker", zap.String("slot", slot.NamespaceID()), zap.Error(err))
 		}
 		reclaimed++
 	}
@@ -179,6 +227,7 @@ func (s *StorageKV) Acquire(_ context.Context) (*Slot, error) {
 		status, _, err := kv.CAS(&consulApi.KVPair{
 			Key:         key,
 			ModifyIndex: 0,
+			Value:       []byte(s.owner.String()),
 		}, nil)
 		if err != nil {
 			return nil, fmt.Errorf("failed to write to Consul KV: %w", err)
@@ -240,12 +289,6 @@ func (s *StorageKV) Acquire(_ context.Context) (*Slot, error) {
 		return nil, fmt.Errorf("failed to acquire IP slot: no empty slots found")
 	}
 
-	// Without the marker a slot of this process cannot be reclaimed by the next orchestrator if this one dies
-	// without releasing it; the acquisition itself still succeeds.
-	if err := writeSlotOwner(slot.NamespaceID(), s.self); err != nil {
-		logger.L().Warn(context.Background(), "Failed to write slot owner marker", zap.String("slot", slot.NamespaceID()), zap.Error(err))
-	}
-
 	return slot, nil
 }
 
@@ -271,10 +314,6 @@ func (s *StorageKV) Release(ips *Slot) error {
 
 	if !status {
 		return fmt.Errorf("IP slot '%d' for was already realocated", ips.Idx)
-	}
-
-	if err := removeSlotOwner(ips.NamespaceID()); err != nil {
-		logger.L().Warn(context.Background(), "Failed to remove slot owner marker", zap.String("slot", ips.NamespaceID()), zap.Error(err))
 	}
 
 	return nil

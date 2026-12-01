@@ -2,43 +2,59 @@ package network
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"sync"
 	"testing"
 	"time"
 
+	consulApi "github.com/hashicorp/consul/api"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
+func TestKVSlotOwnerRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	owner := kvSlotOwner{proc: processIdentity{pid: 42, startTime: 7}, bootID: "b1"}
+	got, ok := parseKVSlotOwner([]byte(owner.String()))
+	require.True(t, ok)
+	assert.Equal(t, owner, got)
+
+	for _, value := range []string{"", "42 7", "x 7 b1", "42 x b1", "42 7 b1 extra"} {
+		_, ok := parseKVSlotOwner([]byte(value))
+		assert.False(t, ok, "value %q", value)
+	}
+}
+
 func TestOrphanedKVSlots(t *testing.T) {
-	self, err := currentProcessIdentity()
+	t.Parallel()
+
+	self, err := currentKVSlotOwner()
 	require.NoError(t, err)
-	dead := processIdentity{pid: self.pid, startTime: self.startTime + 1}
+	dead := kvSlotOwner{proc: processIdentity{pid: self.proc.pid, startTime: self.proc.startTime + 1}, bootID: self.bootID}
+	earlierBoot := kvSlotOwner{proc: self.proc, bootID: self.bootID + "-earlier"}
 
-	owners := map[string]processIdentity{"ns-3": self, "ns-5": dead}
-	readOwner := func(name string) (processIdentity, bool, error) {
-		if name == "ns-9" {
-			return processIdentity{}, false, errors.New("unreadable marker")
-		}
-		id, found := owners[name]
-
-		return id, found, nil
+	pairs := consulApi.KVPairs{
+		{Key: "node-a/3", Value: []byte(self.String()), ModifyIndex: 30},
+		{Key: "node-a/5", Value: []byte(dead.String()), ModifyIndex: 50},
+		{Key: "node-a/6", Value: []byte(earlierBoot.String()), ModifyIndex: 60},
+		{Key: "node-a/7", ModifyIndex: 70},
+		{Key: "node-a/9", Value: []byte("garbage"), ModifyIndex: 90},
+		{Key: "node-a/x", Value: []byte(dead.String()), ModifyIndex: 100},
+		{Key: "node-b/5", Value: []byte(dead.String()), ModifyIndex: 110},
 	}
 
-	orphaned, unowned := orphanedKVSlots(
-		[]string{"node-a/3", "node-a/5", "node-a/7", "node-a/9", "node-a/x", "node-b/5"}, "node-a", readOwner)
+	orphaned, unowned := orphanedKVSlots(pairs, "node-a", self.bootID)
 
-	assert.Equal(t, []int{5}, orphaned, "only the slot whose owner process is gone is orphaned")
-	assert.Equal(t, 1, unowned, "a key without an owner marker is counted and kept")
+	assert.Equal(t, []orphanedKVSlot{{idx: 5, modifyIndex: 50}, {idx: 6, modifyIndex: 60}}, orphaned,
+		"only slots whose owner process is gone or ran in an earlier boot are orphaned")
+	assert.Equal(t, 2, unowned, "keys without a readable owner are counted and kept")
 }
 
 // TestStorageKVReclaimsOrphanedSlots needs a real Consul: it runs only with E2B_TEST_CONSUL=1 and the Consul address
-// and CONSUL_TOKEN the orchestrator uses. It writes owner markers under /run/e2b-netslots, so run it in a private
-// mount namespace with tmpfs on /run/e2b-netslots and /run/netns. The host network is never touched: the network
-// teardown is replaced.
+// and CONSUL_TOKEN the orchestrator uses. It checks whether slot netns exist under /run/netns, so run it in a private
+// mount namespace with tmpfs on /run/netns. The host network is never touched: the network teardown is replaced.
 func TestStorageKVReclaimsOrphanedSlots(t *testing.T) {
 	if os.Getenv("E2B_TEST_CONSUL") != "1" {
 		t.Skip("set E2B_TEST_CONSUL=1 to run against Consul")
@@ -63,18 +79,24 @@ func TestStorageKVReclaimsOrphanedSlots(t *testing.T) {
 	t.Cleanup(func() { _, _ = kv.DeleteTree(nodeID+"/", nil) })
 
 	var slots []*Slot
-	for range 3 {
+	for range 4 {
 		slot, err := first.Acquire(ctx)
 		require.NoError(t, err)
+		pair, _, err := kv.Get(slot.Key, nil)
+		require.NoError(t, err)
+		require.NotNil(t, pair)
+		assert.Equal(t, first.owner.String(), string(pair.Value), "a slot key names its holder from the start")
 		slots = append(slots, slot)
 	}
 
-	// The first orchestrator "dies" without releasing: its markers now name a process that no longer exists,
-	// except one slot that a live process still holds.
-	dead := processIdentity{pid: first.self.pid, startTime: first.self.startTime + 1}
-	require.NoError(t, writeSlotOwner(slots[0].NamespaceID(), dead))
-	require.NoError(t, writeSlotOwner(slots[1].NamespaceID(), dead))
-	require.NoError(t, writeSlotOwner(slots[2].NamespaceID(), first.self))
+	// The first orchestrator "dies" without releasing: two of its keys now name a process that no longer exists and
+	// one a process of an earlier boot; the last slot is still held by a live process.
+	dead := kvSlotOwner{proc: processIdentity{pid: first.owner.proc.pid, startTime: first.owner.proc.startTime + 1}, bootID: first.owner.bootID}
+	earlierBoot := kvSlotOwner{proc: first.owner.proc, bootID: first.owner.bootID + "-earlier"}
+	for i, owner := range []kvSlotOwner{dead, dead, earlierBoot} {
+		_, err := kv.Put(&consulApi.KVPair{Key: slots[i].Key, Value: []byte(owner.String())}, nil)
+		require.NoError(t, err)
+	}
 
 	_, err = NewStorageKV(ctx, nodeID, Config{})
 	require.NoError(t, err)
@@ -82,17 +104,14 @@ func TestStorageKVReclaimsOrphanedSlots(t *testing.T) {
 	require.Eventually(t, func() bool {
 		keys, _, err := kv.Keys(nodeID+"/", "", nil)
 		return err == nil && len(keys) == 1
-	}, 10*time.Second, 100*time.Millisecond, "the two orphaned slot keys are deleted")
+	}, 10*time.Second, 100*time.Millisecond, "the three orphaned slot keys are deleted")
 
 	keys, _, err := kv.Keys(nodeID+"/", "", nil)
 	require.NoError(t, err)
-	assert.Equal(t, []string{first.getKVKey(slots[2].Idx)}, keys, "the slot of the live owner is kept")
+	assert.Equal(t, []string{slots[3].Key}, keys, "the slot of the live owner is kept")
 	mu.Lock()
-	assert.True(t, removed[slots[0].Idx] && removed[slots[1].Idx] && !removed[slots[2].Idx])
+	assert.True(t, removed[slots[0].Idx] && removed[slots[1].Idx] && removed[slots[2].Idx] && !removed[slots[3].Idx])
 	mu.Unlock()
-	for i, want := range []bool{false, false, true} {
-		_, found, err := readSlotOwner(slots[i].NamespaceID())
-		require.NoError(t, err)
-		assert.Equal(t, want, found, "owner marker of slot %d", slots[i].Idx)
-	}
+
+	require.NoError(t, first.Release(slots[3]))
 }
