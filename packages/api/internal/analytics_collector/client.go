@@ -5,7 +5,9 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
+	"strings"
 
+	"go.uber.org/zap"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/protobuf/types/known/emptypb"
@@ -21,6 +23,15 @@ type Analytics struct {
 func NewAnalytics(ctx context.Context, host, grpcAPIKey string) (*Analytics, error) {
 	var client AnalyticsCollectorClient
 	var connection *grpc.ClientConn
+
+	// The collector is dialed as "<host>:443" over TLS, so the value must be a bare host name. A URL or host:port
+	// (e.g. the old default "http://localhost:2901") can never connect and would log an error for every sandbox
+	// event; treat it as unset instead.
+	if host != "" && strings.ContainsAny(host, ":/") {
+		logger.L().Warn(ctx, "ANALYTICS_COLLECTOR_HOST must be a bare host name; analytics collector disabled",
+			zap.String("value", host))
+		host = ""
+	}
 
 	if host == "" {
 		logger.L().Info(ctx, "Running dummy implementation of analytics collector client, no host provided")
