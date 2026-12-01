@@ -18,12 +18,14 @@ import (
 	"github.com/RoaringBitmap/roaring/v2"
 	"go.opentelemetry.io/otel"
 	"go.uber.org/zap"
+	"golang.org/x/sys/unix"
 
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/block"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/fc"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/uffd/fdexit"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/uffd/memory"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/uffd/userfaultfd"
+	"github.com/e2b-dev/infra/packages/shared/pkg/fallback"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage/header"
 	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
@@ -60,7 +62,9 @@ type Uffd struct {
 	// sandbox instead of trusting the caller's comment-enforced precondition.
 	syncWP atomic.Bool
 
-	sharedGuestMemory atomic.Bool // see SetSharedGuestMemory
+	// sharedGuestMemory makes the handler write huge pages into the guest
+	// memory memfd and map them with UFFDIO_CONTINUE (uffd-minor).
+	sharedGuestMemory atomic.Bool
 }
 
 var (
@@ -87,6 +91,19 @@ func (u *Uffd) SetSyncWP(v bool) {
 	u.syncWP.Store(v)
 }
 
+// SetSharedGuestMemory makes the handler serve huge pages through its own
+// mapping of the guest memory memfd. Set once at resume, before Firecracker
+// connects.
+func (u *Uffd) SetSharedGuestMemory(v bool) {
+	u.sharedGuestMemory.Store(v)
+}
+
+// minorFallbackWarned keeps the warning that Firecracker did not register the
+// guest memory for minor faults to one per process: its cause (the kernel, the
+// Firecracker build or the template's page size) repeats on every resume, so
+// later resumes log it at debug level only.
+var minorFallbackWarned sync.Once
+
 func (u *Uffd) Prefault(ctx context.Context, offset int64, data []byte) (installed bool, e error) {
 	handler, err := u.handler.WaitWithContext(ctx)
 	if err != nil {
@@ -94,6 +111,15 @@ func (u *Uffd) Prefault(ctx context.Context, offset int64, data []byte) (install
 	}
 
 	return handler.Prefault(ctx, offset, data)
+}
+
+// WaitSettled waits, holding nothing, until no writer holds or wants the
+// handler's settleRequests; see userfaultfd.ErrPrefaultBusy. It returns at
+// once if the handler is not there.
+func (u *Uffd) WaitSettled(ctx context.Context) {
+	if handler, err := u.handler.WaitWithContext(ctx); err == nil {
+		handler.WaitSettled()
+	}
 }
 
 func (u *Uffd) Start(ctx context.Context) error {
@@ -168,8 +194,25 @@ func (u *Uffd) handle(ctx context.Context, fdExit *fdexit.FdExit) error {
 	}
 
 	regionMappingsBuf = regionMappingsBuf[:numBytesMappings]
-	received := newFdGuard(fdBuf[:numBytesFd])
-	defer received.closeRest()
+
+	// Hold every descriptor the kernel installed with the message. The
+	// handshake takes the ones it uses; the others are closed on return, so
+	// that a rejected or malformed message does not leak them: a leaked memfd
+	// keeps the sandbox's huge pages.
+	var received []int
+	if msgs, err := syscall.ParseSocketControlMessage(fdBuf[:numBytesFd]); err == nil {
+		for i := range msgs {
+			if rights, err := syscall.ParseUnixRights(&msgs[i]); err == nil {
+				received = append(received, rights...)
+			}
+		}
+	}
+	taken := 0
+	defer func() {
+		for _, fd := range received[min(taken, len(received)):] {
+			_ = syscall.Close(fd)
+		}
+	}()
 
 	var regions []memory.Region
 
@@ -196,7 +239,10 @@ func (u *Uffd) handle(ctx context.Context, fdExit *fdexit.FdExit) error {
 		return errors.New("expected at least 1 file descriptor")
 	}
 
-	fds = received.take(fds)
+	// Keep the UFFD and the memfd, the first two descriptors, which the
+	// handshake uses; the deferred close above closes the others.
+	fds = fds[:min(len(fds), 2)]
+	taken = len(fds)
 
 	m := memory.NewMapping(regions)
 
@@ -240,8 +286,39 @@ func (u *Uffd) handle(ctx context.Context, fdExit *fdexit.FdExit) error {
 	}()
 
 	if len(fds) > 1 {
-		if err := u.shareGuestMemory(ctx, uffd, regions, fds[1]); err != nil {
-			return err
+		// The handler maps its own writable view of the memfd, with its own fd,
+		// so the pause can take the memfd below while pages are still written.
+		// Only memory registered for minor faults may be written this way: with
+		// missing faults alone, a vCPU touching a page that is in the memfd but
+		// not fully written yet would map it without asking the handler.
+		minor := len(regions) > 0
+		for _, r := range regions {
+			minor = minor && r.UffdMinor
+		}
+		if u.sharedGuestMemory.Load() && !minor {
+			minorFallbackWarned.Do(func() {
+				u.logger.Warn(ctx, "uffd-minor: Firecracker did not register the guest memory for minor faults, using UFFDIO_COPY")
+			})
+			u.logger.Debug(ctx, "uffd-minor: guest memory not registered for minor faults, using UFFDIO_COPY")
+			fallback.Note(ctx, "uffd.minor", "not_registered")
+		}
+		if u.sharedGuestMemory.Load() && minor && uffd.PageSize() == header.HugepageSize {
+			// Close-on-exec from the start: a plain dup would leave a window
+			// in which a concurrent fork hands this guest memory to another
+			// Firecracker process.
+			dup, err := unix.FcntlInt(uintptr(fds[1]), unix.F_DUPFD_CLOEXEC, 0)
+			if err != nil {
+				// Not wrapped below, so the deferred cleanup would not close it.
+				_ = unix.Close(fds[1])
+
+				return fmt.Errorf("failed to duplicate memfd: %w", err)
+			}
+			if err := uffd.UseSharedMemory(dup); err != nil {
+				_ = unix.Close(dup)
+				_ = unix.Close(fds[1])
+
+				return fmt.Errorf("failed to share guest memory: %w", err)
+			}
 		}
 
 		memfd, err := block.NewFromFd(fds[1])

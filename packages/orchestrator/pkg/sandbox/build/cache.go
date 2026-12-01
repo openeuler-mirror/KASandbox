@@ -33,6 +33,11 @@ var (
 		metric.WithUnit("s")))
 )
 
+// storeLinkedDiffs is E2B_FS_STORE_LINK, read here as by the storage package:
+// a memfile diff stored to the local storage then shares its inode with its
+// cache file.
+var storeLinkedDiffs = os.Getenv("E2B_FS_STORE_LINK") == "1"
+
 type deleteDiff struct {
 	size      int64
 	cancel    chan struct{}
@@ -334,8 +339,18 @@ func (s *DiffStore) deleteOldestFromCache(ctx context.Context) (suc bool, e erro
 		if dd, ok := item.Value().(*deferredDiff); ok && !dd.sealed() {
 			return true
 		}
-		if evictionSkips(item.Key(), item.Value()) { // cache_evict_ext.go
+
+		// Skip a diff a snapshot upload still reads (PinUploads), or one whose
+		// background memory export still writes its cache file. The size of the
+		// latter would wait for the export, holding up the only eviction
+		// goroutine, and it holds a snapshot not uploaded yet.
+		if uploadPinned(item.Key()) {
 			return true
+		}
+		if ld, ok := item.Value().(*localDiff); ok {
+			if r, ok := ld.cache.(interface{ Ready() bool }); ok && !r.Ready() {
+				return true
+			}
 		}
 
 		sfSize, err := item.Value().FileSize(ctx)
@@ -343,7 +358,12 @@ func (s *DiffStore) deleteOldestFromCache(ctx context.Context) (suc bool, e erro
 			logger.L().Warn(ctx, "failed to get size of deleted item from cache", zap.Error(err))
 			sfSize = fallbackDiffSize
 		}
-		if evictionFreesNothing(sfSize) { // cache_evict_ext.go
+		// With E2B_FS_STORE_LINK a diff whose deletion frees no block (FileSize
+		// 0: its cache file is linked from the storage) is passed over for one
+		// that does. Evicting it would free nothing, keep the usage above the
+		// threshold for another round, and make the next resume fetch it back
+		// as a real copy.
+		if storeLinkedDiffs && sfSize == 0 {
 			return true
 		}
 
@@ -394,6 +414,50 @@ func (s *DiffStore) isPinned(key DiffStoreKey) bool {
 	return ok
 }
 
+// uploadPins counts, per diff, the snapshot uploads still reading its cache
+// file. Unlike Pin, which a provisional resume sets and lifts once, they nest,
+// and they keep the diff from the disk-pressure eviction until the last upload
+// ends: an evicted cache file fails the upload for good, and the snapshot that
+// the api already counts as paused is lost.
+var uploadPins struct {
+	mu sync.Mutex
+	n  map[DiffStoreKey]int
+}
+
+// PinUploads keeps the diffs under keys from the disk-pressure eviction until
+// the returned function is called, once.
+func PinUploads(keys ...DiffStoreKey) func() {
+	uploadPins.mu.Lock()
+	if uploadPins.n == nil {
+		uploadPins.n = make(map[DiffStoreKey]int)
+	}
+	for _, k := range keys {
+		uploadPins.n[k]++
+	}
+	uploadPins.mu.Unlock()
+
+	var once sync.Once
+
+	return func() {
+		once.Do(func() {
+			uploadPins.mu.Lock()
+			defer uploadPins.mu.Unlock()
+			for _, k := range keys {
+				if uploadPins.n[k]--; uploadPins.n[k] <= 0 {
+					delete(uploadPins.n, k)
+				}
+			}
+		})
+	}
+}
+
+func uploadPinned(key DiffStoreKey) bool {
+	uploadPins.mu.Lock()
+	defer uploadPins.mu.Unlock()
+
+	return uploadPins.n[key] > 0
+}
+
 func (s *DiffStore) scheduleDelete(ctx context.Context, key DiffStoreKey, dSize int64) {
 	s.pdMu.Lock()
 	defer s.pdMu.Unlock()
@@ -419,7 +483,7 @@ func (s *DiffStore) scheduleDelete(ctx context.Context, key DiffStoreKey, dSize 
 			// pinned diff would tear down state an in-flight provisional resume
 			// still needs. Clear the pending-delete record so the entry becomes
 			// eligible for eviction again once it is unpinned.
-			if s.isPinned(key) || uploadPinned(key) { // cache_evict_ext.go
+			if s.isPinned(key) || uploadPinned(key) {
 				s.resetDelete(key)
 
 				return

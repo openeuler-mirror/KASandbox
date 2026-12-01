@@ -11,12 +11,12 @@ Nomad job or the container environment, and most of them once at start; change
 them with a restart. `fc-netns-exec` and Firecracker inherit the orchestrator's
 environment.
 
-Where the code is: in a package of the packaged release, what this tree adds is
-in files ending in `_ext.go` (`_ext_test.go` for tests), next to the file they
-extend; the packaged files only call into them, a line or a few at each place.
-`packages/shared/pkg/perftrace` and `packages/shared/pkg/numaspread` are new
-packages. The Firecracker changes are the patches in
-`firecracker/fc-versions/patches`.
+Where the code is: what this tree changes in a package of the packaged release
+is in the files it changes, and a new feature is in a file of its own in that
+package (such as `fc/spawner.go`, `block/numa_mirror.go` or
+`network/tap_keeper.go`). `packages/shared/pkg/perftrace` and
+`packages/shared/pkg/numaspread` are new packages. The Firecracker changes are
+the patches in `firecracker/fc-versions/patches`.
 
 Unless a row says otherwise:
 

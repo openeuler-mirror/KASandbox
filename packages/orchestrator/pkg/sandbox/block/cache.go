@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unsafe"
 
 	"github.com/RoaringBitmap/roaring/v2"
 	"github.com/edsrzf/mmap-go"
@@ -460,7 +461,7 @@ func (c *Cache) Close() (e error) {
 		return NewErrCacheClosed(c.filePath)
 	}
 
-	err := unmapAfterViews(c.mmap) // cache_unmap_ext.go
+	err := unmapAfterViews(c.mmap)
 	if err != nil {
 		e = errors.Join(e, fmt.Errorf("error unmapping mmap: %w", err))
 	}
@@ -469,6 +470,55 @@ func (c *Cache) Close() (e error) {
 	e = errors.Join(e, os.RemoveAll(c.filePath))
 
 	return e
+}
+
+// viewGrace is how long the address range of a closed cache stays reserved.
+// Slice hands out views of the mapping without holding the cache's lock, and
+// the uffd handler installs pages straight from them (installFromView). Were
+// the range unmapped by a Close in between, a new mapping could take the
+// same addresses, and UFFDIO_COPY would read that instead, silently writing
+// wrong data into the guest. A view is in use for microseconds. A variable
+// for the tests.
+var viewGrace = 30 * time.Second
+
+// ViewMaxAge is how long after a Slice its view may still be read, with
+// margin: the cache may be closed right after the Slice, and its addresses
+// stay reserved for viewGrace from the close. A reader that keeps views longer,
+// queued pages of a prefetch, must drop older ones.
+func ViewMaxAge() time.Duration {
+	return viewGrace / 2
+}
+
+// unmapAfterViews releases the mapping m of a closing cache, as m.Unmap does,
+// but keeps its address range reserved for viewGrace: the file mapping is
+// replaced at once by an inaccessible anonymous one, so its pages go with the
+// file and a late access through an old view faults (EFAULT for UFFDIO_COPY)
+// instead of reading another mapping; the reservation is unmapped later.
+func unmapAfterViews(m *mmap.MMap) error {
+	b := []byte(*m)
+	*m = nil
+	if len(b) == 0 {
+		return nil
+	}
+
+	if viewGrace > 0 {
+		_, err := unix.MmapPtr(-1, 0, unsafe.Pointer(&b[0]), uintptr(len(b)), unix.PROT_NONE,
+			unix.MAP_PRIVATE|unix.MAP_ANONYMOUS|unix.MAP_FIXED|unix.MAP_NORESERVE)
+		if err == nil {
+			// unix.Munmap finds the mapping by its slice, as mmap-go's Unmap
+			// does, and unmaps the reservation now in its place.
+			time.AfterFunc(viewGrace, func() {
+				if err := unix.Munmap(b); err != nil {
+					logger.L().Warn(context.Background(), "unmap the reserved range of a closed cache", zap.Error(err))
+				}
+			})
+
+			return nil
+		}
+		logger.L().Warn(context.Background(), "reserve the range of a closed cache, unmapping it now", zap.Error(err))
+	}
+
+	return unix.Munmap(b)
 }
 
 func (c *Cache) Size() (int64, error) {
@@ -716,7 +766,19 @@ func (c *Cache) FileSize(_ context.Context) (int64, error) {
 		return 0, fmt.Errorf("failed to get file stats: %w", err)
 	}
 
-	return diskBytesFreed(&stat), nil // cache_size_ext.go
+	// What deleting the file frees on disk, the size reported to the
+	// disk-pressure eviction: its blocks, or nothing while another name links
+	// the same inode. E2B_FS_STORE_LINK stores a memfile diff as a link to its
+	// cache file, and evicting the cache then only drops a name.
+	if stat.Nlink > 1 {
+		return 0, nil
+	}
+
+	// Per POSIX (and Linux man 2 stat), stat.Blocks is always reported in
+	// 512-byte units, regardless of the underlying filesystem's block size.
+	const stBlockSize = 512
+
+	return stat.Blocks * stBlockSize, nil
 }
 
 func (c *Cache) address(off int64) (*byte, error) {
@@ -908,7 +970,7 @@ func (c *Cache) CloseKeepFile() error {
 		return NewErrCacheClosed(c.filePath)
 	}
 
-	return unmapAfterViews(c.mmap) // cache_unmap_ext.go
+	return unmapAfterViews(c.mmap)
 }
 
 // MoveFile moves the cache's backing file to newPath. Within one filesystem

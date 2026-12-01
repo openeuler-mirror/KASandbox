@@ -82,12 +82,19 @@ type Slot struct {
 	// firewallCustomRules is used to track if custom firewall rules are set for the slot and need a cleanup.
 	firewallCustomRules atomic.Bool
 
-	slotExt
+	// egressDenied is set while the last committed chain is the DenyEgress
+	// one, so recycle can keep the slot for the next throwaway
+	// (E2B_HARVEST_DENIED_SLOTS).
+	egressDenied atomic.Bool
 
 	// egressDSCP is the class the slot's rule currently stamps (0 = no rule).
 	// Not a synchronization point: callers need exclusive slot ownership,
 	// which the pool guarantees between Get and the recycle give-back.
 	egressDSCP atomic.Uint32
+
+	// tap is the TAP queue the tap keeper holds for this slot (E2B_TAP_HOLD,
+	// see tap_keeper.go).
+	tap heldTap
 
 	vPeerIp net.IP
 	vEthIp  net.IP
@@ -372,7 +379,43 @@ func (s *Slot) CloseFirewall() error {
 		return nil
 	}
 
-	if err := s.closeFirewallInNamespace(); err != nil {
+	// A lasting socket is bound to the slot namespace since it was opened, so
+	// the table delete needs no namespace switch. Close closes the socket even
+	// when the delete fails, and the firewall is dropped then too: a namespace
+	// that cannot be entered must not keep the socket open, or it leaks and
+	// pins that namespace.
+	if s.Firewall.inSlotNamespace() {
+		err := s.Firewall.Close()
+		s.Firewall = nil
+		if err != nil {
+			return fmt.Errorf("error closing firewall: %w", err)
+		}
+
+		return nil
+	}
+
+	// A per-operation socket, or the transient one a failed reset of the
+	// lasting socket falls back to, is opened in the calling thread's
+	// namespace, so the table delete runs inside the slot namespace. A
+	// namespace that is already gone took the table with it.
+	n, err := ns.GetNS(s.NamespacePath())
+	if err != nil {
+		var notExist ns.NSPathNotExistErr
+		if errors.As(err, &notExist) {
+			closeErr := s.Firewall.closeConn()
+			s.Firewall = nil
+			if closeErr != nil {
+				return fmt.Errorf("error closing firewall: conn: %w", closeErr)
+			}
+
+			return nil
+		}
+
+		return fmt.Errorf("error closing firewall: failed to get slot network namespace '%s': %w", s.NamespaceID(), err)
+	}
+	defer n.Close()
+
+	if err := n.Do(func(_ ns.NetNS) error { return s.Firewall.Close() }); err != nil {
 		return fmt.Errorf("error closing firewall: %w", err)
 	}
 	s.Firewall = nil
@@ -592,6 +635,13 @@ func (s *Slot) DenyEgress(ctx context.Context) error {
 	s.egressDenied.Store(true)
 
 	return nil
+}
+
+// EgressDenied reports whether the slot still has the DenyEgress chain. Only
+// a slot from the pool's deny-egress queue (E2B_HARVEST_DENIED_SLOTS) is
+// handed out that way; every other slot is reset before reuse.
+func (s *Slot) EgressDenied() bool {
+	return s.egressDenied.Load()
 }
 
 func (s *Slot) ResetInternet(ctx context.Context) error {

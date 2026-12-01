@@ -26,6 +26,10 @@ var OrchestratorToApiNodeStateMapper = map[orchestratorinfo.ServiceInfoStatus]ap
 	orchestratorinfo.ServiceInfoStatus_ShuttingDown: api.NodeStatusShuttingDown,
 }
 
+// createConnections is the number of connections that carry sandbox creates to a
+// node, the main one included (see clusters.GRPCClient.SandboxForCreate).
+const createConnections = 4
+
 func NewClient(tracerProvider trace.TracerProvider, meterProvider metric.MeterProvider, host string) (*clusters.GRPCClient, error) {
 	opts := []grpc.DialOption{
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
@@ -52,5 +56,18 @@ func NewClient(tracerProvider trace.TracerProvider, meterProvider metric.MeterPr
 		return nil, fmt.Errorf("failed to establish GRPC connection: %w", err)
 	}
 
-	return newGRPCClient(host, conn, opts)
+	var createConns []*grpc.ClientConn
+	for range createConnections - 1 {
+		c, err := grpc.NewClient(host, opts...)
+		if err != nil {
+			for _, open := range append(createConns, conn) {
+				_ = open.Close()
+			}
+
+			return nil, fmt.Errorf("failed to establish GRPC connection: %w", err)
+		}
+		createConns = append(createConns, c)
+	}
+
+	return clusters.NewGRPCClient(conn, "orchestrator").WithCreateConnections(createConns...), nil
 }

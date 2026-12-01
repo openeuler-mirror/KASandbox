@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -44,6 +45,7 @@ import (
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/scheduling"
 	buildenvd "github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/core/envd"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/metadata"
+	"github.com/e2b-dev/infra/packages/shared/pkg/fallback"
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	"github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
@@ -55,6 +57,81 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
 	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
 )
+
+// sharedGuestMemoryWarning logs once that the flags asking for shared guest
+// memory are ignored.
+var sharedGuestMemoryWarning sync.Once
+
+// sharedGuestMemoryRecheck bounds how often the kernel check is run again.
+const sharedGuestMemoryRecheck = 5 * time.Second
+
+var sharedGuestMemoryCheck struct {
+	check atomic.Pointer[func() error]
+
+	mu  sync.Mutex
+	at  time.Time
+	err error
+}
+
+// SetSharedGuestMemoryCheck registers check, the check of the running kernel
+// that a resume sharing guest memory (the memfd backend, uffd-minor) needs,
+// with startErr, what it found at start. On a kernel that lacks the hugetlb
+// fault mutex fix and its live patch, UFFDIO_CONTINUE and a UFFDIO_COPY into
+// the shared memfd can both leave a vCPU asleep on a page cache folio lock;
+// private hugetlb pages never enter the page cache, so a resume there keeps
+// guest memory private and installs pages with UFFDIO_COPY, whatever the
+// flags say. A resume that would share guest memory runs the check again, at
+// most every sharedGuestMemoryRecheck, whatever it found at start: the
+// klp_uffd_hash live patch can be enabled after the start, which no longer
+// takes a restart, or replaced (an atomic-replace cumulative patch without
+// it) or disabled while the orchestrator runs. Sandboxes already resumed keep
+// what they have. Call it before the first resume.
+func SetSharedGuestMemoryCheck(check func() error, startErr error) {
+	c := &sharedGuestMemoryCheck
+	c.mu.Lock()
+	c.at, c.err = time.Now(), startErr
+	c.mu.Unlock()
+	c.check.Store(&check)
+}
+
+// sharedGuestMemoryRecheckErr returns the latest result of the registered
+// check, run again when it is older than sharedGuestMemoryRecheck, and logs
+// when the answer changes.
+func sharedGuestMemoryRecheckErr(ctx context.Context) error {
+	p := sharedGuestMemoryCheck.check.Load()
+	if p == nil {
+		return nil
+	}
+
+	c := &sharedGuestMemoryCheck
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.at.IsZero() && time.Since(c.at) < sharedGuestMemoryRecheck {
+		return c.err
+	}
+	err := (*p)()
+	switch {
+	case err != nil && c.err == nil:
+		logger.L().Error(ctx, "the kernel no longer passes the hugetlb fault mutex check: later resumes keep guest memory private "+
+			"and install pages with UFFDIO_COPY, whatever use-memfd and uffd-minor say", zap.Error(err))
+	case err == nil && c.err != nil:
+		logger.L().Warn(ctx, "the kernel passes the hugetlb fault mutex check again: use-memfd and uffd-minor take effect")
+	}
+	c.at, c.err = time.Now(), err
+
+	return err
+}
+
+// warnSharedGuestMemoryDisabled logs once that the use-memfd and uffd-minor
+// flags are ignored, why, and what lets them take effect.
+func warnSharedGuestMemoryDisabled(ctx context.Context, reason error) {
+	sharedGuestMemoryWarning.Do(func() {
+		logger.L().Warn(ctx, "use-memfd and uffd-minor are ignored: guest memory stays private and pages are "+
+			"installed with UFFDIO_COPY; to use them, run a kernel with the hugetlb fault mutex fix 0217c7fb4de4 "+
+			"or enable a live patch named klp_uffd_hash that carries it (checked again before resumes, at most every 5 s)",
+			zap.Error(reason))
+	})
+}
 
 var (
 	meter                         = otel.Meter("github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox")
@@ -419,7 +496,11 @@ type Sandbox struct {
 	// afterwards (see UseSyncWP).
 	useSyncWP bool
 
-	sandboxExt
+	// numaHome is the NUMA node the bulk copies of this sandbox's memory run
+	// on (E2B_NUMA_SPREAD_WORKERS); the zero value leaves them where the
+	// scheduler puts them. Written once during resume, before the sandbox is
+	// published; read-only afterwards.
+	numaHome numaspread.Home
 
 	Template template.Template
 
@@ -1246,7 +1327,13 @@ type resumeOptions struct {
 	// pre-/init auth window after the upgrade re-exec. Unlike skipLiveRegistration
 	// the sandbox IS meant to go live — just later.
 	deferMarkRunning bool
-	resumeOptionsExt
+	// nodeMirror reads the template memory through the per-node mirror
+	// (E2B_NUMA_TEMPLATE_MIRROR), for creates from a template.
+	nodeMirror bool
+	// attempt counts the attempts of ResumeSandbox from 0 (see retryFCStart).
+	attempt int
+	// starting is the number of resumes in flight, this one included (see minorAllowed).
+	starting int64
 }
 
 // describesCustomerStart reports whether this resume's start-path telemetry describes a
@@ -1267,6 +1354,41 @@ type resumeOptions struct {
 // init.calls counts throwaways, so the histogram must too.
 func (o *resumeOptions) describesCustomerStart() bool {
 	return !o.skipLiveRegistration
+}
+
+// mirror returns the template memory to read: through the per-node mirror for WithNodeMirror.
+func (o *resumeOptions) mirror(memfile block.ReadonlyDevice, t template.Template) block.ReadonlyDevice {
+	if !o.nodeMirror {
+		return memfile
+	}
+
+	return block.WrapNodeMirror(memfile, t.Files().BuildID)
+}
+
+// E2B_HARVEST_FAULT_ONLY=1 resumes the throwaway of the pause-resume prefetch
+// harvest without copying the init trace into its memory. Its guest then
+// faults in every block it touches on its way through envd /init, and the
+// harvested trace, the init trace of the next resume, holds exactly those
+// blocks in the order the guest first touched them.
+//
+// With the prefetch running, the throwaway records a block the prefetch
+// installed before the guest got to it as prefetched (a uffd handler sees no
+// access to an installed page), so the trace keeps every block of the previous
+// trace whether the guest needs it before envd or not, and the next resume
+// copies all of them before envd answers. At 100 concurrent resumes the copies
+// of all resumes share one copy capacity, so every block left out of the init
+// trace is one copy less ahead of the guests still waiting for envd; what the
+// guest touches later it faults in after the resume returned.
+//
+// The last-cycle diff is still fetched for the throwaway: it only warms the
+// cache and is not recorded.
+var harvestFaultOnly = os.Getenv("E2B_HARVEST_FAULT_ONLY") == "1"
+
+// copiesPrefetchLists reports whether a resume with these options copies
+// prefetch lists into guest memory: every resume but the harvest's throwaway
+// under E2B_HARVEST_FAULT_ONLY.
+func (o *resumeOptions) copiesPrefetchLists() bool {
+	return !harvestFaultOnly || !o.skipLiveRegistration
 }
 
 // ResumeOption customizes a ResumeSandbox call.
@@ -1304,6 +1426,13 @@ func WithDeferredLiveRegistration() ResumeOption {
 	return func(o *resumeOptions) { o.deferMarkRunning = true }
 }
 
+// WithNodeMirror reads the template memory through the per-node mirror when
+// it is enabled. Only for creates from a template: a snapshot is resumed once,
+// and mirroring it would take the mirror from the template.
+func WithNodeMirror() ResumeOption {
+	return func(o *resumeOptions) { o.nodeMirror = true }
+}
+
 // ThrowawayResumeOptions are the resume options for a caller-reaped throwaway
 // (e.g. the pause-resume prefetch harvest): network-isolated and kept out of the
 // live registry. It is the single source of truth for that option set so callers
@@ -1313,7 +1442,35 @@ func ThrowawayResumeOptions() []ResumeOption {
 }
 
 // ResumeSandbox resumes the sandbox from already saved template or snapshot.
+// A resume whose Firecracker fails by itself before the VM runs
+// (fc.StartExitError) is retried as a whole, E2B_FC_START_RETRIES times (see
+// retryFCStart).
 // IMPORTANT: You must Close() the sandbox after you are done with it.
+func (f *Factory) ResumeSandbox(
+	ctx context.Context,
+	t template.Template,
+	config *Config,
+	runtime RuntimeMetadata,
+	startedAt time.Time,
+	endAt time.Time,
+	apiConfigToStore *orchestrator.SandboxConfig,
+	opts ...ResumeOption,
+) (*Sandbox, error) {
+	starting := resumesInFlight.Add(1)
+	defer resumesInFlight.Add(-1)
+
+	return retryFCStart(ctx, runtime.SandboxID, fcStartRetries(ctx), func(ctx context.Context, attempt int) (*Sandbox, error) {
+		// A failed attempt runs its cleanup before it returns, so the next one starts from scratch. The per-start
+		// counters are counted by the first attempt only.
+		attemptOpts := append(opts[:len(opts):len(opts)], func(o *resumeOptions) {
+			o.attempt, o.starting = attempt, starting
+		})
+
+		return f.resumeSandbox(ctx, t, config, runtime, startedAt, endAt, apiConfigToStore, attemptOpts...)
+	})
+}
+
+// resumeSandbox is one attempt of ResumeSandbox.
 func (f *Factory) resumeSandbox(
 	ctx context.Context,
 	t template.Template,
@@ -1444,7 +1601,7 @@ func (f *Factory) resumeSandbox(
 		useInit, useLastCycle := selectResumePrefetch(source)
 
 		// E2B_HARVEST_FAULT_ONLY: the harvest's throwaway copies no list, so
-		// its trace records what its guest touches (harvest_fault_only_ext.go).
+		// its trace records what its guest touches.
 		var initMapping *metadata.MemoryPrefetchMapping
 		if useInit && meta.Prefetch != nil && ropts.copiesPrefetchLists() {
 			initMapping = meta.Prefetch.Memory
@@ -1502,7 +1659,22 @@ func (f *Factory) resumeSandbox(
 	}()
 
 	// Slot initialization
-	slotPool, slotNetwork := f.resumeSlotSource(&ropts, config.Network)
+	slotPool, slotNetwork := f.networkPool, config.Network
+	if ropts.denyEgress && network.HarvestDeniedSlots() {
+		// A throwaway that denies egress takes a slot of the pool's deny-egress
+		// queue without the original's rules (E2B_HARVEST_DENIED_SLOTS): the
+		// deny-egress chain replaces the whole chain, so those rules would only
+		// add a commit and a socket close in the slot netns.
+		slotNetwork = nil
+		if p, ok := slotPool.(network.DeniedSlotPool); ok {
+			slotPool = deniedFirstPool{p}
+		}
+	}
+	// A throwaway gives its slot back without network.ReturnDelay
+	// (E2B_THROWAWAY_SLOT_RETURN_NOW).
+	if throwawaySlotReturnNow && ropts.skipLiveRegistration {
+		slotPool = noReturnDelayPool{slotPool}
+	}
 	ipsPromise := getNetworkSlot(ctx, slotPool, f.config.NetworkConfig, cleanup, slotNetwork, config.RuntimeNetwork, f.Sandboxes.NetworkReleased, runtime.SandboxType.EgressClass())
 
 	// Rootfs initialization
@@ -1589,8 +1761,17 @@ func (f *Factory) resumeSandbox(
 
 		telemetry.ReportEvent(ctx, "denied egress for resumed sandbox")
 	}
-	if err := flushDeniedConntrack(ctx, &ropts, ips); err != nil {
-		return nil, err
+
+	// For a resume that denies egress, drop the connections the slot may still
+	// track from the sandbox this one was copied from, whose guest sockets it
+	// holds: the deny-egress chain accepts the reply direction of tracked
+	// connections. It runs before the VM does.
+	if ropts.denyEgress {
+		if err := ips.FlushNamespaceConntrack(ctx); err != nil {
+			return nil, fmt.Errorf("failed to flush conntrack for resumed sandbox: %w", err)
+		}
+
+		telemetry.ReportEvent(ctx, "flushed conntrack for resumed sandbox")
 	}
 
 	_, endWaitOverlay := perftrace.Phase(ctx, "wait rootfs overlay")
@@ -1735,7 +1916,7 @@ func (f *Factory) resumeSandbox(
 		)
 	}
 	// Before the slot returns: a resume failing before Firecracker starts
-	// must not keep its netns fd and TAP queue (sandbox_ext.go).
+	// must not keep its netns fd and TAP queue.
 	cleanup.AddNoContext(ctx, func() error { releaseStartFiles(fcHandle); return nil })
 
 	// "resume VM" covers the time from the FC process object being ready until
@@ -1797,6 +1978,7 @@ func (f *Factory) resumeSandbox(
 		androidServices: androidServices,
 		process:   fcHandle,
 		sandboxes: f.Sandboxes,
+		numaHome:  numaHome,
 
 		cleanup:      cleanup,
 		featureFlags: f.featureFlags,
@@ -1810,16 +1992,55 @@ func (f *Factory) resumeSandbox(
 		// of the per-resume KPI histograms (see WaitForEnvd).
 		skipStartupMetrics: !ropts.describesCustomerStart(),
 	}
-	sbx.numaHome = numaHome
 
-	useMemfd := f.resumeMemfd(ctx, runtime, config, fcUffd, ropts.starting)
+	// Back the guest memory with a memfd, and tell fcUffd whether to install
+	// the pages with uffd-minor. uffd-minor needs the memfd as well: the
+	// handler writes the pages into it. A resume started while others are in
+	// flight keeps the memfd but copies the pages (see minorAllowed). A kernel
+	// that fails the check of SetSharedGuestMemoryCheck turns both off. The
+	// flags come first: only then are the kernel and the Firecracker binary
+	// looked at.
+	ld := sandboxLDContext(runtime, config)
+	useMinor := f.featureFlags.BoolFlag(ctx, featureflags.UffdMinorFlag, ld)
+	useMemfd := useMinor || f.featureFlags.BoolFlag(ctx, featureflags.UseMemFdFlag, ld)
+	privateBecause := "flags"
+	if useMemfd {
+		if err := sharedGuestMemoryRecheckErr(ctx); err != nil {
+			warnSharedGuestMemoryDisabled(ctx, err)
+			useMinor, useMemfd = false, false
+			privateBecause = "kernel"
+		}
+	}
+	if useMemfd && !fc.FCSupportsMemfd(config.FirecrackerConfig.FirecrackerVersion, config.FirecrackerConfig.FirecrackerPath(f.config)) {
+		useMemfd, privateBecause = false, "firecracker"
+	}
+	minor := useMemfd && useMinor && minorAllowed(ropts.starting)
+	fcUffd.SetSharedGuestMemory(minor)
+	memoryMode, memoryModeReason := resumeMemoryMode(useMemfd, useMinor, minor, privateBecause)
+	resumeMemoryModeCounter.Add(ctx, 1, metric.WithAttributes(attribute.String("mode", memoryMode), attribute.String("reason", memoryModeReason)))
 
 	// Synchronous WP fault delivery (vs the kernel's in-place WP_ASYNC clears).
 	// The serve loop resolves WP faults in both modes (inert under WP_ASYNC).
 	// The operator must only enable the flag where the deployed FC accepts
 	// use_sync_wp: FC's MemBackendConfig is deny_unknown_fields, so a mismatch
 	// fails the snapshot load loudly instead of silently downgrading.
-	useSyncWP := f.resumeSyncWP(ctx, f.featureFlags.BoolFlag(ctx, featureflags.UseSyncWPFlag, sandboxLDContext(runtime, config)), config) // sandbox_ext.go
+	useSyncWP := f.featureFlags.BoolFlag(ctx, featureflags.UseSyncWPFlag, sandboxLDContext(runtime, config))
+	// The flag is kept only when the Firecracker binary takes use_sync_wp
+	// (fc.FCSupportsSyncWP). The Firecracker of this tree has none, and a
+	// snapshot load that asks for it fails, every resume of every sandbox the
+	// flag reaches; without it the resume uses WP_ASYNC, the default, and so do
+	// the features built on it (in-place checkpoint, tracker dirty pages,
+	// deferred memory export). The binary is read only when the flag is on.
+	if useSyncWP {
+		if fcPath := config.FirecrackerConfig.FirecrackerPath(f.config); !fc.FCSupportsSyncWP(fcPath) {
+			useSyncWP = false
+			fallback.Note(ctx, "sandbox.sync_wp", "firecracker")
+			syncWPUnsupportedWarned.Do(func() {
+				logger.L().Warn(ctx, "use-sync-wp is on but the Firecracker binary has no use_sync_wp, resuming with WP_ASYNC",
+					zap.String("firecracker", fcPath))
+			})
+		}
+	}
 	// Throwaway resumes (e.g. the pause-resume prefetch harvest) promise "no
 	// per-sandbox metrics" and never pause, so counting them would inflate the
 	// wp_mode denominator with resumes that can never contribute wp_resolve or
@@ -1989,6 +2210,44 @@ func (f *Factory) resumeSandbox(
 	return sbx, nil
 }
 
+// resumeMemoryModeCounter counts the resumes by how their guest memory is
+// backed, so that a node that quietly runs on another path than its flags
+// ask for (the kernel check fails, the Firecracker lacks the memfd backend,
+// too many resumes in flight for uffd-minor) shows it.
+var resumeMemoryModeCounter = utils.Must(otel.Meter("github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox").
+	Int64Counter("orchestrator.resume.memory_mode",
+		metric.WithDescription("Resumes by guest memory backing: mode memfd-minor, memfd-copy or private, and why")))
+
+// resumeMemoryMode names the backing a resume chose, and why: mode is
+// memfd-minor, memfd-copy or private; reason says why a resume is not on
+// memfd-minor: "flags" (not asked for), "minor-busy" (uffd-minor asked for,
+// too many resumes in flight), or, for private memory asked to be shared,
+// "kernel" or "firecracker".
+func resumeMemoryMode(memfd, wantMinor, minor bool, privateBecause string) (mode, reason string) {
+	switch {
+	case minor:
+		return "memfd-minor", ""
+	case memfd && wantMinor:
+		return "memfd-copy", "minor-busy"
+	case memfd:
+		return "memfd-copy", "flags"
+	default:
+		return "private", privateBecause
+	}
+}
+
+var syncWPUnsupportedWarned sync.Once
+
+// releaseStartFiles closes the parent's copies of the descriptors a VM process
+// was to be started with (fc.Process.ReleaseStartFiles), for a process that
+// never started. Taken as any, so that it also serves a VMM interface whose
+// other implementations have no such descriptors and nothing to close.
+func releaseStartFiles(process any) {
+	if p, ok := process.(interface{ ReleaseStartFiles() }); ok {
+		p.ReleaseStartFiles()
+	}
+}
+
 func startExecutionSpan(ctx context.Context) (context.Context, trace.Span) {
 	parentSpan := trace.SpanFromContext(ctx)
 
@@ -2043,9 +2302,15 @@ func (s *Sandbox) doStop(ctx context.Context) error {
 		}
 	}
 
-	pauseBurst, deferNow := s.fcExitDeferral()
-	if deferNow {
-		return s.stopDeferringExit(ctx)
+	// A stop leaves the Firecracker exit to the background right away, or else
+	// gets the channel closed when a burst of pauses starts
+	// (E2B_PAUSE_DEFER_FC_EXIT); a sandbox without cleanup does not defer.
+	var pauseBurst <-chan struct{}
+	if s.cleanup != nil {
+		var deferNow bool
+		if deferNow, pauseBurst = fcExitDeferral(); deferNow {
+			return s.stopDeferringExit(ctx)
+		}
 	}
 
 	_, endFcStop := perftrace.Phase(ctx, "fc stop")
@@ -2054,7 +2319,8 @@ func (s *Sandbox) doStop(ctx context.Context) error {
 	if fcStopErr != nil {
 		errs = append(errs, fmt.Errorf("failed to stop FC: %w", fcStopErr))
 	}
-	if deferred { // a burst of pauses started while this stop waited for the exit
+	if deferred {
+		// A burst of pauses started while this stop waited for the exit.
 		return errors.Join(errs...)
 	}
 
@@ -2494,7 +2760,13 @@ func (s *Sandbox) Pause(
 	var startMemSeal func(context.Context)
 	if !pauseOpts.filesystemSnapshot {
 		memCtx, endMem := perftrace.Phase(ctx, "process memory")
-		memCtx = s.memoryExportContext(memCtx, pauseOpts.maintainSandbox)
+		// The memory export of a pause runs on the sandbox's home node, and an
+		// in-place checkpoint splices without the bound
+		// (E2B_INPLACE_SPLICE_UNBOUNDED).
+		memCtx = s.numaHome.With(memCtx)
+		if pauseOpts.maintainSandbox && inPlaceSpliceUnbounded {
+			memCtx = block.WithSpliceUnbounded(memCtx)
+		}
 		mem, startMemSeal, err = s.processMemorySnapshot(memCtx, buildID, pauseOpts.maintainSandbox, cleanup)
 		endMem()
 		if err != nil {
@@ -2636,7 +2908,7 @@ func (s *Sandbox) Pause(
 		MemoryExportDeferred: memExportDeferred,
 		Snapfile:             snapfile,
 		Metafile:             metadataFileLink,
-		snapshotExt:          snapshotExt{Files: &cachePaths, numaHome: s.numaHome},
+		Files:                &cachePaths,
 		MemorySnapshot:       mem,
 		RootfsDiff:           rootfsDiff,
 		RootfsDiffHeader:     rootfsDiffHeader,
@@ -2646,7 +2918,8 @@ func (s *Sandbox) Pause(
 
 		BuildID: buildID,
 
-		cleanup: cleanup,
+		numaHome: s.numaHome,
+		cleanup:  cleanup,
 	}, nil
 }
 
@@ -2683,7 +2956,10 @@ type MemorySnapshot struct {
 	header   *header.Header
 	newBytes uint64
 
-	memorySnapshotExt
+	// expedite, when non-nil, lets the background comparison of the memory
+	// export stop queueing for the slots it shares with other exports; see
+	// ExpediteExport.
+	expedite func()
 
 	// waitSealed, when non-nil (deferred CoW export), blocks until the
 	// background seal settles and returns its outcome — the earliest point
@@ -2903,7 +3179,17 @@ func (s *Sandbox) processMemorySnapshot(ctx context.Context, buildID uuid.UUID, 
 	if fcProc == nil {
 		return MemorySnapshot{}, nil, errors.New("in-place memory export requires the firecracker backend")
 	}
-	skipBase := s.exportSkipBase(ctx, memfd, keepMemfdOpen, dedupBase, originalMemfile)
+
+	// skipBase is the device whose blocks the memfd export leaves out where
+	// they still match (memfd-export-skip-unchanged), or nil. With the
+	// background copy the comparison runs there, off the Pause. Dedup compares
+	// the same pages page by page, so the blocks are not compared twice.
+	var skipBase block.ReadonlyDevice
+	if memfd != nil && (!keepMemfdOpen || inPlaceSkipUnchanged) && dedupBase == nil &&
+		s.featureFlags.BoolFlag(ctx, featureflags.MemfdExportSkipUnchangedFlag, sandboxLDContext(s.Runtime, s.Config)) {
+		skipBase = block.WithMirrorView(originalMemfile, s.Template.Files().BuildID)
+	}
+
 	memfileDiff, memfileDiffHeader, provMemfileHeader, provMemfileDiff, provMemfileSwapDone, expediteExport, err := pauseProcessMemory(
 		ctx,
 		buildID,
@@ -2945,7 +3231,7 @@ func (s *Sandbox) processMemorySnapshot(ctx context.Context, buildID uuid.UUID, 
 		BlockSize:             memfileHeader.Metadata.BlockSize,
 		header:                memfileHeader,
 		newBytes:              memfileDiffMetadata.Dirty.GetCardinality() * uint64(memfileDiffMetadata.BlockSize),
-		memorySnapshotExt:     memorySnapshotExt{expedite: expediteExport},
+		expedite:              expediteExport,
 	}, nil, nil
 }
 
@@ -4367,6 +4653,15 @@ func createCgroup(ctx context.Context, cgroupManager cgroup.Manager, cgroupName 
 	return handle, handle.GetFD()
 }
 
+// E2B_THROWAWAY_SLOT_RETURN_NOW=1 returns the network slot of a throwaway
+// resume (kept out of the live registry, so nothing routes to it) as soon as
+// its Firecracker has exited, without network.ReturnDelay: that delay lets
+// requests to the previous tenant drain, and a throwaway has none. In a burst
+// of prefetch harvests the extra 3 s on every throwaway slot, after an exit
+// already deferred, emptied the reused pool, and resumes waited seconds for
+// new slots to be built.
+var throwawaySlotReturnNow = os.Getenv("E2B_THROWAWAY_SLOT_RETURN_NOW") == "1"
+
 func getNetworkSlot(
 	ctx context.Context,
 	networkPool network.PoolInterface,
@@ -4403,6 +4698,26 @@ func getNetworkSlot(
 
 		return slot, nil
 	})
+}
+
+// deniedFirstPool gives a throwaway that denies egress a slot from the pool's
+// deny-egress queue first (E2B_HARVEST_DENIED_SLOTS). The throwaway passes no
+// network config, so Get ignores it.
+type deniedFirstPool struct {
+	network.DeniedSlotPool
+}
+
+func (p deniedFirstPool) Get(ctx context.Context, _ *orchestrator.SandboxNetworkConfig, class network.EgressClass) (*network.Slot, error) {
+	return p.GetDenied(ctx, class)
+}
+
+// noReturnDelayPool returns slots without a return delay.
+type noReturnDelayPool struct {
+	network.PoolInterface
+}
+
+func (p noReturnDelayPool) ReturnAsync(ctx context.Context, slot *network.Slot, released network.ReleaseNotify, _ time.Duration) error {
+	return p.PoolInterface.ReturnAsync(ctx, slot, released, 0)
 }
 
 // getExternalNetNSSlot networks the sandbox inside the pod netns given by the

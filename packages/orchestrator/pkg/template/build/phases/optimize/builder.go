@@ -218,10 +218,10 @@ func (pb *OptimizeBuilder) collectMemoryPrefetchMapping(
 		allPrefetchData = append(allPrefetchData, prefetchData)
 	}
 
-	// Merge the runs into their union with average order (mergePrefetchEntries)
-	commonEntries := mergePrefetchEntries(allPrefetchData)
+	// Merge the runs into their union with average order
+	mergedEntries := mergePrefetchEntries(allPrefetchData)
 
-	if len(commonEntries) == 0 {
+	if len(mergedEntries) == 0 {
 		pb.logger.Debug(ctx, "no common blocks found for prefetch mapping")
 
 		return nil, nil
@@ -229,11 +229,11 @@ func (pb *OptimizeBuilder) collectMemoryPrefetchMapping(
 
 	span.SetAttributes(
 		attribute.Int64("prefetch_iterations", int64(prefetchIterations)),
-		attribute.Int64("prefetch_blocks_common", int64(len(commonEntries))),
+		attribute.Int64("prefetch_blocks_common", int64(len(mergedEntries))),
 		attribute.Int64("block_size", allPrefetchData[0].BlockSize),
 	)
 
-	return metadata.PrefetchEntriesToMapping(commonEntries, allPrefetchData[0].BlockSize), nil
+	return metadata.PrefetchEntriesToMapping(mergedEntries, allPrefetchData[0].BlockSize), nil
 }
 
 // runSandboxAndCollectPrefetch runs a sandbox and collects the prefetch data.

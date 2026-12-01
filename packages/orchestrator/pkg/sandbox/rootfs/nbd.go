@@ -14,6 +14,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 	"go.uber.org/zap"
 
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/bgwork"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/block"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/nbd"
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
@@ -37,9 +38,27 @@ type NBDProvider struct {
 	cachePath string
 	sealGen   atomic.Int64
 
-	finishedOperations chan error // the error of flushing the device to the cache
+	// finishedOperations carries the error of flushing the device to the
+	// cache once the device is released.
+	finishedOperations chan error
 	devicePool         *nbd.DevicePool
-	exitWait           func(context.Context) // see SetFCExitWait
+
+	// exitWait is set by the sandbox (E2B_PAUSE_DEFER_FC_EXIT): wait for FC to
+	// exit before disconnecting and returning the device, so the device is not
+	// reused while the old FC still has it open.
+	exitWait func(context.Context)
+}
+
+// SetExitWait sets the FC exit gate to wait for before the device is
+// disconnected and returned.
+func (o *NBDProvider) SetExitWait(wait func(context.Context)) {
+	o.exitWait = wait
+}
+
+func (o *NBDProvider) waitFCExit(ctx context.Context) {
+	if o.exitWait != nil {
+		o.exitWait(ctx)
+	}
 }
 
 func NewNBDProvider(ctx context.Context, rootfs block.ReadonlyDevice, cachePath string, devicePool *nbd.DevicePool, featureFlags *featureflags.Client) (Provider, error) {
@@ -110,8 +129,15 @@ func (o *NBDProvider) ejectAndStopSandbox(
 
 	select {
 	case flushErr := <-o.finishedOperations:
-		if err := rejectUnflushed(ctx, cache, flushErr); err != nil {
-			return nil, err
+		if flushErr != nil {
+			// Refuse to export a cache whose device could not be flushed to
+			// it: the cache lacks writes the guest was told had completed, so
+			// a diff of it would be a rootfs that silently lost them.
+			if closeErr := cache.Close(); closeErr != nil {
+				logger.L().Warn(ctx, "error closing cache", zap.Error(closeErr))
+			}
+
+			return nil, fmt.Errorf("rootfs not flushed, not exporting it: %w", flushErr)
 		}
 	case <-ctx.Done():
 		// Close the cache to avoid leaking the mmaped memory. Log an error
@@ -258,7 +284,20 @@ func (o *NBDProvider) Close(ctx context.Context) error {
 	async := nbd.AsyncTeardown()
 
 	_, endSync := perftrace.Phase(ctx, "cow sync")
-	err := o.closeSync(ctx, async)
+	var err error
+	if async && nbd.SkipFlushBuf() {
+		// With the background teardown and E2B_NBD_SKIP_FLUSHBUF only fsync,
+		// without BLKFLSBUF. Wait for Open first, as o.sync does through Path:
+		// Quiesce and the background teardown read the device fields Open
+		// writes, so a close that ran alongside Open could tear the device
+		// down twice, and one that ran before Open had finished would leave
+		// the device Open then connects in use for good.
+		if _, err = o.Path(); err == nil {
+			err = o.mnt.SyncDevice(ctx)
+		}
+	} else {
+		err = o.sync(ctx)
+	}
 	endSync()
 	flushErr := err
 	if err != nil {
@@ -266,14 +305,34 @@ func (o *NBDProvider) Close(ctx context.Context) error {
 	}
 
 	mntCtx, endMnt := perftrace.Phase(ctx, "nbd mount close")
-	err = o.closeMount(mntCtx, async)
+	if async {
+		// With the background teardown (E2B_NBD_ASYNC_TEARDOWN) the export only
+		// depends on the detached cache: go on once the device is quiesced, and
+		// disconnect and return the device in the background below.
+		err = o.mnt.Quiesce(mntCtx)
+	} else {
+		o.waitFCExit(mntCtx)
+		err = o.mnt.Close(mntCtx)
+	}
 	endMnt()
 	if err != nil {
 		errs = append(errs, fmt.Errorf("error closing overlay mount: %w", err))
 	}
 
 	o.finishedOperations <- flushErr
-	o.teardownLater(ctx, async)
+
+	if async {
+		done := bgwork.Track(bgwork.NBDTeardown)
+		go func() {
+			defer done()
+			ctx := context.WithoutCancel(ctx)
+			o.mnt.SendDisconnect(ctx)
+			o.waitFCExit(ctx)
+			if err := o.mnt.Teardown(ctx); err != nil {
+				logger.L().Warn(ctx, "background nbd teardown failed", zap.Uint32("device_index", o.mnt.DeviceIndex()), zap.Error(err))
+			}
+		}()
+	}
 
 	_, endOverlay := perftrace.Phase(ctx, "overlay close")
 	err = o.overlay.Close()

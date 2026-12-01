@@ -57,6 +57,19 @@ struct uffd_remove {
 	__u64 start;
 	__u64 end;
 };
+
+#ifndef UFFDIO_REGISTER_MODE_MINOR
+#define UFFDIO_REGISTER_MODE_MINOR ((__u64)1 << 2)
+#endif
+
+#ifndef UFFDIO_CONTINUE
+struct uffdio_continue {
+	struct uffdio_range range;
+	__u64 mode;
+	__s64 mapped;
+};
+#define UFFDIO_CONTINUE _IOWR(UFFDIO, 0x07, struct uffdio_continue)
+#endif
 */
 import "C"
 
@@ -78,6 +91,7 @@ const (
 
 	UFFDIO_REGISTER_MODE_MISSING = C.UFFDIO_REGISTER_MODE_MISSING
 	UFFDIO_REGISTER_MODE_WP      = C.UFFDIO_REGISTER_MODE_WP
+	UFFDIO_REGISTER_MODE_MINOR   = C.UFFDIO_REGISTER_MODE_MINOR
 
 	UFFDIO_COPY_MODE_WP       = C.UFFDIO_COPY_MODE_WP
 	UFFDIO_COPY_MODE_DONTWAKE = C.UFFDIO_COPY_MODE_DONTWAKE
@@ -93,6 +107,7 @@ const (
 	UFFDIO_ZEROPAGE     = C.UFFDIO_ZEROPAGE
 	UFFDIO_WRITEPROTECT = C.UFFDIO_WRITEPROTECT
 	UFFDIO_WAKE         = C.UFFDIO_WAKE
+	UFFDIO_CONTINUE     = C.UFFDIO_CONTINUE
 
 	UFFD_PAGEFAULT_FLAG_WRITE = C.UFFD_PAGEFAULT_FLAG_WRITE
 	UFFD_PAGEFAULT_FLAG_MINOR = C.UFFD_PAGEFAULT_FLAG_MINOR
@@ -118,6 +133,7 @@ type (
 	UffdioCopy         = C.struct_uffdio_copy
 	UffdioZero         = C.struct_uffdio_zeropage
 	UffdioWriteProtect = C.struct_uffdio_writeprotect
+	UffdioContinue     = C.struct_uffdio_continue
 )
 
 func newUffdioAPI(api, features CULong) UffdioAPI {
@@ -217,6 +233,21 @@ func classifyCopyResult(bytesCopied, pagesize int64) error {
 	}
 
 	return nil
+}
+
+// cont maps the page that is already in the page cache of the shared guest
+// memory. The mode bits match UFFDIO_COPY's, so DONTWAKE carries over.
+func (f Fd) cont(addr, pagesize uintptr, mode CULong) error {
+	cont := UffdioContinue{
+		_range: newUffdioRange(CULong(addr)&^CULong(pagesize-1), CULong(pagesize)),
+		mode:   mode & UFFDIO_COPY_MODE_DONTWAKE,
+	}
+
+	if _, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uintptr(f), UFFDIO_CONTINUE, uintptr(unsafe.Pointer(&cont))); errno != 0 {
+		return errno
+	}
+
+	return classifyCopyResult(int64(cont.mapped), int64(pagesize))
 }
 
 func (f Fd) zero(addr, pagesize uintptr, mode CULong) error {

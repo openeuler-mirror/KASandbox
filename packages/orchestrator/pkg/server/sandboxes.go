@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"maps"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -34,9 +35,11 @@ import (
 	buildenvd "github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/core/envd"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/metadata"
 	"github.com/e2b-dev/infra/packages/shared/pkg/events"
+	"github.com/e2b-dev/infra/packages/shared/pkg/fallback"
 	"github.com/e2b-dev/infra/packages/shared/pkg/fcversion"
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	"github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator"
+	orchestratorinfo "github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator-info"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	sbxlogger "github.com/e2b-dev/infra/packages/shared/pkg/logger/sandbox"
 	"github.com/e2b-dev/infra/packages/shared/pkg/numaspread"
@@ -146,6 +149,8 @@ func (s *Server) Create(ctx context.Context, req *orchestrator.SandboxCreateRequ
 	traceID := childSpan.SpanContext().TraceID().String()
 	defer childSpan.End()
 
+	// Record the phase times of this create and log a one-line summary when the
+	// request returns (see the perftrace package).
 	ctx, perf := beginPerf(ctx, "ResumeSandbox", req.GetSandbox().GetSandboxId(), handlerStart)
 	defer func() { perf.End(createErr == nil) }()
 
@@ -231,10 +236,10 @@ func (s *Server) Create(ctx context.Context, req *orchestrator.SandboxCreateRequ
 	}
 
 	if req.GetSandbox().GetSnapshot() {
-		if err := lostExportRefusal(req.GetSandbox().GetSandboxId(), req.GetSandbox().GetBuildId()); err != nil { // export_fail_ext.go
+		if err := lostExportRefusal(req.GetSandbox().GetSandboxId(), req.GetSandbox().GetBuildId()); err != nil {
 			return nil, err
 		}
-		expeditePausedExport(req.GetSandbox().GetBuildId()) // pause_expedite_ext.go
+		expeditePausedExport(req.GetSandbox().GetBuildId())
 	}
 
 	// Check if we've reached the max number of starting instances on this node
@@ -318,7 +323,7 @@ func (s *Server) Create(ctx context.Context, req *orchestrator.SandboxCreateRequ
 	fsOnly = meta.IsFilesystemOnly()
 	filesystemBooted = filesystemBoot(meta, req)
 	if filesystemBooted {
-		if err := enterBootSlot(ctx); err != nil { // restore_slot_ext.go
+		if err := enterBootSlot(ctx); err != nil {
 			return nil, err
 		}
 	}
@@ -340,6 +345,14 @@ func (s *Server) Create(ctx context.Context, req *orchestrator.SandboxCreateRequ
 			func(o rootfs.RecoverOutcome) { fsRecovery = o },
 		)
 	} else {
+		resumeOpts := []sandbox.ResumeOption{
+			// Defer routing until after the resume-time envd upgrade's
+			// post-/init (see markSandboxLive below).
+			sandbox.WithDeferredLiveRegistration(),
+		}
+		if !req.GetSandbox().GetSnapshot() {
+			resumeOpts = append(resumeOpts, sandbox.WithNodeMirror())
+		}
 		sbx, err = s.sandboxFactory.ResumeSandbox(
 			ctx,
 			template,
@@ -348,10 +361,7 @@ func (s *Server) Create(ctx context.Context, req *orchestrator.SandboxCreateRequ
 			req.GetStartTime().AsTime(),
 			req.GetEndTime().AsTime(),
 			req.GetSandbox(),
-			// Defer routing until after the resume-time envd upgrade's
-			// post-/init (see markSandboxLive below).
-			sandbox.WithDeferredLiveRegistration(),
-			sandbox.WithNodeMirrorIf(!req.GetSandbox().GetSnapshot()),
+			resumeOpts...,
 		)
 	}
 	if err != nil {
@@ -374,7 +384,7 @@ func (s *Server) Create(ctx context.Context, req *orchestrator.SandboxCreateRequ
 			logger.WithFirecrackerVersion(config.FirecrackerConfig.FirecrackerVersion),
 		)
 
-		if refusal := startSlotRefusal(err); refusal != nil { // restore_slot_ext.go
+		if refusal := startSlotRefusal(err); refusal != nil {
 			return nil, refusal
 		}
 
@@ -992,7 +1002,9 @@ func (s *Server) Pause(ctx context.Context, in *orchestrator.SandboxPauseRequest
 	// upload anyway). NBD provider only; falls back to synchronous export otherwise.
 	deferRootfsExport := s.featureFlags.BoolFlag(ctx, featureflags.DeferRootfsExportFlag)
 
-	ctx = numaspread.Detached(ctx) // nothing waits for the export, upload and harvest copies
+	// The pause returns before its memory export, upload and harvest finish, so
+	// nothing waits for their copies: leave them unbound.
+	ctx = numaspread.Detached(ctx)
 
 	// Fire and forget - upload completes in the background
 	snapCtx, endSnap := perftrace.Phase(ctx, "snapshot and cache")
@@ -1004,7 +1016,10 @@ func (s *Server) Pause(ctx context.Context, in *orchestrator.SandboxPauseRequest
 		return nil, status.Errorf(codes.Internal, "error snapshotting sandbox '%s': %s", in.GetSandboxId(), err)
 	}
 
-	s.inheritPrefetchOnPause(ctx, sbx, in)
+	if inheritPrefetchFor("pause") && !in.GetFilesystemOnly() {
+		s.inheritParentPrefetch(ctx, sbx, in.GetBuildId())
+	}
+
 	_, endKick := perftrace.Phase(ctx, "start upload and harvest")
 	s.uploadSnapshotAsync(ctx, sbx, res)
 
@@ -1019,7 +1034,7 @@ func (s *Server) Pause(ctx context.Context, in *orchestrator.SandboxPauseRequest
 	// Skip it for a filesystem-only pause: that snapshot has no memory diff, so a
 	// memory resume of it would just fail (the resume is reserved for memory
 	// snapshots; fs-only is a reboot) — there is no memory working set to harvest.
-	// Not on a node that is leaving (shutdown_pause_ext.go).
+	// Not on a node that is leaving.
 	if !in.GetFilesystemOnly() && !s.nodeLeaving() {
 		s.harvestResumePrefetchAsync(ctx, sbx, res, in.GetBuildId(), res.objectMetadata)
 	}
@@ -1030,8 +1045,8 @@ func (s *Server) Pause(ctx context.Context, in *orchestrator.SandboxPauseRequest
 	// snapshot uploads for disk IO. pause-wait-prefetch-ready waits until the
 	// harvest has published a same-node Prefetch overlay (when harvest+consume
 	// are enabled), so the next resume can actually consume it.
-	// Also always on a node that is leaving (shutdown_pause_ext.go), where an
-	// upload that did not land fails the Pause instead of reporting it paused.
+	// Also always on a node that is leaving, where an upload that did not land
+	// fails the Pause instead of reporting it paused.
 	if s.pauseWaitsForUpload(ctx) {
 		_, endWaitUpload := perftrace.Phase(ctx, "wait upload")
 		defer endWaitUpload()
@@ -1200,8 +1215,8 @@ func (s *Server) Checkpoint(ctx context.Context, in *orchestrator.SandboxCheckpo
 // it to Running, not kill it), resume-fresh passes Internal (its failure
 // closure tears the resumed sandbox down, so a kill describes reality).
 func (s *Server) runCheckpointUpload(ctx context.Context, sbx *sandbox.Sandbox, res *snapshotResult, in *orchestrator.SandboxCheckpointRequest, failureCode codes.Code, onUploadFailure func()) error {
-	defer pinUploadDiffs(in.GetBuildId())()     // upload_pin_ext.go
-	async := s.checkpointUploadsAsync(ctx, res) // checkpoint_early_upload_ext.go
+	defer pinUploadDiffs(in.GetBuildId())()
+	async := s.checkpointUploadsAsync(ctx, res)
 	if async && res.memoryExportDeferred {
 		// A deferred (CoW window) memory export can still FAIL after this
 		// function would have answered success: a cancelled window poisons
@@ -1342,7 +1357,14 @@ func (s *Server) checkpointInPlace(ctx context.Context, sbx *sandbox.Sandbox, in
 	// template over-prefetch. res.meta.Prefetch stays nil. The sandbox was already
 	// resumed in place inside Pause, so there is no resume-fresh / lifecycle setup
 	// / envd-upgrade / markSandboxLive here — the original sandbox keeps running.
-	s.inheritPrefetchOnInPlaceCheckpoint(ctx, sbx, in)
+	//
+	// E2B_INHERIT_PREFETCH (checkpoint/all) gives the produced template the source template's
+	// build-time init trace instead: a small cold-start set, not the live tracker's history, so
+	// launches from the checkpoint prefault what envd needs without the over-prefetch above.
+	// Only with E2B_INPLACE_CHECKPOINT, so the use_sync_wp in-place path is unchanged without it.
+	if inPlaceCheckpointForced && inheritPrefetchFor("checkpoint") {
+		s.inheritParentPrefetch(ctx, sbx, in.GetBuildId())
+	}
 
 	if err := s.runCheckpointUpload(ctx, sbx, res, in, codes.FailedPrecondition, nil); err != nil {
 		return nil, err
@@ -1369,7 +1391,7 @@ func (s *Server) checkpointResumeFresh(ctx context.Context, sbx *sandbox.Sandbox
 	// resumed sandbox's MarkRunning (InsertIfAbsent) and keep routing traffic
 	// to a dead lifecycle; without the deferred stop, a failure past this
 	// point would leak a running but unaddressable Firecracker process.
-	if err := checkpointTimeLeft(ctx); err != nil { // sandboxes_ext.go
+	if err := checkpointTimeLeft(ctx); err != nil {
 		return nil, err
 	}
 	marked := s.sandboxFactory.Sandboxes.MarkStopping(ctx, sbx.Runtime.SandboxID, sbx.LifecycleID)
@@ -1379,7 +1401,12 @@ func (s *Server) checkpointResumeFresh(ctx context.Context, sbx *sandbox.Sandbox
 		return nil, status.Errorf(codes.Internal, "failed to checkpoint sandbox '%s'", in.GetSandboxId())
 	}
 
-	ctx, cancel := finishCheckpointContext(ctx)
+	// The old sandbox is out of the registry now and is stopped when this
+	// returns, while the API reads a cancellation or a deadline as "not
+	// checkpointed" and keeps the sandbox running. Finish the checkpoint even
+	// if the caller leaves, bounded by requestTimeout, so that a running
+	// sandbox stays behind, as the in-place checkpoint does for its resume.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), requestTimeout)
 	defer cancel()
 
 	// Always stop the old sandbox when done — on success the resumed sandbox
@@ -1404,7 +1431,18 @@ func (s *Server) checkpointResumeFresh(ctx context.Context, sbx *sandbox.Sandbox
 		return nil, status.Errorf(codes.Internal, "error snapshotting sandbox '%s': %s", in.GetSandboxId(), err)
 	}
 
-	defer s.beforeCheckpointResume(ctx, sbx, res, in)()
+	// The resume below waits for the memory export of this snapshot; see
+	// checkpointExpediteExport.
+	if checkpointExpediteExport && res.expediteMemoryExport != nil {
+		res.expediteMemoryExport()
+	}
+
+	if inheritPrefetchFor("checkpoint") {
+		s.inheritParentPrefetch(ctx, sbx, in.GetBuildId())
+	}
+
+	stopBodies := s.startCheckpointBodies(ctx, res)
+	defer stopBodies()
 
 	// Get the template for resume
 	_, endGetTemplate := perftrace.Phase(ctx, "get checkpoint template")
@@ -1577,8 +1615,10 @@ type snapshotResult struct {
 	// waitMemorySealed (Snapshot.WaitMemorySealed) settles.
 	memoryExportDeferred bool
 	waitMemorySealed     func(ctx context.Context) error
-	expediteMemoryExport func() // see beforeCheckpointResume
-	asyncCheckpoint      *bool  // see checkpointUploadsAsync
+	// expediteMemoryExport tells the memory export that a resume waits for it
+	// (sandbox.MemorySnapshot.ExpediteExport). Always set here.
+	expediteMemoryExport func()
+	asyncCheckpoint      *bool // see checkpointUploadsAsync
 	// prefetchReady is closed when the pause-resume prefetch harvest has
 	// published a same-node overlay (or finished without one). Nil when harvest
 	// was not started. Pause may wait on it when pause-wait-prefetch-ready is on.
@@ -1673,7 +1713,7 @@ func (s *Server) snapshotAndCacheSandbox(
 
 	completeUpload := func(ctx context.Context, uploadErr error) {
 		upload.Finish(ctx, uploadErr)
-		markLostExport(meta.Template.BuildID, uploadErr) // export_fail_ext.go
+		markLostExport(meta.Template.BuildID, uploadErr)
 
 		if !peerEnabled {
 			return
@@ -1722,9 +1762,9 @@ func (s *Server) uploadSnapshotAsync(ctx context.Context, sbx *sandbox.Sandbox, 
 
 	releaseWork := s.info.TrackWork()
 	s.uploadsInFlight.Add(1)
-	untrackExport := trackPausedExport(res.meta.Template.BuildID, res.expediteMemoryExport) // pause_expedite_ext.go
-	unpinDiffs := pinUploadDiffs(res.meta.Template.BuildID)                                 // upload_pin_ext.go
-	untrackUpload := trackUpload(res.meta.Template.BuildID)                                 // shutdown_pause_ext.go
+	untrackExport := trackPausedExport(res.meta.Template.BuildID, res.expediteMemoryExport)
+	unpinDiffs := pinUploadDiffs(res.meta.Template.BuildID)
+	untrackUpload := trackUpload(res.meta.Template.BuildID)
 	s.uploadsWG.Go(func() {
 		defer releaseWork()
 		defer s.uploadsInFlight.Add(-1)
@@ -2377,4 +2417,266 @@ func envdUpgradeDeclineReason(sentUser string, workdirWithheld, envdPreserves bo
 	}
 
 	return ""
+}
+
+// beginPerf starts recording the phase times of one orchestrator request: the
+// start is when the gRPC layer began processing the request (see
+// perftrace.NewGRPCServerHandler), and the time until the handler is entered is
+// recorded as "grpc.server pre-handler".
+func beginPerf(ctx context.Context, op, sandboxID string, handlerStart time.Time) (context.Context, *perftrace.Recorder) {
+	perfStart, arrived := perftrace.ArrivalTime(ctx)
+	if !arrived {
+		perfStart = handlerStart
+	}
+	ctx, perf := perftrace.Begin(ctx, "orchestrator", op, sandboxID, perfStart)
+	if arrived {
+		perf.AddPhase("grpc.server pre-handler", perfStart, handlerStart)
+	}
+
+	return ctx, perf
+}
+
+// acquireCreateSlots takes the slots a create holds: an in-flight slot first
+// (E2B_MAX_INFLIGHT_CREATES), so that no request holds a starting slot while it
+// waits for an in-flight one, then a starting slot whose scope
+// MAX_STARTING_INSTANCES_SCOPE and E2B_SNAPSHOT_SLOT_SCOPE_VM set. A scoped slot
+// is given back by fc.Process.Resume once the VM runs, through the gate the
+// returned ctx carries; the returned function gives back what is still held.
+// The waits for both slots together end after startSlotWait.
+func (s *Server) acquireCreateSlots(ctx context.Context, snapshot bool) (context.Context, func(), error) {
+	waitCtx, cancelWait := context.WithTimeout(ctx, startSlotWait)
+	defer cancelWait()
+
+	releaseInflight, err := s.acquireInflightCreate(waitCtx)
+	if err != nil {
+		return ctx, nil, err
+	}
+	scoped := func(ctx context.Context, leave func()) (context.Context, func(), error) {
+		return ctx, func() { leave(); releaseInflight() }, nil
+	}
+	whole := func() (context.Context, func(), error) {
+		return scoped(ctx, func() { s.startingSandboxes.Release(1) })
+	}
+
+	switch {
+	case snapshot:
+		if err := s.waitForAcquire(waitCtx); err != nil {
+			releaseInflight()
+
+			return ctx, nil, err
+		}
+		if snapshotSlotScopeVM {
+			return scoped(heldRestoreSlot(ctx, s.startingSandboxes))
+		}
+
+		return whole()
+	case s.startingScope == startingScopeRestore:
+		// The slot is taken by fc.Process.Resume right before the snapshot load.
+		slot := &restoreSlot{sem: s.startingSandboxes}
+
+		return scoped(fc.WithRestoreGate(ctx, slot), slot.Leave)
+	default:
+		if err := acquireSlot(waitCtx, s.startingSandboxes, &startSlotWaiting); err != nil {
+			releaseInflight()
+			telemetry.ReportEvent(ctx, "too many starting sandboxes on node")
+
+			return ctx, nil, status.Errorf(codes.ResourceExhausted, "too many sandboxes starting on this node, please retry")
+		}
+		if s.startingScope == startingScopeVM {
+			return scoped(heldRestoreSlot(ctx, s.startingSandboxes))
+		}
+
+		return whole()
+	}
+}
+
+// checkpointStartSlot decides whether a checkpoint runs in place and takes its
+// starting slot. E2B_INPLACE_CHECKPOINT forces an in-place checkpoint, which
+// starts no VM and takes no slot, unless the memory export is deferred. With
+// E2B_CHECKPOINT_SLOT_AT_RESUME the resume-fresh flow takes the slot right
+// before its resume instead (checkpointResumeSlot). With the slot scoped to the
+// VM start, a resume-fresh checkpoint gives it back once the new VM runs; the
+// rest counts against the in-flight cap like a create, taken first as there.
+func (s *Server) checkpointStartSlot(ctx context.Context, inPlace bool) (context.Context, bool, func(), error) {
+	forced := !inPlace && inPlaceCheckpointForced &&
+		!s.featureFlags.BoolFlag(ctx, featureflags.DeferMemoryExportFlag)
+	if forced {
+		return ctx, true, func() {}, nil
+	}
+	if !inPlace && checkpointSlotAtResume {
+		// Admission as before the switch: a node without a free starting
+		// slot refuses the checkpoint with ResourceExhausted while the
+		// sandbox is still untouched, and the API keeps it running. The slot
+		// is given back at once and taken again for the resume
+		// (checkpointResumeSlot), so the pause half holds none. The wait is
+		// short (checkpointAdmissionWait): the rest of the caller's time is
+		// for the checkpoint itself, see checkpointTimeLeft.
+		admissionCtx, cancel := context.WithTimeout(ctx, checkpointAdmissionWait)
+		defer cancel()
+		if err := s.waitForAcquire(admissionCtx); err != nil {
+			return ctx, inPlace, nil, err
+		}
+		s.startingSandboxes.Release(1)
+
+		return ctx, inPlace, func() {}, nil
+	}
+
+	releaseInflight := func() {}
+	if !inPlace && snapshotSlotScopeVM {
+		var err error
+		if releaseInflight, err = s.acquireInflightCreate(ctx); err != nil {
+			return ctx, inPlace, nil, err
+		}
+	}
+	ctx, release, err := s.acquireStartSlot(ctx)
+	if err != nil {
+		releaseInflight()
+
+		return ctx, inPlace, nil, err
+	}
+
+	return ctx, inPlace, func() { release(); releaseInflight() }, nil
+}
+
+// checkpointAdmissionWait bounds the admission wait for a free starting slot of
+// a checkpoint with E2B_CHECKPOINT_SLOT_AT_RESUME. A variable for the tests.
+var checkpointAdmissionWait = 10 * time.Second
+
+// checkpointMinTimeLeft is the least time the caller must still have when a
+// resume-fresh checkpoint starts replacing the sandbox.
+const checkpointMinTimeLeft = 60 * time.Second
+
+// checkpointTimeLeft refuses, as ResourceExhausted, a resume-fresh checkpoint
+// whose caller has less than checkpointMinTimeLeft left. From MarkStopping on
+// the checkpoint goes on without the caller (see checkpointResumeFresh), while
+// the api, past its own deadline, restores the sandbox to Running: the old
+// sandbox would be gone from the node and the resumed one unknown to the api,
+// and the user's sandbox lost. The api keeps the sandbox running on
+// ResourceExhausted.
+func checkpointTimeLeft(ctx context.Context) error {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return nil
+	}
+	if left := time.Until(deadline); left < checkpointMinTimeLeft {
+		return status.Errorf(codes.ResourceExhausted, "only %s left to checkpoint the sandbox, please retry", left.Round(time.Second))
+	}
+
+	return nil
+}
+
+// checkpointResumeSlotWait bounds the wait for the slots of a checkpoint's
+// resume, so that the rest of the checkpoint's budget (requestTimeout from the
+// snapshot on) is left to the resume itself. A variable for the tests.
+var checkpointResumeSlotWait = 60 * time.Second
+
+// checkpointResumeSlot takes, with E2B_CHECKPOINT_SLOT_AT_RESUME, the slots of
+// the resume of a resume-fresh checkpoint: an in-flight slot as a create does,
+// then a starting slot. The old sandbox is already snapshotted and being
+// stopped, so failing here would lose the user's sandbox: when a slot does not
+// free up within checkpointResumeSlotWait, the resume goes ahead without it.
+// One start more than the limit for a while is the lesser harm.
+func (s *Server) checkpointResumeSlot(ctx context.Context, in *orchestrator.SandboxCheckpointRequest) (context.Context, func(), error) {
+	if !checkpointSlotAtResume {
+		return ctx, func() {}, nil
+	}
+	_, endAcquire := perftrace.Phase(ctx, "acquire starting slot")
+	defer endAcquire()
+
+	waitCtx, cancel := context.WithTimeout(ctx, checkpointResumeSlotWait)
+	defer cancel()
+
+	releaseInflight, err := s.acquireInflightCreate(waitCtx)
+	if err != nil {
+		telemetry.ReportCriticalError(ctx, "no in-flight slot after checkpoint snapshot, resuming without one", err, telemetry.WithSandboxID(in.GetSandboxId()))
+		fallback.Note(ctx, "server.checkpoint_slot", "inflight")
+		releaseInflight = func() {}
+	}
+	if err := s.waitForAcquire(waitCtx); err != nil {
+		telemetry.ReportCriticalError(ctx, "no starting slot after checkpoint snapshot, resuming without one", err, telemetry.WithSandboxID(in.GetSandboxId()))
+		fallback.Note(ctx, "server.checkpoint_slot", "starting")
+
+		return ctx, releaseInflight, nil
+	}
+	if snapshotSlotScopeVM {
+		ctx, leave := heldRestoreSlot(ctx, s.startingSandboxes)
+
+		return ctx, func() { leave(); releaseInflight() }, nil
+	}
+
+	return ctx, func() { s.startingSandboxes.Release(1); releaseInflight() }, nil
+}
+
+// nodeLeaving reports a node that drains or shuts down. Its node-local cache,
+// often the only copy of a snapshot whose upload still runs, is emptied by the
+// next start, and nomad kills the process once its kill_timeout runs out.
+func (s *Server) nodeLeaving() bool {
+	switch s.info.GetStatus().Status {
+	case orchestratorinfo.ServiceInfoStatus_Draining, orchestratorinfo.ServiceInfoStatus_ShuttingDown:
+		return true
+	default:
+		return false
+	}
+}
+
+// pauseWaitsForUpload reports whether a Pause returns only once its snapshot
+// is uploaded: with the pause-wait-upload flag, and always on a node that is
+// leaving. There a Pause answered before its upload ended would tell the api
+// the sandbox is paused while the snapshot can still die with the process.
+func (s *Server) pauseWaitsForUpload(ctx context.Context) bool {
+	return s.nodeLeaving() || s.featureFlags.BoolFlag(ctx, featureflags.PauseWaitUploadFlag)
+}
+
+// uploadingBuilds holds the builds whose snapshot upload runs in the
+// background, for the shutdown to name those it gives up on.
+var uploadingBuilds struct {
+	mu sync.Mutex
+	n  map[string]int
+}
+
+// trackUpload records build as uploading until the returned function is called.
+func trackUpload(build string) func() {
+	uploadingBuilds.mu.Lock()
+	if uploadingBuilds.n == nil {
+		uploadingBuilds.n = make(map[string]int)
+	}
+	uploadingBuilds.n[build]++
+	uploadingBuilds.mu.Unlock()
+
+	var once sync.Once
+
+	return func() {
+		once.Do(func() {
+			uploadingBuilds.mu.Lock()
+			defer uploadingBuilds.mu.Unlock()
+			if uploadingBuilds.n[build]--; uploadingBuilds.n[build] <= 0 {
+				delete(uploadingBuilds.n, build)
+			}
+		})
+	}
+}
+
+// pendingUploads lists the builds whose upload has not ended, sorted.
+func pendingUploads() []string {
+	uploadingBuilds.mu.Lock()
+	defer uploadingBuilds.mu.Unlock()
+
+	builds := make([]string, 0, len(uploadingBuilds.n))
+	for b := range uploadingBuilds.n {
+		builds = append(builds, b)
+	}
+	slices.Sort(builds)
+
+	return builds
+}
+
+// pinUploadDiffs keeps the memfile and rootfs diffs of a snapshot build from
+// the disk-pressure eviction until the returned function is called, for as
+// long as its upload reads their cache files (build.PinUploads).
+func pinUploadDiffs(buildID string) func() {
+	if buildID == "" {
+		return func() {}
+	}
+
+	return build.PinUploads(build.GetDiffStoreKey(buildID, build.Memfile), build.GetDiffStoreKey(buildID, build.Rootfs))
 }

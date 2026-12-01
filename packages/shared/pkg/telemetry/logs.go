@@ -3,6 +3,7 @@ package telemetry
 import (
 	"context"
 	"fmt"
+	"os"
 
 	"go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploggrpc"
 	"go.opentelemetry.io/otel/log"
@@ -11,6 +12,12 @@ import (
 	"go.opentelemetry.io/otel/sdk/resource"
 	"google.golang.org/grpc/encoding/gzip"
 )
+
+// logQueueSize is the queue of the log batch processor. The SDK's 2048 records
+// fill in a burst of a few hundred starts or pauses, each of which logs a few
+// dozen lines, and records that do not fit are dropped with only a warning of
+// the OTEL SDK itself. OTEL_BLRP_MAX_QUEUE_SIZE, when set, still decides.
+const logQueueSize = 32768
 
 // LogProvider extends log.LoggerProvider with a Shutdown method
 // so the batch processor and exporter are properly flushed on exit.
@@ -39,9 +46,14 @@ func NewLogProvider(ctx context.Context, res *resource.Resource, extraOpts ...ot
 		return nil, fmt.Errorf("failed to create logs exporter: %w", err)
 	}
 
+	var batchOpts []sdklog.BatchProcessorOption
+	if os.Getenv("OTEL_BLRP_MAX_QUEUE_SIZE") == "" {
+		batchOpts = append(batchOpts, sdklog.WithMaxQueueSize(logQueueSize))
+	}
+
 	p := sdklog.NewLoggerProvider(
 		sdklog.WithResource(res),
-		sdklog.WithProcessor(sdklog.NewBatchProcessor(exporter, logBatchOptions()...)), // logs_ext.go
+		sdklog.WithProcessor(sdklog.NewBatchProcessor(exporter, batchOpts...)),
 	)
 
 	return p, nil

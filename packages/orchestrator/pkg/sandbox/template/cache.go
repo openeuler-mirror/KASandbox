@@ -188,7 +188,14 @@ func (c *Cache) GetTemplate(
 		persistence = peerclient.NewRoutingProvider(persistence, c.peers)
 	}
 
-	if t := c.cachedTemplate(ctx, buildID, opts); t != nil {
+	var maxLen int64
+	if len(opts) > 0 {
+		maxLen = opts[0].MaxSandboxLengthHours
+	}
+
+	// On a cache hit, return the cached template before creating a new one,
+	// and with it a cache directory, that would only be dropped.
+	if t := c.getCachedTemplate(ctx, storage.Paths{BuildID: buildID}.CacheKey(), templateTTL(maxLen)); t != nil {
 		return t, nil
 	}
 
@@ -208,12 +215,16 @@ func (c *Cache) GetTemplate(
 		return nil, fmt.Errorf("failed to create template cache from storage: %w", err)
 	}
 
-	var maxLen int64
-	if len(opts) > 0 {
-		maxLen = opts[0].MaxSandboxLengthHours
+	t := c.getTemplateWithFetch(ctx, storageTemplate, maxLen)
+	if t != Template(storageTemplate) {
+		// A concurrent request cached the build first; the new template is
+		// dropped unfetched, so its cache directory is empty and used by no one.
+		if err := storageTemplate.Files().Close(); err != nil {
+			logger.L().Warn(ctx, "failed to remove the cache directory of an unused template", logger.WithBuildID(storageTemplate.Files().BuildID), zap.Error(err))
+		}
 	}
 
-	return c.dropUnused(ctx, storageTemplate, c.getTemplateWithFetch(ctx, storageTemplate, maxLen)), nil
+	return t, nil
 }
 
 func resolvedHeader(h *header.Header) *utils.SetOnce[*header.Header] {
@@ -230,7 +241,9 @@ func (c *Cache) AddSnapshot(
 	rootfsHeader *utils.SetOnce[*header.Header],
 	localSnapfile File,
 	localMetafile File,
-	localFiles *storage.CachePaths, // see AddSnapshot in cache_ext.go
+	// localFiles, when non-nil, is the cache directory of the snapshot files;
+	// the cached template takes it over and removes it on eviction.
+	localFiles *storage.CachePaths,
 	memfileDiff build.Diff,
 	rootfsDiff build.Diff,
 	// provisionalMemfileHeader/Diff: when non-nil the local memfile
@@ -498,6 +511,37 @@ func cleanDir(path string) error {
 	}
 
 	return nil
+}
+
+// templateTTL is how long a template stays cached after its last access when
+// its sandboxes may run for up to maxSandboxLengthHours.
+func templateTTL(maxSandboxLengthHours int64) time.Duration {
+	ttl := templateExpiration
+	if maxSandboxLengthHours > 0 {
+		ttl = max(ttl, time.Duration(maxSandboxLengthHours)*time.Hour+templateExpirationBuffer)
+	}
+
+	return ttl
+}
+
+// getCachedTemplate returns the template cached under key, or nil. Like a hit
+// in getTemplateWithFetch, it touches the entry and extends its TTL to ttl.
+func (c *Cache) getCachedTemplate(ctx context.Context, key string, ttl time.Duration) Template {
+	c.extendMu.Lock()
+	item := c.cache.Get(key)
+	if item != nil && item.TTL() < ttl {
+		// Another team with a shorter max length cached this entry; extend it.
+		c.cache.Set(key, item.Value(), ttl)
+	}
+	c.extendMu.Unlock()
+
+	if item == nil {
+		return nil
+	}
+
+	hitsMetric.Add(ctx, 1)
+
+	return item.Value()
 }
 
 func (c *Cache) getTemplateWithFetch(ctx context.Context, tmpl *storageTemplate, maxSandboxLengthHours int64) Template {

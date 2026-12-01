@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"os"
 	"slices"
+	"strconv"
 	"sync"
 	"time"
 
@@ -165,6 +167,32 @@ type prefetchHarvester struct {
 	persistBudget time.Duration
 }
 
+// E2B_HARVEST_MAX_CONCURRENT=N (N>0) gives the prefetch harvest after a pause a
+// semaphore of its own, at most N at once, instead of taking the starting slots
+// of real starts. A harvest's throwaway resume holds its starting slot from the
+// start until it is stopped, so the resumes right after 100 concurrent pauses
+// used to queue behind this batch of throwaway resumes.
+var harvestSem = func() *utils.AdjustableSemaphore {
+	n, err := strconv.Atoi(os.Getenv("E2B_HARVEST_MAX_CONCURRENT"))
+	if err != nil || n <= 0 {
+		return nil
+	}
+
+	sem, err := utils.NewAdjustableSemaphore(int64(n))
+	if err != nil {
+		return nil
+	}
+
+	return sem
+}()
+
+// E2B_HARVEST_RELEASE_BEFORE_REAP=1 gives the start slot back once the trace
+// is collected, before the throwaway is stopped. Stopping waits for
+// Firecracker to exit, which on a busy node now and then takes seconds when
+// many exits wait on the same RCU grace periods; holding the slot through it
+// lets a burst of harvests block every real start behind their teardown.
+var harvestReleaseBeforeReap = os.Getenv("E2B_HARVEST_RELEASE_BEFORE_REAP") == "1"
+
 func (s *Server) newPrefetchHarvester() *prefetchHarvester {
 	h := &prefetchHarvester{
 		resumer:   factoryResumer{factory: s.sandboxFactory},
@@ -220,7 +248,15 @@ func (s *Server) harvestResumePrefetchAsync(
 	// with no customer-visible change before enabling prefetch on resume.
 	consume := s.featureFlags.BoolFlag(ctx, featureflags.PauseResumePrefetchConsumeFlag)
 	harvester := s.newPrefetchHarvester()
-	countHarvestWait(harvester) // harvest_wait_ext.go
+	// Count the harvest in harvestSlotWaiting while it waits for its slot, for
+	// orchestrator.sandbox.start_slots.
+	acquire := harvester.acquire
+	harvester.acquire = func(ctx context.Context) error {
+		harvestSlotWaiting.Add(1)
+		defer harvestSlotWaiting.Add(-1)
+
+		return acquire(ctx)
+	}
 
 	if res.prefetchReady == nil {
 		res.prefetchReady = make(chan struct{})

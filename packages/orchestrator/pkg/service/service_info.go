@@ -70,7 +70,7 @@ func (s *Server) ServiceInfo(ctx context.Context, _ *emptypb.Empty) (*orchestrat
 
 	info.statusMu.RLock()
 	serviceStatus := info.status
-	outstandingWork := uint64(info.outstandingWork) + uint64(bgwork.Inflight()) // bgwork_ext.go
+	outstandingWork := uint64(info.outstandingWork) + uint64(bgwork.Inflight())
 	info.statusMu.RUnlock()
 
 	return &orchestratorinfo.ServiceInfoResponse{

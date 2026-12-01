@@ -3,8 +3,11 @@
 package server
 
 import (
+	"context"
+	"math/rand/v2"
 	"net"
 	"reflect"
+	"sync"
 	"testing"
 	"time"
 
@@ -17,11 +20,14 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/fc"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/network"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/service"
 	"github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator"
+	orchestratorinfo "github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator-info"
 	"github.com/e2b-dev/infra/packages/shared/pkg/id"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
+	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
 )
 
 var (
@@ -274,4 +280,145 @@ func TestRecordExecutionDuration(t *testing.T) {
 		string(sandbox.StopReasonCrashed):       1,
 	}, got)
 	assert.Equal(t, time.Minute.Milliseconds(), sum[string(sandbox.StopReasonKilled)])
+}
+
+// Every way a request takes its starting and in-flight slots gives them back
+// exactly once, whatever the scope, the switches and the cancellations: a
+// slot lost would shrink the node for good, a slot given back twice would
+// panic or let more starts run than the limit. Many goroutines take slots in
+// random ways on small FIFO semaphores, with random deadlines, and run the
+// start the way fc.Process.Resume does (Enter the gate, Leave it once the VM
+// runs); at the end every slot is back and nobody counts as waiting.
+//
+//nolint:paralleltest // replaces package switches and reads the shared waiting counts
+func TestSlotsAreConserved(t *testing.T) {
+	savedScope, savedAtResume := snapshotSlotScopeVM, checkpointSlotAtResume
+	savedWait, savedAdmission, savedResumeWait := startSlotWait, checkpointAdmissionWait, checkpointResumeSlotWait
+	t.Cleanup(func() {
+		snapshotSlotScopeVM, checkpointSlotAtResume = savedScope, savedAtResume
+		startSlotWait, checkpointAdmissionWait, checkpointResumeSlotWait = savedWait, savedAdmission, savedResumeWait
+	})
+	startSlotWait, checkpointAdmissionWait, checkpointResumeSlotWait = 30*time.Millisecond, 20*time.Millisecond, 20*time.Millisecond
+
+	for _, scope := range []string{startingScopeCreate, startingScopeVM, startingScopeRestore} {
+		for _, flags := range []struct{ scopeVM, atResume bool }{{false, false}, {true, false}, {true, true}} {
+			snapshotSlotScopeVM, checkpointSlotAtResume = flags.scopeVM, flags.atResume
+
+			starting := utils.Must(utils.NewFIFOAdjustableSemaphore(3))
+			inflight := utils.Must(utils.NewFIFOAdjustableSemaphore(4))
+			s := &Server{info: &service.ServiceInfo{}, startingSandboxes: starting, inflightCreates: inflight, startingScope: scope}
+
+			var wg sync.WaitGroup
+			for g := range 16 {
+				wg.Go(func() {
+					r := rand.New(rand.NewPCG(uint64(g), 7))
+					for range 40 {
+						runRandomStart(s, r)
+					}
+				})
+			}
+			wg.Wait()
+
+			used, _ := starting.Stats()
+			require.Zero(t, used, "starting slots, scope %s %+v", scope, flags)
+			used, _ = inflight.Stats()
+			require.Zero(t, used, "in-flight slots, scope %s %+v", scope, flags)
+			require.Zero(t, startSlotWaiting.Load())
+			require.Zero(t, inflightSlotWaiting.Load())
+		}
+	}
+}
+
+// runRandomStart takes the slots of one random request and gives them back as
+// the request would.
+func runRandomStart(s *Server, r *rand.Rand) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(r.IntN(40))*time.Millisecond)
+	defer cancel()
+	work := func() { time.Sleep(time.Duration(r.IntN(3)) * time.Millisecond) }
+
+	switch r.IntN(4) {
+	case 0, 1: // a create, from a template or a snapshot
+		ctx, release, err := s.acquireCreateSlots(ctx, r.IntN(2) == 0)
+		if err != nil {
+			return
+		}
+		resumeLikeFirecracker(ctx, r, work)
+		release()
+	case 2: // a checkpoint: admission, then the resume of the new VM
+		ctx, inPlace, release, err := s.checkpointStartSlot(ctx, r.IntN(4) == 0)
+		if err != nil {
+			return
+		}
+		if !inPlace && checkpointSlotAtResume {
+			var resumeRelease func()
+			ctx, resumeRelease, err = s.checkpointResumeSlot(ctx, &orchestrator.SandboxCheckpointRequest{SandboxId: "sbx"})
+			if err == nil {
+				resumeLikeFirecracker(ctx, r, work)
+				resumeRelease()
+			}
+		} else {
+			resumeLikeFirecracker(ctx, r, work)
+		}
+		release()
+	default: // a starting slot taken alone, as the harvest without its own semaphore
+		if err := s.waitForAcquire(ctx); err != nil {
+			return
+		}
+		work()
+		s.startingSandboxes.Release(1)
+	}
+}
+
+// resumeLikeFirecracker enters and leaves the restore gate of ctx as
+// fc.Process.Resume does; a resume whose Enter fails gives up.
+func resumeLikeFirecracker(ctx context.Context, r *rand.Rand, work func()) {
+	gate := fc.RestoreGateFrom(ctx)
+	if gate == nil {
+		work()
+
+		return
+	}
+	if err := gate.Enter(ctx); err != nil {
+		return
+	}
+	work()
+	if r.IntN(2) == 0 {
+		gate.Leave() // the VM runs; the envd wait goes on without the slot
+	}
+	work()
+}
+
+// A node that drains or shuts down makes every Pause wait for its upload and
+// starts no harvest; a healthy one keeps the flag's choice.
+func TestNodeLeavingMakesPausesWaitForTheirUpload(t *testing.T) {
+	t.Parallel()
+
+	s := &Server{info: &service.ServiceInfo{}}
+	require.False(t, s.nodeLeaving())
+
+	s.info.SetStatus(context.Background(), orchestratorinfo.ServiceInfoStatus_Draining)
+	require.True(t, s.nodeLeaving())
+	require.True(t, s.pauseWaitsForUpload(context.Background()))
+
+	s = &Server{info: &service.ServiceInfo{}}
+	s.info.SetStatus(context.Background(), orchestratorinfo.ServiceInfoStatus_ShuttingDown)
+	require.True(t, s.nodeLeaving())
+}
+
+// The shutdown names the builds whose upload has not ended.
+//
+//nolint:paralleltest // shares the package's upload tracking
+func TestPendingUploadsNameTheBuildsLeftBehind(t *testing.T) {
+	a := trackUpload("build-pending-a")
+	b := trackUpload("build-pending-b")
+	again := trackUpload("build-pending-a")
+
+	require.Subset(t, pendingUploads(), []string{"build-pending-a", "build-pending-b"})
+	a()
+	a()
+	require.Contains(t, pendingUploads(), "build-pending-a", "one of its two uploads still runs")
+	again()
+	b()
+	require.NotContains(t, pendingUploads(), "build-pending-a")
+	require.NotContains(t, pendingUploads(), "build-pending-b")
 }

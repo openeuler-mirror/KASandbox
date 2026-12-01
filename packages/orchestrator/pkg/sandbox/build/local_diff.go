@@ -11,6 +11,20 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
 )
 
+// E2B_CACHE_SKIP_FSYNC=1 stops fsyncing the diff files written to the
+// node-local cache directory. These files are only used within this process:
+// the orchestrator empties the cache directory at every start and the upload
+// reads the same page cache, so fsync guarantees nothing, while at 100
+// concurrent pauses hundreds of fsyncs queue on XFS log forces. With async the
+// fsync runs in a background goroutine instead: it does not hold up pause and
+// checkpoint, and dirty pages are still written back promptly instead of piling
+// up until periodic writeback flushes them in a batch and throttles the exports
+// and writes of that moment together.
+var (
+	cacheFsyncMode = os.Getenv("E2B_CACHE_SKIP_FSYNC")
+	skipCacheFsync = cacheFsyncMode == "1" || cacheFsyncMode == "async"
+)
+
 type LocalDiffFile struct {
 	*os.File
 
@@ -68,9 +82,18 @@ func (f *LocalDiffFile) CloseToDiff(
 		}
 	}()
 
-	err := f.syncCacheFile()
-	if err != nil {
-		return nil, fmt.Errorf("failed to sync file: %w", err)
+	if !skipCacheFsync {
+		err := f.File.Sync()
+		if err != nil {
+			return nil, fmt.Errorf("failed to sync file: %w", err)
+		}
+	} else if cacheFsyncMode == "async" {
+		go func(path string) {
+			if g, err := os.Open(path); err == nil {
+				_ = g.Sync()
+				_ = g.Close()
+			}
+		}(f.cachePath)
 	}
 
 	size, err := f.File.Stat()

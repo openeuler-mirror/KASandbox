@@ -134,7 +134,7 @@ func New(ctx context.Context, cfg ServiceConfig) (*Server, error) {
 	} else {
 		startingLimit = envLimit
 	}
-	startingSandboxes, err := utils.NewFIFOAdjustableSemaphore(int64(startingLimit)) // FIFO: resizable_semaphore_ext.go
+	startingSandboxes, err := utils.NewFIFOAdjustableSemaphore(int64(startingLimit))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create starting sandboxes semaphore: %w", err)
 	}
@@ -310,7 +310,7 @@ func New(ctx context.Context, cfg ServiceConfig) (*Server, error) {
 		return nil, fmt.Errorf("failed to register orchestrator sandbox resource gauges: %w", err)
 	}
 
-	if err := registerStartSlotGauge(meter, server); err != nil { // start_slot_wait_ext.go
+	if err := registerStartSlotGauge(meter, server); err != nil {
 		return nil, fmt.Errorf("failed to register start slot gauge: %w", err)
 	}
 
@@ -362,7 +362,7 @@ func (s *Server) drainUploads(ctx context.Context, uploadsDone <-chan struct{}) 
 		case <-ctx.Done():
 			logger.L().Warn(ctx, "shutting down with snapshot uploads still in flight",
 				zap.Int64("uploads", s.uploadsInFlight.Load()),
-				zap.Strings("builds", pendingUploads()), // shutdown_pause_ext.go: snapshots lost with the cache
+				zap.Strings("builds", pendingUploads()), // snapshots lost with the cache
 				zap.Error(context.Cause(ctx)),
 			)
 

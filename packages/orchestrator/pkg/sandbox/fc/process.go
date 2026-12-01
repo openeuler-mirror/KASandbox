@@ -20,6 +20,7 @@ import (
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapio"
 	"golang.org/x/sync/errgroup"
+	"golang.org/x/sys/unix"
 
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/cfg"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/cgroup"
@@ -28,6 +29,7 @@ import (
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/socket"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/template"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/vmm"
+	"github.com/e2b-dev/infra/packages/shared/pkg/fallback"
 	"github.com/e2b-dev/infra/packages/shared/pkg/fc/client/operations"
 	"github.com/e2b-dev/infra/packages/shared/pkg/keys"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
@@ -85,7 +87,14 @@ func (f *fcLogFilter) Write(p []byte) (n int, err error) {
 // snapshot diff. It must never include "noload": a filesystem-only snapshot
 // resume cold-boots from the snapshot rootfs and relies on ext4 replaying the
 // journal on mount.
-const ext4RootFlags = "discard," + ext4NoInitItable
+// noinit_itable: the template rootfs is made by mkfs.ext4 and resize2fs on a
+// sparse file, so no block group has its inode table marked zeroed and the
+// unused inode table blocks already read as zeros. Without this flag the
+// ext4lazyinit thread zeroes them a few seconds into every sandbox's guest
+// uptime (the template snapshot is taken before it starts); the rootfs drive
+// rejects WRITE_ZEROES, so the guest falls back to writing zero pages (8 MiB
+// per 128 MiB block group), which a later pause then has to flush.
+const ext4RootFlags = "discard,noinit_itable"
 
 type ProcessOptions = vmm.ProcessOptions
 
@@ -101,7 +110,10 @@ type Process struct {
 	Versions              Config
 
 	cmd *exec.Cmd
-	processExt
+	// execCtx kills the process when it ends, as for the exec.Cmd
+	execCtx context.Context
+	// spawned is set when the fc spawner started cmd (see spawner.go)
+	spawned *spawnedCmd
 
 	// closeNetnsFD closes the parent's copy of the netns fd passed to the start
 	// chain through ExtraFiles, after the command started; a no-op without one
@@ -118,6 +130,13 @@ type Process struct {
 	files          *storage.SandboxFiles
 
 	exit *utils.ErrorOnce
+
+	// startExit is set, before Exit, when the process exits by itself during
+	// start; startDone once the start has ended (see finishStart).
+	startExit atomic.Pointer[StartExitError]
+	startDone atomic.Bool
+	// startOutput keeps the tail of the process output during start.
+	startOutput outputTail
 
 	client *apiClient
 
@@ -187,15 +206,19 @@ func NewProcess(
 
 	cmd, closeNetnsFD := buildStartCommand(ctx, execCtx, config, startScript.Value, slot, restoredSandbox, prepArgv, versions.FirecrackerPath(config))
 
+	fcClient := newApiClient(files.SandboxFirecrackerSocketPath())
+	fcClient.trackDirtyPages = TrackDirtyPagesEnabled(versions.FirecrackerPath(config))
+
 	p := &Process{
 		Versions:              versions,
 		exit:                  utils.NewErrorOnce(),
 		cmd:                   cmd,
+		execCtx:               execCtx,
 		closeNetnsFD:          closeNetnsFD,
 		firecrackerSocketPath: files.SandboxFirecrackerSocketPath(),
 		metricsPath:           files.SandboxMetricsFifoPath(),
 		config:                config,
-		client:                newApiClient(files.SandboxFirecrackerSocketPath()),
+		client:                fcClient,
 		rootfsProvider:        rootfsProvider,
 		files:                 files,
 		slot:                  slot,
@@ -203,7 +226,6 @@ func NewProcess(
 		kernelPath: startScript.KernelPath,
 		rootfsPath: startScript.RootfsPath,
 	}
-	p.initExt(execCtx)
 
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		Setsid: true, // Create a new session
@@ -253,7 +275,7 @@ func (p *Process) configure(
 	// Create the metrics FIFO before Firecracker starts.
 	// Firecracker will open the write end once PUT /metrics is called.
 	if err := syscall.Mkfifo(p.metricsPath, 0o600); err != nil {
-		p.ReleaseStartFiles() // mountns_ext.go
+		p.ReleaseStartFiles()
 
 		return fmt.Errorf("error creating fc metrics FIFO: %w", err)
 	}
@@ -275,8 +297,17 @@ func (p *Process) configure(
 	zap.L().Sugar().Debugf("[ResumeSandbox] fc.configure cmd.Start cost: %.3f ms, pid=%d",
 		time.Since(tStart).Seconds()*1000, p.osProcess().Pid)
 
-	startCtx, cancelStart, stopForward := startContext(ctx)
+	// The socket wait ignores the caller's deadline and has its own bound, so
+	// startCtx carries no deadline: it ends when the caller cancels explicitly
+	// or when the process exits, which is then noticed at once instead of at
+	// the end of that bound, also after the caller's deadline has passed.
+	startCtx, cancelStart := context.WithCancelCause(context.WithoutCancel(ctx))
 	defer cancelStart(errors.New("fc finished starting"))
+	stopForward := context.AfterFunc(ctx, func() {
+		if !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			cancelStart(context.Cause(ctx))
+		}
+	})
 	defer stopForward()
 
 	go func() {
@@ -317,7 +348,10 @@ func (p *Process) configure(
 
 	// Wait for the FC process to start so we can use FC API
 	tSocket := time.Now()
-	err = waitFCSocket(startCtx, p.firecrackerSocketPath)
+	err = socket.Wait(startCtx, p.firecrackerSocketPath)
+	if err == nil {
+		err = waitSocketAccepting(startCtx, p.firecrackerSocketPath)
+	}
 	if err != nil {
 		errMsg := fmt.Errorf("error waiting for fc socket: %w", err)
 
@@ -329,6 +363,70 @@ func (p *Process) configure(
 		time.Since(tSocket).Seconds()*1000, p.firecrackerSocketPath)
 
 	return nil
+}
+
+// E2B_FC_EXIT_NETPOLL=1 waits for Firecracker to exit in the runtime's
+// network poller before reaping it. The plain wait (os.Process.Wait, a
+// blocking waitid on the pidfd) enters a system call that lasts as long as
+// the VM runs, and the goroutine's P stays with it until sysmon takes it
+// back: sysmon leaves a P in a system call alone for up to 10 ms while
+// another P is idle or a thread is spinning. At 100 concurrent resumes each
+// Firecracker start parks one more waiter there, and gt1128 saw these waits
+// hold 24 of the 64 Ps for about 10 ms right when the starts' FC API calls
+// needed them. With the switch the waiter parks on a non-blocking pidfd
+// instead, holding no P and no thread, and reaps only once the process has
+// exited, so the reaping wait returns at once. Off by default.
+var exitNetpoll = os.Getenv("E2B_FC_EXIT_NETPOLL") == "1"
+
+// awaitExitNetpoll returns once process pid has exited, leaving it unreaped,
+// or at once when its pidfd cannot be opened or polled (a kernel without
+// PIDFD_NONBLOCK, say); the caller's wait then blocks as without the switch.
+// pid must be an unreaped child of this process, so it cannot be reused
+// before the caller reaps it.
+func awaitExitNetpoll(pid int) {
+	fd, err := unix.PidfdOpen(pid, unix.PIDFD_NONBLOCK)
+	if err != nil {
+		fallback.Note(nil, "fc.exit_netpoll", fallback.Errno(err)) //nolint:staticcheck // no ctx here
+
+		return
+	}
+	// A non-blocking descriptor makes os.NewFile register it with the poller.
+	f := os.NewFile(uintptr(fd), "fc-pidfd")
+	defer f.Close()
+
+	rc, err := f.SyscallConn()
+	if err != nil {
+		fallback.Note(nil, "fc.exit_netpoll", "poller") //nolint:staticcheck // no ctx here
+
+		return
+	}
+	// Read calls the function, and while it reports false parks until the
+	// pidfd turns readable, which it does when the process exits.
+	_ = rc.Read(func(fd uintptr) bool {
+		return pidfdExited(int(fd))
+	})
+}
+
+// pidfdExited reports whether the process behind pidfd has exited, without
+// reaping it (WNOWAIT) and without blocking (WNOHANG). An interrupted call is
+// retried here: reporting false would park the waiter again, and the poller
+// is edge triggered, so an exit it had already reported would never wake it.
+// Any other error reports true, so the caller goes on to the blocking wait,
+// which reports it.
+func pidfdExited(pidfd int) bool {
+	for {
+		var info unix.Siginfo
+		err := unix.Waitid(unix.P_PIDFD, pidfd, &info, unix.WEXITED|unix.WNOHANG|unix.WNOWAIT, nil)
+		if err == unix.EINTR {
+			continue
+		}
+		if err != nil {
+			return true
+		}
+
+		// With WNOHANG and nothing to report the kernel leaves info zeroed.
+		return info.Signo != 0
+	}
 }
 
 func (p *Process) Create(
@@ -719,6 +817,39 @@ func (p *Process) Exit() *utils.ErrorOnce {
 	return p.exit
 }
 
+// endResume ends Resume: a failure before the VM runs is a failed start (see
+// finishStart). The restore gate, once entered, is left on return unless the
+// start failed with a StartExitError: the start may be retried then, and its
+// Enter finds the slot still held; whoever put the gate into ctx leaves it in
+// the end.
+func (p *Process) endResume(err error, vmRunning bool, leaveGate func()) error {
+	err = p.finishStart(err, vmRunning)
+	var startExit *StartExitError
+	if !errors.As(err, &startExit) {
+		leaveGate()
+	}
+
+	return err
+}
+
+// enterRestoreGate enters the restore gate ctx carries, if any (see
+// WithRestoreGate), and returns the function that leaves it. A process that
+// cannot enter is stopped.
+func (p *Process) enterRestoreGate(ctx context.Context) (func(), error) {
+	gate := restoreGateFrom(ctx)
+	if gate == nil {
+		return func() {}, nil
+	}
+	_, endGate := perftrace.Phase(ctx, "acquire restore slot")
+	err := gate.Enter(ctx)
+	endGate()
+	if err != nil {
+		return func() {}, errors.Join(fmt.Errorf("error acquiring restore slot: %w", err), p.Stop(ctx))
+	}
+
+	return gate.Leave, nil
+}
+
 func (p *Process) Pid() (int, error) {
 	proc := p.osProcess()
 	if proc == nil {
@@ -726,6 +857,15 @@ func (p *Process) Pid() (int, error) {
 	}
 
 	return proc.Pid, nil
+}
+
+func (p *Process) Stop(ctx context.Context) error {
+	wait, err := p.StopNoWait(ctx)
+	if wait == nil {
+		return err
+	}
+
+	return wait()
 }
 
 // StopNoWait only sends SIGTERM and returns a function that waits for FC to
@@ -815,15 +955,6 @@ func (p *Process) StopNoWait(ctx context.Context) (func() error, error) {
 			}
 		}
 	}, nil
-}
-
-func (p *Process) Stop(ctx context.Context) error {
-	wait, err := p.StopNoWait(ctx)
-	if wait == nil {
-		return err
-	}
-
-	return wait()
 }
 
 func (p *Process) Pause(ctx context.Context) error {
@@ -955,6 +1086,12 @@ func (p *Process) CreateSnapshotWithMemFile(ctx context.Context, snapfilePath st
 	defer childSpan.End()
 
 	return p.client.createSnapshot(ctx, snapfilePath, memFilePath, dirtyBitmapPath, diff)
+}
+
+// TrackDirtyPages reports whether this VM was started with dirty page tracking
+// armed, the precondition of a diff snapshot (see TrackDirtyPagesEnabled).
+func (p *Process) TrackDirtyPages() bool {
+	return p.client != nil && p.client.trackDirtyPages
 }
 
 // RollbackSnapshot rewinds the paused VM to a snapshot in place, keeping this

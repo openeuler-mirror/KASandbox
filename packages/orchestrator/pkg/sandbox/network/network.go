@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -77,6 +78,35 @@ func appendUnlessExpectedAbsentf(errs *[]error, err error, isExpected func(error
 	*errs = append(*errs, fmt.Errorf(format, err))
 }
 
+var slotDisableIPv6 = os.Getenv("E2B_SLOT_DISABLE_IPV6") == "1"
+
+// disableIPv6 turns IPv6 off on the given interfaces of the network namespace
+// the calling thread is in ("all" and "default" cover the whole namespace).
+// Sandbox networking is IPv4 only. With IPv6 on, every slot interface gets a
+// link-local address and neighbour entries, and attaching a tap scans the whole,
+// host-wide neighbour table while holding the rtnl lock.
+// Only with E2B_SLOT_DISABLE_IPV6=1; by default IPv6 stays on.
+func disableIPv6(ifaces ...string) error {
+	if !slotDisableIPv6 {
+		return nil
+	}
+	for _, iface := range ifaces {
+		err := os.WriteFile(filepath.Join("/proc/sys/net/ipv6/conf", iface, "disable_ipv6"), []byte("1"), 0o644)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// E2B_VETH_SINGLE_QUEUE=1 creates the veth with one TX and one RX queue on each
+// end. Without it the kernel gives each end a queue per CPU (384 on Kunpeng 950)
+// and shrinks them back to 1 after registration; shrinking the queues runs a
+// synchronize_net under rtnl, that is, one RCU expedited grace period, which
+// every slot waits for when slots are refilled and the pool is populated.
+var vethSingleQueue = os.Getenv("E2B_VETH_SINGLE_QUEUE") == "1"
+
 func (s *Slot) CreateNetwork(ctx context.Context) (retErr error) {
 	if s.ExternalNetNS {
 		return s.CreateExternalNetNSNetwork(ctx)
@@ -137,11 +167,19 @@ func (s *Slot) CreateNetwork(ctx context.Context) (retErr error) {
 
 	defer ns.Close()
 
-	warnOnError(ctx, disableIPv6("all", "default"), "cannot disable IPv6 in the sandbox namespace", zap.String("namespace", s.NamespaceID()))
+	// Devices created below inherit "default"; the veth is re-initialised with
+	// the host defaults when it moves and is handled after the move.
+	if err := disableIPv6("all", "default"); err != nil {
+		logger.L().Warn(ctx, "cannot disable IPv6 in the sandbox namespace", zap.String("namespace", s.NamespaceID()), zap.Error(err))
+	}
+
 	// Create the Veth and Vpeer
 	vethAttrs := netlink.NewLinkAttrs()
 	vethAttrs.Name = s.VethName()
-	singleQueueVeth(&vethAttrs)
+	if vethSingleQueue {
+		vethAttrs.NumTxQueues = 1
+		vethAttrs.NumRxQueues = 1
+	}
 	veth := &netlink.Veth{
 		LinkAttrs: vethAttrs,
 		PeerName:  s.VpeerName(),
@@ -188,7 +226,10 @@ func (s *Slot) CreateNetwork(ctx context.Context) (retErr error) {
 		return fmt.Errorf("error finding veth: %w", err)
 	}
 
-	warnOnError(ctx, disableIPv6(s.VethName()), "cannot disable IPv6 on the host veth", zap.String("veth", s.VethName()))
+	if err := disableIPv6(s.VethName()); err != nil {
+		logger.L().Warn(ctx, "cannot disable IPv6 on the host veth", zap.String("veth", s.VethName()), zap.Error(err))
+	}
+
 	err = netlink.LinkSetUp(vethInHost)
 	if err != nil {
 		return fmt.Errorf("error setting veth device up: %w", err)

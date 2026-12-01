@@ -381,3 +381,18 @@ func (s *Sandbox) RunCheckpointOperation(operation func() error) error {
 func (s *Sandbox) OrdinarySnapshotEpoch() uint64 { return s.process.OrdinarySnapshotEpoch() }
 
 func (s *Sandbox) SupportsLocalCheckpoints() bool { return s.process != nil }
+
+// FirecrackerSupportsCheckpoints reports whether the sandbox's Firecracker
+// binary has the snapshot API local checkpoints use (see
+// fc.FCSupportsCheckpoints).
+func (s *Sandbox) FirecrackerSupportsCheckpoints() bool {
+	return fc.FCSupportsCheckpoints(s.Config.FirecrackerConfig.FirecrackerPath(s.config))
+}
+
+// TrackDirtyPages reports whether the sandbox's VM was started with dirty page
+// tracking armed, which an incremental checkpoint needs.
+func (s *Sandbox) TrackDirtyPages() bool {
+	p := s.fcProcess()
+
+	return p != nil && p.TrackDirtyPages()
+}

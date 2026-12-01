@@ -121,9 +121,19 @@ func NewAnonymous(ctx context.Context, serviceName string) (*Client, error) {
 	return New(ctx, nodeID, serviceName, "unknown", "dev", uuid.NewString())
 }
 
+// shutdownTimeout bounds Shutdown when its caller sets no deadline. The batch
+// processors flush their queues on the way out and retry a batch the collector
+// does not take: with the collector unreachable and the log queue full (32768
+// records, logQueueSize), a graceful stop of the orchestrator waited until
+// nomad killed it 10 minutes later. What is not exported by then is dropped.
+var shutdownTimeout = 10 * time.Second
+
 func (t *Client) Shutdown(ctx context.Context) error {
-	ctx, cancel := boundShutdown(ctx) // shutdown_ext.go
-	defer cancel()
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, shutdownTimeout)
+		defer cancel()
+	}
 
 	var errs []error
 

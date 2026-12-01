@@ -12,6 +12,7 @@ import (
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/template"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/scheduling"
 	"github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator"
+	"github.com/e2b-dev/infra/packages/shared/pkg/numaspread"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage/header"
 	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
@@ -40,6 +41,11 @@ type Snapshot struct {
 	BuildID            uuid.UUID
 	SchedulingMetadata *orchestrator.SchedulingMetadata
 
+	// Files is the cache directory Snapfile and Metafile were written to, or
+	// nil. The template cache entry made from the snapshot takes it over and
+	// removes it when the entry is evicted.
+	Files *storage.CachePaths
+
 	// MemoryExportDeferred is true when the memory export took the deferred
 	// (CoW window) path: the memfile diff is promise-backed and can still
 	// FAIL after Pause returned. The server must not answer an async
@@ -61,7 +67,9 @@ type Snapshot struct {
 	// MemorySnapshot.BlockSize.)
 	RootfsBlockSize uint64
 
-	snapshotExt
+	// numaHome is the home node of the paused sandbox, which the upload copies
+	// the files to local storage on.
+	numaHome numaspread.Home
 
 	cleanup *Cleanup
 }
@@ -79,6 +87,17 @@ func (s *Snapshot) WaitMemorySealed(ctx context.Context) error {
 	}
 
 	return s.MemorySnapshot.waitSealed(ctx)
+}
+
+// ExpediteExport tells the memory export of this snapshot that a resume
+// waits for it: its background comparison of unchanged blocks stops queueing
+// for the slots it shares with the exports of other pauses
+// (E2B_SKIP_UNCHANGED_MAX_BLOCKS). It does nothing when the export compares
+// nothing in the background, and it is safe to call more than once.
+func (m MemorySnapshot) ExpediteExport() {
+	if m.expedite != nil {
+		m.expedite()
+	}
 }
 
 // NewFilesystemOnlySnapshot wraps a host-generated rootfs layer for upload.
@@ -106,7 +125,7 @@ func NewFilesystemOnlySnapshot(
 		RootfsDiffHeader:   NewResolvedDiffHeader(rootfsHeader),
 		Snapfile:           &template.NoopFile{},
 		Metafile:           metafile,
-		snapshotExt:        snapshotExt{Files: &files},
+		Files:              &files,
 		BuildID:            buildID,
 		SchedulingMetadata: scheduling.FromHeaders(buildID, nil, rootfsHeader, 0),
 		FilesystemSnapshot: true,
