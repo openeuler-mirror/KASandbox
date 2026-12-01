@@ -8,7 +8,7 @@ set -euo pipefail
 #   ./k8s-deploy.sh create   # 根据配置文件创建集群
 #   ./k8s-deploy.sh all      # prep + create（需先通过 CONFIG_FILE 指定已编辑的配置文件）
 #   ./k8s-deploy.sh configure-domain  # 单独配置 *.e2b.app 域名访问
-#   ./k8s-deploy.sh cri-multiplex   # 部署 cri-multiplex 并切换 kubelet endpoint
+#   ./k8s-deploy.sh cri-multiplex   # 部署 cri-multiplex（需先手动配置 CNI）
 #   ./k8s-deploy.sh cri-multiplex-uninstall  # 卸载 cri-multiplex 并恢复 kubelet endpoint
 #   ./k8s-deploy.sh kubelet-endpoint  # 仅切换 kubelet endpoint 并重启
 #   ./k8s-deploy.sh buildkit        # 安装并启用 buildkit
@@ -372,7 +372,8 @@ switch_kubelet_endpoint() {
 }
 
 # 部署 cri-multiplex（多 runtime 复用器，让 kubelet 通过单一 socket 调度 containerd / 自定义 runtime）
-# 流程: 创建 systemd 服务 -> 启动 cri-multiplex -> 切换 kubelet endpoint -> 重启 kubelet -> 创建 RuntimeClass
+# 前置条件: 按 docs/zh/e2b_user_guide.md 手动配置各节点 CNI 网络
+# 流程: 创建 systemd 服务 -> 启动 cri-multiplex -> 创建 RuntimeClass
 deploy_cri_multiplex() {
     local bin="${CRI_MULTIPLEX_BIN:-/opt/e2b-infra/bin/cri-multiplex}"
     local mux_socket="/run/cri-multiplex.sock"
@@ -386,45 +387,6 @@ deploy_cri_multiplex() {
     if [ ! -x "$bin" ]; then
         warn "未找到可执行文件 $bin，跳过 cri-multiplex 部署（可通过 CRI_MULTIPLEX_BIN 指定路径）"
         return
-    fi
-
-    # e2b 专有 CNI 配置目录（与集群 CNI 的 /etc/cni/net.d 隔离，避免误用 calico 插件链）
-    local cni_conf_dir="/etc/cni/net-e2b.d"
-    mkdir -p "$cni_conf_dir"
-
-    # 生成默认 bridge conflist（已存在则跳过，不覆盖用户自定义；
-    # 多节点部署各节点子网须不重叠，通过 E2B_CNI_SUBNET 指定，如 E2B_CNI_SUBNET=10.12.4.0/22）
-    local conflist="$cni_conf_dir/e2b-bridge.conflist"
-    if [ -f "$conflist" ]; then
-        info "CNI 配置已存在，跳过生成: $conflist"
-    else
-        local subnet="${E2B_CNI_SUBNET:-10.12.0.0/22}"
-        cat > "$conflist" <<EOF
-{
-  "cniVersion": "1.0.0",
-  "name": "e2b-bridge",
-  "plugins": [
-    {
-      "type": "bridge",
-      "bridge": "e2b0",
-      "isGateway": true,
-      "ipMasq": true,
-      "hairpinMode": true,
-      "ipam": {
-        "type": "host-local",
-        "ranges": [
-          [ { "subnet": "$subnet" } ]
-        ],
-        "routes": [
-          { "dst": "0.0.0.0/0" }
-        ],
-        "dataDir": "/var/lib/e2b/cni/networks"
-      }
-    }
-  ]
-}
-EOF
-        success "已生成默认 CNI 配置: $conflist (subnet=$subnet)"
     fi
 
     # ② 创建 systemd 服务单元（保证开机自启与崩溃重启）
@@ -467,7 +429,7 @@ EOF
     done
     success "cri-multiplex socket 已就绪: $mux_socket"
 
-    # ⑤ 创建 RuntimeClass（android / e2b）
+    # ③ 创建 RuntimeClass（android / e2b）
     if ! command -v kubectl >/dev/null 2>&1; then
         warn "kubectl 未安装，跳过 RuntimeClass 创建（可手动 apply）"
         return
@@ -642,7 +604,7 @@ main() {
             configure_domain_access
             ;;
         cri-multiplex)
-            # 部署 cri-multiplex 并切换 kubelet endpoint（节点级操作，每个节点执行）
+            # 部署 cri-multiplex（需先手动配置 CNI，节点级操作，每个节点执行）
             deploy_cri_multiplex
             ;;
         cri-multiplex-uninstall)
@@ -670,8 +632,8 @@ main() {
             echo "  all               prep + create（需通过 CONFIG_FILE 指定已编辑的配置）"
             echo "  configure-domain  单独配置 *.e2b.app 域名访问（CoreDNS rewrite + wildcard Ingress）"
             echo "                    （e2b 部署后执行以补建 wildcard Ingress）"
-            echo "  cri-multiplex     部署 cri-multiplex、切换 kubelet endpoint、创建 RuntimeClass"
-            echo "                    （节点级操作，需在每个节点执行；需先安装 cri-multiplex 二进制）"
+            echo "  cri-multiplex     部署 cri-multiplex、创建 RuntimeClass"
+            echo "                    （每个节点需先安装二进制和 CNI 插件，并按 docs/zh/e2b_user_guide.md 手动配置 CNI）"
             echo "  cri-multiplex-uninstall  卸载 cri-multiplex：恢复 kubelet endpoint、删除 RuntimeClass、"
             echo "                    移除 systemd 服务（节点级操作，需在每个节点执行）"
             echo "  kubelet-endpoint  单独切换 kubelet 运行时 endpoint 并重启 kubelet"
@@ -690,7 +652,6 @@ main() {
             echo "  CRI_MULTIPLEX_BIN          cri-multiplex 二进制路径（默认 /opt/e2b-infra/bin/cri-multiplex）"
             echo "  CRI_MULTIPLEX_ORCHESTRATOR orchestrator 地址（默认 localhost:5008）"
             echo "  KUBELET_FLAGS_FILE         kubelet 启动参数文件路径（默认 /var/lib/kubelet/kubeadm-flags.env）"
-            echo "  E2B_CNI_SUBNET             e2b bridge 子网（默认 10.12.0.0/22；多节点各节点须不重叠）"
             echo ""
             echo "示例:"
             echo "  $0 prep                                  # 生成 config-k8s-arm64.yaml（自动填充本机 IP）"
@@ -699,8 +660,7 @@ main() {
             echo "  HOST_IP=10.0.0.5 NODE_PASSWORD=secret $0 prep   # 指定 IP 和密码生成配置"
             echo "  $0 buildkit                              # 安装 buildkit"
             echo "  $0 download-cni                          # 下载 CNI 插件"
-            echo "  $0 cri-multiplex                         # 部署 cri-multiplex（默认子网 10.12.0.0/22）"
-            echo "  E2B_CNI_SUBNET=10.12.4.0/22 $0 cri-multiplex    # 多节点：指定不重叠子网"
+            echo "  $0 cri-multiplex                         # 手动配置 CNI 后部署 cri-multiplex"
             echo "  $0 kubelet-endpoint                      # 单独切换 kubelet endpoint 并重启"
             echo "  $0 cri-multiplex-uninstall               # 卸载 cri-multiplex 并恢复 kubelet endpoint"
             echo "  CNI_PLUGINS_VERSION=v1.6.2 $0 download-cni      # 指定版本下载 CNI 插件"
