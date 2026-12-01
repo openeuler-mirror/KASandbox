@@ -222,6 +222,14 @@ func (s *Server) Create(ctx context.Context, req *orchestrator.SandboxCreateRequ
 			return nil, status.Errorf(codes.FailedPrecondition, "sandbox files for '%s' not found", req.GetSandbox().GetSandboxId())
 		}
 
+		if errors.Is(err, sandbox.ErrSandboxDataServeFailed) {
+			// Template data could not be fetched or served while the VM was starting; report the reason instead
+			// of a bare internal error.
+			telemetry.ReportError(ctx, "sandbox data could not be served", err, telemetry.WithSandboxID(req.GetSandbox().GetSandboxId()))
+
+			return nil, status.Errorf(codes.Unavailable, "failed to serve data for sandbox '%s': %s", req.GetSandbox().GetSandboxId(), err)
+		}
+
 		// Preserve gRPC status codes produced by pre-flight validation (e.g.
 		// egress proxy mode resolution: InvalidArgument / FailedPrecondition)
 		// instead of flattening everything to Internal.

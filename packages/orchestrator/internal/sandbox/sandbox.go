@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/google/uuid"
@@ -49,6 +50,10 @@ var (
 	envdInitCalls                = utils.Must(telemetry.GetCounter(meter, telemetry.EnvdInitCalls))
 	waitForEnvdDurationHistogram = utils.Must(telemetry.GetHistogram(meter, telemetry.WaitForEnvdDurationHistogramName))
 )
+
+// ErrSandboxDataServeFailed marks a start aborted because the memory page server or the rootfs block device could
+// not serve template data (for example the object store returned an error); the VM can never finish starting then.
+var ErrSandboxDataServeFailed = errors.New("failed to serve sandbox data")
 
 var SandboxHttpTransport = otelhttp.NewTransport(
 	&http.Transport{
@@ -930,9 +935,43 @@ func (f *Factory) ResumeSandbox(
 	defer cancelUffdStartCtx(fmt.Errorf("uffd finished starting"))
 	go func() {
 		uffdWaitErr := vmmUffd.Exit().Wait()
+		starting := uffdStartCtx.Err() == nil
 
-		cancelUffdStartCtx(fmt.Errorf("uffd process exited: %w", errors.Join(uffdWaitErr, context.Cause(uffdStartCtx))))
+		cause := errors.Join(uffdWaitErr, context.Cause(uffdStartCtx))
+		if uffdWaitErr != nil && starting {
+			cause = fmt.Errorf("%w: memory pages: %w", ErrSandboxDataServeFailed, uffdWaitErr)
+		}
+		cancelUffdStartCtx(fmt.Errorf("uffd process exited: %w", cause))
+
+		// A page-serving failure while the VMM is still starting leaves its threads blocked in the kernel on the
+		// unresolved fault: the VMM can neither finish starting nor handle SIGTERM. Kill it now instead of waiting
+		// for the VMM start-up and stop timeouts.
+		if uffdWaitErr != nil && starting {
+			killVMM(ctx, vmmHandle, runtime.SandboxID)
+		}
 	}()
+
+	// A rootfs read the NBD backend cannot serve reaches the VMM as EIO and nothing else notices it; abort the
+	// start the same way as a page-serving failure.
+	for _, provider := range rootfsProviders {
+		readFailing, ok := provider.(interface{ ReadFailure() *utils.ErrorOnce })
+		if !ok {
+			continue
+		}
+		go func() {
+			select {
+			case <-readFailing.ReadFailure().Done():
+			case <-uffdStartCtx.Done():
+				return
+			}
+			if uffdStartCtx.Err() != nil {
+				return
+			}
+
+			cancelUffdStartCtx(fmt.Errorf("%w: rootfs: %w", ErrSandboxDataServeFailed, readFailing.ReadFailure().Error()))
+			killVMM(ctx, vmmHandle, runtime.SandboxID)
+		}()
+	}
 
 	vmmStartErr := vmmHandle.Resume(
 		uffdStartCtx,
@@ -967,6 +1006,12 @@ func (f *Factory) ResumeSandbox(
 			<-vmmHandle.Exit().Done()
 			vmmExitErr = vmmHandle.Exit().Wait()
 		}
+
+		// Report a data-serving failure as the cause; the VMM error alone (e.g. a QMP timeout) hides it.
+		if cause := context.Cause(uffdStartCtx); errors.Is(cause, ErrSandboxDataServeFailed) {
+			return nil, errors.Join(cause, fmt.Errorf("failed to start VMM: %w", vmmStartErr), vmmExitErr)
+		}
+
 		return nil, errors.Join(fmt.Errorf("failed to start VMM: %w", vmmStartErr), vmmExitErr)
 	}
 
@@ -1031,6 +1076,11 @@ func (f *Factory) ResumeSandbox(
 		f.config.EnvdTimeout,
 	)
 	if err != nil {
+		// The VMM is killed when its data cannot be served while envd starts; report that cause, not only the exit.
+		if cause := context.Cause(uffdStartCtx); errors.Is(cause, ErrSandboxDataServeFailed) {
+			err = errors.Join(cause, err)
+		}
+
 		return nil, fmt.Errorf("failed to wait for sandbox start: %w", err)
 	}
 	zap.L().Sugar().Infof("[ResumeSandbox] wait envd ready cost: %.3f ms, traceID=%s", time.Since(tEnvd).Seconds()*1000, traceID)
@@ -1741,4 +1791,32 @@ func (f *Factory) GetEnvdInitRequestTimeout(ctx context.Context) time.Duration {
 	envdInitRequestTimeoutMs := f.featureFlags.IntFlag(ctx, featureflags.EnvdInitTimeoutMilliseconds)
 
 	return time.Duration(envdInitRequestTimeoutMs) * time.Millisecond
+}
+
+// killVMM sends SIGKILL to a VMM that has not exited yet. VMMs are started as session leaders, so the whole process
+// group is killed (this also covers wrappers such as unshare or ip netns exec); a plain kill of the process is the
+// fallback.
+func killVMM(ctx context.Context, vmmHandle vmm.Process, sandboxID string) {
+	pid, err := vmmHandle.Pid()
+	if err != nil {
+		return
+	}
+
+	select {
+	case <-vmmHandle.Exit().Done():
+		return
+	default:
+	}
+
+	if err := syscall.Kill(-pid, syscall.SIGKILL); err != nil {
+		if err := syscall.Kill(pid, syscall.SIGKILL); err != nil {
+			logger.L().Warn(ctx, "failed to kill VMM after a memory page serving failure",
+				logger.WithSandboxID(sandboxID), zap.Int("pid", pid), zap.Error(err))
+
+			return
+		}
+	}
+
+	logger.L().Warn(ctx, "killed VMM after a memory page serving failure during start",
+		logger.WithSandboxID(sandboxID), zap.Int("pid", pid))
 }

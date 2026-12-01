@@ -22,7 +22,8 @@ func Wait(ctx context.Context, socketPath string) error {
 		return err
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeoutSeconds)*time.Second)
+	// Derive from the caller's context so that a failed or cancelled start stops the wait immediately.
+	ctx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSeconds)*time.Second)
 	defer cancel()
 
 	ticker := time.NewTicker(waitInterval)

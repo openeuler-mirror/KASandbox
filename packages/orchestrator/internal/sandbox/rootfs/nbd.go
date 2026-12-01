@@ -60,6 +60,11 @@ func NewNBDProvider(ctx context.Context, rootfs block.ReadonlyDevice, cachePath 
 	}, nil
 }
 
+// ReadFailure is set with the first rootfs read the block device failed to serve.
+func (o *NBDProvider) ReadFailure() *utils.ErrorOnce {
+	return o.mnt.ReadFailure()
+}
+
 func (o *NBDProvider) Start(ctx context.Context) error {
 	deviceIndex, err := o.mnt.Open(ctx)
 	if err != nil {

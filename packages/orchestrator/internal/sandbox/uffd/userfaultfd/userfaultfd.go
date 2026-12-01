@@ -378,7 +378,7 @@ func (u *Userfaultfd) faultPage(
 	source block.Slicer,
 	onFailure func() error,
 	accessType block.AccessType,
-) error {
+) (err error) {
 	span := trace.SpanFromContext(ctx)
 
 	// The RLock must be called inside the goroutine to ensure RUnlock runs via defer,
@@ -391,6 +391,14 @@ func (u *Userfaultfd) faultPage(
 	defer func() {
 		if r := recover(); r != nil {
 			u.logger.Error(ctx, "UFFD serve panic", zap.Any("copy_size", copySize), zap.Any("panic", r))
+
+			// The fault stays unanswered and the faulting thread would block for good, so fail the page server
+			// like any other serving error.
+			var signalErr error
+			if onFailure != nil {
+				signalErr = onFailure()
+			}
+			err = errors.Join(fmt.Errorf("UFFD serve panic: %v", r), signalErr)
 		}
 	}()
 
