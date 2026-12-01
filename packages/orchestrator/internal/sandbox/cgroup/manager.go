@@ -192,7 +192,32 @@ func (m *managerImpl) Initialize(ctx context.Context) error {
 
 	logger.L().Info(ctx, "initialized root cgroup", zap.String("path", RootCgroupPath))
 
+	removeStaleSandboxCgroups(ctx, RootCgroupPath)
+
 	return nil
+}
+
+// removeStaleSandboxCgroups deletes sandbox cgroups left by a previous orchestrator run that ended without
+// removing them (for example it was killed); nothing else ever deletes them. rmdir only succeeds on a cgroup with
+// no processes, so a cgroup still in use is kept.
+func removeStaleSandboxCgroups(ctx context.Context, root string) {
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return
+	}
+
+	removed := 0
+	for _, entry := range entries {
+		if !entry.IsDir() || !strings.HasPrefix(entry.Name(), "sbx-") {
+			continue
+		}
+		if err := os.Remove(filepath.Join(root, entry.Name())); err == nil {
+			removed++
+		}
+	}
+	if removed > 0 {
+		logger.L().Info(ctx, "removed stale sandbox cgroups", zap.Int("count", removed), zap.String("path", root))
+	}
 }
 
 // isCgroupV2 检测系统是否使用 cgroup v2

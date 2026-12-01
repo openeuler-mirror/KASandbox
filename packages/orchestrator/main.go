@@ -779,5 +779,5 @@ func newStorage(ctx context.Context, nodeID string, config network.Config) (netw
 		return network.NewStorageLocal(ctx, config)
 	}
 
-	return network.NewStorageKV(nodeID, config)
+	return network.NewStorageKV(ctx, nodeID, config)
 }

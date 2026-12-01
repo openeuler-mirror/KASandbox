@@ -411,8 +411,11 @@ func (p *Pool) createProxyNetworkSlot(ctx context.Context) (*Slot, error) {
 
 	err = ips.CreateNetwork(ctx)
 	if err != nil {
+		// Same as createNetworkSlot: a partially created network (netns bind mount, veth, iptables rules) must be
+		// removed before the slot index is released, or it accumulates.
+		removeErr := ips.RemoveNetwork()
 		releaseErr := p.slotStorage.Release(ips)
-		err = errors.Join(err, releaseErr)
+		err = errors.Join(err, removeErr, releaseErr)
 
 		return nil, fmt.Errorf("failed to create egress-proxy network: %w", err)
 	}
@@ -632,11 +635,13 @@ func (p *Pool) Discard(ctx context.Context, slot *Slot) error {
 }
 
 func (p *Pool) Return(ctx context.Context, slot *Slot) error {
+	// A slot that cannot go back to the pool is torn down and released; dropping it would leak its netns, veth,
+	// iptables rules and slot index until the next restart.
 	select {
 	case <-ctx.Done():
-		return ctx.Err()
+		return errors.Join(ctx.Err(), p.cleanup(context.WithoutCancel(ctx), slot))
 	case <-p.done:
-		return ErrClosed
+		return errors.Join(ErrClosed, p.cleanup(context.WithoutCancel(ctx), slot))
 	default:
 	}
 

@@ -34,6 +34,9 @@ func (m *CleanupManager) Reconcile(ctx context.Context) error {
 	if err := m.scanOwnedAndroidProcesses(ctx); err != nil {
 		errs = append(errs, err)
 	}
+	if err := m.reconcileCNILeases(ctx); err != nil {
+		errs = append(errs, err)
+	}
 	if err := m.scanOrphanNetNS(); err != nil {
 		errs = append(errs, err)
 	}
@@ -332,6 +335,84 @@ func ownerEnvValue(environ []byte, key string) string {
 		}
 	}
 	return ""
+}
+
+// cniLeaseReleaser is implemented by *CNIManager.
+type cniLeaseReleaser interface {
+	ReleaseStaleLeases(ctx context.Context, pending func(string) bool, inUse func() (map[string]bool, error), dryRun bool) (int, error)
+}
+
+// reconcileCNILeases releases host-local IP leases whose container is gone. Several paths remove a netns without
+// a CNI DEL (a failed or cancelled ADD, a crash during create, a DEL that failed, the orphan netns scan), and
+// host-local keeps such an address allocated for good. It runs before scanOrphanNetNS so that a leaked lease whose
+// netns still exists is released with a full DEL. The E2B and Android engines share the CNI configuration, so
+// owners of both count.
+func (m *CleanupManager) reconcileCNILeases(ctx context.Context) error {
+	var releasers []cniLeaseReleaser
+	if m.e2b != nil && m.e2b.cniConfig.Enabled && m.e2b.cniManager != nil {
+		r, ok := m.e2b.cniManager.(cniLeaseReleaser)
+		if !ok {
+			log.Printf("[Cleanup] WARNING: e2b cni manager %T cannot release stale leases", m.e2b.cniManager)
+		} else {
+			releasers = append(releasers, r)
+		}
+	}
+	if m.android != nil && m.android.cfg.CNI.Enabled && m.android.cniManager != nil {
+		r, ok := m.android.cniManager.(cniLeaseReleaser)
+		if !ok {
+			log.Printf("[Cleanup] WARNING: android cni manager %T cannot release stale leases", m.android.cniManager)
+		} else {
+			releasers = append(releasers, r)
+		}
+	}
+	if len(releasers) == 0 {
+		return nil
+	}
+
+	pending := func(containerID string) bool {
+		if m.e2b != nil && m.e2b.cniManager != nil && m.e2b.isPendingNetNS(m.e2b.cniManager.NetNSName(containerID)) {
+			return true
+		}
+		return m.android != nil && m.android.cniManager != nil &&
+			m.android.isPendingNetNS(m.android.cniManager.NetNSName(containerID))
+	}
+	inUse := func() (map[string]bool, error) {
+		owners := map[string]bool{}
+		if m.stateStore == nil {
+			return nil, errors.New("no state store")
+		}
+		e2bPods, err := m.stateStore.LoadE2BPods()
+		if err != nil {
+			return nil, err
+		}
+		for _, pod := range e2bPods {
+			if pod.CNIRecord != nil {
+				owners[pod.CNIRecord.SandboxID] = true
+			}
+		}
+		androidPods, err := m.stateStore.LoadAndroidPods()
+		if err != nil {
+			return nil, err
+		}
+		for _, pod := range androidPods {
+			if pod.CNIRecord != nil {
+				owners[pod.CNIRecord.SandboxID] = true
+			}
+		}
+		return owners, nil
+	}
+
+	var errs []error
+	for _, r := range releasers {
+		released, err := r.ReleaseStaleLeases(ctx, pending, inUse, m.cfg.DryRun)
+		if released > 0 {
+			log.Printf("[Cleanup] released %d stale cni leases", released)
+		}
+		if err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 func (m *CleanupManager) scanOrphanNetNS() error {
