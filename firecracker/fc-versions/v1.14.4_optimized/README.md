@@ -36,12 +36,17 @@ On every node, next to the versions the templates were built with:
    (`FIRECRACKER_VERSIONS_DIR` defaults to `/fc-versions`);
 2. set `DEFAULT_FIRECRACKER_VERSION=v1.14.4_optimized` in the orchestrator environment:
    new template builds use this binary;
-3. map the v1.14 line to it, so that sandboxes of templates built with any v1.14.x
-   version resume with it as well: the flag `firecracker-versions` set to
+3. map the v1.14 line to it: the flag `firecracker-versions` set to
    `{"v1.14":"v1.14.4_optimized"}`, in LaunchDarkly or, without it, in
    `E2B_FF_OVERRIDES` (`"firecracker-versions":{"v1.14":"v1.14.4_optimized"}`,
-   next to the other flags). Without the mapping they keep the stock binary of
-   their version.
+   next to the other flags). A template build records `v1.14.4_optimized`, and a
+   resume looks its line up in this flag; without the mapping the default one
+   sends the v1.14 line to the stock `v1.14.4`.
+
+Templates built before step 2 keep the version they recorded. A bare version
+such as `v1.14.4`, which a build records without `DEFAULT_FIRECRACKER_VERSION`,
+has no line in the flag, so their sandboxes keep running
+`$FIRECRACKER_VERSIONS_DIR/v1.14.4`; rebuild them to move them to this binary.
 
 The flags `use-memfd` and `uffd-minor` need this binary (patches 1 and 2). The
 environment switches it reads are listed in `docs/SWITCHES.md` (`FC_*`).
