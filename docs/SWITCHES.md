@@ -15,8 +15,11 @@ Where the code is: what this tree changes in a package of the packaged release
 is in the files it changes, and a new feature is in a file of its own in that
 package (such as `fc/spawner.go`, `block/numa_mirror.go` or
 `network/tap_keeper.go`). `packages/shared/pkg/perftrace` and
-`packages/shared/pkg/numaspread` are new packages. The Firecracker changes are
-the patches in `firecracker/fc-versions/patches`.
+`packages/shared/pkg/numaspread` are new packages. Firecracker is not changed in
+this tree: the prebuilt binary `firecracker/fc-versions/v1.14.4_optimized`
+carries the Firecracker changes, and its README says how it is built and how a
+node selects it (`DEFAULT_FIRECRACKER_VERSION` and the `firecracker-versions`
+flag).
 
 Unless a row says otherwise:
 

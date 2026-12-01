@@ -19,14 +19,6 @@ This project builds custom Firecracker versions for E2B sandbox VMs.
 
 Output: `builds/<version_name>/<arch>/firecracker`
 
-## Patches
-
-`build.sh` applies `patches/*.patch` in name order to the checked-out source
-before it builds. They are made against e2b-dev/firecracker
-`firecracker-v1.14-direct-mem` at `621718e6` (a descendant of v1.14.4), and a
-patch that does not apply stops the build. The switches they add are listed in
-`docs/SWITCHES.md`.
-
 ## Releases
 
 A release is named by the tag it is built from, `vX.Y-<e2b-semver>`: the
