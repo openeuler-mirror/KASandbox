@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -462,4 +463,71 @@ func TestShouldIsolateNetNSDir(t *testing.T) {
 			assert.Equal(t, tt.want, cfg.shouldIsolateNetNSDir())
 		})
 	}
+}
+
+// releaseRecorder is a Storage that only records the slots released to it.
+type releaseRecorder struct {
+	mu       sync.Mutex
+	released int
+}
+
+func (r *releaseRecorder) Acquire(context.Context) (*Slot, error) {
+	return nil, errors.New("not supported")
+}
+
+func (r *releaseRecorder) Release(*Slot) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.released++
+
+	return nil
+}
+
+func (r *releaseRecorder) count() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	return r.released
+}
+
+// newUnusedSlot returns a slot with the last index, which pools on a real host do not hand out: releasing a slot runs
+// the real network teardown.
+func newUnusedSlot(t *testing.T) *Slot {
+	t.Helper()
+
+	slot, err := NewSlot("unused", vrtSlotsSize, Config{})
+	require.NoError(t, err)
+
+	return slot
+}
+
+func TestPoolPutBackAfterCloseReleasesSlot(t *testing.T) {
+	t.Parallel()
+
+	storage := &releaseRecorder{}
+	pool := NewPool(2, 2, storage, Config{IsolateNetNSDir: "false"})
+	pool.doneOnce.Do(func() { close(pool.done) })
+	slot := newUnusedSlot(t)
+
+	// A Return that finishes after Close either sees the pool closed or puts the slot into the reuse channel that
+	// Close has already drained; both ways the slot must be released.
+	const rounds = 32
+	for range rounds {
+		_ = pool.putBack(t.Context(), pool.reusedSlots, slot)
+		assert.Empty(t, pool.reusedSlots, "nothing is left in the reuse channel of a closed pool")
+	}
+	assert.Equal(t, rounds, storage.count(), "every slot returned after close is released")
+}
+
+func TestPoolPutBackCanceledReleasesSlot(t *testing.T) {
+	t.Parallel()
+
+	storage := &releaseRecorder{}
+	pool := NewPool(2, 0, storage, Config{IsolateNetNSDir: "false"})
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	err := pool.putBack(ctx, pool.reusedSlots, newUnusedSlot(t))
+	require.ErrorIs(t, err, context.Canceled)
+	assert.Equal(t, 1, storage.count(), "a slot that cannot be pooled is released")
 }
