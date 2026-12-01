@@ -100,6 +100,7 @@ var switchSpecs = map[string]switchSpec{
 	"E2B_CACHE_SKIP_FSYNC":          {kind: kindEnum, values: []string{"1", "async"}},
 	"E2B_CACHE_META_SKIP_FSYNC":     {kind: kindOne},
 	"E2B_FS_STORE_LINK":             {kind: kindOne},
+	"E2B_FS_STORE_LINK_NO_SYNC":     {kind: kindOne, needs: []string{"E2B_FS_STORE_LINK"}},
 	// Pause, checkpoint and resume
 	"E2B_PAUSE_DEFER_FC_EXIT":          {kind: kindOne, needs: []string{"E2B_NBD_ASYNC_TEARDOWN"}},
 	"E2B_PAUSE_DEFER_FC_EXIT_MIN":      {kind: kindInt, needs: []string{"E2B_PAUSE_DEFER_FC_EXIT"}},

@@ -608,6 +608,8 @@ func run(config cfg.Config, opts Options) (success bool) {
 	if err != nil {
 		logger.L().Fatal(ctx, "failed to create template storage provider", zap.Error(err))
 	}
+	recoverLinkedObjects(ctx, templateSpec) // storage_link_ext.go: before anything links a new object
+	closers = append(closers, closer{"linked memfile write-backs", storage.WaitLinkWriteBacks})
 
 	blockMetrics, err := blockmetrics.NewMetrics(tel.MeterProvider)
 	if err != nil {
