@@ -8,11 +8,9 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
-	"golang.org/x/sys/unix"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/block"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/fc"
 	"github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator"
 	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
@@ -120,21 +118,6 @@ func TestStartSlotRefusalSurvivesTheResumeErrors(t *testing.T) {
 	// Anything else stays an internal error of the create.
 	require.NoError(t, startSlotRefusal(errors.New("failed to start FC: boom")))
 	require.NoError(t, startSlotRefusal(status.Error(codes.ResourceExhausted, "storage quota")))
-}
-
-// A huge page pool too small to reserve the guest memory, which the resume
-// learns from the uffd handler, refuses the create as a full node.
-func TestHugePagesExhaustedIsARefusal(t *testing.T) {
-	t.Parallel()
-
-	mapErr := fmt.Errorf("failed to wrap memfd: %w", fmt.Errorf("mmap memfd: %w", block.HugePagesRefusal(unix.ENOMEM)))
-	err := fmt.Errorf("failed to start FC: %w", errors.Join(errors.New("error loading snapshot"), mapErr))
-	refusal := startSlotRefusal(err)
-	require.Equal(t, codes.ResourceExhausted, status.Code(refusal))
-	require.Contains(t, status.Convert(refusal).Message(), "huge pages")
-
-	// Another mapping error is no refusal.
-	require.NoError(t, startSlotRefusal(block.HugePagesRefusal(unix.EINVAL)))
 }
 
 // With E2B_CHECKPOINT_SLOT_AT_RESUME a full node still refuses a checkpoint

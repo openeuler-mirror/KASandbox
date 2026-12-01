@@ -12,8 +12,8 @@ import (
 // skipSlotMaxWait is how long a background comparison waits for a slot of
 // skipBlockSlots before it gives up comparing: the blocks it has not compared
 // yet stay dirty and are copied. The export holds the sandbox's guest memory
-// in the huge page pool until it ends, and a node whose pool is full refuses
-// new resumes, so a comparison queued behind other exports must not keep it.
+// in the huge page pool until it ends, so a comparison queued behind other
+// exports must not keep it.
 var skipSlotMaxWait = 2 * time.Second
 
 // skipUrgentSlots bounds the comparisons that left skipBlockSlots because a

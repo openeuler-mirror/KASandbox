@@ -19,10 +19,9 @@ var (
 // refusalRound keeps the nodes that turned a create away with ResourceExhausted out
 // of the next choices of the same request, until every node left has refused;
 // the request then waits a backoff and tries them all again. Upstream chose
-// again at once among all nodes, so a node that refuses fast (a huge page pool
-// too small for the guest memory, a starting slot wait cut short with
-// E2B_START_SLOT_WAIT_MS) could be chosen over and over with no pause until the
-// deadline, while other nodes had room.
+// again at once among all nodes, so a node that refuses fast (a starting slot
+// wait cut short with E2B_START_SLOT_WAIT_MS) could be chosen over and over
+// with no pause until the deadline, while other nodes had room.
 type refusalRound struct {
 	refused map[string]struct{}
 	rounds  int

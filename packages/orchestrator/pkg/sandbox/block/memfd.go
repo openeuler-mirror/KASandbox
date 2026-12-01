@@ -38,11 +38,12 @@ func NewFromFd(fd int) (*Memfd, error) {
 
 		return nil, fmt.Errorf("fstat memfd: %w", err)
 	}
-	b, err := unix.Mmap(fd, 0, int(st.Size), unix.PROT_READ, unix.MAP_SHARED)
+	// MAP_NORESERVE: a huge page memfd would otherwise reserve the whole guest memory up front.
+	b, err := unix.Mmap(fd, 0, int(st.Size), unix.PROT_READ, unix.MAP_SHARED|unix.MAP_NORESERVE)
 	if err != nil {
 		_ = unix.Close(fd)
 
-		return nil, fmt.Errorf("mmap memfd: %w", hugePagesRefusal(err)) // memfd_reserve_ext.go
+		return nil, fmt.Errorf("mmap memfd: %w", err)
 	}
 
 	return &Memfd{fd: fd, mmap: b}, nil
