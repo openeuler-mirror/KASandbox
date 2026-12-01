@@ -270,7 +270,7 @@ readonly BIN_DIR="bin/${GOARCH}"
 
 # 源码包版本号（原 VERSION 文件已删除，内联于此；与打包仓库 spec 的
 # pkg_version 保持一致，发布新版本时同步修改）
-readonly PROJECT_VERSION="1.0.25"
+readonly PROJECT_VERSION="1.1.0"
 
 # ============================================================================
 # 二进制构建

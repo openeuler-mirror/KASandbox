@@ -341,10 +341,10 @@ aenv template list
 
 ### 7.1 编译或安装 cri-multiplex
 
-使用含 AgentENV handler 和统一 Webhook provider 的 KASandbox 版本。已有对应 RPM 可直接安装。在构建机自行打包时，于 KASandbox 源码根目录运行以下命令。脚本取 `HEAD` 的已提交内容作为构建源码，产物默认在 `/tmp/rpmbuild/RPMS/` 下。
+使用含 AgentENV handler 和统一 Webhook provider 的 KASandbox 版本。已有对应 RPM 可直接安装。在构建机自行打包时，于打包仓库（`src-openeuler/KASandbox`）的 `openEuler-24.03-LTS-Next` 分支执行以下命令，产物默认在 `~/rpmbuild/RPMS/` 下。
 
 ```bash
-./scripts/build-rpm.sh
+rpmbuild -ba KASandbox.spec
 ```
 
 在目标节点安装对应架构的 RPM。以下使用常见的 cri-multiplex 安装路径，自定义安装或 RPM 变体以 `rpm -ql <已安装的KASandbox包名>` 和服务的 `ExecStart` 为准。共享服务已经运行时，可直接检查其生效二进制是否支持 AgentENV，再决定是否需要替换。

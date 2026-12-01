@@ -8,8 +8,8 @@
   - [1.1 编译环境准备](#11-编译环境准备)
   - [1.2 获取源码](#12-获取源码)
   - [1.3 编译组件二进制](#13-编译组件二进制)
-  - [1.4 Mooncake 编译（可选）](#14-mooncake-编译可选)
-  - [1.5 构建 RPM 安装包（推荐）](#15-构建-rpm-安装包推荐)
+  - [1.4 Mooncake 支持（已下沉到打包层）](#14-mooncake-支持已下沉到打包层)
+  - [1.5 构建 RPM 安装包](#15-构建-rpm-安装包)
   - [1.6 构建 Docker 镜像（可选）](#16-构建-docker-镜像可选)
   - [1.7 源码打包分发（可选）](#17-源码打包分发可选)
 - [2. 快速开始](#2-快速开始)
@@ -90,11 +90,10 @@
 
 | 依赖 | 要求 | 用途 |
 |---|---|---|
-| Go | ≥ 1.25.4（以 go.mod 为准） | 编译全部 Go 组件 |
-| gcc / make / git | 系统包管理器安装 | CGo 编译与源码打包 |
-| rpm-build | 仅构建 RPM 时需要 | 制作 RPM 安装包 |
-| Docker | 仅 `-i` / `-f` 选项需要 | 构建组件镜像 / Firecracker |
-| Mooncake 依赖库 | 仅 `-m` 选项需要 | 提供 `libmooncake_store` 等头文件与库，见 [4.5 Mooncake 配置（可选）](#45-mooncake-配置可选) |
+| Go | ≥ 1.25.4（以 go.mod 为准） | 编译 cri-multiplex / e2b-webhook |
+| gcc / make / git | 系统包管理器安装 | 源码打包 |
+| rpm-build | 仅构建 RPM 时需要 | 制作 RPM 安装包（在打包仓库执行，见 1.5） |
+| Docker | 仅 `-i` / `-f` 选项需要 | 构建 e2b-webhook 镜像 / Firecracker |
 
 ```bash
 # 国内环境建议先配置 Go 模块代理（RPM 构建 spec 已内置该配置）
@@ -112,77 +111,79 @@ cd KASandbox
 ### 1.3 编译组件二进制
 
 ```bash
-# 标准构建：自动执行 go mod tidy / vendor，并并行编译全部组件
+# 标准构建：整理 e2b-webhook 的依赖并编译
 ./build.sh
 
 # 追加编译 cri-multiplex（K8S 模式可选组件）
 ./build.sh -c
 ```
 
-产物输出到 `bin/<架构>/`（`amd64` 或 `arm64`）：
+本仓只维护 KASandbox 自有的两个 Go 模块。编排栈（api / orchestrator / envd /
+client-proxy / migrator / seed-db / fc-netns-exec）已迁至 e2b-infra 包，不在本仓编译：
 
 | 产物 | 来源模块 | 说明 |
 |---|---|---|
-| `api` | packages/api | API 服务 |
-| `client-proxy` | packages/client-proxy | 边缘代理（edge） |
-| `envd` | packages/envd | 沙箱内守护进程（随模板构建进入沙箱镜像） |
-| `orchestrator` | packages/orchestrator | 编排服务，部署安装时同时复制为 `template-manager` |
-| `e2b-webhook` | e2b-webhook | K8S 准入控制器（K8S 模式可选） |
-| `migrator` / `seed-db` | packages/db | 数据库迁移 / 初始化工具 |
-| `fc-netns-exec` | packages/orchestrator | Firecracker 网络命名空间工具 |
+| `e2b-webhook` | `e2b-webhook/` | K8S 准入控制器（K8S 模式可选） |
+| `cri-multiplex` | `cri-multiplex/` | CRI 多路复用器（K8S 模式可选，加 `-c` 才编译） |
+
+产物输出到 `bin/<架构>/`（`amd64` 或 `arm64`）。
 
 `build.sh` 编译相关选项一览：
 
 | 选项 | 说明 |
 |---|---|
-| `-m, --mooncake` | Mooncake 存储后端编译（见 1.4） |
 | `-c, --cri-multiplex` | 编译 cri-multiplex |
-| `-i, --images` | 基于 `bin/` 产物构建 Docker 镜像（见 1.6） |
+| `-i, --images` | 构建 e2b-webhook Docker 镜像（见 1.6） |
 | `-f, --firecracker` | 构建 Firecracker（依赖 Docker） |
 | `-p, --package` / `--package-slim` | 源码打包分发（见 1.7） |
 | `-n, --package-name` | 指定打包输出文件名 |
+| `-m, --mooncake` | 已废弃，仅为兼容保留（见 1.4） |
 
-### 1.4 Mooncake 编译（可选）
+### 1.4 Mooncake 支持（已下沉到打包层）
 
-仅当存储后端使用 Mooncake（`STORAGE_PROVIDER=MooncakeBucket`）时需要：
+Mooncake 的编译已不在本仓进行：
 
-```bash
-./build.sh -m     # 标准构建 + -tags mooncake + CGo 链接 Mooncake 依赖库
-./build.sh -c     # 需要 cri-multiplex 时另行追加
-```
+- 运行时库（`mooncake`、`spdiag`、`spdiag-devel` 等）由 KASandbox RPM 的独立子包提供，源码与预编译产物随打包仓库分发；
+- 带 Mooncake 存储后端的 `orchestrator` 由 e2b-infra 包在 aarch64 上以 `-tags mooncake` 重编，镜像配方随包安装为 `/opt/e2b-infra/bin/orchestrator.Dockerfile`。
 
-> **注意**：
-> - 构建机需提前安装 Mooncake / spdiag / urma 等依赖 RPM（Releases 页面下载，同 [4.5 Mooncake 配置（可选）](#45-mooncake-配置可选)），脚本通过 CGo 链接 `/usr/lib64` 下的 `libmooncake_store`、`libmooncake_common`、`liburma` 等库。
-> - 检测到 CUDA（`/usr/local/cuda/lib64`）时自动追加链接 `-lcudart`。
-> - K8S 模式部署前还需按 [4.5.1 K8S 模式：orchestrator 镜像构建前置（复制 RPM 包）](#451-k8s-模式orchestrator-镜像构建前置复制-rpm-包) 将 Mooncake RPM 复制到 `/opt/e2b-infra/bin/`，供 orchestrator 镜像构建时安装。
+因此本仓的 `./build.sh -m` 仅为历史兼容保留，**不再影响产物**（脚本会打印提示）。仍需在 K8S 模式使用 Mooncake 时，按 [4.5.1](#451-k8s-模式orchestrator-镜像构建前置复制-rpm-包) 把 `umdk-urma-*.rpm` 放到 `/opt/e2b-infra/bin/`，供 orchestrator 镜像构建时安装。
 
-### 1.5 构建 RPM 安装包（推荐）
+### 1.5 构建 RPM 安装包
+
+RPM 由打包仓库 [src-openeuler/KASandbox](https://gitcode.com/src-openeuler/KASandbox) 的 `KASandbox.spec` 构建（本仓不提供 `scripts/build-rpm.sh`）：
 
 ```bash
-./scripts/build-rpm.sh                 # 标准 RPM
-./scripts/build-rpm.sh -m              # Mooncake 版本（rpmbuild --with mooncake）
-./scripts/build-rpm.sh -v 1.0.0 -r 2   # 指定版本号 / Release
-./scripts/build-rpm.sh --srpm          # 同时构建 SRPM
+# 1. 取打包仓库；openEuler 24.03 LTS 使用 openEuler-24.03-LTS-Next 分支
+git clone https://gitcode.com/src-openeuler/KASandbox.git
+cd KASandbox
+git checkout openEuler-24.03-LTS-Next
+
+# 2. 构建（需 rpm-build / gcc / make / golang，以及 spec 声明的 Mooncake 构建依赖）
+rpmbuild -ba KASandbox.spec
 ```
 
 > **说明**：
-> - 脚本自动检查构建依赖（git / rpm-build / gcc / make / golang）；Go 版本不满足 go.mod 要求（当前 1.25.4）时自动下载官方 Go 安装到 `/usr/local`。
-> - 通过 `git archive HEAD` 打包源码，**未提交的修改不会进入 RPM**。
-> - 默认版本号格式 `<spec 版本>.git<8 位 commit>`（如 `1.0.0.gitabcdef12`）。
-> - 产物输出到 `/tmp/rpmbuild/RPMS/<架构>/KASandbox-<版本>-<release>.<架构>.rpm`，可用 `-o` 复制到指定目录。
+> - 自 **1.1.0** 起，KASandbox 不再区分 Android 与非 Android，RPM 名不再带 `.android` 后缀（如 `KASandbox-1.1.0-1.aarch64.rpm`）。
+> - spec 从同目录读取 `KASandbox-<src_version>.tar.gz`（由本仓 `git archive` 生成）、Mooncake 分片、`tools-*.tar.gz` 等 Source；修改源码后需重新生成源码包并同步 `%global src_version`。
+> - 产物输出到 `~/rpmbuild/RPMS/<架构>/`，可直接 `rpm -ivh` 安装。
 
 ```bash
-# 安装 RPM 后，回到快速开始继续执行「修改 .env」及后续步骤
-rpm -ivh /tmp/rpmbuild/RPMS/$(uname -m)/KASandbox-*.rpm
+# 安装 RPM 后，回到快速开始继续执行「修改 .env」及后续步骤。
+# 编排栈二进制在 e2b-infra 包里，必须在 KASandbox 之后安装（见 2.2 / 2.3 / 4.1）
+rpm -ivh ~/rpmbuild/RPMS/$(uname -m)/KASandbox-*.rpm
+rpm -ivh e2b-infra-*.aarch64.rpm
 ```
 
 ### 1.6 构建 Docker 镜像（可选）
 
+本仓只产出 e2b-webhook 镜像；api / orchestrator / client-proxy / db-migrator 的镜像由 e2b-infra 包提供 `bin/*.Dockerfile`，在部署阶段由 `deploy.sh` 统一构建并推送到 Harbor。
+
 ```bash
-./build.sh -i   # 基于 bin/ 产物构建 api / orchestrator / client-proxy / e2b-webhook 镜像
+./build.sh -i            # 仅构建 e2b-webhook 镜像
+./build.sh -i webhook    # 同上（webhook 是 e2b-webhook 的别名）
 ```
 
-> 说明：部署阶段 `--deploy services` 本身会构建所需镜像；此选项适用于单独预构建，或需要自定义镜像内容（如 Mooncake 版 orchestrator，见 4.5.1）的场景。
+> 说明：部署阶段 `--deploy services` 本身会构建所需镜像；此选项适用于单独预构建 webhook 镜像，或需要自定义镜像内容的场景。
 
 ### 1.7 源码打包分发（可选）
 
@@ -194,7 +195,7 @@ rpm -ivh /tmp/rpmbuild/RPMS/$(uname -m)/KASandbox-*.rpm
 ./build.sh --package-slim -n my-release   # 指定输出名 my-release.tar.xz
 ```
 
-目标机器解压后按 1.1 准备编译环境，再执行 `./build.sh`（或 `./scripts/build-rpm.sh`）即可。
+目标机器解压后按 1.1 准备编译环境，再执行 `./build.sh` 即可；需要 RPM 时按 1.5 在打包仓库构建。
 
 ---
 
@@ -210,9 +211,12 @@ rpm -ivh /tmp/rpmbuild/RPMS/$(uname -m)/KASandbox-*.rpm
 ### 2.2 Nomad 模式快速上手
 
 ```bash
-# 1. 安装 RPM 包（下载地址：https://gitcode.com/src-openeuler/KASandbox/releases；或从源码构建，见第 1 章「源码编译」）
-#    安装后组件落地 /opt/e2b-infra/，下述命令均在该目录执行
+# 1. 安装 RPM 包（KASandbox 与 e2b-infra 两个包，顺序不能反；或从源码构建，见第 1 章「源码编译」）
+#    KASandbox：部署脚本、.env、helm、nomad、cri-multiplex、e2b-webhook
+#    e2b-infra：api/orchestrator/envd/client-proxy 等编排二进制、镜像配方、DB 迁移、/fc-* 资产
+#    两者都落地 /opt/e2b-infra/，下述命令均在该目录执行
 rpm -ivh KASandbox-*.aarch64.rpm        # x86_64 机器选择对应 x86_64 包
+rpm -ivh e2b-infra-*.aarch64.rpm        # Android 场景改装 e2b-infra-android-*.aarch64.rpm，见 2.4
 cd /opt/e2b-infra
 
 # 2. 修改 .env 中的 SERVER_IP 为本机 IP
@@ -246,9 +250,12 @@ python3 create_sandbox.py --server-ip <SERVER_IP>
 ### 2.3 K8S 模式快速上手
 
 ```bash
-# 1. 安装 RPM 包（下载地址：https://gitcode.com/src-openeuler/KASandbox/releases；或从源码构建，见第 1 章「源码编译」）
-#    安装后组件落地 /opt/e2b-infra/，下述命令均在该目录执行
+# 1. 安装 RPM 包（KASandbox 与 e2b-infra 两个包，顺序不能反；或从源码构建，见第 1 章「源码编译」）
+#    KASandbox：部署脚本、.env、helm、nomad、cri-multiplex、e2b-webhook
+#    e2b-infra：api/orchestrator/envd/client-proxy 等编排二进制、镜像配方、DB 迁移、/fc-* 资产
+#    两者都落地 /opt/e2b-infra/，下述命令均在该目录执行
 rpm -ivh KASandbox-*.aarch64.rpm        # x86_64 机器选择对应 x86_64 包
+rpm -ivh e2b-infra-*.aarch64.rpm        # Android 场景改装 e2b-infra-android-*.aarch64.rpm，见 2.4
 cd /opt/e2b-infra
 
 # 2. 修改 .env：SERVER_IP 为本机 IP，DEPLOY_MODE=k8s
@@ -311,6 +318,7 @@ systemctl restart e2b-orchestrator cri-multiplex
 ```
 
 > **说明**：
+> - KASandbox 自 1.1.0 起合并为单一包，不再区分 Android 与非 Android，RPM 名也不再带 `.android` 后缀；Android 能力差异只由 e2b-infra 变体决定，与本包无关。
 > - 从 Release 43 起，`/fc-*` 资产已随 e2b-infra 两个变体包安装，桥接时无需另行处理 firecracker 内核镜像。
 > - 重装 / 升级 KASandbox RPM 会用包内自带配置覆盖 `/opt/e2b-infra/.env`，升级后请重新检查关键配置项（`SERVER_IP`、`DEPLOY_MODE`、`ENABLE_WEBHOOK`、`ORCHESTRATOR_TYPE`、`ORCHESTRATOR_STATIC_NODES`、Mooncake 相关地址等），再执行部署或重启服务。
 > - 切回标准变体：`rpm -e e2b-infra-android`，再安装标准 `e2b-infra-*.rpm`（标准包直接落位 `/opt/e2b-infra/`），随后 `systemctl restart e2b-orchestrator cri-multiplex`。
@@ -366,7 +374,7 @@ systemctl restart e2b-orchestrator cri-multiplex
 完整的源码目录树与部署目标目录树见 [附录 C：目录结构](#附录-c目录结构)。要点如下：
 
 - 源码仓库 `deploy/` 含构建 / 部署脚本（`build.sh`、`k8s-deploy.sh`、`deploy-worker.sh` 等）、配置模板（`.env`）与 Nomad 任务定义（`nomad/`）。
-- 通过 RPM 安装后落地到 `/opt/e2b-infra/`，包含脚本、`bin/`（二进制与 Dockerfile）、`helm/`（Helm 模板）、`dep/`（部署依赖脚本副本）。
+- 通过两个 RPM（先 KASandbox、后 e2b-infra）安装后落地到 `/opt/e2b-infra/`：脚本、`.env`、`helm/`、`nomad/`、`dep/` 来自 KASandbox，`bin/` 下的编排二进制与 Dockerfile 来自 e2b-infra。
 - 所有环境变量统一在 `.env` 中配置，详见 [4.2 修改配置文件](#42-修改配置文件) 与 [附录 A：环境变量全览](#附录-a环境变量全览)。
 
 ---
@@ -387,16 +395,29 @@ systemctl restart e2b-orchestrator cri-multiplex
 
 **安装 RPM 包（第一步）**
 
-部署所有组件前，必须先安装 RPM 包，组件落地到 `/opt/e2b-infra/`：
+部署所有组件前，必须先安装**两个** RPM 包，它们共同铺满 `/opt/e2b-infra/`：
+
+| 包 | 提供内容 | 安装顺序 |
+|---|---|---|
+| `KASandbox-*.rpm` | 部署脚本（`build.sh` / `deploy.sh` / `k8s-deploy.sh` 等）、`.env` 模板、`helm/`、`nomad/`、`dep/`、`cri-multiplex`、`e2b-webhook` | 先装 |
+| `e2b-infra-*.rpm` | `api` / `orchestrator` / `envd` / `client-proxy` / `migrator` / `seed-db` / `fc-netns-exec` 等编排二进制、`bin/*.Dockerfile`、PostgreSQL 与 ClickHouse 迁移、`/fc-versions`、`/fc-kernels`、`/fc-busybox` | 后装 |
 
 ```bash
-# 从发布页下载对应架构的 RPM 包
-# https://gitcode.com/src-openeuler/KASandbox/releases
+# 两个包都从发布页取对应架构的版本：
+#   https://gitcode.com/src-openeuler/KASandbox/releases
+#   https://gitcode.com/src-openeuler/e2b-infra/releases
 rpm -ivh KASandbox-*.rpm
+rpm -ivh e2b-infra-*.rpm
 
 # 后续所有命令均在 /opt/e2b-infra/ 下执行
 cd /opt/e2b-infra
 ```
+
+> **为什么顺序不能反**：KASandbox 只铺脚本与 `cri-multiplex` / `e2b-webhook`，`bin/` 里的编排二进制由 e2b-infra 填入；e2b-infra 的 `%pre` 还会先删掉旧版 KASandbox 留在 `/opt/e2b-infra/bin/migrations` 的重复迁移（与 2026.30 自带的 `volumes`、`env deleted_at` 迁移冲突，会让 db-migrator 失败）。先装 e2b-infra 再装 KASandbox，这次清理就不会发生。
+>
+> **只装 KASandbox 会怎样**：`bin/` 里没有 `orchestrator` / `api` / `envd`，`./build.sh --install` 复制 `/usr/bin/orchestrator` 会失败，`deploy.sh` 也没有 `bin/*.Dockerfile` 可构建，集群起不来。
+>
+> Android 场景把第二个包换成 `e2b-infra-android-*.rpm`，并需要 rsync 桥接，见 [2.4](#24-安装-e2b-infra-android-变体android-沙箱场景)。
 
 ### 4.2 修改配置文件
 
@@ -916,7 +937,7 @@ Worker 部署依赖 Master 节点生成的安装包与证书，执行前请确�
 
 | 项目 | 默认路径 | 说明 |
 |------|----------|------|
-| e2b-infra 代码包 | `/home/e2b`（`E2B_INFRA_SRC` 可覆盖） | 待分发的部署代码包，由 [6.3 Master 节点部署](#63-master-节点部署) 步骤二生成 |
+| 安装包与 firecracker | `/home/e2b`（`E2B_INFRA_SRC` 可覆盖） | 待分发的 `KASandbox-*.rpm`、`e2b-infra-*.rpm` 与 `firecracker` 二进制。远端会先 `rpm -ivh /home/e2b/*.rpm --force` 装齐两个包，再执行 `build.sh --install-client` 与 `init-client.sh`，因此两个 RPM 缺一不可 |
 | containerd 证书 | `/etc/containerd/certs.d/<SERVER_IP>:30443` | containerd 拉取 Harbor 私有仓库所需，由 [6.3 Master 节点部署](#63-master-节点部署) 步骤三生成 |
 | Harbor 证书 | `/etc/harbor/certs/harbor.crt` | Harbor SSL 证书，由 [6.3 Master 节点部署](#63-master-节点部署) 步骤三生成 |
 | E2B API Token | `/root/.e2b/config.json` | E2B API 访问令牌，由 [6.3 Master 节点部署](#63-master-节点部署) 步骤三生成 |
@@ -936,7 +957,7 @@ Worker 部署依赖 Master 节点生成的安装包与证书，执行前请确�
 
 Worker 节点部署内容：
 
-- 分发 e2b-infra 代码包
+- 分发两个 RPM 安装包与 firecracker
 - 复制 containerd/Harbor 证书
 - 复制 E2B API Token
 - 远程执行安装和初始化
@@ -1922,8 +1943,8 @@ ARCH=arm64 ./build.sh --download
 # 1. 源码升级：拉取最新代码后编译（RPM 升级跳到第 2 步直接装包）
 cd /path/to/KASandbox
 git pull
-./build.sh            # 或 ./build.sh -i 单独构建镜像
-./scripts/build-rpm.sh  # 需要 RPM 时
+./build.sh            # 或 ./build.sh -i 单独构建 e2b-webhook 镜像
+# 需要 RPM 时，按 1.5 在打包仓库执行 rpmbuild -ba KASandbox.spec
 
 # 2. RPM 安装后所有命令均在 /opt/e2b-infra/ 执行
 cd /opt/e2b-infra
@@ -1985,11 +2006,15 @@ kubectl rollout restart deployment harbor -n e2b
 **更新 cri-multiplex（K8S only）**
 
 ```bash
-# 源码构建 cri-multiplex 二进制后
-cd /opt/e2b-infra
-cp bin/cri-multiplex /usr/local/bin/      # 替换旧二进制
+# 推荐直接用新包升级（systemd unit 的 ExecStart 指向 /opt/e2b-infra/bin/cri-multiplex）
+rpm -Uvh KASandbox-*.aarch64.rpm
 systemctl daemon-reload
 systemctl restart cri-multiplex
+
+# 或手工替换（同样要落到 /opt/e2b-infra/bin/，不要放 /usr/local/bin）
+install -m 0755 /path/to/new/cri-multiplex /opt/e2b-infra/bin/cri-multiplex
+systemctl restart cri-multiplex
+
 # 验证
 systemctl status cri-multiplex
 curl --unix-socket /run/cri-multiplex.sock http://localhost/version
@@ -1998,12 +2023,15 @@ curl --unix-socket /run/cri-multiplex.sock http://localhost/version
 **更新 Orchestrator（仅 systemd 承载模式，`ORCHESTRATOR_TYPE=systemd`）**
 
 ```bash
-# 源码编译后（rpm 安装包则 rpm -Uvh 升级）
-cd /opt/e2b-infra
-cp bin/orchestrator /usr/local/bin/orchestrator
-cp bin/orchestrator /usr/local/bin/template-manager    # 同一二进制两个名称
-cp orchestrator-run.sh /opt/e2b-infra/bin/orchestrator-run.sh
-chmod +x /opt/e2b-infra/bin/orchestrator-run.sh
+# 推荐直接用新包升级（e2b-infra 提供 bin/orchestrator 与 bin/orchestrator.Dockerfile）
+rpm -Uvh e2b-infra-*.aarch64.rpm
+systemctl daemon-reload
+systemctl restart e2b-orchestrator.service
+
+# 或手工替换：unit 的 ExecStart 是 bin/orchestrator-run.sh，后者 exec bin/orchestrator
+install -m 0755 /path/to/new/orchestrator /opt/e2b-infra/bin/orchestrator
+install -m 0755 /path/to/new/orchestrator /opt/e2b-infra/bin/template-manager   # 同一二进制两个名称
+install -m 0755 /path/to/new/orchestrator-run.sh /opt/e2b-infra/bin/orchestrator-run.sh
 systemctl daemon-reload
 systemctl restart e2b-orchestrator.service
 systemctl status e2b-orchestrator.service
@@ -2369,26 +2397,13 @@ deploy/
 ├── DEPLOY_DESIGN.md          # 部署设计文档
 ├── e2b-orchestrator.service  # Orchestrator systemd unit（ORCHESTRATOR_TYPE=systemd 时安装）
 ├── orchestrator-run.sh       # Orchestrator systemd wrapper 脚本
-├── test-build.sh             # build.sh 单元测试
-├── test-deploy.sh            # deploy.sh 测试
-├── test-deploy-worker.sh     # deploy-worker.sh 测试
+├── common.sh                 # 公共函数（日志输出等）
 ├── dockerfiles/              # 扩展 Dockerfile
-│   └── orchestrator-mooncake.Dockerfile
-├── dep/                      # 部署依赖脚本
-│   ├── deploy.sh             # K8S 部署执行脚本
-│   ├── deploy-e2b-plugin.sh  # E2B 插件部署脚本
+│   └── orchestrator-mooncake.Dockerfile  # Mooncake 版 orchestrator 镜像配方
+├── dep/                      # 部署依赖资源
+│   ├── harbor.cnf            # Harbor SSL 证书配置模板
 │   ├── ingress-nginx.yaml    # Nginx Ingress Controller 离线部署清单
 │   ├── wildcard-ingress.yaml # K8S Ingress 规则（*.e2b.app 域名）
-│   ├── install-nomad.sh      # Nomad 安装脚本
-│   ├── install-consul.sh     # Consul 安装脚本
-│   ├── uninstall-nomad.sh    # Nomad 卸载脚本
-│   ├── uninstall-consul.sh   # Consul 卸载脚本
-│   ├── start-server.sh       # Nomad Server 启动脚本
-│   ├── start-client.sh       # Nomad Client 启动脚本
-│   ├── init-client.sh        # 客户端初始化脚本
-│   ├── run-nomad.sh          # Nomad 运行脚本
-│   ├── run-consul.sh         # Consul 运行脚本
-│   ├── harbor.cnf            # Harbor SSL 证书配置模板
 │   └── openclaw.yaml         # OpenClaw 配置
 └── nomad/                    # Nomad 任务定义
     ├── api.hcl               # API 服务任务
@@ -2399,7 +2414,7 @@ deploy/
 
 ### C.2 部署目标目录 `/opt/e2b-infra/`
 
-通过 RPM 包安装（`rpm -ivh KASandbox-*.aarch64.rpm`）后落地，结构与源码 `deploy/` 基本一致，并额外包含构建产物：
+通过两个 RPM 包安装（先 `rpm -ivh KASandbox-*.aarch64.rpm`，再 `rpm -ivh e2b-infra-*.aarch64.rpm`）后落地：脚本与 `deploy/` 结构基本一致，`bin/` 下的编排二进制、`*.Dockerfile` 与迁移来自 e2b-infra：
 
 ```
 /opt/e2b-infra/
