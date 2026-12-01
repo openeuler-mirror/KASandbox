@@ -221,13 +221,21 @@ func run(config cfg.Config) (success bool) {
 	}(globalLogger)
 	logger.ReplaceGlobals(ctx, globalLogger)
 
+	// LOGS_COLLECTOR_ADDRESS is optional: empty disables log forwarding, and a value that is not an absolute
+	// http(s) URL (e.g. "localhost:30006") is treated as unset instead of failing one request per log line.
+	logsCollectorAddress, logsCollectorValid := env.ValidLogsCollectorAddress()
+	if !logsCollectorValid && env.LogsCollectorAddress() != "" {
+		globalLogger.Warn(ctx, "LOGS_COLLECTOR_ADDRESS is not a valid http(s) URL; log forwarding disabled",
+			zap.String("value", env.LogsCollectorAddress()))
+	}
+
 	sbxLoggerExternal := sbxlogger.NewLogger(
 		ctx,
 		tel.LogsProvider,
 		sbxlogger.SandboxLoggerConfig{
 			ServiceName:      serviceName,
 			IsInternal:       false,
-			CollectorAddress: env.LogsCollectorAddress(),
+			CollectorAddress: logsCollectorAddress,
 		},
 	)
 	defer func(l logger.Logger) {
@@ -245,7 +253,7 @@ func run(config cfg.Config) (success bool) {
 		sbxlogger.SandboxLoggerConfig{
 			ServiceName:      serviceName,
 			IsInternal:       true,
-			CollectorAddress: env.LogsCollectorAddress(),
+			CollectorAddress: logsCollectorAddress,
 		},
 	)
 	defer func(l logger.Logger) {
@@ -521,7 +529,7 @@ func run(config cfg.Config) (success bool) {
 		sbxlogger.SandboxLoggerConfig{
 			ServiceName:      constants.ServiceNameTemplate,
 			IsInternal:       false,
-			CollectorAddress: env.LogsCollectorAddress(),
+			CollectorAddress: logsCollectorAddress,
 		},
 	)
 	closers = append(closers, closer{
