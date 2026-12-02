@@ -50,8 +50,6 @@ var switchSpecs = map[string]switchSpec{
 	"E2B_TAP_HOLD":                  {kind: kindOne},
 	"E2B_FW_KEEPER_CLOSE":           {kind: kindOne, needs: []string{"E2B_FC_SLIM_MOUNT_NS", "E2B_TAP_HOLD"}},
 	"E2B_FW_STICKY_CONN":            {kind: kindOne, needs: []string{"E2B_FC_SLIM_MOUNT_NS"}},
-	"E2B_FW_STICKY_CT_FLUSH":        {kind: kindOne, needs: []string{"E2B_FW_STICKY_CONN"}},
-	"E2B_FW_CLOSE_GATE":             {kind: kindOne, needs: []string{"E2B_FC_SLIM_MOUNT_NS"}},
 	"E2B_THROWAWAY_SLOT_RETURN_NOW": {kind: kindOne},
 	// NBD rootfs
 	"E2B_NBD_ASYNC_TEARDOWN":   {kind: kindOne},

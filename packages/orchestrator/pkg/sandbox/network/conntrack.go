@@ -48,7 +48,7 @@ func (s *Slot) FlushNamespaceConntrack(ctx context.Context) error {
 
 // flushNamespaceConntrack empties the table inside the sandbox's namespace,
 // which tracks nothing but this sandbox's flows. viaFirewall sends the request over the slot firewall's sticky
-// connection when E2B_FW_STICKY_CT_FLUSH allows it.
+// connection when E2B_FW_STICKY_CONN allows it.
 func (s *Slot) flushNamespaceConntrack(ctx context.Context, viaFirewall bool) error {
 	n, err := ns.GetNS(s.NamespacePath())
 	if err != nil {

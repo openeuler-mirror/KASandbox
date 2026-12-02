@@ -55,7 +55,7 @@ func socketCopies(t *testing.T, ino uint64) int {
 	return n
 }
 
-// The close gate (E2B_FW_CLOSE_GATE) passes a socket and a pipe write end and relies on this close order.
+// The close gate (E2B_FW_STICKY_CONN) passes a socket and a pipe write end and relies on this close order.
 func TestCloseLaterClosesInOrder(t *testing.T) {
 	sock, err := unix.Socket(unix.AF_UNIX, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
 	if err != nil {

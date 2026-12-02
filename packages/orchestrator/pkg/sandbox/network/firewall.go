@@ -38,21 +38,16 @@ var fwKeeperClose = os.Getenv("E2B_FW_KEEPER_CLOSE") == "1"
 
 func keeperCloseActive() bool { return fwPerOpConn && fwKeeperClose && activeKeeper() != nil }
 
-// fwStickyConn keeps one lasting socket per slot firewall, so a commit does not land in the previous one's release.
+// fwStickyConn (E2B_FW_STICKY_CONN) keeps one lasting socket per slot firewall, so a commit does not land in the
+// previous one's release. With it a deny-egress throwaway's conntrack table is flushed through that socket, not one of
+// its own, and a slot firewall waits, before its next commit, until the last socket it left behind is released (the
+// close gate).
 var fwStickyConn = os.Getenv("E2B_FW_STICKY_CONN") == "1"
 
 func stickyConnActive() bool { return fwPerOpConn && fwStickyConn }
 
-// fwStickyCtFlush flushes a deny-egress throwaway's conntrack table through the sticky socket, not one of its own.
-var fwStickyCtFlush = os.Getenv("E2B_FW_STICKY_CT_FLUSH") == "1"
-
 // ipctnlMsgCtDelete is IPCTNL_MSG_CT_DELETE of linux/netfilter/nfnetlink_conntrack.h.
 const ipctnlMsgCtDelete = 2
-
-// fwCloseGate makes a slot firewall wait, before its next commit, until the last socket it left behind is released.
-var fwCloseGate = os.Getenv("E2B_FW_CLOSE_GATE") == "1"
-
-func closeGateActive() bool { return fwPerOpConn && fwCloseGate }
 
 // closeGateMaxWait bounds the wait for a pending close, past the keeper's 1 s delay.
 var closeGateMaxWait = 10 * time.Second
@@ -86,7 +81,7 @@ func releaseLasting(conn *nftables.Conn, nl *netlink.Conn, track bool, after <-c
 	if nl != nil && keeperCloseActive() {
 		sockFD = dupSocketFD(nl)
 	}
-	gate := track && closeGateActive()
+	gate := track && stickyConnActive()
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -202,7 +197,7 @@ func (fw *Firewall) releaseSticky() {
 // flushConntrack sends the request of netlink.ConntrackTableFlush over the sticky connection. False means the switch
 // is off, no sticky connection opens or the request failed, which releases the connection as a failed commit does.
 func (fw *Firewall) flushConntrack(ctx context.Context) bool {
-	if !fwStickyCtFlush || !stickyConnActive() {
+	if !stickyConnActive() {
 		return false
 	}
 	fw.mu.Lock()
