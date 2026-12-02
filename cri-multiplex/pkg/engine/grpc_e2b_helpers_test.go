@@ -210,13 +210,12 @@ func TestE2BIDAndStateHelpers(t *testing.T) {
 	if got := e2bSandboxIDFromCRI("short"); len(got) != 32 {
 		t.Fatalf("short id should be hashed to 32 chars, got %q", got)
 	}
-	// Annotation path: must match envd proxy's sandboxIDRegex (^[a-z0-9]+$) —
-	// a '-' would pass creation but fail every envd exec with 400.
+	// Explicit annotation IDs preserve lowercase letters, digits and hyphens.
 	if got, err := e2bSandboxIDFromAnnotations(map[string]string{annSandboxID: "abc123"}, "ignored"); err != nil || got != "abc123" {
 		t.Fatalf("valid annotation id = %q, err=%v", got, err)
 	}
-	if _, err := e2bSandboxIDFromAnnotations(map[string]string{annSandboxID: "e2b35a-123"}, "ignored"); status.Code(err) != codes.InvalidArgument {
-		t.Fatalf("annotation id with '-' should be InvalidArgument, got %v", err)
+	if got, err := e2bSandboxIDFromAnnotations(map[string]string{annSandboxID: "e2b35a-123"}, "ignored"); err != nil || got != "e2b35a-123" {
+		t.Fatalf("annotation id with '-' = %q, err=%v", got, err)
 	}
 	if _, err := e2bSandboxIDFromAnnotations(map[string]string{annSandboxID: "ABC123"}, "ignored"); status.Code(err) != codes.InvalidArgument {
 		t.Fatalf("uppercase annotation id should be InvalidArgument, got %v", err)
@@ -488,4 +487,3 @@ func TestAnnotationsToSandboxConfigEgressAnnotationsNilMetadata(t *testing.T) {
 		t.Fatalf("nil metadata should be initialized with egress annotation: %v", cfg.Metadata)
 	}
 }
-
