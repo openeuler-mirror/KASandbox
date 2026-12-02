@@ -106,7 +106,6 @@ func (u *Uffd) Prefault(ctx context.Context, offset int64, data []byte) (install
 	return handler.Prefault(ctx, offset, data)
 }
 
-// WaitSettled waits, holding nothing, until no writer holds or wants the handler's settleRequests.
 func (u *Uffd) WaitSettled(ctx context.Context) {
 	if handler, err := u.handler.WaitWithContext(ctx); err == nil {
 		handler.WaitSettled()
@@ -186,8 +185,8 @@ func (u *Uffd) handle(ctx context.Context, fdExit *fdexit.FdExit) error {
 
 	regionMappingsBuf = regionMappingsBuf[:numBytesMappings]
 
-	// Close every descriptor received with the message that the handshake does not take, even when the message is
-	// rejected: a leaked memfd keeps the sandbox's huge pages.
+	// Close every received descriptor the handshake does not take, even on a rejected message: a leaked memfd pins
+	// the sandbox's huge pages.
 	var received []int
 	msgs, _ := syscall.ParseSocketControlMessage(fdBuf[:numBytesFd])
 	for i := range msgs {

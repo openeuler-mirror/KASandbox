@@ -234,8 +234,7 @@ type MemfdCache struct {
 	urgentOnce sync.Once
 }
 
-// Expedite moves the rest of the background comparison to the expedited slots (skipUrgentSlots), as a resume from
-// this snapshot waits for it. Safe to call more than once, after the export ended, and with no background comparison.
+// Expedite moves the rest of the background comparison to skipUrgentSlots, as a resume waits for it. Idempotent.
 func (m *MemfdCache) Expedite() {
 	if m == nil || m.urgent == nil {
 		return
@@ -297,7 +296,6 @@ func NewCacheFromMemfdAsyncSkipUnchanged(
 	input *header.DiffMetadata,
 	metaOut *utils.SetOnce[*header.DiffMetadata],
 ) *MemfdCache {
-	// Detach from the request context so the comparison and copy outlive Pause.
 	copyCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	m := &MemfdCache{
 		blockSize: blockSize,
@@ -359,8 +357,7 @@ func (m *MemfdCache) runCopy(ctx context.Context, memfd *Memfd, dirty *roaring.B
 	_ = m.done.SetResult(struct{}{}, exportFailure(ctx, m.cache.filePath, err))
 }
 
-// ErrMemoryExportFailed marks a failed background export of guest memory into the local cache file. The result is
-// latched: every later read of the diff and upload gets the same error, so a retry cannot help.
+// ErrMemoryExportFailed marks a failed background export of guest memory into the local cache file; it is latched.
 var ErrMemoryExportFailed = errors.New("memory export to the local cache failed")
 
 var exportFailedCounter = utils.Must(otel.Meter("github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/block").
@@ -385,7 +382,6 @@ func (m *MemfdCache) Wait(ctx context.Context) error {
 	return err
 }
 
-// Ready reports, without waiting, whether the background copy is over, so that Wait and FileSize return at once.
 func (m *MemfdCache) Ready() bool { return m == nil || resolved(m.done) }
 
 func resolved[T any](s *utils.SetOnce[T]) bool {
@@ -712,7 +708,6 @@ func (d *DedupedMemfdCache) Wait(ctx context.Context) (*Cache, error) {
 	return d.done.WaitWithContext(ctx)
 }
 
-// Ready is MemfdCache.Ready for a deduplicated export.
 func (d *DedupedMemfdCache) Ready() bool { return d == nil || resolved(d.done) }
 
 // tryInflightRead fills b from the memfd if inflight serving is active and the

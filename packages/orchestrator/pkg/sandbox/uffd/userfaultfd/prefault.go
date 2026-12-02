@@ -48,8 +48,7 @@ func (u *Userfaultfd) Prefault(ctx context.Context, offset int64, data []byte) (
 		(*h)(0, faultPhaseBeforePrefaultRLock)
 	}
 
-	// settleRequests.RLock without waiting for a writer, so a prefault neither holds off Close nor keeps its caller's
-	// slots while a writer runs.
+	// Not RLock: a prefault must neither hold off Close nor keep its caller's slots while a writer runs.
 	if !u.settleRequests.TryRLock() {
 		record = false
 
@@ -161,8 +160,7 @@ type directDataSource struct {
 	data []byte
 }
 
-// ReadAt recovers a memory fault: d.data is often a view of a cache file mapping, and ReadAt is the fallback after the
-// page could not be filled from that view.
+// ReadAt recovers a memory fault: d.data is often a view of a cache file mapping.
 func (d directDataSource) ReadAt(ctx context.Context, p []byte, _ int64) (n int, err error) {
 	err = block.RunFaultSafe(ctx, func() error {
 		n = copy(p, d.data)

@@ -61,7 +61,6 @@ const (
 // flagKinds holds each flag's value kind by key: the SDK quietly returns the fallback for an unknown key or a wrong type.
 var flagKinds sync.Map
 
-// validateFlagOverride reports whether value can be set on the flag with key.
 func validateFlagOverride(key string, value ldvalue.Value) error {
 	kind, ok := flagKinds.Load(key)
 	if !ok {

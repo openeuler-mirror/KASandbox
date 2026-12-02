@@ -99,7 +99,6 @@ func WriteToFileFromReaderAtomically(path string, r io.Reader) (err error) {
 	return nil
 }
 
-// WriteToFileFromReaderAtomicallyNoSync is WriteToFileFromReaderAtomically without the fsyncs.
 func WriteToFileFromReaderAtomicallyNoSync(path string, r io.Reader) (err error) {
 	info, err := os.Lstat(path)
 	if err != nil {

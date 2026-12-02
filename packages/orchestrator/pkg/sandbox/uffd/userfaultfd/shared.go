@@ -53,8 +53,7 @@ func (s *sharedMemory) write(offset int64, b []byte) error {
 	if s.written[i] {
 		return nil
 	}
-	// Fault the huge page in first, so running out of huge pages is an error, not a SIGBUS in the copy; fallocate would
-	// hold the inode lock of the whole guest memory while it clears the page.
+	// Fault in first: a huge page shortage is then an error, not a SIGBUS; fallocate would hold the inode lock.
 	page := s.data[offset : offset+s.pagesize]
 	if err := block.PopulateCopy(page, b); err != nil {
 		return fmt.Errorf("failed to fill guest page: %w", err)

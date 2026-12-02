@@ -26,7 +26,6 @@ type Home struct {
 
 type homeKey struct{}
 
-// With returns ctx carrying h for the workers started under it.
 func (h Home) With(ctx context.Context) context.Context {
 	if !h.set {
 		return ctx
@@ -35,7 +34,6 @@ func (h Home) With(ctx context.Context) context.Context {
 	return context.WithValue(ctx, homeKey{}, h)
 }
 
-// From returns the home node carried by ctx.
 func From(ctx context.Context) (int, bool) {
 	h, ok := ctx.Value(homeKey{}).(Home)
 	if !ok {
@@ -70,8 +68,7 @@ const maxHomes = 1 << 16
 type placement struct {
 	nodes []int
 	cpus  map[int]*unix.CPUSet
-	// busy counts per node the copies in progress for sandboxes at home there; filled by load, read-only after.
-	busy  map[int]*atomic.Int32
+	busy  map[int]*atomic.Int32 // copies in progress by home node; the map is read-only after load
 	mu    sync.Mutex
 	next  int
 	homes map[string]int // home node by sandbox ID
@@ -179,8 +176,7 @@ func ParseList(s string) ([]int, error) {
 	return out, nil
 }
 
-// HomeFor returns the home node of a sandbox: the one it got first, so a resume copies its memory on the node that
-// wrote the snapshot; new sandboxes take the nodes in turn.
+// HomeFor returns the node a sandbox got first, so a resume copies where the snapshot was written; new ones rotate.
 func HomeFor(sandboxID string) Home {
 	p := get()
 	if p == nil {

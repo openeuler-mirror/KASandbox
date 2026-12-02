@@ -20,9 +20,8 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 )
 
-// fsStoreLink links the memfile object to its node-local cache file instead of copying it (E2B_FS_STORE_LINK).
-// The source is marked (unsyncedXattr) before the link: a journaling file system commits metadata in order, so an
-// object a crash leaves before its write-back still carries the mark, and RecoverLinkedObjects handles it.
+// fsStoreLink links the memfile object to its local cache file instead of copying it (E2B_FS_STORE_LINK). The source
+// is marked before the link: metadata commits in order, so an object a crash leaves unsynced keeps the mark.
 var fsStoreLink = os.Getenv("E2B_FS_STORE_LINK") == "1"
 
 // unsyncedXattr marks an object linked before its data was written back; it holds the host's boot ID.
@@ -31,12 +30,11 @@ const unsyncedXattr = "user.e2b.unsynced"
 var (
 	lateSyncSlots = make(chan struct{}, 8)
 	lateSyncs     sync.WaitGroup
-	// bootIDPath and the functions below are variables for the tests.
 	bootIDPath    = "/proc/sys/kernel/random/boot_id"
 	syncFile      = func(f *os.File) error { return f.Sync() }
 	markUnsynced  = func(f *os.File, bootID string) error { return setUnsyncedXattr(f, bootID) }
 	clearUnsynced = removeUnsyncedXattr
-	// warnNoBootID and warnNoMark say once why a link writes the data back first, holding up the snapshot.
+
 	warnNoBootID, warnNoMark sync.Once
 )
 
@@ -122,13 +120,10 @@ func unmarkAndClose(f *os.File, marked bool) {
 	f.Close()
 }
 
-// lateSyncDelay outlasts the kernel's own write-back of dirty pages by 5 s, so the fsync finds little left and does
-// not compete with the snapshots that follow. It follows vm.dirty_expire_centisecs as read at start. A variable for
-// the tests.
+// lateSyncDelay outlasts the kernel's own write-back of dirty pages (vm.dirty_expire_centisecs) by 5 s, so the fsync
+// finds little left and does not compete with the snapshots that follow.
 var lateSyncDelay = dirtyExpire("/proc/sys/vm/dirty_expire_centisecs") + 5*time.Second
 
-// dirtyExpire is the age at which the kernel writes dirty pages back, read from path, or the kernel default of 30 s
-// when path cannot be read or holds no positive number.
 func dirtyExpire(path string) time.Duration {
 	b, err := os.ReadFile(path)
 	if err != nil {
@@ -216,8 +211,7 @@ func writeBackObject(dst string, linked os.FileInfo) error {
 	return clearUnsynced(g)
 }
 
-// WaitLinkWriteBacks writes back the waiting linked objects at once and waits for them or ctx, so a reboot after a
-// graceful stop finds no marked objects to remove.
+// WaitLinkWriteBacks writes back the waiting linked objects now and waits, so a reboot after a clean stop finds none.
 func WaitLinkWriteBacks(ctx context.Context) error {
 	hurryLateSyncs()
 	done := make(chan struct{})

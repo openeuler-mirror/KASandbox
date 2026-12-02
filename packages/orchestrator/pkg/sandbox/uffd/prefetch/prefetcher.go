@@ -417,8 +417,7 @@ func (p *Prefetcher) copyWorker(
 				return
 			}
 
-			// The copy slot is taken before the thread is pinned. A batch that meets a sandbox being settled gives both
-			// back, waits for it and goes on from that page.
+			// Slot before pin; a batch meeting a settle gives both back, waits and resumes at that page.
 			for busy := &d; busy != nil; {
 				if !acquireCopySlot(ctx) {
 					return
@@ -447,9 +446,8 @@ type settleWaiter interface {
 	WaitSettled(ctx context.Context)
 }
 
-// copyQueued copies d, then the pages already queued, without blocking (at most slotBatchPages under copySlots), on a
-// thread of the sandbox's home node. It reports whether the worker is done, and the page left untried because its
-// sandbox is being settled, if any.
+// copyQueued copies d, then the already queued pages (at most slotBatchPages under copySlots), on the home node. It
+// returns whether the worker is done, and the page left untried because its sandbox is being settled.
 func (p *Prefetcher) copyQueued(
 	ctx context.Context,
 	cancelRun context.CancelFunc,
@@ -511,8 +509,7 @@ func (p *Prefetcher) copyQueued(
 	}
 }
 
-// stale reports a page queued longer than a block cache view stays safe to read: a cache closed meanwhile keeps the
-// view's addresses reserved only for a while, after which another mapping may take them.
+// stale reports a page queued longer than ViewMaxAge, after which its cache view's addresses may hold another mapping.
 func (d prefetchData) stale() bool {
 	return !d.fetchedAt.IsZero() && time.Since(d.fetchedAt) > block.ViewMaxAge()
 }

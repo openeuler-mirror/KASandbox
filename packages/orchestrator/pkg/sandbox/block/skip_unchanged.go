@@ -25,8 +25,7 @@ const skipUnchangedChunk = 256 << 10
 // skipBlockSlots bounds the blocks compared at once by all background comparisons; nil is no bound.
 var skipBlockSlots = EnvSlots("E2B_SKIP_UNCHANGED_MAX_BLOCKS")
 
-// EnvSlots returns a channel with as many slots as the environment variable name sets, or nil, no bound, when it is
-// not a positive number.
+// EnvSlots returns a channel with as many slots as the variable name sets, or nil (no bound) if not a positive number.
 func EnvSlots(name string) chan struct{} {
 	n, err := strconv.Atoi(os.Getenv(name))
 	if err != nil || n <= 0 {
@@ -39,11 +38,9 @@ func EnvSlots(name string) chan struct{} {
 // skipSlotMaxWait bounds a background comparison's wait for a slot, as its export holds the guest's huge pages.
 var skipSlotMaxWait = 2 * time.Second
 
-// skipUrgentSlots bounds the expedited comparisons (MemfdCache.Expedite) to as many as skipBlockSlots.
 var skipUrgentSlots = make(chan struct{}, cap(skipBlockSlots))
 
-// skipSlots are the slots of one background comparison: per block one of its own and one of global, or one of
-// urgentPool once urgent is closed.
+// skipSlots are one comparison's slots: per block one of mine and one of global, or one of urgentPool once urgent.
 type skipSlots struct {
 	global     chan struct{}
 	urgentPool chan struct{}
@@ -144,7 +141,6 @@ func (s *skipSlots) compareUrgent(ctx context.Context, compare func() bool) bool
 	return compare()
 }
 
-// hugePagesShort reports whether under a tenth of the huge page pool is free and unreserved, checked once a second.
 var hugePagesShort = func() bool {
 	now := time.Since(hugePagesCheckBase)
 	if last := time.Duration(hugePagesCheckedAt.Load()); last != 0 && now-last < hugePagesCheckEvery {
@@ -180,8 +176,7 @@ type guestView interface {
 	Slice(offset, size int64) ([]byte, error)
 }
 
-// baseReader is read into a buffer, not sliced: ReadAt recovers memory faults and keeps the device open while it
-// reads, a slice does neither.
+// baseReader is read, not sliced: ReadAt recovers memory faults and keeps the device open while it reads.
 type baseReader interface {
 	ReadAt(ctx context.Context, p []byte, off int64) (int, error)
 }

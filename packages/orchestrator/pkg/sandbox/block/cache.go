@@ -472,18 +472,15 @@ func (c *Cache) Close() (e error) {
 	return e
 }
 
-// viewGrace keeps a closed cache's address range reserved: Slice views are read without the cache lock, and a new
-// mapping at the same addresses would have UFFDIO_COPY (installFromView) write wrong data into the guest.
+// viewGrace keeps a closed cache's range reserved: Slice views are read unlocked and must not reach a new mapping.
 var viewGrace = 30 * time.Second
 
-// ViewMaxAge is how long after a Slice its view may still be read: viewGrace counts from a Close that may follow at
-// once. A reader that queues views, as a prefetch does, must drop older ones.
+// ViewMaxAge is how long a Slice view may be read, as a Close may start viewGrace at once; drop older queued views.
 func ViewMaxAge() time.Duration {
 	return viewGrace / 2
 }
 
-// unmapAfterViews unmaps m but keeps its range reserved for viewGrace: an inaccessible anonymous mapping replaces it
-// at once, so a late access through an old view faults (EFAULT for UFFDIO_COPY) instead of reading another mapping.
+// unmapAfterViews replaces m with a PROT_NONE reservation for viewGrace, so a late read through a view faults.
 func unmapAfterViews(m *mmap.MMap) error {
 	b := []byte(*m)
 	*m = nil
@@ -754,8 +751,7 @@ func (c *Cache) FileSize(_ context.Context) (int64, error) {
 		return 0, fmt.Errorf("failed to get file stats: %w", err)
 	}
 
-	// The disk-pressure eviction reads this as what deleting the file frees: nothing while another name links the
-	// inode, as E2B_FS_STORE_LINK links a memfile diff to its cache file.
+	// Eviction reads this as what deleting frees: nothing while another name links the inode (E2B_FS_STORE_LINK).
 	if stat.Nlink > 1 {
 		return 0, nil
 	}

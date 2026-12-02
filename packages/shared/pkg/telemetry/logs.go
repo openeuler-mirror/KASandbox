@@ -13,8 +13,7 @@ import (
 	"google.golang.org/grpc/encoding/gzip"
 )
 
-// logQueueSize replaces the SDK's 2048-record queue, which a burst of starts or pauses fills, dropping records with
-// only an SDK warning; OTEL_BLRP_MAX_QUEUE_SIZE, when set, still decides.
+// logQueueSize replaces the SDK's 2048-record queue, which bursts overflow silently; OTEL_BLRP_MAX_QUEUE_SIZE wins.
 const logQueueSize = 32768
 
 // LogProvider extends log.LoggerProvider with a Shutdown method

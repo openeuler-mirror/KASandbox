@@ -121,8 +121,7 @@ func NewAnonymous(ctx context.Context, serviceName string) (*Client, error) {
 	return New(ctx, nodeID, serviceName, "unknown", "dev", uuid.NewString())
 }
 
-// shutdownTimeout bounds Shutdown when its caller sets no deadline: the batch processors retry what an unreachable
-// collector refuses, which held a graceful stop until it was killed. What is not exported by then is dropped.
+// shutdownTimeout bounds a Shutdown without deadline: the batch processors retry an unreachable collector until killed.
 var shutdownTimeout = 10 * time.Second
 
 func (t *Client) Shutdown(ctx context.Context) error {

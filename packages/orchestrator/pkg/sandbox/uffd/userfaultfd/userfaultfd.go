@@ -86,7 +86,6 @@ type PageReader interface {
 	ReadAt(ctx context.Context, p []byte, off int64) (int, error)
 }
 
-// pageSlicer is a source that hands out a view of a page, which faultPage installs without a scratch copy.
 type pageSlicer interface {
 	Slice(ctx context.Context, off, length int64) ([]byte, error)
 }
@@ -1033,8 +1032,7 @@ func (u *Userfaultfd) faultPage(
 		// never retried because the deferred re-serve hits EEXIST.
 		writeErr = u.install(addr, offset, nil, copySize, mode)
 	default:
-		// Install straight from the source's view; a short view, or EFAULT because its mapping went away, falls through
-		// to the ReadAt path with its retries.
+		// Install straight from the source's view; a short view, or EFAULT from a mapping gone, falls back to ReadAt.
 		if slicer, ok := source.(pageSlicer); ok {
 			if view, sErr := slicer.Slice(ctx, offset, int64(copySize)); sErr == nil && len(view) == int(copySize) {
 				writeErr = u.install(addr, offset, view, copySize, mode)
@@ -1231,8 +1229,7 @@ func (u *Userfaultfd) UseSharedMemory(fd int) error {
 	return nil
 }
 
-// install puts size bytes of data, or a zero page for nil data, at addr. UFFDIO_CONTINUE reports EEXIST for a mapped
-// page as UFFDIO_COPY does.
+// install puts data, or a zero page for nil data, at addr; UFFDIO_CONTINUE reports EEXIST as UFFDIO_COPY does.
 func (u *Userfaultfd) install(addr uintptr, offset int64, data []byte, size uintptr, mode CULong) error {
 	if u.shared == nil || mode&UFFDIO_COPY_MODE_WP != 0 {
 		if data == nil {
@@ -1250,8 +1247,7 @@ func (u *Userfaultfd) install(addr uintptr, offset int64, data []byte, size uint
 
 var unexpectedMinorWarned sync.Once
 
-// mapWrittenPage maps the memfd page of a minor fault; when that fails, as with EEXIST for a page mapped meanwhile, it
-// wakes the faulting thread, which a failed UFFDIO_CONTINUE does not.
+// mapWrittenPage maps the memfd page of a minor fault, and wakes the thread itself if UFFDIO_CONTINUE fails (EEXIST).
 func (u *Userfaultfd) mapWrittenPage(minor bool, addr uintptr) {
 	if !minor {
 		return

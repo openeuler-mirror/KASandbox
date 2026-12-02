@@ -15,8 +15,7 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage/header"
 )
 
-// PopulateCopy faults dst in for writing and copies src, if any, into it, in chunks so the goroutine can be preempted
-// in between; a memory fault in the copy is EFAULT.
+// PopulateCopy faults dst in for writing and copies src into it in preemptible chunks; a fault in the copy is EFAULT.
 func PopulateCopy(dst, src []byte) error {
 	err := unix.Madvise(dst, unix.MADV_POPULATE_WRITE)
 	for err == unix.EINTR {
@@ -64,8 +63,7 @@ func populateSourceForRead(src []byte) error {
 	start := uintptr(unsafe.Pointer(&src[0]))
 	aligned := start &^ (pageSize - 1)
 	length := start - aligned + uintptr(len(src))
-	// mincore looks the pages up under the mmap lock, while MADV_POPULATE_READ holds it while faulting each page in,
-	// queueing the mmap calls of the other resuming sandboxes.
+	// mincore takes the mmap lock for a lookup; MADV_POPULATE_READ holds it while faulting pages in, stalling others.
 	if resident(aligned, length, pageSize) {
 		runtime.KeepAlive(src)
 
@@ -126,8 +124,7 @@ func resident(addr, length, pageSize uintptr) bool {
 	return true
 }
 
-// sourceCannotFault reports whether src is the shared zero huge page or the template mirror, which a read cannot
-// fault on; skipping MADV_POPULATE_READ there keeps its process-wide mmap lock off most page fills.
+// sourceCannotFault: the zero huge page and the mirror cannot fault, so they skip MADV_POPULATE_READ and its mmap lock.
 func sourceCannotFault(src []byte) bool {
 	return within(src, header.EmptyHugePage) || mirrorHolds(src)
 }
