@@ -29,6 +29,7 @@
   - [4.5 Mooncake 配置（可选）](#45-mooncake-配置可选)
   - [4.6 组件开关（可选）](#46-组件开关可选)
   - [4.7 Orchestrator 承载方式（可选）](#47-orchestrator-承载方式可选)
+  - [4.8 模板存储压缩配置（可选）](#48-模板存储压缩配置可选)
 - [5. 部署：Nomad 模式（单机）](#5-部署nomad-模式单机)
   - [5.1 下载组件](#51-下载组件)
   - [5.2 安装](#52-安装)
@@ -691,6 +692,60 @@ export ORCHESTRATOR_STATIC_NODES="node1=10.0.0.11,node2=10.0.0.12"
 - `DEPLOY_MODE` 与 `ORCHESTRATOR_TYPE` 组合受白名单约束：`k8s:systemd`、`k8s:k8s`、`nomad:nomad`、`nomad:systemd`，其余组合报错退出。
 - systemd 模式下 K8S 不渲染 template-manager DaemonSet、Nomad 不提交 template-manager job，改由 `build.sh` 在节点安装并启动 `e2b-orchestrator.service`（崩溃自动拉起、SIGTERM 后 10 分钟排空沙箱、日志进 journald）。
 - systemd 模式必须配置 `ORCHESTRATOR_STATIC_NODES`，清单即节点真相；新增/下线节点后需手动更新该项并重跑 `./build.sh --deploy`。StaticDiscovery 默认周期 gRPC 探活（连续 2 次失败摘除、1 次成功加回，周期可通过 API 侧 `E2B_STATIC_DISCOVERY_INTERVAL` 调整；`E2B_STATIC_DISCOVERY_HEALTHCHECK=false` 时退化为纯静态模式不探活）。
+
+### 4.8 模板存储压缩配置（可选）
+
+平台支持对上传到存储后端的模板和沙箱快照（`memfile` 与 `rootfs.ext4`）按 2 MiB 分帧压缩，读取时按需透明解压并写入节点本地缓存，适用于平台支持的各类存储后端（如 `MinioBucket`、`MooncakeBucket`、`Local`）。压缩通过 `.env` 中的以下三个变量控制：
+
+| 变量 | 说明 | 可选值 | 默认值 |
+|------|------|--------|--------|
+| `COMPRESS_ENABLED` | 是否开启模板与快照存储压缩 | `true` / `false`（严格布尔值，填写 `yes`、`on` 等非法值会导致 `orchestrator` 启动解析失败退出） | `false` |
+| `COMPRESS_TYPE` | 压缩算法 | `lz4`（推荐，吞吐高、构建与快照延迟开销低，典型镜像体积可压缩至约 40%–50%）或 `zstd`（压缩率更高，可压缩至约 30%，但快照落盘 CPU 与内存开销更大）；**区分大小写**，写成其他值或留空会静默按不压缩处理 | `lz4` |
+| `COMPRESS_LEVEL` | 压缩档位（整数；仅 `zstd` 生效，`lz4` 忽略取值，但非整数会导致 `orchestrator` 启动解析失败退出） | `1`–`4`（推荐 `2` 或 `3`）；`zstd` 模式下**必须显式设置**为 `1`–`4`，留空/未设置（进程默认 `0`）、`≤ 0` 或 `> 4` 都会导致上传全部失败 | `2`（`.env` 预置） |
+
+```bash
+# .env 示例：开启 lz4 压缩（推荐）
+export COMPRESS_ENABLED=true
+export COMPRESS_TYPE=lz4
+export COMPRESS_LEVEL=2
+
+# 如需更高压缩率，可切换为 zstd（档位 1-4）
+# export COMPRESS_TYPE=zstd
+# export COMPRESS_LEVEL=3
+```
+
+**部署后开启或切换压缩**：
+
+1. 修改配置前确认**所有运行 `orchestrator` / `template-manager` 的节点**上都没有运行中的沙箱（暂停状态的沙箱可保留），若刚做过批量暂停，等待后台快照上传完成后再重启：
+
+```bash
+pgrep -c firecracker        # 输出应为 0
+```
+
+2. 修改 `/opt/e2b-infra/.env` 中的 `COMPRESS_*` 变量，再按当前承载方式使配置生效：
+
+| 部署与承载方式 | 生效命令（在 `/opt/e2b-infra` 下执行） |
+|----------------|----------------------------------------|
+| `ORCHESTRATOR_TYPE=systemd`（K8S / Nomad 均适用） | `systemctl restart e2b-orchestrator`（`orchestrator-run.sh` 启动时自动重读本机 `.env`，无需重跑部署脚本；多节点部署需在每个运行该服务的节点同步修改 `.env` 并重启） |
+| K8S + DaemonSet（`ORCHESTRATOR_TYPE=k8s`） | `bash deploy.sh --type k8s`，再执行 `kubectl rollout status ds/template-manager -n e2b` 等待滚动重建完成；若集群启用了 `ENABLE_WEBHOOK=true`，执行后再补跑 `kubectl -n e2b rollout restart deployment e2b-webhook`（重跑 `deploy.sh` 会轮换 webhook 证书） |
+| Nomad（`ORCHESTRATOR_TYPE=nomad`） | `bash deploy.sh --type nomad` |
+
+3. 服务重启就绪后（约等待 1–2 分钟待 API 重新发现节点），可在运行 `orchestrator` / `template-manager` 的节点上确认进程已读取新配置：
+
+```bash
+pid=$(pgrep -x orchestrator | head -1)
+[ -n "$pid" ] || pid=$(pgrep -x template-manage | head -1)
+tr '\0' '\n' < "/proc/${pid}/environ" | grep '^COMPRESS_'
+```
+
+开启后新构建模板或暂停沙箱时，存储后端中对应 build 目录下会生成带压缩后缀的对象（如 `memfile.lz4`、`rootfs.ext4.lz4` 或 `.zstd`）。
+
+要点：
+
+- 压缩配置仅对开启或切换之后**新上传**的模板和快照生效，不会重压历史对象；同一条模板或快照链支持不同压缩格式（不压缩、`lz4`、`zstd`）的层混用，读取时自动透明解压。
+- 开启压缩并写入压缩对象后，不可将服务回退到不支持压缩的旧版本。
+- 全 0 区域在原始格式下本身不占用存储空间，随机或已压缩数据的压缩率有限，评估压缩效果以常规系统或业务镜像为准。
+- 多节点部署时，`template-manager` 与各 `orchestrator` 节点的压缩配置应保持一致。
 
 ---
 
@@ -2276,6 +2331,14 @@ kubectl get svc ingress-nginx-controller -n ingress-nginx
 |------|------|--------|
 | `STORAGE_PROVIDER` | 存储后端（`MooncakeBucket` 时需配置 Mooncake，见 [4.5 Mooncake 配置（可选）](#45-mooncake-配置可选)） | `Local` |
 | `SANDBOX_STORAGE_BACKEND` | 沙箱元数据存储后端（`redis` / `memory`）；`ENABLE_REDIS=false` 时强制降为 `memory` | `redis` |
+
+**模板存储压缩**（见 [4.8 模板存储压缩配置（可选）](#48-模板存储压缩配置可选)）
+
+| 变量 | 说明 | 默认值 |
+|------|------|--------|
+| `COMPRESS_ENABLED` | 是否开启模板与快照存储压缩（`true` / `false`） | `false` |
+| `COMPRESS_TYPE` | 压缩算法（`lz4` / `zstd`，区分大小写） | `lz4` |
+| `COMPRESS_LEVEL` | 压缩档位（整数；仅 `zstd` 生效，必须显式设为 `1`–`4`） | `2`（`.env` 预置） |
 
 **组件开关**（见 [4.6 组件开关（可选）](#46-组件开关可选)）
 
