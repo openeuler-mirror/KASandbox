@@ -72,7 +72,7 @@ func makePathsAbsolute(c *BuilderConfig) error {
 	} {
 		dir := *item
 
-		if dir == "" {
+		if dir == "" || (item == &c.VMMNetnsExecHelper && (dir == "disabled" || dir == "ip-netns-exec")) {
 			continue
 		}
 
