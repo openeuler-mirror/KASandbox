@@ -657,6 +657,8 @@ export ORCHESTRATOR_STATIC_NODES="node1=10.0.0.11,node2=10.0.0.12"
 - Harbor 镜像仓库安装
 - Harbor SSL 证书生成（/etc/harbor/certs/）
 
+安装 Docker 前会先检查 `docker.service` 是否存在、本机 `dockerd` 版本是否达到 `20.10.10`。达到最低版本时直接跳过 Docker 和 Docker Compose 安装，不再询问或重启服务；否则询问是否安装，默认不安装。只有输入 `y` 或 `yes` 才会安装；直接回车、输入其它内容或未收到输入时会跳过，并提示手动升级。用法见 [10.2 单独部署组件](#102-单独部署组件)。
+
 ### 5.3 启动服务
 
 ```bash
@@ -1767,6 +1769,14 @@ kubectl get pod -l batch-sandbox.sandbox.opensandbox.io/pod-index \
 ./build.sh --deploy harbor      # 重新部署 Harbor
 ./build.sh --deploy services    # 构建镜像并部署 E2B 服务（Nomad/K8S 任务 + 生成 Token）
 ```
+
+执行 `--deploy docker` 或 Nomad 模式的 `--install` 时，先检查 `docker.service` 是否存在，再通过 `dockerd --version` 检查本机守护进程版本。版本达到 `20.10.10` 时，直接跳过 Docker 和 Docker Compose 安装，不询问、不覆盖文件、不重启服务；服务暂未启动也适用。
+
+如果服务不存在、版本低于 `20.10.10` 或无法读取版本，则询问是否安装 Docker 和 Docker Compose，默认不安装。输入 `y` 或 `yes` 才继续；选择不安装、直接回车或未收到输入时，跳过此步骤并给出手动升级提示。跳过后，后续部署使用已有运行时。
+
+确认安装后，脚本将安装 Docker 25.0.5 和 Docker Compose，覆盖 `/usr/bin` 下 Docker、`containerd`、`ctr`、`runc` 等同名文件，并重启 Docker 服务。安装前请确认与现有容器/Kubernetes 兼容。
+
+如果选择不安装且需要升级，请使用系统包管理器或官方安装包手动升级 Docker、Docker Compose 及相关运行时。继续部署前，确认 `docker info` 和 `docker-compose --version` 均可正常执行。
 
 ### 10.3 单独卸载组件
 
