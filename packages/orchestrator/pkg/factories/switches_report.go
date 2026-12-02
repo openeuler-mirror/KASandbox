@@ -36,9 +36,7 @@ var switchSpecs = map[string]switchSpec{
 	// Start limits
 	"MAX_STARTING_INSTANCES_PER_NODE": {kind: kindInt},
 	"MAX_STARTING_INSTANCES_SCOPE":    {kind: kindEnum, values: []string{"create", "vm"}},
-	"E2B_MAX_INFLIGHT_CREATES":        {kind: kindInt},
 	"E2B_SNAPSHOT_SLOT_SCOPE_VM":      {kind: kindOne},
-	"E2B_CHECKPOINT_SLOT_AT_RESUME":   {kind: kindOne},
 	// Start chain
 	"E2B_FC_NETNS_EXEC_HELPER":    {kind: kindAny},
 	"E2B_FC_PREPARE_VM":           {kind: kindTruthy},

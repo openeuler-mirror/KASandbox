@@ -2375,14 +2375,14 @@ func (s *Server) acquireCreateSlots(ctx context.Context, snapshot bool) (context
 }
 
 // checkpointStartSlot decides whether a checkpoint runs in place and takes its starting slot: none when forced in
-// place (no VM starts), an admission check only under E2B_CHECKPOINT_SLOT_AT_RESUME, else as for a create.
+// place (no VM starts), an admission check only in the vm scope (checkpointSlotAtResume), else as for a create.
 func (s *Server) checkpointStartSlot(ctx context.Context, inPlace bool) (context.Context, bool, func(), error) {
 	forced := !inPlace && inPlaceCheckpointForced &&
 		!s.featureFlags.BoolFlag(ctx, featureflags.DeferMemoryExportFlag)
 	if forced {
 		return ctx, true, func() {}, nil
 	}
-	if !inPlace && checkpointSlotAtResume {
+	if !inPlace && s.checkpointSlotAtResume() {
 		// A full node refuses with ResourceExhausted before the sandbox is touched; the resume takes the slot again.
 		admissionCtx, cancel := context.WithTimeout(ctx, checkpointAdmissionWait)
 		defer cancel()
@@ -2435,10 +2435,10 @@ func checkpointTimeLeft(ctx context.Context) error {
 // checkpointResumeSlotWait leaves the rest of the budget (requestTimeout) to the resume itself; a variable for tests.
 var checkpointResumeSlotWait = 60 * time.Second
 
-// checkpointResumeSlot takes the slots of a resume-fresh checkpoint's resume under E2B_CHECKPOINT_SLOT_AT_RESUME. The
-// old sandbox is already stopping, so a slot not free within the wait is skipped: better over the limit than lost.
+// checkpointResumeSlot takes the slots of a resume-fresh checkpoint's resume in the vm scope (checkpointSlotAtResume).
+// The old sandbox is already stopping, so a slot not free within the wait is skipped: better over the limit than lost.
 func (s *Server) checkpointResumeSlot(ctx context.Context, in *orchestrator.SandboxCheckpointRequest) (context.Context, func(), error) {
-	if !checkpointSlotAtResume {
+	if !s.checkpointSlotAtResume() {
 		return ctx, func() {}, nil
 	}
 	waitCtx, cancel := context.WithTimeout(ctx, checkpointResumeSlotWait)

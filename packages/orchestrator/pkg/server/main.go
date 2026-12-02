@@ -77,7 +77,7 @@ type Server struct {
 	sbxEventsService         *events.EventsService
 	startingSandboxes        *utils.AdjustableSemaphore
 	startingScope            string                     // MAX_STARTING_INSTANCES_SCOPE: see restoreSlot
-	inflightCreates          *utils.AdjustableSemaphore // E2B_MAX_INFLIGHT_CREATES, nil: no cap
+	inflightCreates          *utils.AdjustableSemaphore // maxInflightCreates in the vm scope, nil: no cap
 	peerRegistry             peerclient.Registry
 	uploadedBuilds           *ttlcache.Cache[string, struct{}]
 	uploads                  *sandbox.Uploads
@@ -138,7 +138,8 @@ func New(ctx context.Context, cfg ServiceConfig) (*Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to create starting sandboxes semaphore: %w", err)
 	}
-	inflightCreates, err := newInflightCreates()
+	startingScope := env.GetEnv("MAX_STARTING_INSTANCES_SCOPE", startingScopeCreate)
+	inflightCreates, err := newInflightCreates(startingScope)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create in-flight creates semaphore: %w", err)
 	}
@@ -155,7 +156,7 @@ func New(ctx context.Context, cfg ServiceConfig) (*Server, error) {
 		featureFlags:      cfg.FeatureFlags,
 		sbxEventsService:  cfg.SbxEventsService,
 		startingSandboxes: startingSandboxes,
-		startingScope:     env.GetEnv("MAX_STARTING_INSTANCES_SCOPE", startingScopeCreate),
+		startingScope:     startingScope,
 		inflightCreates:   inflightCreates,
 		peerRegistry:      cfg.PeerRegistry,
 		uploadedBuilds:    uploadedBuilds,

@@ -14,21 +14,14 @@ import (
 )
 
 func TestNewInflightCreates(t *testing.T) {
-	sem, err := newInflightCreates()
+	t.Parallel()
+	sem, err := newInflightCreates(startingScopeCreate)
 	require.NoError(t, err)
-	require.Nil(t, sem, "no cap by default")
-	t.Setenv("E2B_MAX_INFLIGHT_CREATES", "3")
-	sem, err = newInflightCreates()
+	require.Nil(t, sem, "no cap in the create scope")
+	sem, err = newInflightCreates(startingScopeVM)
 	require.NoError(t, err)
-	require.True(t, sem.TryAcquire(3))
+	require.True(t, sem.TryAcquire(maxInflightCreates))
 	require.False(t, sem.TryAcquire(1))
-	t.Setenv("E2B_MAX_INFLIGHT_CREATES", "0")
-	sem, err = newInflightCreates()
-	require.NoError(t, err)
-	require.Nil(t, sem, "0 turns the cap off")
-	t.Setenv("E2B_MAX_INFLIGHT_CREATES", "51x")
-	_, err = newInflightCreates()
-	require.ErrorContains(t, err, "invalid E2B_MAX_INFLIGHT_CREATES")
 }
 
 func TestAcquireInflightCreateGivesUp(t *testing.T) {
@@ -45,14 +38,14 @@ func TestAcquireInflightCreateGivesUp(t *testing.T) {
 	require.True(t, sem.TryAcquire(1), "the slot is back")
 }
 
-//nolint:paralleltest // replaces the package's checkpoint switches
+//nolint:paralleltest // replaces checkpointAdmissionWait
 func TestCheckpointSlotAtResumeAdmission(t *testing.T) {
-	saved, savedWait := checkpointSlotAtResume, checkpointAdmissionWait
-	checkpointSlotAtResume, checkpointAdmissionWait = true, 20*time.Millisecond
-	t.Cleanup(func() { checkpointSlotAtResume, checkpointAdmissionWait = saved, savedWait })
+	savedWait := checkpointAdmissionWait
+	checkpointAdmissionWait = 20 * time.Millisecond
+	t.Cleanup(func() { checkpointAdmissionWait = savedWait })
 	sem, err := utils.NewAdjustableSemaphore(1)
 	require.NoError(t, err)
-	s := &Server{startingSandboxes: sem}
+	s := &Server{startingSandboxes: sem, startingScope: startingScopeVM}
 	_, inPlace, release, err := s.checkpointStartSlot(t.Context(), false)
 	require.NoError(t, err)
 	require.False(t, inPlace)
@@ -73,14 +66,14 @@ func TestCheckpointSlotAtResumeAdmission(t *testing.T) {
 }
 
 func TestCheckpointResumeSlotResumesWithoutASlot(t *testing.T) {
-	saved, savedWait := checkpointSlotAtResume, checkpointResumeSlotWait
-	checkpointSlotAtResume, checkpointResumeSlotWait = true, 20*time.Millisecond
-	t.Cleanup(func() { checkpointSlotAtResume, checkpointResumeSlotWait = saved, savedWait })
+	savedWait := checkpointResumeSlotWait
+	checkpointResumeSlotWait = 20 * time.Millisecond
+	t.Cleanup(func() { checkpointResumeSlotWait = savedWait })
 	sem, err := utils.NewAdjustableSemaphore(1)
 	require.NoError(t, err)
 	inflight, err := utils.NewAdjustableSemaphore(1)
 	require.NoError(t, err)
-	s := &Server{startingSandboxes: sem, inflightCreates: inflight}
+	s := &Server{startingSandboxes: sem, inflightCreates: inflight, startingScope: startingScopeVM}
 	in := &orchestrator.SandboxCheckpointRequest{SandboxId: "sbx"}
 	_, release, err := s.checkpointResumeSlot(context.Background(), in)
 	require.NoError(t, err)

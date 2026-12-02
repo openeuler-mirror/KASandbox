@@ -283,16 +283,16 @@ func TestRecordExecutionDuration(t *testing.T) {
 
 //nolint:paralleltest // replaces package switches
 func TestSlotsAreConserved(t *testing.T) {
-	savedScope, savedAtResume := snapshotSlotScopeVM, checkpointSlotAtResume
+	savedScope := snapshotSlotScopeVM
 	savedAdmission, savedResumeWait := checkpointAdmissionWait, checkpointResumeSlotWait
 	t.Cleanup(func() {
-		snapshotSlotScopeVM, checkpointSlotAtResume = savedScope, savedAtResume
+		snapshotSlotScopeVM = savedScope
 		checkpointAdmissionWait, checkpointResumeSlotWait = savedAdmission, savedResumeWait
 	})
 	checkpointAdmissionWait, checkpointResumeSlotWait = 20*time.Millisecond, 20*time.Millisecond
 	for _, scope := range []string{startingScopeCreate, startingScopeVM} {
-		for _, flags := range []struct{ scopeVM, atResume bool }{{false, false}, {true, false}, {true, true}} {
-			snapshotSlotScopeVM, checkpointSlotAtResume = flags.scopeVM, flags.atResume
+		for _, scopeVM := range []bool{false, true} {
+			snapshotSlotScopeVM = scopeVM
 			starting := utils.Must(utils.NewFIFOAdjustableSemaphore(3))
 			inflight := utils.Must(utils.NewFIFOAdjustableSemaphore(4))
 			s := &Server{info: &service.ServiceInfo{}, startingSandboxes: starting, inflightCreates: inflight, startingScope: scope}
@@ -306,8 +306,8 @@ func TestSlotsAreConserved(t *testing.T) {
 				})
 			}
 			wg.Wait()
-			require.True(t, starting.TryAcquire(3), "starting slots, scope %s %+v", scope, flags)
-			require.True(t, inflight.TryAcquire(4), "in-flight slots, scope %s %+v", scope, flags)
+			require.True(t, starting.TryAcquire(3), "starting slots, scope %s, snapshot scope vm %v", scope, scopeVM)
+			require.True(t, inflight.TryAcquire(4), "in-flight slots, scope %s, snapshot scope vm %v", scope, scopeVM)
 		}
 	}
 }
@@ -329,7 +329,7 @@ func runRandomStart(s *Server, r *rand.Rand) {
 		if err != nil {
 			return
 		}
-		if !inPlace && checkpointSlotAtResume {
+		if !inPlace && s.checkpointSlotAtResume() {
 			var resumeRelease func()
 			ctx, resumeRelease, err = s.checkpointResumeSlot(ctx, &orchestrator.SandboxCheckpointRequest{SandboxId: "sbx"})
 			if err == nil {

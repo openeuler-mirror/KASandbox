@@ -24,7 +24,7 @@ func TestCheckSwitches(t *testing.T) {
 		"E2B_TAP_HOLDD=1",
 		"E2B_API_KEY=secret", // not a switch, not reported
 		"E2B_NBD_SKIP_FLUSHBUF=1",
-		"E2B_MAX_INFLIGHT_CREATES=0", // off, needs nothing
+		"E2B_FW_STICKY_CONN=0", // off, needs nothing
 	})
 	assert.Contains(t, set, "E2B_TAP_HOLD=true")
 	assert.NotContains(t, strings.Join(set, " "), "secret")
