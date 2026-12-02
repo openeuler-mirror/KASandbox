@@ -1813,9 +1813,7 @@ func stripContainerSuffix(containerID string) string {
 }
 
 // e2bSandboxIDFromAnnotations 解析稳定逻辑 sandbox ID：优先 e2b.dev/sandbox-id
-// annotation（仅允许小写字母/数字，长度 1-64——与 envd proxy 的 sandboxIDRegex
-// ^[a-z0-9]+$ 对齐，否则 Exec 流量在 envd 侧 400 Invalid sandbox ID），
-// 缺省从 CRI ID 派生。
+// annotation（仅允许小写字母、数字和 '-'，长度 1-64），缺省从 CRI ID 派生。
 func e2bSandboxIDFromAnnotations(annotations map[string]string, criID string) (string, error) {
 	id := annotations[annSandboxID]
 	if id == "" {
@@ -1825,10 +1823,10 @@ func e2bSandboxIDFromAnnotations(annotations map[string]string, criID string) (s
 		return "", status.Errorf(codes.InvalidArgument, "invalid %s annotation %q: length must be 1-64", annSandboxID, id)
 	}
 	for _, r := range id {
-		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' {
 			continue
 		}
-		return "", status.Errorf(codes.InvalidArgument, "invalid %s annotation %q: only lowercase letters and digits are allowed", annSandboxID, id)
+		return "", status.Errorf(codes.InvalidArgument, "invalid %s annotation %q: only lowercase letters, digits and hyphens are allowed", annSandboxID, id)
 	}
 	return id, nil
 }

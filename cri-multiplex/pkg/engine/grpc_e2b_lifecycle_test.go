@@ -768,27 +768,31 @@ func TestGRPCE2BSendInputToEnvd(t *testing.T) {
 }
 
 func TestGRPCE2BRunPodSandboxSandboxIDAnnotation(t *testing.T) {
-	client := &fakeSandboxServiceClient{}
-	e := newTestGRPCE2BEngine(client)
-	req := e2bRunReq("uid-sbx")
-	req.Config.Annotations[annSandboxID] = "mysandbox01"
-	req.Config.Annotations[annExecutionID] = "exec-1"
+	for _, sandboxID := range []string{"mysandbox01", "my-sandbox-01"} {
+		t.Run(sandboxID, func(t *testing.T) {
+			client := &fakeSandboxServiceClient{}
+			e := newTestGRPCE2BEngine(client)
+			req := e2bRunReq("uid-sbx")
+			req.Config.Annotations[annSandboxID] = sandboxID
+			req.Config.Annotations[annExecutionID] = "exec-1"
 
-	if _, err := e.RunPodSandbox(context.Background(), req); err != nil {
-		t.Fatalf("RunPodSandbox: %v", err)
-	}
-	if client.lastCreate == nil || client.lastCreate.Sandbox.SandboxId != "mysandbox01" {
-		t.Fatalf("create sandbox id = %+v", client.lastCreate)
-	}
-	pod, ok := e.tracker.Get("uid-sbx")
-	if !ok || pod.e2bSandboxID != "mysandbox01" {
-		t.Fatalf("tracker pod mismatch: %+v ok=%v", pod, ok)
-	}
-	if pod.executionID != "exec-1" || pod.teamID != "team-a" {
-		t.Fatalf("pod identity fields mismatch: %+v", pod)
-	}
-	if got, ok := e.tracker.GetByE2B("mysandbox01"); !ok || got.sandboxID != "uid-sbx" {
-		t.Fatalf("reverse index mismatch: %+v ok=%v", got, ok)
+			if _, err := e.RunPodSandbox(context.Background(), req); err != nil {
+				t.Fatalf("RunPodSandbox: %v", err)
+			}
+			if client.lastCreate == nil || client.lastCreate.Sandbox.SandboxId != sandboxID {
+				t.Fatalf("create sandbox id = %+v", client.lastCreate)
+			}
+			pod, ok := e.tracker.Get("uid-sbx")
+			if !ok || pod.e2bSandboxID != sandboxID {
+				t.Fatalf("tracker pod mismatch: %+v ok=%v", pod, ok)
+			}
+			if pod.executionID != "exec-1" || pod.teamID != "team-a" {
+				t.Fatalf("pod identity fields mismatch: %+v", pod)
+			}
+			if got, ok := e.tracker.GetByE2B(sandboxID); !ok || got.sandboxID != "uid-sbx" {
+				t.Fatalf("reverse index mismatch: %+v ok=%v", got, ok)
+			}
+		})
 	}
 }
 
