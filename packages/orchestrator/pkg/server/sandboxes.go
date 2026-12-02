@@ -1173,7 +1173,7 @@ func (s *Server) Checkpoint(ctx context.Context, in *orchestrator.SandboxCheckpo
 // closure tears the resumed sandbox down, so a kill describes reality).
 func (s *Server) runCheckpointUpload(ctx context.Context, sbx *sandbox.Sandbox, res *snapshotResult, in *orchestrator.SandboxCheckpointRequest, failureCode codes.Code, onUploadFailure func()) error {
 	defer pinUploadDiffs(in.GetBuildId())()
-	async := s.checkpointUploadsAsync(ctx, res)
+	async := s.featureFlags.BoolFlag(ctx, featureflags.PeerToPeerAsyncCheckpointFlag)
 	if async && res.memoryExportDeferred {
 		// A deferred (CoW window) memory export can still FAIL after this
 		// function would have answered success: a cancelled window poisons
@@ -1386,8 +1386,6 @@ func (s *Server) checkpointResumeFresh(ctx context.Context, sbx *sandbox.Sandbox
 	if inheritPrefetchFor("checkpoint") {
 		s.inheritParentPrefetch(ctx, sbx, in.GetBuildId())
 	}
-	stopBodies := s.startCheckpointBodies(ctx, res)
-	defer stopBodies()
 	// Get the template for resume
 	template, err := s.templateCache.GetTemplate(ctx, in.GetBuildId(), true, false,
 		sbxtemplate.GetTemplateOpts{MaxSandboxLengthHours: sbx.Config.MaxSandboxLengthHours})
@@ -1552,7 +1550,6 @@ type snapshotResult struct {
 	waitMemorySealed     func(ctx context.Context) error
 	// expediteMemoryExport tells the memory export that a resume waits for it (MemorySnapshot.ExpediteExport).
 	expediteMemoryExport func()
-	asyncCheckpoint      *bool // see checkpointUploadsAsync
 	// prefetchReady is closed when the pause-resume prefetch harvest has
 	// published a same-node overlay (or finished without one). Nil when harvest
 	// was not started. Pause may wait on it when pause-wait-prefetch-ready is on.
@@ -2548,41 +2545,6 @@ func pinUploadDiffs(buildID string) func() {
 	}
 
 	return build.PinUploads(build.GetDiffStoreKey(buildID, build.Memfile), build.GetDiffStoreKey(buildID, build.Rootfs))
-}
-
-// checkpointEarlyUpload (E2B_CHECKPOINT_EARLY_UPLOAD=1) uploads a resume-fresh checkpoint's data objects right after
-// the snapshot; the metadata (it gets the prefetch mapping collected after the resume) and the header swap wait for
-// the upload step.
-var checkpointEarlyUpload = os.Getenv("E2B_CHECKPOINT_EARLY_UPLOAD") == "1"
-
-// checkpointUploadsAsync reads PeerToPeerAsyncCheckpointFlag once per checkpoint: a flip between the early upload and
-// runCheckpointUpload would start the bodies for a synchronous upload and then cancel them under a background one.
-func (s *Server) checkpointUploadsAsync(ctx context.Context, res *snapshotResult) bool {
-	if res.asyncCheckpoint == nil {
-		async := s.featureFlags.BoolFlag(ctx, featureflags.PeerToPeerAsyncCheckpointFlag)
-		res.asyncCheckpoint = &async
-	}
-
-	return *res.asyncCheckpoint
-}
-
-// startCheckpointBodies starts the early upload of res's data objects. The caller defers the returned function, which
-// stops an upload Run has not consumed, for the paths that fail before the upload step.
-func (s *Server) startCheckpointBodies(ctx context.Context, res *snapshotResult) func() {
-	if !checkpointEarlyUpload || res.upload == nil || s.checkpointUploadsAsync(ctx, res) {
-		return func() {}
-	}
-	upCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), uploadTimeout)
-	if !res.upload.StartBodies(upCtx) {
-		cancel()
-
-		return func() {}
-	}
-
-	return func() {
-		res.upload.StopBodies()
-		cancel()
-	}
 }
 
 // E2B_INHERIT_PREFETCH (checkpoint, pause or all) gives the snapshots of those operations the startup prefetch list

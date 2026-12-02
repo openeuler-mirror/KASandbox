@@ -10,73 +10,56 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/build"
-	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
 	headers "github.com/e2b-dev/infra/packages/shared/pkg/storage/header"
 )
 
-// bodyUpload is the upload of the data objects that StartBodies runs ahead of Run.
-type bodyUpload struct {
-	cancel context.CancelFunc
-	done   chan struct{}
-	err    error
-}
-
-// StartBodies uploads all but the metadata object (the resume of a checkpoint still adds to the metafile) in the
-// background for Run to wait for. Only the uncompressed V3 layout is split; after true, StopBodies must follow.
-func (u *Upload) StartBodies(ctx context.Context) bool {
-	if u.bodies != nil || u.mem.IsCompressionEnabled() || u.root.IsCompressionEnabled() || u.useV4 {
-		return false
-	}
-	ctx = featureflags.AddToContext(ctx, featureflags.CompressUseCaseContext(u.useCase))
-	ctx, cancel := context.WithCancel(ctx)
-	b := &bodyUpload{cancel: cancel, done: make(chan struct{})}
-	u.bodies = b
-	go func() {
-		defer close(b.done)
-		b.err = u.runV3Bodies(ctx)
-	}()
-
-	return true
-}
-
-// StopBodies cancels the upload StartBodies started and waits for it; a no-op without one.
-func (u *Upload) StopBodies() {
-	if u.bodies == nil {
-		return
-	}
-	u.bodies.cancel()
-	<-u.bodies.done
-}
-
 func (u *Upload) runV3(ctx context.Context) error {
-	meta := storage.WithMetadata(u.objectMetadata)
-	if b := u.bodies; b != nil {
-		select {
-		case <-b.done:
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-		if b.err != nil {
-			return b.err
-		}
-		if err := uploadBlobWithMetrics(ctx, u.store, u.paths.Metadata(), u.snap.Metafile.Path(), uploadFileMeta, meta); err != nil {
+	eg, egCtx := errgroup.WithContext(ctx)
+	eg.Go(func() error {
+		return u.runV3Bodies(egCtx)
+	})
+	eg.Go(func() error {
+		return uploadBlobWithMetrics(egCtx, u.store, u.paths.Metadata(), u.snap.Metafile.Path(), uploadFileMeta, storage.WithMetadata(u.objectMetadata))
+	})
+	if err := eg.Wait(); err != nil {
+		return err
+	}
+
+	// Body uploads done; headers must be ready by now (the per-file Goroutines
+	// above already Wait-ed). Wait() is a fast lookup here.
+	memfileDiffHeader, err := u.snap.MemorySnapshot.DiffHeader.WaitWithContext(ctx)
+	if err != nil {
+		return fmt.Errorf("wait memfile diff header: %w", err)
+	}
+	rootfsDiffHeader, err := u.snap.RootfsDiffHeader.WaitWithContext(ctx)
+	if err != nil {
+		return fmt.Errorf("wait rootfs diff header: %w", err)
+	}
+
+	if memfileDiffHeader != nil {
+		if err := u.appendAncestorBuilds(ctx, nil, memfileDiffHeader.Mapping, build.Memfile); err != nil {
 			return err
 		}
-	} else {
-		eg, egCtx := errgroup.WithContext(ctx)
-		eg.Go(func() error {
-			return u.runV3Bodies(egCtx)
-		})
-		eg.Go(func() error {
-			return uploadBlobWithMetrics(egCtx, u.store, u.paths.Metadata(), u.snap.Metafile.Path(), uploadFileMeta, meta)
-		})
-		if err := eg.Wait(); err != nil {
+	}
+	if h := finalizeV3(memfileDiffHeader); h != nil {
+		if err := u.publish(ctx, build.Memfile, h); err != nil {
 			return err
 		}
 	}
 
-	return u.finishV3(ctx)
+	if rootfsDiffHeader != nil {
+		if err := u.appendAncestorBuilds(ctx, nil, rootfsDiffHeader.Mapping, build.Rootfs); err != nil {
+			return err
+		}
+	}
+	if h := finalizeV3(rootfsDiffHeader); h != nil {
+		if err := u.publish(ctx, build.Rootfs, h); err != nil {
+			return err
+		}
+	}
+
+	return nil
 }
 
 // runV3Bodies uploads everything of the V3 layout except the metadata object.
@@ -191,44 +174,6 @@ func (u *Upload) runV3Bodies(ctx context.Context) error {
 	})
 
 	return eg.Wait()
-}
-
-// finishV3 records the ancestor builds and swaps the finalized headers into the cached devices once all is uploaded.
-func (u *Upload) finishV3(ctx context.Context) error {
-	// Body uploads done; headers must be ready by now (the per-file Goroutines
-	// above already Wait-ed). Wait() is a fast lookup here.
-	memfileDiffHeader, err := u.snap.MemorySnapshot.DiffHeader.WaitWithContext(ctx)
-	if err != nil {
-		return fmt.Errorf("wait memfile diff header: %w", err)
-	}
-	rootfsDiffHeader, err := u.snap.RootfsDiffHeader.WaitWithContext(ctx)
-	if err != nil {
-		return fmt.Errorf("wait rootfs diff header: %w", err)
-	}
-
-	if memfileDiffHeader != nil {
-		if err := u.appendAncestorBuilds(ctx, nil, memfileDiffHeader.Mapping, build.Memfile); err != nil {
-			return err
-		}
-	}
-	if h := finalizeV3(memfileDiffHeader); h != nil {
-		if err := u.publish(ctx, build.Memfile, h); err != nil {
-			return err
-		}
-	}
-
-	if rootfsDiffHeader != nil {
-		if err := u.appendAncestorBuilds(ctx, nil, rootfsDiffHeader.Mapping, build.Rootfs); err != nil {
-			return err
-		}
-	}
-	if h := finalizeV3(rootfsDiffHeader); h != nil {
-		if err := u.publish(ctx, build.Rootfs, h); err != nil {
-			return err
-		}
-	}
-
-	return nil
 }
 
 // finalizeV3 returns a shallow copy of src with IncompletePendingUpload cleared,

@@ -81,7 +81,6 @@ var switchSpecs = map[string]switchSpec{
 	"E2B_INPLACE_CHECKPOINT":         {kind: kindOne},
 	"E2B_INPLACE_SKIP_UNCHANGED":     {kind: kindOne},
 	"E2B_INPLACE_SPLICE_UNBOUNDED":   {kind: kindOne},
-	"E2B_CHECKPOINT_EARLY_UPLOAD":    {kind: kindOne},
 	"E2B_CHECKPOINT_EXPEDITE_EXPORT": {kind: kindOne, needs: []string{"E2B_SKIP_UNCHANGED_MAX_BLOCKS"}},
 	"E2B_INHERIT_PREFETCH":           {kind: kindEnum, values: []string{"checkpoint", "pause", "all"}},
 	"E2B_HARVEST_FAULT_ONLY":         {kind: kindOne},

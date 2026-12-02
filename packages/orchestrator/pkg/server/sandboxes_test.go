@@ -11,8 +11,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/launchdarkly/go-sdk-common/v3/ldvalue"
-	"github.com/launchdarkly/go-server-sdk/v7/testhelpers/ldtestdata"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/attribute"
@@ -25,7 +23,6 @@ import (
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/fc"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/network"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/service"
-	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	"github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator"
 	orchestratorinfo "github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator-info"
 	"github.com/e2b-dev/infra/packages/shared/pkg/id"
@@ -404,22 +401,4 @@ func TestPausedExportIsExpeditedUntilItsUploadEnds(t *testing.T) {
 	untrack()
 	expeditePausedExport("build-expedite-1")
 	require.Equal(t, 1, calls, "forgotten once the upload ended")
-}
-
-func TestCheckpointReadsTheAsyncFlagOnce(t *testing.T) {
-	t.Parallel()
-	td := ldtestdata.DataSource()
-	set := func(on bool) {
-		td.Update(td.Flag(featureflags.PeerToPeerAsyncCheckpointFlag.Key()).ValueForAll(ldvalue.Bool(on)))
-	}
-	set(false)
-	ff, err := featureflags.NewClientWithDatasource(td)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = ff.Close(context.WithoutCancel(t.Context())) })
-	s := &Server{featureFlags: ff}
-	res := &snapshotResult{}
-	require.False(t, s.checkpointUploadsAsync(t.Context(), res))
-	set(true)
-	require.False(t, s.checkpointUploadsAsync(t.Context(), res), "the answer of this checkpoint stands")
-	require.True(t, s.checkpointUploadsAsync(t.Context(), &snapshotResult{}), "the next checkpoint reads the flag again")
 }
