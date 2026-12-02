@@ -11,7 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestWaitInotifyReturnsWhenCreated(t *testing.T) {
+func TestWaitInotify(t *testing.T) {
 	t.Setenv("SOCKET_WAIT_MODE", "inotify")
 	path := filepath.Join(t.TempDir(), "fc.sock")
 	go func() {
@@ -21,25 +21,14 @@ func TestWaitInotifyReturnsWhenCreated(t *testing.T) {
 	start := time.Now()
 	require.NoError(t, Wait(context.Background(), path))
 	require.GreaterOrEqual(t, time.Since(start), 30*time.Millisecond)
-	require.FileExists(t, path)
-}
-
-func TestWaitInotifyExistingFile(t *testing.T) {
-	t.Setenv("SOCKET_WAIT_MODE", "inotify")
-	path := filepath.Join(t.TempDir(), "fc.sock")
-	require.NoError(t, os.WriteFile(path, nil, 0o600))
-	// Checked without a clock: on a loaded machine even an immediate return can take longer than one poll interval.
+	// An existing file, checked without a clock: on a loaded machine even an immediate return can take longer than one
+	// poll interval.
 	done, err := waitInotify(context.Background(), path)
 	require.True(t, done, "inotify could not be used")
 	require.NoError(t, err)
-	require.NoError(t, Wait(context.Background(), path))
-}
-
-func TestWaitInotifyMissingDirFallsBack(t *testing.T) {
-	t.Setenv("SOCKET_WAIT_MODE", "inotify")
+	// A missing directory falls back to polling.
 	t.Setenv("SOCKET_WAIT_TIMEOUT_SECONDS", "1")
-	path := filepath.Join(t.TempDir(), "missing", "fc.sock")
-	require.Error(t, Wait(context.Background(), path))
+	require.Error(t, Wait(context.Background(), filepath.Join(t.TempDir(), "missing", "fc.sock")))
 }
 
 func TestWaitStopsWhenCancelled(t *testing.T) {

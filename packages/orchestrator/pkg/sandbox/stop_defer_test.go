@@ -4,6 +4,7 @@ package sandbox
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync/atomic"
@@ -47,15 +48,9 @@ func (r pathRootfs) Path() (string, error) { return r.path, nil }
 func TestStopOfSandboxWhoseFirecrackerNeverStarted(t *testing.T) { //nolint:paralleltest // sets PATH and TMPDIR, mutates package-level state
 	oldDefer := deferFCExit
 	t.Cleanup(func() { deferFCExit = oldDefer })
-	for _, tc := range []struct {
-		name      string
-		deferExit bool
-	}{
-		{"waiting for the exit", false},
-		{"deferring the exit", true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			deferFCExit = tc.deferExit
+	for _, deferExit := range []bool{false, true} {
+		t.Run(fmt.Sprintf("deferFCExit=%t", deferExit), func(t *testing.T) {
+			deferFCExit = deferExit
 			dir := t.TempDir()
 			// The start chain begins with unshare from PATH; this one makes cmd.Start fail with an exec format error.
 			bin := filepath.Join(dir, "bin")
@@ -95,24 +90,19 @@ func TestStopOfSandboxWhoseFirecrackerNeverStarted(t *testing.T) { //nolint:para
 				cleanup:   cleanup,
 				Checks:    &Checks{},
 			}
-			// Like the stop the resume registers, run by Cleanup.Run with a context that is never canceled.
+			// Like the stop the resume registers, run by Cleanup.Run with a context that is never canceled, then the
+			// wait of the release of the sandbox resources.
 			stopped := make(chan error, 1)
-			go func() { stopped <- s.Stop(context.WithoutCancel(t.Context())) }()
+			go func() {
+				err := s.Stop(context.WithoutCancel(t.Context()))
+				cleanup.waitFCExit(context.WithoutCancel(t.Context()))
+				stopped <- err
+			}()
 			select {
 			case err := <-stopped:
 				require.ErrorContains(t, err, "fc process not started")
 			case <-time.After(10 * time.Second):
-				t.Fatal("the sandbox stop waited for the exit of a Firecracker that never started")
-			}
-			gateOpen := make(chan struct{})
-			go func() {
-				cleanup.waitFCExit(context.WithoutCancel(t.Context()))
-				close(gateOpen)
-			}()
-			select {
-			case <-gateOpen:
-			case <-time.After(10 * time.Second):
-				t.Fatal("the release of the sandbox resources still waits for the exit")
+				t.Fatal("the sandbox stop or the release of its resources waited for the exit of a Firecracker that never started")
 			}
 			require.Eventually(t, memory.stopped.Load, 10*time.Second, 10*time.Millisecond)
 		})

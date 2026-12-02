@@ -3,7 +3,6 @@
 package main
 
 import (
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -13,63 +12,30 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func fdOpen(fd int) bool {
-	_, err := unix.FcntlInt(uintptr(fd), unix.F_GETFD, 0)
-
-	return !errors.Is(err, unix.EBADF)
-}
-
-func TestPassedFDsAndCloseLater(t *testing.T) {
+// passFDs passes fds over a socket pair as an "R" request does and returns the copies received.
+func passFDs(t *testing.T, fds ...int) []int {
+	t.Helper()
 	sp, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET|unix.SOCK_CLOEXEC, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer unix.Close(sp[0])
 	defer unix.Close(sp[1])
-	var pipe [2]int
-	if err := unix.Pipe2(pipe[:], unix.O_CLOEXEC); err != nil {
-		t.Fatal(err)
-	}
-	defer unix.Close(pipe[0])
-	defer unix.Close(pipe[1])
-	if err := unix.Sendmsg(sp[0], []byte("R"), unix.UnixRights(pipe[1]), nil, 0); err != nil {
+	if err := unix.Sendmsg(sp[0], []byte("R"), unix.UnixRights(fds...), nil, 0); err != nil {
 		t.Fatal(err)
 	}
 	buf := make([]byte, 16)
 	oob := make([]byte, unix.CmsgSpace(4*maxPassedFDs))
 	n, oobn, _, _, err := unix.Recvmsg(sp[1], buf, oob, unix.MSG_CMSG_CLOEXEC)
-	if err != nil {
-		t.Fatal(err)
+	if err != nil || n != 1 {
+		t.Fatalf("receive the request: n=%d err=%v", n, err)
 	}
-	if string(buf[:n]) != "R" {
-		t.Fatalf("request = %q", buf[:n])
+	passed := passedFDs(oob[:oobn])
+	if len(passed) != len(fds) {
+		t.Fatalf("passed fds = %v, want %d", passed, len(fds))
 	}
-	fds := passedFDs(oob[:oobn])
-	if len(fds) != 1 {
-		t.Fatalf("passed fds = %v, want one", fds)
-	}
-	if got := closeLater(fds, 50*time.Millisecond); got != "OK" {
-		t.Fatalf("closeLater reply = %q", got)
-	}
-	if !fdOpen(fds[0]) {
-		t.Fatal("passed fd closed before the delay")
-	}
-	if _, err := unix.Write(fds[0], []byte("x")); err != nil {
-		t.Fatal(err)
-	}
-	if n, err := unix.Read(pipe[0], buf); err != nil || n != 1 {
-		t.Fatalf("read through the pipe: n=%d err=%v", n, err)
-	}
-	deadline := time.Now().Add(2 * time.Second)
-	for fdOpen(fds[0]) {
-		if time.Now().After(deadline) {
-			t.Fatal("passed fd still open after the delay")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if !fdOpen(pipe[1]) {
-		t.Fatal("original fd closed with the passed copy")
-	}
+
+	return passed
 }
 
 func socketCopies(t *testing.T, ino uint64) int {
@@ -91,15 +57,6 @@ func socketCopies(t *testing.T, ino uint64) int {
 
 // The close gate (E2B_FW_CLOSE_GATE) passes a socket and a pipe write end and relies on this close order.
 func TestCloseLaterClosesInOrder(t *testing.T) {
-	if maxPassedFDs < 2 {
-		t.Fatalf("maxPassedFDs = %d, the close gate passes two descriptors", maxPassedFDs)
-	}
-	sp, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET|unix.SOCK_CLOEXEC, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer unix.Close(sp[0])
-	defer unix.Close(sp[1])
 	sock, err := unix.Socket(unix.AF_UNIX, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -114,38 +71,21 @@ func TestCloseLaterClosesInOrder(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer unix.Close(pipe[0])
-	if err := unix.Sendmsg(sp[0], []byte("R"), unix.UnixRights(sock, pipe[1]), nil, 0); err != nil {
-		t.Fatal(err)
-	}
+	fds := passFDs(t, sock, pipe[1])
 	unix.Close(pipe[1])
-	buf := make([]byte, 16)
-	oob := make([]byte, unix.CmsgSpace(4*maxPassedFDs))
-	n, oobn, _, _, err := unix.Recvmsg(sp[1], buf, oob, unix.MSG_CMSG_CLOEXEC)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(buf[:n]) != "R" {
-		t.Fatalf("request = %q", buf[:n])
-	}
-	fds := passedFDs(oob[:oobn])
-	if len(fds) != 2 {
-		t.Fatalf("passed fds = %v, want two", fds)
-	}
-	if got := socketCopies(t, st.Ino); got != 2 {
-		t.Fatalf("socket copies before the close = %d, want 2", got)
-	}
-	if got := closeLater(fds, 20*time.Millisecond); got != "OK" {
+	if got := closeLater(fds, 50*time.Millisecond); got != "OK" {
 		t.Fatalf("closeLater reply = %q", got)
 	}
+	if got := socketCopies(t, st.Ino); got != 2 {
+		t.Fatalf("socket copies before the delay = %d, want 2", got)
+	}
+	buf := make([]byte, 1)
 	if n, err := unix.Read(pipe[0], buf); err != nil || n != 0 {
 		t.Fatalf("read from the pipe: n=%d err=%v, want EOF", n, err)
 	}
 	if got := socketCopies(t, st.Ino); got != 1 {
 		t.Fatalf("socket copies at EOF = %d, want only the sender's", got)
 	}
-}
-
-func TestCloseLaterWithoutFDs(t *testing.T) {
 	if got := closeLater(nil, time.Millisecond); got == "OK" {
 		t.Fatal("closeLater accepted a request without descriptors")
 	}

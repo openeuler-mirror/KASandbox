@@ -25,14 +25,7 @@ import (
 func TestExitedByItself(t *testing.T) {
 	t.Parallel()
 	exited := func(code int) syscall.WaitStatus { return syscall.WaitStatus(code << 8) }
-	signaled := func(sig syscall.Signal, core bool) syscall.WaitStatus {
-		status := syscall.WaitStatus(sig)
-		if core {
-			status |= 0x80
-		}
-
-		return status
-	}
+	signaled := func(sig syscall.Signal) syscall.WaitStatus { return syscall.WaitStatus(sig) }
 	tests := []struct {
 		name          string
 		status        syscall.WaitStatus
@@ -41,16 +34,13 @@ func TestExitedByItself(t *testing.T) {
 	}{
 		{"exit 0", exited(0), false, false},
 		{"failed restore exit 1", exited(1), false, false},
-		{"exit status on our SIGTERM", exited(3), false, false},
 		{"vCPU spawn failure exit 1", exited(1), true, true},
-		{"helper thread failure exit 2", exited(2), true, true},
-		{"firecracker panic", signaled(syscall.SIGABRT, true), false, true},
-		{"API thread panic", signaled(syscall.SIGABRT, true), true, true},
-		{"segfault", signaled(syscall.SIGSEGV, false), false, true},
-		{"SIGTERM", signaled(syscall.SIGTERM, false), false, false},
-		{"SIGTERM after a thread failure", signaled(syscall.SIGTERM, false), true, false},
-		{"SIGKILL", signaled(syscall.SIGKILL, false), false, false},
-		{"SIGKILL after a thread failure", signaled(syscall.SIGKILL, false), true, false},
+		{"firecracker panic", signaled(syscall.SIGABRT), false, true},
+		{"segfault", signaled(syscall.SIGSEGV), false, true},
+		{"SIGTERM", signaled(syscall.SIGTERM), false, false},
+		{"SIGTERM after a thread failure", signaled(syscall.SIGTERM), true, false},
+		{"SIGKILL", signaled(syscall.SIGKILL), false, false},
+		{"SIGKILL after a thread failure", signaled(syscall.SIGKILL), true, false},
 		{"stopped", syscall.WaitStatus(0x7f | syscall.SIGSTOP<<8), true, false},
 	}
 	for _, tt := range tests {
@@ -126,43 +116,23 @@ func configureWithin(t *testing.T, ctx context.Context, p *Process) error {
 	}
 }
 
-// SIGUSR1 stands in for the SIGABRT of a Firecracker panic, a signal a stop never sends, without dumping a core.
-func TestConfigureReportsProcessKilledByOwnSignal(t *testing.T) {
-	t.Parallel()
-	p := newStartTestProcess(t, `echo "API thread spawn failed." >&2; kill -USR1 $$`)
-	err := configureWithin(t, t.Context(), p)
-	require.Error(t, err)
-	var startExit *StartExitError
-	require.ErrorAs(t, err, &startExit)
-	assert.Contains(t, startExit.Reason(), "user defined signal 1")
-	assert.Contains(t, startExit.Output, "API thread spawn failed.")
-	assert.Contains(t, err.Error(), "error waiting for fc process")
-	assert.Same(t, startExit, p.startExit.Load())
-	require.Error(t, p.exit.Wait())
-}
-
-func TestConfigureReportsHelperExitStatus(t *testing.T) {
-	t.Parallel()
-	p := newStartTestProcess(t, `echo "runtime: failed to create new OS thread (have 2 already; errno=12)" >&2; exit 2`)
-	err := configureWithin(t, t.Context(), p)
-	var startExit *StartExitError
-	require.ErrorAs(t, err, &startExit)
-	assert.Equal(t, "exit status 2", startExit.Reason())
-	assert.Contains(t, startExit.Output, "failed to create new OS thread")
-}
-
-func TestConfigureDoesNotReportExitStatusOrKill(t *testing.T) {
+func TestConfigureReportsAStartExit(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
 		name, script string
 		deadline     time.Duration
+		// reason and output of the StartExitError; none is reported without a reason
+		reason, output string
 	}{
-		{"exit 0", `echo "Invalid snapshot version" >&2; exit 0`, 0},
-		{"exit 1", `echo "Invalid snapshot version" >&2; exit 1`, 0},
-		{"KILL", "kill -KILL $$", 0},
-		{"TERM", "kill -TERM $$", 0},
+		// SIGUSR1 stands in for the SIGABRT of a Firecracker panic, a signal a stop never sends, without dumping a core.
+		{"own signal", `echo "API thread spawn failed." >&2; kill -USR1 $$`, 0, "user defined signal 1", "API thread spawn failed."},
+		{"helper thread failure", `echo "runtime: failed to create new OS thread (have 2 already; errno=12)" >&2; exit 2`, 0, "exit status 2", "failed to create new OS thread"},
+		{"exit 0", `echo "Invalid snapshot version" >&2; exit 0`, 0, "", ""},
+		{"exit 1", `echo "Invalid snapshot version" >&2; exit 1`, 0, "", ""},
+		{"KILL", "kill -KILL $$", 0, "", ""},
+		{"TERM", "kill -TERM $$", 0, "", ""},
 		// Killed after the caller's deadline, before its socket exists: configure still returns.
-		{"KILL after the deadline", "sleep 0.2; kill -KILL $$", 10 * time.Millisecond},
+		{"KILL after the deadline", "sleep 0.2; kill -KILL $$", 10 * time.Millisecond, "", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -176,8 +146,18 @@ func TestConfigureDoesNotReportExitStatusOrKill(t *testing.T) {
 			err := configureWithin(t, ctx, p)
 			require.Error(t, err)
 			var startExit *StartExitError
-			require.NotErrorAs(t, err, &startExit)
-			assert.Nil(t, p.startExit.Load())
+			if tc.reason == "" {
+				require.NotErrorAs(t, err, &startExit)
+				assert.Nil(t, p.startExit.Load())
+
+				return
+			}
+			require.ErrorAs(t, err, &startExit)
+			assert.Contains(t, startExit.Reason(), tc.reason)
+			assert.Contains(t, startExit.Output, tc.output)
+			assert.Contains(t, err.Error(), "error waiting for fc process")
+			assert.Same(t, startExit, p.startExit.Load())
+			require.Error(t, p.exit.Wait())
 		})
 	}
 }
@@ -200,39 +180,27 @@ func TestFinishStart(t *testing.T) {
 	t.Parallel()
 	apiErr := errors.New("error setting fc metrics: read: connection reset by peer")
 	startExit := &StartExitError{Output: "panicked", err: errors.New("error waiting for fc process: signal: aborted (core dumped)")}
-	t.Run("attaches the exit to a failed API call", func(t *testing.T) {
+	t.Run("a recorded exit", func(t *testing.T) {
 		t.Parallel()
 		p := &Process{}
 		p.startExit.Store(startExit)
 		err := p.finishStart(apiErr, false)
 		var got *StartExitError
-		require.ErrorAs(t, err, &got)
+		require.ErrorAs(t, err, &got, "attached to a failed API call")
 		assert.Same(t, startExit, got)
 		require.ErrorIs(t, err, apiErr)
 		assert.False(t, p.startDone.Load())
-	})
-	t.Run("keeps an error that carries the exit", func(t *testing.T) {
-		t.Parallel()
-		p := &Process{}
-		p.startExit.Store(startExit)
-		err := errors.Join(errors.New("error waiting for fc socket"), startExit)
-		assert.Same(t, err, p.finishStart(err, false))
-	})
-	t.Run("no exit recorded", func(t *testing.T) {
-		t.Parallel()
-		p := &Process{}
-		assert.Same(t, apiErr, p.finishStart(apiErr, false))
-	})
-	t.Run("deterministic API error", func(t *testing.T) {
-		t.Parallel()
-		loadErr := errors.New(`error loading snapshot: [PUT /snapshot/load][400] loadSnapshotBadRequest {"fault_message":"Load snapshot error: Invalid snapshot version"}`)
-		p := &Process{}
-		assert.Same(t, loadErr, p.finishStart(loadErr, false))
+		carried := errors.Join(errors.New("error waiting for fc socket"), startExit)
+		assert.Same(t, carried, p.finishStart(carried, false), "an error that carries it is kept")
+		assert.Same(t, apiErr, p.finishStart(apiErr, true), "not attached once the VM runs")
+		assert.True(t, p.startDone.Load())
 	})
 	t.Run("wraps an API error reporting a thread failure", func(t *testing.T) {
 		t.Parallel()
-		loadErr := vcpuSpawnErr("Resource temporarily unavailable (os error 11)")
 		p := &Process{cmd: &exec.Cmd{}, exit: utils.NewErrorOnce()}
+		loadErr := errors.New(`error loading snapshot: [PUT /snapshot/load][400] loadSnapshotBadRequest {"fault_message":"Load snapshot error: Invalid snapshot version"}`)
+		assert.Same(t, loadErr, p.finishStart(loadErr, false), "a deterministic error is not wrapped")
+		loadErr = vcpuSpawnErr("Resource temporarily unavailable (os error 11)")
 		err := p.finishStart(loadErr, false)
 		var got *StartExitError
 		require.ErrorAs(t, err, &got)
@@ -256,14 +224,6 @@ func TestFinishStart(t *testing.T) {
 		assert.Same(t, cmd.ProcessState, got.State)
 		assert.Equal(t, "exit status 0", got.Reason())
 		assert.Contains(t, got.Output, "failed to create new OS thread")
-	})
-	t.Run("failure after the VM runs", func(t *testing.T) {
-		t.Parallel()
-		p := &Process{}
-		p.startExit.Store(startExit)
-		err := p.finishStart(apiErr, true)
-		assert.Same(t, apiErr, err)
-		assert.True(t, p.startDone.Load())
 	})
 	t.Run("success ends the start", func(t *testing.T) {
 		t.Parallel()

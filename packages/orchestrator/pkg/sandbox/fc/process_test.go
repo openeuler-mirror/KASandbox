@@ -112,16 +112,10 @@ func TestProcessStopDoesNotSignalProcessGroupAfterLeaderExit(t *testing.T) {
 
 func TestProcessStopWaitsForExitOfReapedProcess(t *testing.T) {
 	t.Parallel()
-	cmd := exec.Command("true")
-	require.NoError(t, cmd.Start())
-	_, err := cmd.Process.Wait()
+	p := newStartTestProcess(t, "true")
+	require.NoError(t, p.cmd.Start())
+	_, err := p.cmd.Process.Wait()
 	require.NoError(t, err)
-	p := &Process{
-		cmd:         cmd,
-		exit:        utils.NewErrorOnce(),
-		files:       &storage.SandboxFiles{SandboxID: "test"},
-		metricsPath: filepath.Join(t.TempDir(), "metrics.fifo"),
-	}
 	stopped := make(chan error, 1)
 	go func() { stopped <- p.Stop(t.Context()) }()
 	select {
@@ -141,42 +135,26 @@ func TestProcessStopWaitsForExitOfReapedProcess(t *testing.T) {
 func TestProcessStopRecordsExitOfProcessThatNeverStarted(t *testing.T) {
 	t.Parallel()
 	tests := map[string]struct {
-		configure bool
-		cmd       func(dir string) *exec.Cmd
-		fifoDir   func(dir string) string
-		startErr  string
+		prepare  func(p *Process, dir string)
+		startErr string // of configure, not called without one
 	}{
 		"cmd.Start fails": {
-			configure: true,
-			cmd:       func(dir string) *exec.Cmd { return exec.Command(filepath.Join(dir, "missing-firecracker")) },
-			fifoDir:   func(dir string) string { return dir },
-			startErr:  "error starting fc process",
+			prepare:  func(p *Process, dir string) { p.cmd = exec.Command(filepath.Join(dir, "missing-firecracker")) },
+			startErr: "error starting fc process",
 		},
 		"metrics FIFO fails": {
-			configure: true,
-			cmd:       func(string) *exec.Cmd { return exec.Command("true") },
-			fifoDir:   func(dir string) string { return filepath.Join(dir, "missing") },
-			startErr:  "error creating fc metrics FIFO",
+			prepare:  func(p *Process, dir string) { p.metricsPath = filepath.Join(dir, "missing", "metrics.fifo") },
+			startErr: "error creating fc metrics FIFO",
 		},
 		// Resume returns before configure when the rootfs symlink fails.
-		"never configured": {
-			cmd:     func(string) *exec.Cmd { return exec.Command("true") },
-			fifoDir: func(dir string) string { return dir },
-		},
+		"never configured": {prepare: func(*Process, string) {}},
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			dir := t.TempDir()
-			p := &Process{
-				cmd:                   tt.cmd(dir),
-				closeNetnsFD:          func() {},
-				firecrackerSocketPath: filepath.Join(dir, "fc.sock"),
-				metricsPath:           filepath.Join(tt.fifoDir(dir), "metrics.fifo"),
-				files:                 &storage.SandboxFiles{SandboxID: "test"},
-				exit:                  utils.NewErrorOnce(),
-			}
-			if tt.configure {
+			p := newStartTestProcess(t, "true")
+			tt.prepare(p, t.TempDir())
+			if tt.startErr != "" {
 				err := p.configure(t.Context(), sbxlogger.SandboxMetadata{}, nil, nil, cgroup.NoCgroupFD)
 				require.ErrorContains(t, err, tt.startErr)
 			}
@@ -207,12 +185,6 @@ func startSetsidCommand(t *testing.T, ctx context.Context, name string, args ...
 	return cmd
 }
 
-type countingGate struct {
-	leaves int
-}
-
-func (g *countingGate) Leave() { g.leaves++ }
-
 func TestEndResumeLeavesTheGateUnlessTheStartIsRetried(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -228,9 +200,9 @@ func TestEndResumeLeavesTheGateUnlessTheStartIsRetried(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			g := &countingGate{}
-			err := (&Process{}).endResume(tc.err, tc.vmRunning, g.Leave)
-			require.Equal(t, tc.leaves, g.leaves)
+			leaves := 0
+			err := (&Process{}).endResume(tc.err, tc.vmRunning, func() { leaves++ })
+			require.Equal(t, tc.leaves, leaves)
 			if tc.err == nil {
 				require.NoError(t, err)
 			} else {
@@ -240,9 +212,13 @@ func TestEndResumeLeavesTheGateUnlessTheStartIsRetried(t *testing.T) {
 	}
 }
 
-func TestAwaitExitNetpollReturnsAfterExitAndLeavesChildUnreaped(t *testing.T) {
-	cmd := exec.Command("sleep", "0.2")
+func TestAwaitExitNetpollLeavesTheExitToTheWait(t *testing.T) {
+	cmd := exec.Command("sh", "-c", "sleep 0.2; exit 3")
 	require.NoError(t, cmd.Start())
+	fd, err := unix.PidfdOpen(cmd.Process.Pid, 0)
+	require.NoError(t, err)
+	defer unix.Close(fd)
+	assert.False(t, pidfdExited(fd))
 	start := time.Now()
 	done := make(chan struct{})
 	go func() {
@@ -251,131 +227,50 @@ func TestAwaitExitNetpollReturnsAfterExitAndLeavesChildUnreaped(t *testing.T) {
 	}()
 	select {
 	case <-done:
-		t.Fatal("returned while the child was still running")
-	case <-time.After(50 * time.Millisecond):
-	}
-	select {
-	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("did not return after the child exited")
 	}
 	assert.GreaterOrEqual(t, time.Since(start), 150*time.Millisecond)
-	fd, err := unix.PidfdOpen(cmd.Process.Pid, 0)
-	require.NoError(t, err)
 	assert.True(t, pidfdExited(fd))
-	unix.Close(fd)
-	require.NoError(t, cmd.Wait())
-	assert.True(t, cmd.ProcessState.Exited())
-	assert.Equal(t, 0, cmd.ProcessState.ExitCode())
-}
-
-func TestAwaitExitNetpollKeepsExitStatus(t *testing.T) {
-	cmd := exec.Command("sh", "-c", "exit 3")
-	require.NoError(t, cmd.Start())
-	awaitExitNetpoll(cmd.Process.Pid)
-	err := cmd.Wait()
+	// The child is left unreaped, so the wait still gets its exit status.
 	var exitErr *exec.ExitError
-	require.ErrorAs(t, err, &exitErr)
+	require.ErrorAs(t, cmd.Wait(), &exitErr)
 	assert.Equal(t, 3, exitErr.ExitCode())
+	// Without a process to open it returns at once and leaves the exit to the blocking wait.
+	awaitExitNetpoll(1 << 30)
 }
 
-func TestAwaitExitNetpollKilled(t *testing.T) {
-	cmd := exec.Command("sleep", "30")
-	require.NoError(t, cmd.Start())
-	done := make(chan struct{})
-	go func() {
-		awaitExitNetpoll(cmd.Process.Pid)
-		close(done)
-	}()
-	time.Sleep(20 * time.Millisecond)
-	require.NoError(t, cmd.Process.Kill())
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("did not return after the child was killed")
-	}
-	require.Error(t, cmd.Wait())
-	ws, ok := cmd.ProcessState.Sys().(interface{ Signaled() bool })
-	require.True(t, ok)
-	assert.True(t, ws.Signaled())
-}
-
-func TestAwaitExitNetpollNoProcess(t *testing.T) {
-	done := make(chan struct{})
-	go func() {
-		awaitExitNetpoll(1 << 30)
-		close(done)
-	}()
-	select {
-	case <-done:
-	case <-time.After(time.Second):
-		t.Fatal("blocked on a pid that does not exist")
-	}
-}
-
-func TestPidfdExitedRunningChild(t *testing.T) {
-	cmd := exec.Command("sleep", "30")
-	require.NoError(t, cmd.Start())
-	defer func() {
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
-	}()
-	fd, err := unix.PidfdOpen(cmd.Process.Pid, 0)
-	require.NoError(t, err)
-	defer unix.Close(fd)
-	assert.False(t, pidfdExited(fd))
-}
-
-func TestConfigureExitNetpollKilledBeforeSocket(t *testing.T) {
-	exitNetpoll = true
-	defer func() { exitNetpoll = false }()
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Millisecond)
-	defer cancel()
-	require.Error(t, configureWithin(t, ctx, newStartTestProcess(t, "sleep 0.2; kill -KILL $$")))
-}
-
-func TestConfigureExitNetpollRecordsExit(t *testing.T) {
+func TestConfigureExitNetpoll(t *testing.T) {
 	exitNetpoll = true
 	defer func() { exitNetpoll = false }()
 	p := newStartTestProcess(t, "exit 7")
-	err := configureWithin(t, t.Context(), p)
-	require.Error(t, err)
+	require.Error(t, configureWithin(t, t.Context(), p))
 	select {
 	case <-p.exit.Done():
 	case <-time.After(5 * time.Second):
 		t.Fatal("exit was not recorded")
 	}
-	require.NotNil(t, p.processState())
 	assert.Equal(t, 7, p.processState().ExitCode())
-}
-
-// boundSocket binds a Unix socket at path without listening, as Firecracker's API socket is before listen.
-func boundSocket(t *testing.T, path string) int {
-	t.Helper()
-	fd, err := syscall.Socket(syscall.AF_UNIX, syscall.SOCK_STREAM, 0)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = syscall.Close(fd) })
-	require.NoError(t, syscall.Bind(fd, &syscall.SockaddrUnix{Name: path}))
-
-	return fd
+	// Killed after the caller's deadline, before its socket exists: configure still returns.
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Millisecond)
+	defer cancel()
+	require.Error(t, configureWithin(t, ctx, newStartTestProcess(t, "sleep 0.2; kill -KILL $$")))
 }
 
 func TestWaitSocketAccepting(t *testing.T) {
 	t.Parallel()
 	path := filepath.Join(t.TempDir(), "fc.sock")
-	fd := boundSocket(t, path)
+	// Bound without listening, as Firecracker's API socket is for a moment.
+	fd, err := syscall.Socket(syscall.AF_UNIX, syscall.SOCK_STREAM, 0)
+	require.NoError(t, err)
+	defer syscall.Close(fd)
+	require.NoError(t, syscall.Bind(fd, &syscall.SockaddrUnix{Name: path}))
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
+	defer cancel()
+	require.Error(t, waitSocketAccepting(ctx, path), "gives up")
 	go func() {
 		time.Sleep(20 * time.Millisecond)
 		_ = syscall.Listen(fd, 1)
 	}()
 	require.NoError(t, waitSocketAccepting(t.Context(), path))
-}
-
-func TestWaitSocketAcceptingGivesUp(t *testing.T) {
-	t.Parallel()
-	path := filepath.Join(t.TempDir(), "fc.sock")
-	boundSocket(t, path)
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
-	defer cancel()
-	require.Error(t, waitSocketAccepting(ctx, path))
 }

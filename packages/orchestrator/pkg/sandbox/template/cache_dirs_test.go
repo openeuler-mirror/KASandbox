@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jellydator/ttlcache/v3"
 	"github.com/launchdarkly/go-server-sdk/v7/testhelpers/ldtestdata"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -60,49 +61,33 @@ func TestEvictionRemovesTheTemplateCacheDirectories(t *testing.T) {
 	assert.Empty(t, entries(t, root))
 }
 
-func TestGetTemplateOfACachedBuildCreatesNoDirectory(t *testing.T) {
-	t.Parallel()
-	c, config := newDirsTestCache(t)
-	buildID := uuid.NewString()
-	tmpl := cachedTemplate(t, c, config, buildID, templateExpiration)
-	cacheDir := filepath.Join(config.StorageConfig.TemplateCacheDir, buildID, "cache")
-	// Without root a creation in this directory fails; as root the entries checked below show it.
-	require.NoError(t, os.Chmod(cacheDir, 0o500))
-	t.Cleanup(func() { _ = os.Chmod(cacheDir, 0o700) })
-	for range 3 {
-		got, err := c.GetTemplate(t.Context(), buildID, false, false)
-		require.NoError(t, err, "a create from a cached template creates a directory")
-		assert.Same(t, tmpl, got)
-	}
-	assert.Equal(t, []string{tmpl.Files().CacheIdentifier}, entries(t, cacheDir))
-}
-
-func TestGetTemplateOfACachedBuildExtendsItsTTL(t *testing.T) {
+func TestGetTemplateOfACachedBuild(t *testing.T) {
 	t.Parallel()
 	c, config := newDirsTestCache(t)
 	buildID := uuid.NewString()
 	tmpl := cachedTemplate(t, c, config, buildID, time.Hour)
-	got, err := c.GetTemplate(t.Context(), buildID, false, false)
-	require.NoError(t, err)
-	assert.Same(t, tmpl, got)
-	item := c.Items()[buildID]
-	require.NotNil(t, item)
-	assert.Equal(t, templateExpiration, item.TTL(), "a shorter TTL is extended to the default")
-	got, err = c.GetTemplate(t.Context(), buildID, false, false, GetTemplateOpts{MaxSandboxLengthHours: 48})
-	require.NoError(t, err)
-	assert.Same(t, tmpl, got)
-	item = c.Items()[buildID]
-	require.NotNil(t, item)
+	cacheDir := filepath.Join(config.StorageConfig.TemplateCacheDir, buildID, "cache")
+	// Without root a creation in this directory fails; as root the entries checked below show it.
+	require.NoError(t, os.Chmod(cacheDir, 0o500))
+	t.Cleanup(func() { _ = os.Chmod(cacheDir, 0o700) })
+	get := func(opts ...GetTemplateOpts) *ttlcache.Item[string, Template] {
+		got, err := c.GetTemplate(t.Context(), buildID, false, false, opts...)
+		require.NoError(t, err, "a create from a cached template creates a directory")
+		assert.Same(t, tmpl, got)
+		item := c.Items()[buildID]
+		require.NotNil(t, item)
+
+		return item
+	}
+	assert.Equal(t, templateExpiration, get().TTL(), "a shorter TTL is extended to the default")
+	item := get(GetTemplateOpts{MaxSandboxLengthHours: 48})
 	assert.Equal(t, 48*time.Hour+templateExpirationBuffer, item.TTL(), "the TTL is extended to the sandbox's maximum length")
 	expiresAt := item.ExpiresAt()
 	time.Sleep(10 * time.Millisecond)
-	got, err = c.GetTemplate(t.Context(), buildID, false, false)
-	require.NoError(t, err)
-	assert.Same(t, tmpl, got)
-	item = c.Items()[buildID]
-	require.NotNil(t, item)
+	item = get()
 	assert.Equal(t, 48*time.Hour+templateExpirationBuffer, item.TTL(), "a longer TTL is never shortened")
 	assert.True(t, item.ExpiresAt().After(expiresAt), "the entry is touched")
+	assert.Equal(t, []string{tmpl.Files().CacheIdentifier}, entries(t, cacheDir))
 }
 
 func newDirsTestCache(t *testing.T) (*Cache, cfg.Config) {

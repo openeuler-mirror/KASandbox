@@ -24,15 +24,9 @@ func optionsOf(opts ...ResumeOption) *resumeOptions {
 	return &o
 }
 
-//nolint:paralleltest // reads the package's harvestFaultOnly
-func TestHarvestFaultOnlyOffByDefault(t *testing.T) {
-	require.False(t, harvestFaultOnly)
-	require.True(t, optionsOf().copiesPrefetchLists())
-	require.True(t, optionsOf(ThrowawayResumeOptions()...).copiesPrefetchLists())
-}
-
 //nolint:paralleltest // replaces the package's harvestFaultOnly
 func TestHarvestFaultOnlySkipsTheThrowawayOnly(t *testing.T) {
+	require.True(t, optionsOf(ThrowawayResumeOptions()...).copiesPrefetchLists(), "off by default")
 	old := harvestFaultOnly
 	harvestFaultOnly = true
 	t.Cleanup(func() { harvestFaultOnly = old })

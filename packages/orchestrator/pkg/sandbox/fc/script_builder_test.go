@@ -167,26 +167,23 @@ func TestFirecrackerCommandFallsBackWithoutHelper(t *testing.T) {
 	require.NoError(t, err)
 	paths := RootfsPaths{TemplateID: "t", BuildID: "b"}
 	args := startScriptArgs{NamespaceID: "ns-1", FirecrackerPath: "/fc/firecracker", FirecrackerSocket: "/tmp/fc.sock"}
-	config.FirecrackerNetnsExecHelper = filepath.Join(t.TempDir(), "missing")
-	require.Equal(t, "ip netns exec ns-1 /fc/firecracker --api-sock /tmp/fc.sock",
-		NewStartScriptBuilder(config).firecrackerCommand(args, paths))
+	// command writes the helper (none without content) and builds the Firecracker command with it.
+	command := func(helper, content string) string {
+		if content != "" {
+			require.NoError(t, os.WriteFile(helper, []byte(content), 0o755))
+		}
+		config.FirecrackerNetnsExecHelper = helper
+
+		return NewStartScriptBuilder(config).firecrackerCommand(args, paths)
+	}
+	const withoutHelper = "ip netns exec ns-1 /fc/firecracker --api-sock /tmp/fc.sock"
+	require.Equal(t, withoutHelper, command(filepath.Join(t.TempDir(), "missing"), ""))
 	// Executable, but not in a format this host runs, as a helper built for another architecture.
-	foreign := filepath.Join(t.TempDir(), "fc-netns-exec")
-	require.NoError(t, os.WriteFile(foreign, []byte{0x7f, 'E', 'L', 'F', 0, 0, 0, 0}, 0o755))
-	config.FirecrackerNetnsExecHelper = foreign
-	require.Equal(t, "ip netns exec ns-1 /fc/firecracker --api-sock /tmp/fc.sock",
-		NewStartScriptBuilder(config).firecrackerCommand(args, paths))
+	require.Equal(t, withoutHelper, command(filepath.Join(t.TempDir(), "fc-netns-exec"), "\x7fELF\x00\x00\x00\x00"))
 	// Runs, but not as the helper does: only the usage exit 2 counts.
-	notFound := filepath.Join(t.TempDir(), "fc-netns-exec")
-	require.NoError(t, os.WriteFile(notFound, []byte("#!/bin/sh\nexit 127\n"), 0o755))
-	config.FirecrackerNetnsExecHelper = notFound
-	require.Equal(t, "ip netns exec ns-1 /fc/firecracker --api-sock /tmp/fc.sock",
-		NewStartScriptBuilder(config).firecrackerCommand(args, paths))
+	require.Equal(t, withoutHelper, command(filepath.Join(t.TempDir(), "fc-netns-exec"), "#!/bin/sh\nexit 127\n"))
 	helper := filepath.Join(t.TempDir(), "fc-netns-exec")
-	require.NoError(t, os.WriteFile(helper, []byte("#!/bin/sh\nexit 2\n"), 0o755))
-	config.FirecrackerNetnsExecHelper = helper
-	require.Equal(t, helper+" ns-1 /fc/firecracker --api-sock /tmp/fc.sock",
-		NewStartScriptBuilder(config).firecrackerCommand(args, paths))
+	require.Equal(t, helper+" ns-1 /fc/firecracker --api-sock /tmp/fc.sock", command(helper, "#!/bin/sh\nexit 2\n"))
 }
 
 func TestFirecrackerCommandFindsAHelperInPath(t *testing.T) {
