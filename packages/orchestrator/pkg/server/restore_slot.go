@@ -2,7 +2,6 @@ package server
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"strconv"
@@ -19,9 +18,8 @@ import (
 
 // MAX_STARTING_INSTANCES_SCOPE values: how much of a create holds its starting slot.
 const (
-	startingScopeCreate  = "create"  // the whole create (default)
-	startingScopeVM      = "vm"      // from the start until the VM runs; the envd wait is outside
-	startingScopeRestore = "restore" // only from the snapshot load until the VM runs
+	startingScopeCreate = "create" // the whole create (default)
+	startingScopeVM     = "vm"     // from the start until the VM runs; the envd wait is outside
 )
 
 // E2B_SNAPSHOT_SLOT_SCOPE_VM=1 gives the vm scope to resumes from a snapshot and to checkpoints: fc.Process.Resume
@@ -76,8 +74,7 @@ func heldRestoreSlot(ctx context.Context, sem *utils.AdjustableSemaphore) (conte
 	return fc.WithRestoreGate(ctx, slot), slot.Leave
 }
 
-// restoreSlot is a create's starting slot when its scope ends once the VM runs: fc.Process.Resume enters it before
-// loading the snapshot (a no-op when already held) and leaves it after the VM is resumed.
+// restoreSlot is a starting slot whose scope ends once the VM runs: fc.Process.Resume leaves it once the VM is resumed.
 type restoreSlot struct {
 	sem  *utils.AdjustableSemaphore
 	held atomic.Bool
@@ -85,53 +82,11 @@ type restoreSlot struct {
 
 var _ fc.RestoreGate = (*restoreSlot)(nil)
 
-func (r *restoreSlot) Enter(ctx context.Context) error {
-	if r.held.Load() {
-		return nil
-	}
-	// A slot taken here is a create's restore-scoped one, so it waits as a create does (startSlotWait).
-	ctx, cancel := context.WithTimeout(ctx, startSlotWait)
-	defer cancel()
-	if err := r.sem.Acquire(ctx, 1); err != nil {
-		telemetry.ReportEvent(ctx, "too many starting sandboxes on node")
-
-		return errNoStartSlot
-	}
-	r.held.Store(true)
-
-	return nil
-}
-
 // Leave releases the slot once; later calls are no-ops.
 func (r *restoreSlot) Leave() {
 	if r.held.CompareAndSwap(true, false) {
 		r.sem.Release(1)
 	}
-}
-
-// errNoStartSlot refuses a restore-scoped slot that did not free up within startSlotWait: the api tries another node
-// on ResourceExhausted, and takes any other code as a failure of this node.
-var errNoStartSlot = status.Error(codes.ResourceExhausted, "too many sandboxes starting on this node, please retry")
-
-// startSlotRefusal returns errNoStartSlot when err carries it: with MAX_STARTING_INSTANCES_SCOPE=restore the slot is
-// taken inside fc.Process.Resume, whose errors Create otherwise reports as Internal.
-func startSlotRefusal(err error) error {
-	if errors.Is(err, errNoStartSlot) {
-		return errNoStartSlot
-	}
-
-	return nil
-}
-
-// enterBootSlot takes the starting slot of a filesystem boot with MAX_STARTING_INSTANCES_SCOPE=restore: it loads no
-// snapshot, so it never enters the gate and would start without a slot. The slot is held until Create returns.
-func enterBootSlot(ctx context.Context) error {
-	gate := fc.RestoreGateFrom(ctx)
-	if gate == nil {
-		return nil
-	}
-
-	return gate.Enter(ctx)
 }
 
 // E2B_START_SLOT_WAIT_MS bounds a create's wait for its in-flight and starting slots, so the api can place it on

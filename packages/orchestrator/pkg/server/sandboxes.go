@@ -312,11 +312,6 @@ func (s *Server) Create(ctx context.Context, req *orchestrator.SandboxCreateRequ
 
 	fsOnly = meta.IsFilesystemOnly()
 	filesystemBooted = filesystemBoot(meta, req)
-	if filesystemBooted {
-		if err := enterBootSlot(ctx); err != nil {
-			return nil, err
-		}
-	}
 
 	var sbx *sandbox.Sandbox
 	if filesystemBooted {
@@ -368,10 +363,6 @@ func (s *Server) Create(ctx context.Context, req *orchestrator.SandboxCreateRequ
 			logger.WithKernelVersion(config.FirecrackerConfig.KernelVersion),
 			logger.WithFirecrackerVersion(config.FirecrackerConfig.FirecrackerVersion),
 		)
-
-		if refusal := startSlotRefusal(err); refusal != nil {
-			return nil, refusal
-		}
 
 		return nil, status.Errorf(codes.Internal, "failed to create sandbox: %s", err)
 	}
@@ -2359,8 +2350,7 @@ func (s *Server) acquireCreateSlots(ctx context.Context, snapshot bool) (context
 	whole := func() (context.Context, func(), error) {
 		return scoped(ctx, func() { s.startingSandboxes.Release(1) })
 	}
-	switch {
-	case snapshot:
+	if snapshot {
 		if err := s.waitForAcquire(waitCtx); err != nil {
 			releaseInflight()
 
@@ -2371,24 +2361,18 @@ func (s *Server) acquireCreateSlots(ctx context.Context, snapshot bool) (context
 		}
 
 		return whole()
-	case s.startingScope == startingScopeRestore:
-		// The slot is taken by fc.Process.Resume right before the snapshot load.
-		slot := &restoreSlot{sem: s.startingSandboxes}
-
-		return scoped(fc.WithRestoreGate(ctx, slot), slot.Leave)
-	default:
-		if err := s.startingSandboxes.Acquire(waitCtx, 1); err != nil {
-			releaseInflight()
-			telemetry.ReportEvent(ctx, "too many starting sandboxes on node")
-
-			return ctx, nil, status.Errorf(codes.ResourceExhausted, "too many sandboxes starting on this node, please retry")
-		}
-		if s.startingScope == startingScopeVM {
-			return scoped(heldRestoreSlot(ctx, s.startingSandboxes))
-		}
-
-		return whole()
 	}
+	if err := s.startingSandboxes.Acquire(waitCtx, 1); err != nil {
+		releaseInflight()
+		telemetry.ReportEvent(ctx, "too many starting sandboxes on node")
+
+		return ctx, nil, status.Errorf(codes.ResourceExhausted, "too many sandboxes starting on this node, please retry")
+	}
+	if s.startingScope == startingScopeVM {
+		return scoped(heldRestoreSlot(ctx, s.startingSandboxes))
+	}
+
+	return whole()
 }
 
 // checkpointStartSlot decides whether a checkpoint runs in place and takes its starting slot: none for a forced

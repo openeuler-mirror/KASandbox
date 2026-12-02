@@ -208,31 +208,10 @@ func startSetsidCommand(t *testing.T, ctx context.Context, name string, args ...
 }
 
 type countingGate struct {
-	enters, leaves int
-}
-
-func (g *countingGate) Enter(context.Context) error {
-	g.enters++
-
-	return nil
+	leaves int
 }
 
 func (g *countingGate) Leave() { g.leaves++ }
-
-func TestEnterRestoreGate(t *testing.T) {
-	t.Parallel()
-	p := &Process{}
-	leave, err := p.enterRestoreGate(context.Background())
-	require.NoError(t, err)
-	leave()
-	g := &countingGate{}
-	leave, err = p.enterRestoreGate(WithRestoreGate(context.Background(), g))
-	require.NoError(t, err)
-	require.Equal(t, 1, g.enters)
-	require.Zero(t, g.leaves)
-	leave()
-	require.Equal(t, 1, g.leaves)
-}
 
 func TestEndResumeLeavesTheGateUnlessTheStartIsRetried(t *testing.T) {
 	t.Parallel()

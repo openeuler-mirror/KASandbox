@@ -704,8 +704,8 @@ func (p *Process) Resume(
 	}
 	telemetry.ReportEvent(ctx, "set fc metrics")
 
-	if leaveGate, err = p.enterRestoreGate(ctx); err != nil {
-		return err
+	if gate := RestoreGateFrom(ctx); gate != nil {
+		leaveGate = gate.Leave
 	}
 	phase5Start := time.Now()
 	err = p.client.loadSnapshot(
@@ -790,11 +790,10 @@ func (p *Process) Exit() *utils.ErrorOnce {
 	return p.exit
 }
 
-// RestoreGate bounds how many sandboxes load their snapshot at once: Process.Resume enters it right before the load
-// and leaves it once the VM runs. After a StartExitError it stays entered for the retry of the start, so whoever puts
-// a gate into the context leaves it in the end; Enter passes at once while the slot is held, and Leave is idempotent.
+// RestoreGate is a starting slot held across Process.Resume, which leaves it once the VM runs. After a StartExitError
+// it stays held for the retry of the start, so whoever puts a gate into the context leaves it in the end; Leave is
+// idempotent.
 type RestoreGate interface {
-	Enter(ctx context.Context) error
 	Leave()
 }
 
@@ -812,7 +811,7 @@ func RestoreGateFrom(ctx context.Context) RestoreGate {
 	return gate
 }
 
-// endResume ends Resume (see finishStart). The restore gate stays entered after a StartExitError, so that a retried
+// endResume ends Resume (see finishStart). The restore gate is not left after a StartExitError, so that a retried
 // start finds its slot held; whoever put the gate into ctx leaves it in the end.
 func (p *Process) endResume(err error, vmRunning bool, leaveGate func()) error {
 	err = p.finishStart(err, vmRunning)
@@ -822,20 +821,6 @@ func (p *Process) endResume(err error, vmRunning bool, leaveGate func()) error {
 	}
 
 	return err
-}
-
-// enterRestoreGate enters the restore gate of ctx, if any, and returns its leave; a process that cannot enter is stopped.
-func (p *Process) enterRestoreGate(ctx context.Context) (func(), error) {
-	gate := RestoreGateFrom(ctx)
-	if gate == nil {
-		return func() {}, nil
-	}
-	err := gate.Enter(ctx)
-	if err != nil {
-		return func() {}, errors.Join(fmt.Errorf("error acquiring restore slot: %w", err), p.Stop(ctx))
-	}
-
-	return gate.Leave, nil
 }
 
 func (p *Process) Pid() (int, error) {

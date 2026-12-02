@@ -2,8 +2,6 @@ package server
 
 import (
 	"context"
-	"errors"
-	"fmt"
 	"testing"
 	"time"
 
@@ -11,7 +9,6 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/fc"
 	"github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator"
 	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
 )
@@ -46,22 +43,6 @@ func TestAcquireInflightCreateGivesUp(t *testing.T) {
 	require.Equal(t, codes.ResourceExhausted, status.Code(err))
 	release()
 	require.True(t, sem.TryAcquire(1), "the slot is back")
-}
-
-func TestStartSlotRefusalSurvivesTheResumeErrors(t *testing.T) {
-	sem, err := utils.NewAdjustableSemaphore(1)
-	require.NoError(t, err)
-	require.True(t, sem.TryAcquire(1))
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	enterErr := (&restoreSlot{sem: sem}).Enter(ctx)
-	// As fc.Process.Resume, resumeSandbox and Create wrap it.
-	resumeErr := errors.Join(fmt.Errorf("error acquiring restore slot: %w", enterErr), errors.New("stop fc"))
-	err = errors.Join(fmt.Errorf("failed to start FC: %w", resumeErr), context.Canceled)
-	refusal := startSlotRefusal(err)
-	require.Equal(t, codes.ResourceExhausted, status.Code(refusal))
-	require.NoError(t, startSlotRefusal(errors.New("failed to start FC: boom")))
-	require.NoError(t, startSlotRefusal(status.Error(codes.ResourceExhausted, "storage quota")))
 }
 
 //nolint:paralleltest // replaces the package's checkpoint switches
@@ -116,34 +97,6 @@ func TestCheckpointResumeSlotResumesWithoutASlot(t *testing.T) {
 	release()
 	require.False(t, sem.TryAcquire(1), "a slot it never took is not released")
 	require.False(t, inflight.TryAcquire(1))
-}
-
-func TestEnterBootSlot(t *testing.T) {
-	sem, err := utils.NewAdjustableSemaphore(1)
-	require.NoError(t, err)
-	require.NoError(t, enterBootSlot(context.Background()), "create scope: no gate")
-	slot := &restoreSlot{sem: sem}
-	require.NoError(t, enterBootSlot(fc.WithRestoreGate(context.Background(), slot)))
-	require.False(t, sem.TryAcquire(1), "restore scope: the boot holds the slot")
-	slot.Leave()
-	slot.Leave() // a no-op: a second release would panic
-	require.True(t, sem.TryAcquire(1), "given back when the create returns")
-	sem.Release(1)
-	// The vm scope takes the slot at the start of the create and hands it on held.
-	require.True(t, sem.TryAcquire(1))
-	ctx, leave := heldRestoreSlot(context.Background(), sem)
-	require.NoError(t, enterBootSlot(ctx), "vm scope: already held, nothing more taken")
-	leave()
-	require.True(t, sem.TryAcquire(1), "released once")
-	require.False(t, sem.TryAcquire(1))
-	// No slot within the wait: refused as a full node.
-	cctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	refused := &restoreSlot{sem: sem}
-	err = enterBootSlot(fc.WithRestoreGate(cctx, refused))
-	require.Equal(t, codes.ResourceExhausted, status.Code(err))
-	refused.Leave()
-	require.False(t, sem.TryAcquire(1), "a slot that was never taken is not released")
 }
 
 //nolint:paralleltest // mutates process env

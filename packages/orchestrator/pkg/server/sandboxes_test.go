@@ -291,7 +291,7 @@ func TestSlotsAreConserved(t *testing.T) {
 		startSlotWait, checkpointAdmissionWait, checkpointResumeSlotWait = savedWait, savedAdmission, savedResumeWait
 	})
 	startSlotWait, checkpointAdmissionWait, checkpointResumeSlotWait = 30*time.Millisecond, 20*time.Millisecond, 20*time.Millisecond
-	for _, scope := range []string{startingScopeCreate, startingScopeVM, startingScopeRestore} {
+	for _, scope := range []string{startingScopeCreate, startingScopeVM} {
 		for _, flags := range []struct{ scopeVM, atResume bool }{{false, false}, {true, false}, {true, true}} {
 			snapshotSlotScopeVM, checkpointSlotAtResume = flags.scopeVM, flags.atResume
 			starting := utils.Must(utils.NewFIFOAdjustableSemaphore(3))
@@ -350,15 +350,12 @@ func runRandomStart(s *Server, r *rand.Rand) {
 	}
 }
 
-// resumeLikeFirecracker enters and leaves the restore gate of ctx as fc.Process.Resume does.
+// resumeLikeFirecracker leaves the restore gate of ctx as fc.Process.Resume does.
 func resumeLikeFirecracker(ctx context.Context, r *rand.Rand, work func()) {
 	gate := fc.RestoreGateFrom(ctx)
 	if gate == nil {
 		work()
 
-		return
-	}
-	if err := gate.Enter(ctx); err != nil {
 		return
 	}
 	work()
