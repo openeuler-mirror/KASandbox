@@ -65,11 +65,17 @@ func requireEOF(t *testing.T, kfd int) {
 	require.Zero(t, n)
 }
 
+type plainCloser struct{ closed bool }
+
+func (p *plainCloser) Close() error { p.closed = true; return nil }
+
 func TestStopServingQuietKeepsTheKernelEndConnected(t *testing.T) {
 	kfd, conn := pair(t)
 	done := reader(conn)
-	kept, errs := stopServing([]io.Closer{conn}, true)
+	plain := &plainCloser{} // takes no read deadline, so it is closed at once
+	kept, errs := stopServing([]io.Closer{conn, plain}, true)
 	require.Empty(t, errs)
+	require.True(t, plain.closed)
 	require.NotNil(t, kept)
 	require.Len(t, kept.conns, 1)
 	err := waitRead(t, done)
@@ -99,48 +105,31 @@ func TestStopServingDefaultClosesTheServerEnd(t *testing.T) {
 	require.ErrorIs(t, err, unix.EPIPE)
 }
 
-type plainCloser struct{ closed bool }
-
-func (p *plainCloser) Close() error { p.closed = true; return nil }
-
-func TestStopServingQuietClosesWhatTakesNoDeadline(t *testing.T) {
-	p := &plainCloser{}
-	kept, errs := stopServing([]io.Closer{p}, true)
-	require.Empty(t, errs)
-	require.Nil(t, kept)
-	require.True(t, p.closed)
-}
-
-func TestKeptEndsGuardClosesAStuckDisconnect(t *testing.T) {
+func TestKeptEndsGuard(t *testing.T) {
 	require.Equal(t, 1, nbdGenlAttrIndex, "NBD_ATTR_INDEX of include/uapi/linux/nbd-netlink.h, sent by the disconnect")
-	kfd, conn := pair(t)
-	kept, errs := stopServing([]io.Closer{conn}, true)
+	stuckFD, stuck := pair(t)
+	okFD, ok := pair(t)
+	keptStuck, errs := stopServing([]io.Closer{stuck}, true)
 	require.Empty(t, errs)
-	stop := kept.guard(50 * time.Millisecond)
+	keptOK, errs := stopServing([]io.Closer{ok}, true)
+	require.Empty(t, errs)
+	stop := keptStuck.guard(50 * time.Millisecond)
 	defer stop()
+	keptOK.guard(50 * time.Millisecond)()
+	// A disconnect that does not return in time has its ends closed.
 	require.Eventually(t, func() bool {
-		n, err := unix.Read(kfd, make([]byte, 16))
+		n, err := unix.Read(stuckFD, make([]byte, 16))
 
 		return err == nil && n == 0
 	}, 5*time.Second, 10*time.Millisecond)
-	require.Empty(t, kept.close())
-}
-
-func TestKeptEndsGuardStoppedInTimeKeepsTheEnd(t *testing.T) {
-	kfd, conn := pair(t)
-	kept, errs := stopServing([]io.Closer{conn}, true)
-	require.Empty(t, errs)
-	stop := kept.guard(50 * time.Millisecond)
-	stop()
-	time.Sleep(150 * time.Millisecond)
-	_, err := unix.Read(kfd, make([]byte, 16))
+	require.Empty(t, keptStuck.close())
+	// One that does keeps them until the caller closes them.
+	time.Sleep(100 * time.Millisecond)
+	_, err := unix.Read(okFD, make([]byte, 16))
 	require.ErrorIs(t, err, unix.EAGAIN)
-	require.Empty(t, kept.close())
-	requireEOF(t, kfd)
-}
-
-func TestNilKeptEnds(t *testing.T) {
-	var kept *keptEnds
-	kept.guard(time.Millisecond)()
-	require.Nil(t, kept.close())
+	require.Empty(t, keptOK.close())
+	requireEOF(t, okFD)
+	var none *keptEnds
+	none.guard(time.Millisecond)()
+	require.Nil(t, none.close())
 }

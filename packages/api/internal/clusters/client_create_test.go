@@ -14,27 +14,12 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 )
 
-func TestSandboxForCreateRoundRobin(t *testing.T) {
-	t.Parallel()
-	newConn := func() *grpc.ClientConn {
-		conn, err := grpc.NewClient("passthrough:///orchestrator", grpc.WithTransportCredentials(insecure.NewCredentials()))
-		require.NoError(t, err)
+func newIdleConn(t *testing.T) *grpc.ClientConn {
+	t.Helper()
+	conn, err := grpc.NewClient("passthrough:///orchestrator", grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
 
-		return conn
-	}
-	single := NewGRPCClient(newConn(), "test")
-	assert.Same(t, single.Sandbox, single.SandboxForCreate())
-	require.NoError(t, single.Close())
-	c := NewGRPCClient(newConn(), "test").WithCreateConnections(newConn(), newConn())
-	seen := map[any]int{}
-	for range 6 {
-		seen[c.SandboxForCreate()]++
-	}
-	assert.Len(t, seen, 3)
-	for _, n := range seen {
-		assert.Equal(t, 2, n)
-	}
-	require.NoError(t, c.Close())
+	return conn
 }
 
 func newFailingConn(t *testing.T) *grpc.ClientConn {
@@ -59,18 +44,15 @@ func waitForState(t *testing.T, conn *grpc.ClientConn, want connectivity.State) 
 	}
 }
 
-func TestSandboxForCreateSkipsFailingConnections(t *testing.T) {
+// Creates go round-robin over the main connection and the create ones; the turn of one that is failing or shut down
+// goes to the main one.
+func TestSandboxForCreate(t *testing.T) {
 	t.Parallel()
-	newConn := func() *grpc.ClientConn {
-		conn, err := grpc.NewClient("passthrough:///orchestrator", grpc.WithTransportCredentials(insecure.NewCredentials()))
-		require.NoError(t, err)
-
-		return conn
-	}
-	idle := newConn()
-	failing := newFailingConn(t)
-	closed := newConn()
-	c := NewGRPCClient(newConn(), "test").WithCreateConnections(idle, failing, closed)
+	single := NewGRPCClient(newIdleConn(t), "test")
+	assert.Same(t, single.Sandbox, single.SandboxForCreate())
+	require.NoError(t, single.Close())
+	idle, failing, closed := newIdleConn(t), newFailingConn(t), newIdleConn(t)
+	c := NewGRPCClient(newIdleConn(t), "test").WithCreateConnections(idle, failing, closed)
 	failing.Connect()
 	waitForState(t, failing, connectivity.TransientFailure)
 	require.NoError(t, closed.Close())

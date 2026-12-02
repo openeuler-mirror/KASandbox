@@ -167,18 +167,8 @@ func TestWriteBufPoolReuses(t *testing.T) { //nolint:paralleltest // sets writeB
 	assert.Same(t, first, &c[:1][0])
 }
 
-func TestWriteBufPoolOffAllocates(t *testing.T) { //nolint:paralleltest // sets writeBufPool
-	withWriteBufPool(t, false)
-	b := getWriteBuf(100 << 10)
-	assert.Len(t, b, 100<<10)
-	assert.Equal(t, 100<<10, cap(b))
-	putWriteBuf(b)
-	for _, c := range writeBufFree {
-		assert.Empty(t, c)
-	}
-}
-
-func TestWriteBufPoolSkipsLargeAndForeign(t *testing.T) { //nolint:paralleltest // sets writeBufPool
+// Only class-size buffers come back, at most writeBufClassBytes of them per class, and none with the switch off.
+func TestWriteBufPoolKeepsOnlyWhatItMay(t *testing.T) { //nolint:paralleltest // sets writeBufPool
 	withWriteBufPool(t, true)
 	big := getWriteBuf(2 << 20)
 	assert.Equal(t, 2<<20, cap(big))
@@ -187,10 +177,6 @@ func TestWriteBufPoolSkipsLargeAndForeign(t *testing.T) { //nolint:paralleltest 
 	for _, c := range writeBufFree {
 		assert.Empty(t, c)
 	}
-}
-
-func TestWriteBufPoolBoundsIdle(t *testing.T) { //nolint:paralleltest // sets writeBufPool
-	withWriteBufPool(t, true)
 	c := writeBufClass(1 << 20)
 	n := cap(writeBufFree[c])
 	bufs := make([][]byte, n+3)
@@ -201,4 +187,8 @@ func TestWriteBufPoolBoundsIdle(t *testing.T) { //nolint:paralleltest // sets wr
 		putWriteBuf(b)
 	}
 	assert.Len(t, writeBufFree[c], n)
+	writeBufPool = false // restored by withWriteBufPool
+	assert.Equal(t, 100<<10, cap(getWriteBuf(100<<10)))
+	putWriteBuf(make([]byte, 128<<10))
+	assert.Empty(t, writeBufFree[writeBufClass(128<<10)])
 }

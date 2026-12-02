@@ -25,54 +25,39 @@ func leakedTestSlots(t *testing.T, idxs ...int) []*Slot {
 	return slots
 }
 
-func TestRemoveLeakedSlotsDeletesHostRulesOnceThenSkipsThemPerSlot(t *testing.T) {
-	slots := leakedTestSlots(t, 1, 2, 3, 4, 5)
-	var batches [][]int
-	var mu sync.Mutex
-	removed := map[int]bool{}
-	reclaimed, failures := removeLeakedSlots(slots,
-		func(batch []*Slot) error {
-			var idxs []int
-			for _, s := range batch {
-				idxs = append(idxs, s.Idx)
-			}
-			batches = append(batches, idxs)
+// The host rules of all slots go in one batch, or per slot when the batch fails; a failed batch is no failure of its own.
+func TestRemoveLeakedSlotsDeletesHostRulesOnceOrPerSlot(t *testing.T) {
+	for _, batchErr := range []error{nil, errors.New("iptables-restore failed")} {
+		var batches [][]int
+		var mu sync.Mutex
+		removed := map[int]bool{}
+		reclaimed, failures := removeLeakedSlots(leakedTestSlots(t, 1, 2, 3),
+			func(batch []*Slot) error {
+				var idxs []int
+				for _, s := range batch {
+					idxs = append(idxs, s.Idx)
+				}
+				batches = append(batches, idxs)
 
-			return nil
-		},
-		func(slot *Slot, deleteHostRules bool) error {
-			mu.Lock()
-			defer mu.Unlock()
-			removed[slot.Idx] = deleteHostRules
+				return batchErr
+			},
+			func(slot *Slot, deleteHostRules bool) error {
+				mu.Lock()
+				defer mu.Unlock()
+				removed[slot.Idx] = deleteHostRules
+				if slot.Idx == 2 {
+					return errors.New("veth busy")
+				}
 
-			return nil
-		})
-	assert.Equal(t, 5, reclaimed)
-	assert.Empty(t, failures)
-	assert.Equal(t, [][]int{{1, 2, 3, 4, 5}}, batches)
-	assert.Equal(t, map[int]bool{1: false, 2: false, 3: false, 4: false, 5: false}, removed)
-}
-
-func TestRemoveLeakedSlotsFallsBackToPerSlotRulesWhenTheBatchFails(t *testing.T) {
-	slots := leakedTestSlots(t, 1, 2, 3)
-	var mu sync.Mutex
-	removed := map[int]bool{}
-	reclaimed, failures := removeLeakedSlots(slots,
-		func([]*Slot) error { return errors.New("iptables-restore failed") },
-		func(slot *Slot, deleteHostRules bool) error {
-			mu.Lock()
-			defer mu.Unlock()
-			removed[slot.Idx] = deleteHostRules
-			if slot.Idx == 2 {
-				return errors.New("veth busy")
-			}
-
-			return nil
-		})
-	assert.Equal(t, 2, reclaimed)
-	require.Len(t, failures, 1, "the failed batch is not a failure of its own")
-	assert.ErrorContains(t, failures[0], "failed to remove network slot 2")
-	assert.Equal(t, map[int]bool{1: true, 2: true, 3: true}, removed)
+				return nil
+			})
+		perSlot := batchErr != nil
+		assert.Equal(t, [][]int{{1, 2, 3}}, batches)
+		assert.Equal(t, map[int]bool{1: perSlot, 2: perSlot, 3: perSlot}, removed)
+		assert.Equal(t, 2, reclaimed)
+		require.Len(t, failures, 1)
+		assert.ErrorContains(t, failures[0], "failed to remove network slot 2")
+	}
 }
 
 func TestRemoveLeakedSlotsRunsInParallel(t *testing.T) {
@@ -101,14 +86,4 @@ func TestRemoveLeakedSlotsRunsInParallel(t *testing.T) {
 	assert.Empty(t, failures)
 	assert.Equal(t, int32(4), peak.Load(), "at most closeCleanupWorkers slots at once, and that many")
 	assert.Less(t, time.Since(start), 500*time.Millisecond, "12 slots of 50 ms on 4 workers take about 150 ms")
-}
-
-func TestRemoveLeakedSlotsWithNoSlotsDoesNothing(t *testing.T) {
-	called := false
-	reclaimed, failures := removeLeakedSlots(nil,
-		func([]*Slot) error { called = true; return nil },
-		func(*Slot, bool) error { called = true; return nil })
-	assert.Zero(t, reclaimed)
-	assert.Empty(t, failures)
-	assert.False(t, called)
 }

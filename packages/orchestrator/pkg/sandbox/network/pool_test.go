@@ -88,23 +88,19 @@ func TestReturn_NoPanicDuringClose(t *testing.T) {
 	}
 }
 
-// fakeStorage fails Acquire, so the slot Get tries to build is never created.
-func TestGet_PrewarmingDisabledCreatesTheSlot(t *testing.T) {
+func TestGet_WithoutPrewarmedSlots(t *testing.T) {
 	t.Parallel()
+	// Pre-warming off: Get builds the slot itself, and fakeStorage fails the Acquire.
 	pool := NewPool(0, 4, &fakeStorage{}, Config{IsolateNetNSDir: "false"})
 	pool.Populate(t.Context())
 	slot, err := pool.Get(t.Context(), nil, EgressClassSandbox)
 	require.ErrorIs(t, err, context.Canceled)
 	require.ErrorContains(t, err, "failed to acquire network slot")
 	assert.Nil(t, slot)
-}
-
-// Populate closes newSlots on its way out, and a Get racing the shutdown can see that before done.
-func TestGet_ClosedNewSlotsReturnsErrClosed(t *testing.T) {
-	t.Parallel()
-	pool := NewPool(2, 4, &fakeStorage{}, Config{IsolateNetNSDir: "false"})
+	// Populate closes newSlots on its way out, and a Get racing the shutdown can see that before done.
+	pool = NewPool(2, 4, &fakeStorage{}, Config{IsolateNetNSDir: "false"})
 	close(pool.newSlots)
-	slot, err := pool.Get(t.Context(), nil, EgressClassSandbox)
+	slot, err = pool.Get(t.Context(), nil, EgressClassSandbox)
 	require.ErrorIs(t, err, ErrClosed)
 	assert.Nil(t, slot)
 }

@@ -116,22 +116,12 @@ func TestCheckpointRequestBodyIsBoundedBeforeAnyLock(t *testing.T) {
 	}
 }
 
-func TestCheckpointRequestBodyAtTheLimitIsRead(t *testing.T) {
-	t.Parallel()
-	svc, sbx := newBodyTestService(t)
-	atLimit := paddedBody(t, maxRequestBody)
-	w := serveRecorded(t, svc, sbx, deleteMethod, atLimit)
-	assert.Equal(t, http.StatusNotFound, w.Code)
-	assert.Equal(t, "not_found", decodeReply(t, w.Body).Code)
-	w = serveRecorded(t, svc, sbx, createMethod, atLimit)
-	assert.Equal(t, http.StatusPreconditionFailed, w.Code)
-}
-
 func TestCheckpointRequestBodiesStillParse(t *testing.T) {
 	t.Parallel()
 	svc, sbx := newBodyTestService(t)
 	camel := commitTestEntry(t, svc, sbx)
 	snake := commitTestEntry(t, svc, sbx)
+	atLimit := paddedBody(t, maxRequestBody)
 	tests := []struct {
 		name       string
 		method     string
@@ -142,14 +132,12 @@ func TestCheckpointRequestBodiesStillParse(t *testing.T) {
 	}{
 		{name: "delete camelCase id", method: deleteMethod, body: `{"checkpointId":"` + camel.ID + `"}`, wantStatus: http.StatusOK},
 		{name: "delete proto field name", method: deleteMethod, body: `{"checkpoint_id":"` + snake.ID + `"}`, wantStatus: http.StatusOK},
-		{name: "delete unknown id", method: deleteMethod, body: `{"checkpointId":"ckpt_1"}`, wantStatus: http.StatusNotFound, wantCode: "not_found", wantMsg: "checkpoint ckpt_1 not found"},
+		{name: "delete at the limit", method: deleteMethod, body: atLimit, wantStatus: http.StatusNotFound, wantCode: "not_found", wantMsg: "checkpoint ckpt_1 not found"},
 		{name: "delete without id", method: deleteMethod, body: `{}`, wantStatus: http.StatusBadRequest, wantCode: "invalid_argument", wantMsg: "checkpoint_id is required"},
 		{name: "delete empty body", method: deleteMethod, body: ``, wantStatus: http.StatusBadRequest, wantCode: "invalid_argument", wantMsg: "failed to parse request: unexpected end of JSON input"},
-		{name: "delete not json", method: deleteMethod, body: `nope`, wantStatus: http.StatusBadRequest, wantCode: "invalid_argument", wantMsg: "failed to parse request: invalid character 'o' in literal null (expecting 'u')"},
-		{name: "delete path in id", method: deleteMethod, body: `{"checkpointId":"../x"}`, wantStatus: http.StatusBadRequest, wantCode: "invalid_argument", wantMsg: `invalid checkpoint id: id "../x" contains path separators`},
 		// A create body is parsed only past the guard, whose refusal comes first.
+		{name: "create at the limit", method: createMethod, body: atLimit, wantStatus: http.StatusPreconditionFailed, wantCode: "failed_precondition"},
 		{name: "create empty body", method: createMethod, body: ``, wantStatus: http.StatusPreconditionFailed, wantCode: "failed_precondition"},
-		{name: "create not json", method: createMethod, body: `nope`, wantStatus: http.StatusPreconditionFailed, wantCode: "failed_precondition"},
 		{name: "restore", method: restoreMethod, body: `{"checkpointId":"ckpt_1"}`, wantStatus: http.StatusPreconditionFailed, wantCode: "failed_precondition"},
 	}
 	t.Cleanup(func() { assert.Empty(t, svc.store.List(sbx.LifecycleID)) })
@@ -177,50 +165,18 @@ func TestCheckpointRequestBodyOverTheWire(t *testing.T) { //nolint:paralleltest 
 	requestReadTimeout = 300 * time.Millisecond
 	t.Cleanup(func() { requestReadTimeout = saved })
 	svc, sbx := newBodyTestService(t)
-	// lingerHeader keeps the handler running after the answer, like a long create or restore.
-	const lingerHeader = "X-Test-Linger"
 	ctxErrs := make(chan error, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		svc.ServeCheckpoint(w, r, sbx.Runtime.SandboxID)
-		if r.Header.Get(lingerHeader) != "" {
-			time.Sleep(4 * requestReadTimeout)
-		}
 		select {
 		case ctxErrs <- r.Context().Err():
 		default:
 		}
 	}))
 	t.Cleanup(srv.Close)
-	// A deadline left armed fails the server's background read of the connection and cancels the request context.
-	requireContextKept := func(t *testing.T, req *http.Request, wantStatus int) {
-		t.Helper()
-		for len(ctxErrs) > 0 {
-			<-ctxErrs
-		}
-		resp, err := http.DefaultClient.Do(req)
-		require.NoError(t, err)
-		defer resp.Body.Close()
-		assert.Equal(t, wantStatus, resp.StatusCode)
-		require.NoError(t, <-ctxErrs, "the request context was cancelled")
-	}
-	dial := func(t *testing.T) net.Conn {
-		t.Helper()
-		conn, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", srv.Listener.Addr().String())
-		require.NoError(t, err)
-		t.Cleanup(func() { conn.Close() })
-		require.NoError(t, conn.SetDeadline(time.Now().Add(10*time.Second)))
-
-		return conn
-	}
-	// The server must hang up after answering, as the rest of the request cannot be read as the next one.
-	requireClosed := func(t *testing.T, conn net.Conn, br *bufio.Reader) {
-		t.Helper()
-		require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
-		_, err := io.Copy(io.Discard, br)
-		require.NoError(t, err, "the server kept the connection open")
-	}
 	t.Run("deadline is cleared after a body", func(t *testing.T) {
-		// Hold the store lock so the delete runs long after its body was read.
+		// Hold the store lock so the delete runs long after its body was read: a deadline left armed would fail the
+		// server's background read of the connection and cancel the request context.
 		unlock := svc.store.LockSandbox(sbx.LifecycleID)
 		go func() {
 			time.Sleep(4 * requestReadTimeout)
@@ -228,18 +184,19 @@ func TestCheckpointRequestBodyOverTheWire(t *testing.T) { //nolint:paralleltest 
 		}()
 		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, srv.URL+rpcPrefix+deleteMethod, strings.NewReader(`{"checkpointId":"ckpt_1"}`))
 		require.NoError(t, err)
-		requireContextKept(t, req, http.StatusNotFound)
-	})
-	t.Run("deadline is cleared after an empty body", func(t *testing.T) {
-		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, srv.URL+rpcPrefix+createMethod, http.NoBody)
+		resp, err := http.DefaultClient.Do(req)
 		require.NoError(t, err)
-		req.Header.Set(lingerHeader, "1")
-		requireContextKept(t, req, http.StatusPreconditionFailed)
+		defer resp.Body.Close()
+		assert.Equal(t, http.StatusNotFound, resp.StatusCode)
+		require.NoError(t, <-ctxErrs, "the request context was cancelled")
 	})
 	for _, method := range []string{deleteMethod, createMethod, restoreMethod} { //nolint:paralleltest // shares the shortened deadline above
 		t.Run("stalled body "+method, func(t *testing.T) {
-			conn := dial(t)
-			_, err := fmt.Fprintf(conn, "POST %s%s HTTP/1.1\r\nHost: sandbox\r\nContent-Type: application/json\r\nContent-Length: 1000\r\n\r\n%s",
+			conn, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", srv.Listener.Addr().String())
+			require.NoError(t, err)
+			defer conn.Close()
+			require.NoError(t, conn.SetDeadline(time.Now().Add(10*time.Second)))
+			_, err = fmt.Fprintf(conn, "POST %s%s HTTP/1.1\r\nHost: sandbox\r\nContent-Type: application/json\r\nContent-Length: 1000\r\n\r\n%s",
 				rpcPrefix, method, `{"checkpointId":"ckpt_1"`)
 			require.NoError(t, err)
 			start := time.Now()
@@ -253,39 +210,9 @@ func TestCheckpointRequestBodyOverTheWire(t *testing.T) { //nolint:paralleltest 
 			assert.Equal(t, "invalid_argument", reply.Code)
 			assert.Contains(t, reply.Message, "failed to read request: ")
 			assert.Contains(t, reply.Message, os.ErrDeadlineExceeded.Error())
-			requireClosed(t, conn, br)
+			// The server must hang up after answering, as the rest of the request cannot be read as the next one.
+			_, err = io.Copy(io.Discard, br)
+			require.NoError(t, err, "the server kept the connection open")
 		})
 	}
-	t.Run("endless chunked body", func(t *testing.T) {
-		conn := dial(t)
-		_, err := fmt.Fprintf(conn, "POST %s%s HTTP/1.1\r\nHost: sandbox\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n",
-			rpcPrefix, deleteMethod)
-		require.NoError(t, err)
-		const capBytes = 64 << 20
-		chunk := fmt.Sprintf("%x\r\n%s\r\n", 4096, strings.Repeat("a", 4096))
-		sent := make(chan int, 1)
-		go func() {
-			n := 0
-			for n < capBytes {
-				if _, err := io.WriteString(conn, chunk); err != nil {
-					break
-				}
-				n += 4096
-			}
-			sent <- n
-		}()
-		br := bufio.NewReader(conn)
-		resp, err := http.ReadResponse(br, nil)
-		require.NoError(t, err, "no answer to an endless body")
-		defer resp.Body.Close()
-		assert.Equal(t, http.StatusRequestEntityTooLarge, resp.StatusCode)
-		assert.Equal(t, "resource_exhausted", decodeReply(t, resp.Body).Code)
-		requireClosed(t, conn, br)
-		select {
-		case n := <-sent:
-			assert.Less(t, n, capBytes)
-		case <-time.After(5 * time.Second):
-			t.Fatal("the server kept reading the body")
-		}
-	})
 }

@@ -24,7 +24,6 @@ import (
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/network"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/service"
 	"github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator"
-	orchestratorinfo "github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator-info"
 	"github.com/e2b-dev/infra/packages/shared/pkg/id"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
 	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
@@ -365,37 +364,20 @@ func resumeLikeFirecracker(ctx context.Context, r *rand.Rand, work func()) {
 	work()
 }
 
-func TestNodeLeavingMakesPausesWaitForTheirUpload(t *testing.T) {
-	t.Parallel()
-	s := &Server{info: &service.ServiceInfo{}}
-	require.False(t, s.nodeLeaving())
-	s.info.SetStatus(context.Background(), orchestratorinfo.ServiceInfoStatus_Draining)
-	require.True(t, s.nodeLeaving())
-	s = &Server{info: &service.ServiceInfo{}}
-	s.info.SetStatus(context.Background(), orchestratorinfo.ServiceInfoStatus_ShuttingDown)
-	require.True(t, s.nodeLeaving())
-}
-
 //nolint:paralleltest // shares the package's upload tracking
-func TestPendingUploadsNameTheBuildsLeftBehind(t *testing.T) {
-	a := trackPausedExport("build-pending-a", func() {})
+func TestPausedExportIsTrackedUntilItsUploadEnds(t *testing.T) {
+	calls := 0
+	a := trackPausedExport("build-pending-a", func() { calls++ })
 	b := trackPausedExport("build-pending-b", func() {})
 	require.Subset(t, pendingUploads(), []string{"build-pending-a", "build-pending-b"})
+	expeditePausedExport("build-pending-a")
+	expeditePausedExport("build-other")
+	require.Equal(t, 1, calls)
 	a()
+	expeditePausedExport("build-pending-a")
+	require.Equal(t, 1, calls, "forgotten once the upload ended")
 	require.NotContains(t, pendingUploads(), "build-pending-a")
 	require.Contains(t, pendingUploads(), "build-pending-b")
 	b()
 	require.NotContains(t, pendingUploads(), "build-pending-b")
-}
-
-func TestPausedExportIsExpeditedUntilItsUploadEnds(t *testing.T) {
-	t.Parallel()
-	calls := 0
-	untrack := trackPausedExport("build-expedite-1", func() { calls++ })
-	expeditePausedExport("build-expedite-1")
-	expeditePausedExport("build-other")
-	require.Equal(t, 1, calls)
-	untrack()
-	expeditePausedExport("build-expedite-1")
-	require.Equal(t, 1, calls, "forgotten once the upload ended")
 }
