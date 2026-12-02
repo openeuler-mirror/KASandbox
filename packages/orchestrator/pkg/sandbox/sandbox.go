@@ -2132,9 +2132,9 @@ func resumeMemoryMode(memfd, wantMinor, minor bool, privateBecause string) (mode
 
 var syncWPUnsupportedWarned sync.Once
 
-// E2B_INPLACE_SKIP_UNCHANGED=1 applies memfd-export-skip-unchanged to the in-place export. Safe as every in-place diff
-// parents the template and the union is recorded before the skip, so a skipped block is compared again next time.
-var inPlaceSkipUnchanged = os.Getenv("E2B_INPLACE_SKIP_UNCHANGED") == "1"
+// E2B_INPLACE_CHECKPOINT=1 also applies memfd-export-skip-unchanged to the in-place export. Safe as every in-place
+// diff parents the template and the union is recorded before the skip, so a skipped block is compared again next time.
+var inPlaceSkipUnchanged = os.Getenv("E2B_INPLACE_CHECKPOINT") == "1"
 
 func startExecutionSpan(ctx context.Context) (context.Context, trace.Span) {
 	parentSpan := trace.SpanFromContext(ctx)

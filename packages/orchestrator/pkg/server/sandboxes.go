@@ -2543,4 +2543,5 @@ func (s *Server) inheritParentPrefetch(ctx context.Context, sbx *sandbox.Sandbox
 // WP the dirty set comes from the pagemap RPC and applyInPlaceExportUnion keeps each export cumulative and complete; the
 // FC version gate covers only the deferred export's balloon pause API, and processMemorySnapshot defers only use_sync_wp
 // exports even if defer-memory-export flips. It takes no start slot, which would queue a burst behind its first export.
+// The switch also has the in-place export skip unchanged blocks (inPlaceSkipUnchanged in the sandbox package).
 var inPlaceCheckpointForced = os.Getenv("E2B_INPLACE_CHECKPOINT") == "1"
