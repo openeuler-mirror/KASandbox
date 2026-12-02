@@ -24,8 +24,9 @@ def register_subcommand(subparsers) -> None:
 def execute(args: argparse.Namespace) -> int:
     require_api_key()
     local_path = args.local_path.expanduser().resolve()
+    exists_message = f"Local path already exists; use --overwrite to replace it: {local_path}"
     if local_path.exists() and not args.overwrite:
-        raise ValueError(f"Local path already exists; use --overwrite to replace it: {local_path}")
+        raise ValueError(exists_message)
     local_path.parent.mkdir(parents=True, exist_ok=True)
 
     sandbox = connect_sandbox(args.sandbox_id)
@@ -36,10 +37,16 @@ def execute(args: argparse.Namespace) -> int:
     except (TypeError, ValueError):
         pass
     content = sandbox.files.read(args.remote_path, **read_options)
-    if isinstance(content, (bytes, bytearray, memoryview)):
-        local_path.write_bytes(bytes(content))
-    else:
-        local_path.write_text(str(content), encoding="utf-8")
+    mode = "w" if args.overwrite else "x"
+    try:
+        if isinstance(content, (bytes, bytearray, memoryview)):
+            with local_path.open(mode + "b") as stream:
+                stream.write(bytes(content))
+        else:
+            with local_path.open(mode, encoding="utf-8") as stream:
+                stream.write(str(content))
+    except FileExistsError as exc:
+        raise ValueError(exists_message) from exc
 
     print_json(
         {
