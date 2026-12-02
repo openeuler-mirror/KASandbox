@@ -284,12 +284,12 @@ func TestRecordExecutionDuration(t *testing.T) {
 //nolint:paralleltest // replaces package switches
 func TestSlotsAreConserved(t *testing.T) {
 	savedScope, savedAtResume := snapshotSlotScopeVM, checkpointSlotAtResume
-	savedWait, savedAdmission, savedResumeWait := startSlotWait, checkpointAdmissionWait, checkpointResumeSlotWait
+	savedAdmission, savedResumeWait := checkpointAdmissionWait, checkpointResumeSlotWait
 	t.Cleanup(func() {
 		snapshotSlotScopeVM, checkpointSlotAtResume = savedScope, savedAtResume
-		startSlotWait, checkpointAdmissionWait, checkpointResumeSlotWait = savedWait, savedAdmission, savedResumeWait
+		checkpointAdmissionWait, checkpointResumeSlotWait = savedAdmission, savedResumeWait
 	})
-	startSlotWait, checkpointAdmissionWait, checkpointResumeSlotWait = 30*time.Millisecond, 20*time.Millisecond, 20*time.Millisecond
+	checkpointAdmissionWait, checkpointResumeSlotWait = 20*time.Millisecond, 20*time.Millisecond
 	for _, scope := range []string{startingScopeCreate, startingScopeVM} {
 		for _, flags := range []struct{ scopeVM, atResume bool }{{false, false}, {true, false}, {true, true}} {
 			snapshotSlotScopeVM, checkpointSlotAtResume = flags.scopeVM, flags.atResume

@@ -6,7 +6,6 @@ import (
 	"os"
 	"strconv"
 	"sync/atomic"
-	"time"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -87,17 +86,4 @@ func (r *restoreSlot) Leave() {
 	if r.held.CompareAndSwap(true, false) {
 		r.sem.Release(1)
 	}
-}
-
-// E2B_START_SLOT_WAIT_MS bounds a create's wait for its in-flight and starting slots, so the api can place it on
-// another node; the default, acquireTimeout, is as long as the api's own deadline.
-var startSlotWait = startSlotWaitFromEnv()
-
-func startSlotWaitFromEnv() time.Duration {
-	ms, err := strconv.Atoi(os.Getenv("E2B_START_SLOT_WAIT_MS"))
-	if err != nil || ms <= 0 {
-		return acquireTimeout
-	}
-
-	return time.Duration(ms) * time.Millisecond
 }

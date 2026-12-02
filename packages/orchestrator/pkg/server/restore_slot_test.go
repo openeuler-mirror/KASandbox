@@ -99,25 +99,10 @@ func TestCheckpointResumeSlotResumesWithoutASlot(t *testing.T) {
 	require.False(t, inflight.TryAcquire(1))
 }
 
-//nolint:paralleltest // mutates process env
-func TestStartSlotWaitFromEnv(t *testing.T) {
-	for env, want := range map[string]time.Duration{
-		"":      acquireTimeout,
-		"15000": 15 * time.Second,
-		"0":     acquireTimeout,
-		"-5":    acquireTimeout,
-		"15s":   acquireTimeout,
-	} {
-		t.Setenv("E2B_START_SLOT_WAIT_MS", env)
-		require.Equal(t, want, startSlotWaitFromEnv(), "E2B_START_SLOT_WAIT_MS=%q", env)
-	}
-}
-
-//nolint:paralleltest // replaces startSlotWait
-func TestCreateSlotsWaitAtMostStartSlotWait(t *testing.T) {
-	saved := startSlotWait
-	startSlotWait = 200 * time.Millisecond
-	t.Cleanup(func() { startSlotWait = saved })
+// Both waits end with the caller's deadline, here before acquireTimeout.
+func TestCreateSlotsWaitAtMostTheDeadline(t *testing.T) {
+	t.Parallel()
+	const wait = 200 * time.Millisecond
 	for _, snapshot := range []bool{false, true} {
 		starting, err := utils.NewAdjustableSemaphore(1)
 		require.NoError(t, err)
@@ -125,11 +110,13 @@ func TestCreateSlotsWaitAtMostStartSlotWait(t *testing.T) {
 		inflight, err := utils.NewAdjustableSemaphore(2)
 		require.NoError(t, err)
 		s := &Server{startingSandboxes: starting, inflightCreates: inflight}
+		ctx, cancel := context.WithTimeout(t.Context(), wait)
 		start := time.Now()
-		_, _, err = s.acquireCreateSlots(context.Background(), snapshot)
+		_, _, err = s.acquireCreateSlots(ctx, snapshot)
+		cancel()
 		require.Equal(t, codes.ResourceExhausted, status.Code(err), "snapshot=%v", snapshot)
 		took := time.Since(start)
-		require.GreaterOrEqual(t, took, startSlotWait)
+		require.GreaterOrEqual(t, took, wait)
 		require.Less(t, took, 5*time.Second)
 		require.True(t, inflight.TryAcquire(2), "the in-flight slot was given back")
 	}
@@ -139,8 +126,10 @@ func TestCreateSlotsWaitAtMostStartSlotWait(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, inflight.TryAcquire(1))
 	s := &Server{startingSandboxes: starting, inflightCreates: inflight}
+	ctx, cancel := context.WithTimeout(t.Context(), wait)
+	defer cancel()
 	start := time.Now()
-	_, _, err = s.acquireCreateSlots(context.Background(), true)
+	_, _, err = s.acquireCreateSlots(ctx, true)
 	require.Equal(t, codes.ResourceExhausted, status.Code(err))
 	require.Less(t, time.Since(start), 5*time.Second)
 	require.True(t, starting.TryAcquire(1), "no starting slot was taken")

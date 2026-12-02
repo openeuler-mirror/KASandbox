@@ -2335,9 +2335,9 @@ func envdUpgradeDeclineReason(sentUser string, workdirWithheld, envdPreserves bo
 }
 
 // acquireCreateSlots takes an in-flight slot first, so no request holds a starting slot while waiting for one, then a
-// starting slot scoped by MAX_STARTING_INSTANCES_SCOPE and E2B_SNAPSHOT_SLOT_SCOPE_VM; the two waits share startSlotWait.
+// starting slot scoped by MAX_STARTING_INSTANCES_SCOPE and E2B_SNAPSHOT_SLOT_SCOPE_VM; both waits share acquireTimeout.
 func (s *Server) acquireCreateSlots(ctx context.Context, snapshot bool) (context.Context, func(), error) {
-	waitCtx, cancelWait := context.WithTimeout(ctx, startSlotWait)
+	waitCtx, cancelWait := context.WithTimeout(ctx, acquireTimeout)
 	defer cancelWait()
 	releaseInflight, err := s.acquireInflightCreate(waitCtx)
 	if err != nil {
