@@ -583,7 +583,6 @@ func (e *Engine) GetContainerEvents(context.Context, *runtime.GetEventsRequest, 
 	return nil, unimplemented("GetContainerEvents")
 }
 
-const podNetworkCleanupTimeout = 30 * time.Second
 const runtimeManagedNetworkMode = "runtime-managed"
 
 // validatePodPorts 允许 containerPort 声明，但拒绝额外宿主端口绑定。
