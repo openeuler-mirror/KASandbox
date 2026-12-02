@@ -1650,19 +1650,11 @@ func (f *Factory) resumeSandbox(
 	}()
 
 	// Slot initialization
-	slotPool, slotNetwork := f.networkPool, config.Network
-	if ropts.denyEgress && network.HarvestDeniedSlots() {
-		// A deny-egress throwaway takes a slot of the pool's deny-egress queue without the original's rules
-		// (E2B_HARVEST_DENIED_SLOTS): the deny-egress chain replaces them all.
-		slotNetwork = nil
-		if p, ok := slotPool.(*network.Pool); ok {
-			slotPool = deniedFirstPool{p}
-		}
-	}
+	slotPool := f.networkPool
 	if throwawaySlotReturnNow && ropts.skipLiveRegistration {
 		slotPool = noReturnDelayPool{slotPool}
 	}
-	ipsPromise := getNetworkSlot(ctx, slotPool, f.config.NetworkConfig, cleanup, slotNetwork, config.RuntimeNetwork, f.Sandboxes.NetworkReleased, runtime.SandboxType.EgressClass())
+	ipsPromise := getNetworkSlot(ctx, slotPool, f.config.NetworkConfig, cleanup, config.Network, config.RuntimeNetwork, f.Sandboxes.NetworkReleased, runtime.SandboxType.EgressClass())
 
 	// Rootfs initialization
 	overlayPromise := utils.NewPromise(func() (rootfs.Provider, error) {
@@ -1737,7 +1729,7 @@ func (f *Factory) resumeSandbox(
 	// envd init nor any briefly unfrozen workload can egress while it runs. This
 	// must happen before fcHandle.Resume below — denying on the returned handle
 	// would be too late, as ResumeSandbox blocks until envd init has completed.
-	if ropts.denyEgress && !ips.EgressDenied() {
+	if ropts.denyEgress {
 		if err := ips.DenyEgress(ctx); err != nil {
 			return nil, fmt.Errorf("failed to deny egress for resumed sandbox: %w", err)
 		}
@@ -4568,15 +4560,6 @@ func getNetworkSlot(
 
 		return slot, nil
 	})
-}
-
-// deniedFirstPool takes slots from the pool's deny-egress queue first; a throwaway passes no network config to Get.
-type deniedFirstPool struct {
-	*network.Pool
-}
-
-func (p deniedFirstPool) Get(ctx context.Context, _ *orchestrator.SandboxNetworkConfig, class network.EgressClass) (*network.Slot, error) {
-	return p.GetDenied(ctx, class)
 }
 
 type noReturnDelayPool struct {

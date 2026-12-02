@@ -13,8 +13,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-
-	"github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator"
 )
 
 type fakeStorage struct {
@@ -302,121 +300,6 @@ func TestShouldIsolateNetNSDir(t *testing.T) {
 	}
 }
 
-// newDeniedTestPool is a pool with a deny-egress queue of one slot; it leaves /run/netns alone.
-func newDeniedTestPool(storage *fakeStorage) *Pool {
-	pool := NewPool(2, 4, storage, Config{IsolateNetNSDir: "false"})
-	pool.deniedSlots = make(chan *Slot, 1)
-
-	return pool
-}
-
-// newDeniedTestSlot is a slot as a throwaway leaves it after DenyEgress.
-func newDeniedTestSlot(idx int) *Slot {
-	slot := newTestSlot(idx)
-	slot.firewallCustomRules.Store(true)
-	slot.egressDenied.Store(true)
-
-	return slot
-}
-
-// A reset would fail on this slot without a netns and clean it up, releasing it to the storage.
-func TestRecycle_QueuesADeniedSlotWithoutReset(t *testing.T) {
-	t.Parallel()
-	storage := &fakeStorage{}
-	pool := newDeniedTestPool(storage)
-	slot := newDeniedTestSlot(1)
-	require.NoError(t, pool.recycle(t.Context(), slot))
-	require.Len(t, pool.deniedSlots, 1)
-	assert.Same(t, slot, <-pool.deniedSlots)
-	assert.Empty(t, pool.reusedSlots)
-	assert.True(t, slot.firewallCustomRules.Load(), "a queued slot must still be reset if it goes to the reused pool")
-	assert.Zero(t, storage.released.Load())
-}
-
-func TestRecycle_KeepsOtherSlotsOutOfTheDeniedQueue(t *testing.T) {
-	t.Parallel()
-	pool := newDeniedTestPool(&fakeStorage{})
-	slot := newTestSlot(1)
-	require.NoError(t, pool.recycle(t.Context(), slot))
-	assert.Empty(t, pool.deniedSlots)
-	require.Len(t, pool.reusedSlots, 1)
-	assert.Same(t, slot, <-pool.reusedSlots)
-}
-
-func TestTryQueueDenied(t *testing.T) {
-	t.Parallel()
-	t.Run("queue full", func(t *testing.T) {
-		t.Parallel()
-		pool := newDeniedTestPool(&fakeStorage{})
-		pool.deniedSlots <- newDeniedTestSlot(1)
-		queued, cause := pool.tryReuse(t.Context(), newDeniedTestSlot(2), pool.deniedSlots)
-		assert.False(t, queued)
-		assert.NoError(t, cause)
-		assert.Len(t, pool.deniedSlots, 1)
-	})
-	t.Run("pool closed", func(t *testing.T) {
-		t.Parallel()
-		pool := newDeniedTestPool(&fakeStorage{})
-		pool.closed = true
-		queued, cause := pool.tryReuse(t.Context(), newDeniedTestSlot(1), pool.deniedSlots)
-		assert.False(t, queued)
-		require.ErrorIs(t, cause, ErrClosed)
-		assert.Empty(t, pool.deniedSlots)
-	})
-}
-
-func TestGetDenied_TakesTheQueuedSlotFirst(t *testing.T) {
-	t.Parallel()
-	pool := newDeniedTestPool(&fakeStorage{})
-	denied, reused := newDeniedTestSlot(1), newTestSlot(2)
-	pool.deniedSlots <- denied
-	pool.reusedSlots <- reused
-	got, err := pool.GetDenied(t.Context(), EgressClassSandbox)
-	require.NoError(t, err)
-	assert.Same(t, denied, got)
-	assert.True(t, got.EgressDenied())
-	assert.Len(t, pool.reusedSlots, 1)
-}
-
-func TestGetDenied_FallsBackToGet(t *testing.T) {
-	t.Parallel()
-	pool := newDeniedTestPool(&fakeStorage{})
-	reused := newTestSlot(2)
-	pool.reusedSlots <- reused
-	got, err := pool.GetDenied(t.Context(), EgressClassSandbox)
-	require.NoError(t, err)
-	assert.Same(t, reused, got)
-	assert.False(t, got.EgressDenied())
-}
-
-func TestGet_SkipsTheDeniedQueue(t *testing.T) {
-	t.Parallel()
-	pool := newDeniedTestPool(&fakeStorage{})
-	pool.deniedSlots <- newDeniedTestSlot(1)
-	close(pool.newSlots)
-	_, err := pool.Get(t.Context(), nil, EgressClassSandbox)
-	require.ErrorIs(t, err, ErrClosed)
-	assert.Len(t, pool.deniedSlots, 1)
-}
-
-func TestDeniedSlotsSize(t *testing.T) {
-	// Not parallel: mutates process env.
-	tests := []struct {
-		env  string
-		want int
-	}{
-		{env: "", want: defaultDeniedSlotsSize},
-		{env: "32", want: 32},
-		{env: "0", want: defaultDeniedSlotsSize},
-		{env: "-1", want: defaultDeniedSlotsSize},
-		{env: "x", want: defaultDeniedSlotsSize},
-	}
-	for _, tt := range tests {
-		t.Setenv("E2B_HARVEST_MAX_CONCURRENT", tt.env)
-		assert.Equal(t, tt.want, deniedSlotsSize(), "E2B_HARVEST_MAX_CONCURRENT=%q", tt.env)
-	}
-}
-
 // The slots have no namespace and are recycled without a reset; the namespace work is for the root tests on a host.
 func TestPoolConservesSlotsUnderLoad(t *testing.T) {
 	t.Parallel()
@@ -431,7 +314,6 @@ func TestPoolConservesSlotsUnderLoad(t *testing.T) {
 		return nil
 	}}
 	pool := NewPool(1, total, storage, Config{IsolateNetNSDir: "false"})
-	pool.deniedSlots = make(chan *Slot, 8)
 	close(pool.newSlots) // as Populate leaves it; every slot comes from the reused pool
 	for i := range total {
 		pool.reusedSlots <- newTestSlot(i)
@@ -448,13 +330,7 @@ func TestPoolConservesSlotsUnderLoad(t *testing.T) {
 				default:
 				}
 				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Millisecond)
-				get := pool.Get
-				if r.IntN(4) == 0 {
-					get = func(ctx context.Context, _ *orchestrator.SandboxNetworkConfig, class EgressClass) (*Slot, error) {
-						return pool.GetDenied(ctx, class)
-					}
-				}
-				slot, err := get(ctx, nil, EgressClassSandbox)
+				slot, err := pool.Get(ctx, nil, EgressClassSandbox)
 				cancel()
 				if err != nil {
 					continue
@@ -475,5 +351,4 @@ func TestPoolConservesSlotsUnderLoad(t *testing.T) {
 		require.Equal(t, 1, n, "slot %d released once", idx)
 	}
 	require.Empty(t, pool.reusedSlots)
-	require.Empty(t, pool.deniedSlots)
 }

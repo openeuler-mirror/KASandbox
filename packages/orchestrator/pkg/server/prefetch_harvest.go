@@ -5,9 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"os"
 	"slices"
-	"strconv"
 	"sync"
 	"time"
 
@@ -167,23 +165,8 @@ type prefetchHarvester struct {
 	persistBudget time.Duration
 }
 
-// E2B_HARVEST_MAX_CONCURRENT=N gives the prefetch harvest a semaphore of its own instead of the starting slots, which
-// its throwaway resume would hold until stopped, queueing the resumes after a burst of pauses behind it.
-var harvestSem = func() *utils.AdjustableSemaphore {
-	n, err := strconv.Atoi(os.Getenv("E2B_HARVEST_MAX_CONCURRENT"))
-	if err != nil || n <= 0 {
-		return nil
-	}
-	sem, err := utils.NewAdjustableSemaphore(int64(n))
-	if err != nil {
-		return nil
-	}
-
-	return sem
-}()
-
 func (s *Server) newPrefetchHarvester() *prefetchHarvester {
-	h := &prefetchHarvester{
+	return &prefetchHarvester{
 		resumer:   factoryResumer{factory: s.sandboxFactory},
 		templates: s.templateCache,
 		uploadMetadata: func(ctx context.Context, meta metadata.Template, objectMetadata storage.ObjectMetadata) error {
@@ -192,12 +175,6 @@ func (s *Server) newPrefetchHarvester() *prefetchHarvester {
 		acquire: s.waitForAcquire,
 		release: func() { s.startingSandboxes.Release(1) },
 	}
-	if harvestSem != nil {
-		h.acquire = func(ctx context.Context) error { return harvestSem.Acquire(ctx, 1) }
-		h.release = func() { harvestSem.Release(1) }
-	}
-
-	return h
 }
 
 // harvestResumePrefetchAsync records a resume page-fault trace for a freshly

@@ -6,8 +6,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
-	"strconv"
 	"sync"
 	"time"
 
@@ -28,24 +26,6 @@ const (
 	// to let inflight requests on the previous sandbox drain and reduce reuse churn.
 	ReturnDelay = 3 * time.Second
 )
-
-// harvestDeniedSlots keeps the slots of harvest throwaways in their deny-egress state from one throwaway to the next.
-var harvestDeniedSlots = os.Getenv("E2B_HARVEST_DENIED_SLOTS") == "1"
-
-// HarvestDeniedSlots reports whether E2B_HARVEST_DENIED_SLOTS is on.
-func HarvestDeniedSlots() bool { return harvestDeniedSlots }
-
-const defaultDeniedSlotsSize = 64
-
-// deniedSlotsSize is the capacity of the deny-egress queue: one slot per harvest that may run at once.
-func deniedSlotsSize() int {
-	n, err := strconv.Atoi(os.Getenv("E2B_HARVEST_MAX_CONCURRENT"))
-	if err != nil || n <= 0 {
-		return defaultDeniedSlotsSize
-	}
-
-	return n
-}
 
 var (
 	meter = otel.Meter("github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/network")
@@ -266,8 +246,6 @@ type Pool struct {
 	newSlots    chan *Slot
 	reusedSlots chan *Slot
 
-	// deniedSlots holds slots that still deny egress, for the next throwaway; nil without E2B_HARVEST_DENIED_SLOTS.
-	deniedSlots chan *Slot
 	// returnsWG tracks in-flight asynchronous slot returns; Close waits for
 	// it before draining the pool.
 	returnsWG sync.WaitGroup
@@ -293,18 +271,12 @@ func NewPool(newSlotsPoolSize, reusedSlotsPoolSize int, slotStorage Storage, con
 	newSlots := make(chan *Slot, max(newSlotsPoolSize-1, 0))
 	reusedSlots := make(chan *Slot, max(reusedSlotsPoolSize, 0))
 
-	var deniedSlots chan *Slot
-	if harvestDeniedSlots {
-		deniedSlots = make(chan *Slot, deniedSlotsSize())
-	}
-
 	return &Pool{
 		config:       config,
 		done:         make(chan struct{}),
 		newSlotsSize: max(newSlotsPoolSize, 0),
 		newSlots:     newSlots,
 		reusedSlots:  reusedSlots,
-		deniedSlots:  deniedSlots,
 		slotStorage:  slotStorage,
 	}
 }
@@ -447,13 +419,9 @@ func (p *Pool) releaseWarmSlot() {
 	p.warmMu.Unlock()
 }
 
+// Get takes a slot for a tenant. A slot handed to a tenant without rules releases its sticky firewall socket: the next
+// commit to its namespace is at the earliest the tenant's own update or the next tenant's Get.
 func (p *Pool) Get(ctx context.Context, network *orchestrator.SandboxNetworkConfig, class EgressClass) (*Slot, error) {
-	return p.get(ctx, network, class, true)
-}
-
-// get is Get; with releaseIdle, a slot handed to a tenant without rules releases its sticky firewall socket: the
-// next commit to its namespace is at the earliest the tenant's own update or the next tenant's Get.
-func (p *Pool) get(ctx context.Context, network *orchestrator.SandboxNetworkConfig, class EgressClass, releaseIdle bool) (*Slot, error) {
 	var slot *Slot
 
 	select {
@@ -507,7 +475,7 @@ func (p *Pool) get(ctx context.Context, network *orchestrator.SandboxNetworkConf
 	}
 
 	// ConfigureInternet marks custom rules before it commits them.
-	if releaseIdle && stickyConnActive() && slot.Firewall != nil && !slot.firewallCustomRules.Load() {
+	if stickyConnActive() && slot.Firewall != nil && !slot.firewallCustomRules.Load() {
 		slot.Firewall.releaseSticky()
 	}
 
@@ -526,33 +494,6 @@ func (p *Pool) configureSlot(ctx context.Context, slot *Slot, network *orchestra
 	}
 
 	return nil
-}
-
-// GetDenied gets a slot for a throwaway that denies all egress: one from the deny-egress queue if any, which needs no
-// nftables commit, or else one without user rules like Get, on which the caller denies egress (see Slot.EgressDenied).
-func (p *Pool) GetDenied(ctx context.Context, class EgressClass) (*Slot, error) {
-	select {
-	case <-p.done:
-		return nil, ErrClosed
-	case slot := <-p.deniedSlots:
-		acquiredSlots.Add(ctx, 1, metric.WithAttributes(attribute.String("pool", "denied")))
-		telemetry.ReportEvent(ctx, "deny-egress network slot")
-		// The rules stay; only the DSCP class can differ between tenants.
-		if err := slot.applyEgressDSCP(ctx, p.config.EgressDSCP(class)); err != nil {
-			// Never handed out, so nobody listens for the release notification.
-			if rerr := p.ReturnAsync(context.WithoutCancel(ctx), slot, func(context.Context, string) {}, 0); rerr != nil {
-				logger.L().Error(ctx, "failed to return slot to the pool", zap.Error(rerr), zap.Int("slot_index", slot.Idx))
-			}
-
-			return nil, fmt.Errorf("error setting slot egress DSCP for %s: %w", class, err)
-		}
-
-		return slot, nil
-	default:
-	}
-
-	// The caller commits the deny-egress rules right away, so the slot keeps its sticky firewall socket.
-	return p.get(ctx, nil, class, false)
 }
 
 // returnSlot recycles a slot that was used by a sandbox. It waits returnDelay
@@ -630,25 +571,13 @@ func (p *Pool) recycle(ctx context.Context, slot *Slot) error {
 		return p.cleanupWith(ctx, slot, fmt.Errorf("error resetting slot egress DSCP: %w", err))
 	}
 
-	// A slot that still denies egress waits for the next throwaway; a full queue resets it as usual.
-	if p.deniedSlots != nil && slot.EgressDenied() {
-		// Once queued, the slot can be taken at once.
-		slot.holdTap(ctx)
-		queued, cause := p.tryReuse(ctx, slot, p.deniedSlots)
-		if queued {
-			return nil
-		}
-		if cause != nil {
-			return p.cleanupWith(ctx, slot, cause)
-		}
-	}
 	if err := slot.ResetInternet(ctx); err != nil {
 		return p.cleanupWith(ctx, slot, fmt.Errorf("error resetting slot internet access: %w", err))
 	}
 	// Starts that open the TAP by name, such as template builds, drop the held queue; hold it again on the way back.
 	slot.holdTap(ctx)
 
-	reused, cause := p.tryReuse(ctx, slot, p.reusedSlots)
+	reused, cause := p.tryReuse(ctx, slot)
 	if reused {
 		return nil
 	}
@@ -661,8 +590,7 @@ func (p *Pool) recycle(ctx context.Context, slot *Slot) error {
 // with Close's Lock so a send can never race the drain; cleanup stays
 // outside the lock so Close is never pinned by slow iptables/netlink
 // teardown.
-// With p.deniedSlots as slots it queues a slot that still denies egress instead.
-func (p *Pool) tryReuse(ctx context.Context, slot *Slot, slots chan *Slot) (reused bool, cause error) {
+func (p *Pool) tryReuse(ctx context.Context, slot *Slot) (reused bool, cause error) {
 	p.closeMu.RLock()
 	defer p.closeMu.RUnlock()
 
@@ -675,11 +603,9 @@ func (p *Pool) tryReuse(ctx context.Context, slot *Slot, slots chan *Slot) (reus
 		return false, ctx.Err()
 	case <-p.done:
 		return false, ErrClosed
-	case slots <- slot:
+	case p.reusedSlots <- slot:
 		returnedSlotCounter.Add(ctx, 1)
-		if slots == p.reusedSlots {
-			reusableSlotsAvailableCounter.Add(ctx, 1)
-		}
+		reusableSlotsAvailableCounter.Add(ctx, 1)
 
 		return true, nil
 	default:
@@ -748,8 +674,6 @@ drain:
 		select {
 		case slot := <-p.reusedSlots:
 			reusableSlotsAvailableCounter.Add(ctx, -1)
-			slots = append(slots, slot)
-		case slot := <-p.deniedSlots:
 			slots = append(slots, slot)
 		default:
 			break drain

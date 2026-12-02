@@ -59,7 +59,6 @@ var switchSpecs = map[string]switchSpec{
 	"E2B_FW_STICKY_CONN":            {kind: kindOne, needs: []string{"E2B_FW_PER_OP_CONN"}},
 	"E2B_FW_STICKY_CT_FLUSH":        {kind: kindOne, needs: []string{"E2B_FW_STICKY_CONN"}},
 	"E2B_FW_CLOSE_GATE":             {kind: kindOne, needs: []string{"E2B_FW_PER_OP_CONN"}},
-	"E2B_HARVEST_DENIED_SLOTS":      {kind: kindOne},
 	"E2B_THROWAWAY_SLOT_RETURN_NOW": {kind: kindOne},
 	// NBD rootfs
 	"E2B_NBD_ASYNC_TEARDOWN":   {kind: kindOne},
@@ -89,7 +88,6 @@ var switchSpecs = map[string]switchSpec{
 	"E2B_CHECKPOINT_EARLY_UPLOAD":    {kind: kindOne},
 	"E2B_CHECKPOINT_EXPEDITE_EXPORT": {kind: kindOne, needs: []string{"E2B_SKIP_UNCHANGED_MAX_BLOCKS"}},
 	"E2B_INHERIT_PREFETCH":           {kind: kindEnum, values: []string{"checkpoint", "pause", "all"}},
-	"E2B_HARVEST_MAX_CONCURRENT":     {kind: kindInt},
 	"E2B_HARVEST_FAULT_ONLY":         {kind: kindOne},
 	// Read by Firecracker
 	"FC_SNAPSHOT_SKIP_FSYNC": {kind: kindOne},

@@ -344,7 +344,7 @@ func runRandomStart(s *Server, r *rand.Rand) {
 			resumeLikeFirecracker(ctx, r, work)
 		}
 		release()
-	default: // a starting slot taken alone, as the harvest without its own semaphore
+	default: // a starting slot taken alone, as the prefetch harvest takes it
 		if err := s.waitForAcquire(ctx); err != nil {
 			return
 		}

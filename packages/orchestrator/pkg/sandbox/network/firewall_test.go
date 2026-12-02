@@ -200,7 +200,7 @@ func TestStickyConn_KeptFromFirstRuleChangeToTableDelete(t *testing.T) { //nolin
 func TestStickyConn_ReleasedForATenantWithoutRules(t *testing.T) { //nolint:paralleltest // sets package switches; nftables.Conn.AddSet bumps a package-global set ID without locking
 	setFWSwitches(t, fwSwitches{perOp: true, sticky: true, gate: true})
 	f := useFakeNftConns(t)
-	pool := newDeniedTestPool(&fakeStorage{})
+	pool := NewPool(2, 4, &fakeStorage{}, Config{IsolateNetNSDir: "false"})
 	// The last tenant had rules, so the slot holds its sticky conn (1).
 	slot := newTestSlot(1)
 	slot.Firewall = newFakeFirewall(t)
@@ -218,17 +218,6 @@ func TestStickyConn_ReleasedForATenantWithoutRules(t *testing.T) { //nolint:para
 	assert.Same(t, f.conn(2), slot.Firewall.sticky)
 	assert.Positive(t, f.sent(2))
 	assert.Nil(t, slot.Firewall.pendingClose, "the commit did not consume the finished release")
-	throwaway := newTestSlot(2)
-	throwaway.Firewall = newFakeFirewall(t)
-	require.NoError(t, throwaway.Firewall.DenyEgress(t.Context()))
-	sticky := throwaway.Firewall.sticky
-	require.NotNil(t, sticky)
-	pool.reusedSlots <- throwaway
-	got, err = pool.GetDenied(t.Context(), EgressClassSandbox)
-	require.NoError(t, err)
-	require.Same(t, throwaway, got)
-	assert.Same(t, sticky, throwaway.Firewall.sticky)
-	assert.Nil(t, throwaway.Firewall.pendingClose)
 }
 
 func TestStickyConn_ReleasedWhenACommitFails(t *testing.T) { //nolint:paralleltest // sets package switches; nftables.Conn.AddSet bumps a package-global set ID without locking
@@ -277,7 +266,7 @@ func TestStickyConn_SwitchesOff(t *testing.T) { //nolint:paralleltest // sets pa
 		assert.Nil(t, fw.pendingClose)
 		slot := newTestSlot(1)
 		slot.Firewall = fw
-		pool := newDeniedTestPool(&fakeStorage{})
+		pool := NewPool(2, 4, &fakeStorage{}, Config{IsolateNetNSDir: "false"})
 		pool.reusedSlots <- slot
 		_, err := pool.Get(t.Context(), nil, EgressClassSandbox)
 		require.NoError(t, err)
