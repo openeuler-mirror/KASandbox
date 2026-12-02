@@ -1249,7 +1249,7 @@ type resumeOptions struct {
 	// pre-/init auth window after the upgrade re-exec. Unlike skipLiveRegistration
 	// the sandbox IS meant to go live — just later.
 	deferMarkRunning bool
-	// nodeMirror reads the template memory through the per-node mirror (E2B_NUMA_TEMPLATE_MIRROR).
+	// nodeMirror reads the template memory through the per-node mirror (E2B_SLOT_DISABLE_IPV6).
 	nodeMirror bool
 	// attempt counts the attempts of ResumeSandbox from 0 (see retryFCStart).
 	attempt int

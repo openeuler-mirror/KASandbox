@@ -65,7 +65,6 @@ var switchSpecs = map[string]switchSpec{
 	// Guest memory and the memfd export
 	"E2B_UFFD_MINOR_MAX_STARTING":   {kind: kindInt},
 	"E2B_UFFD_PREFETCH_COPIERS":     {kind: kindInt},
-	"E2B_NUMA_TEMPLATE_MIRROR":      {kind: kindOne},
 	"E2B_NUMA_SPREAD_WORKERS":       {kind: kindOne},
 	"E2B_MEMFD_COPY_PWRITE":         {kind: kindOne},
 	"E2B_SKIP_UNCHANGED_MAX_BLOCKS": {kind: kindInt},
