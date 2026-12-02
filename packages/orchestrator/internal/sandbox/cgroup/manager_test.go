@@ -397,3 +397,20 @@ func TestCgroupHandleLifetimePeak(t *testing.T) {
 	cmd.Process.Kill()
 	cmd.Wait()
 }
+
+func TestRemoveStaleSandboxCgroups(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	require.NoError(t, os.Mkdir(filepath.Join(root, "sbx-stale"), 0o755))
+	// A non-empty directory stands in for a cgroup that still has processes: rmdir fails and it must be kept.
+	require.NoError(t, os.Mkdir(filepath.Join(root, "sbx-busy"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(root, "sbx-busy", "cgroup.procs"), []byte("1"), 0o644))
+	require.NoError(t, os.Mkdir(filepath.Join(root, "other"), 0o755))
+
+	removeStaleSandboxCgroups(context.Background(), root)
+
+	assert.NoDirExists(t, filepath.Join(root, "sbx-stale"))
+	assert.DirExists(t, filepath.Join(root, "sbx-busy"))
+	assert.DirExists(t, filepath.Join(root, "other"))
+}

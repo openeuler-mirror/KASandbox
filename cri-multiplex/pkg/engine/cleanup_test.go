@@ -409,3 +409,32 @@ func TestCreateE2BSandboxDuplicateWaitsForLeader(t *testing.T) {
 		t.Fatalf("follower did not reuse leader result, blocked for %v", elapsed)
 	}
 }
+
+// A pod whose state could not be persisted keeps running, so its CNI lease stays in use.
+func TestCNILeaseOwnersIncludeTrackedPods(t *testing.T) {
+	store := newCleanupTestStore(t)
+	if err := store.SaveE2BPod(E2BPodState{SandboxID: "e2b-stored", CNIRecord: &CNIRecord{SandboxID: "e2b-stored"}}); err != nil {
+		t.Fatal(err)
+	}
+	e := &grpcE2BEngine{tracker: newPodTracker()}
+	e.tracker.Add("e2b-live", &podInfo{sandboxID: "e2b-live", state: stateRunning, cniRecord: &CNIRecord{SandboxID: "e2b-live"}})
+	e.tracker.Add("e2b-no-cni", &podInfo{sandboxID: "e2b-no-cni", state: stateRunning})
+	a := &AndroidEngine{pods: map[string]*AndroidSandboxRecord{
+		"android-live": {CNIRecord: &CNIRecord{SandboxID: "android-live"}},
+	}}
+	m := &CleanupManager{stateStore: store, e2b: e, android: a}
+
+	owners, err := m.cniLeaseOwners()
+	if err != nil {
+		t.Fatalf("cniLeaseOwners: %v", err)
+	}
+	want := map[string]bool{"e2b-stored": true, "e2b-live": true, "android-live": true}
+	if len(owners) != len(want) {
+		t.Fatalf("owners = %v, want %v", owners, want)
+	}
+	for id := range want {
+		if !owners[id] {
+			t.Fatalf("owners = %v, want %v", owners, want)
+		}
+	}
+}

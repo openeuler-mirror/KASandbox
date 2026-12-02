@@ -411,8 +411,11 @@ func (p *Pool) createProxyNetworkSlot(ctx context.Context) (*Slot, error) {
 
 	err = ips.CreateNetwork(ctx)
 	if err != nil {
+		// Same as createNetworkSlot: a partially created network (netns bind mount, veth, iptables rules) must be
+		// removed before the slot index is released, or it accumulates.
+		removeErr := ips.RemoveNetwork()
 		releaseErr := p.slotStorage.Release(ips)
-		err = errors.Join(err, releaseErr)
+		err = errors.Join(err, removeErr, releaseErr)
 
 		return nil, fmt.Errorf("failed to create egress-proxy network: %w", err)
 	}
@@ -632,11 +635,13 @@ func (p *Pool) Discard(ctx context.Context, slot *Slot) error {
 }
 
 func (p *Pool) Return(ctx context.Context, slot *Slot) error {
+	// A slot that cannot go back to the pool is torn down and released; dropping it would leak its netns, veth,
+	// iptables rules and slot index until the next restart.
 	select {
 	case <-ctx.Done():
-		return ctx.Err()
+		return errors.Join(ctx.Err(), p.cleanup(context.WithoutCancel(ctx), slot))
 	case <-p.done:
-		return ErrClosed
+		return errors.Join(ErrClosed, p.cleanup(context.WithoutCancel(ctx), slot))
 	default:
 	}
 
@@ -654,12 +659,17 @@ func (p *Pool) Return(ctx context.Context, slot *Slot) error {
 		return fmt.Errorf("error resetting slot internet access: %w", err)
 	}
 
+	return p.putBack(ctx, p.reusedSlots, slot)
+}
+
+// putBack offers a reset slot to the reuse channel ch. A slot that cannot go back is torn down and released.
+func (p *Pool) putBack(ctx context.Context, ch chan *Slot, slot *Slot) error {
 	select {
 	case <-ctx.Done():
-		return ctx.Err()
+		return errors.Join(ctx.Err(), p.cleanup(context.WithoutCancel(ctx), slot))
 	case <-p.done:
-		return ErrClosed
-	case p.reusedSlots <- slot:
+		return errors.Join(ErrClosed, p.cleanup(context.WithoutCancel(ctx), slot))
+	case ch <- slot:
 		returnedSlotCounter.Add(ctx, 1)
 		reusableSlotsAvailableCounter.Add(ctx, 1)
 	default:
@@ -667,9 +677,29 @@ func (p *Pool) Return(ctx context.Context, slot *Slot) error {
 		if err != nil {
 			return fmt.Errorf("failed to return slot '%d': %w", slot.Idx, err)
 		}
+
+		return nil
 	}
 
-	return nil
+	// Close drains ch only once, so a slot sent after that is never read again. Whoever sends one after the pool
+	// closed takes what is left in ch back out and releases it.
+	select {
+	case <-p.done:
+	default:
+		return nil
+	}
+
+	var errs []error
+	for {
+		select {
+		case s := <-ch:
+			if err := p.cleanup(context.WithoutCancel(ctx), s); err != nil {
+				errs = append(errs, fmt.Errorf("failed to release slot '%d' returned after close: %w", s.Idx, err))
+			}
+		default:
+			return errors.Join(errs...)
+		}
+	}
 }
 
 // returnEgressProxySlot strips the per-sandbox pieces of a proxy slot — the
@@ -698,22 +728,7 @@ func (p *Pool) returnEgressProxySlot(ctx context.Context, slot *Slot) error {
 		return fmt.Errorf("error resetting slot internet access, slot discarded: %w", err)
 	}
 
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-p.done:
-		return ErrClosed
-	case p.proxyReusedSlots <- slot:
-		returnedSlotCounter.Add(ctx, 1)
-		reusableSlotsAvailableCounter.Add(ctx, 1)
-	default:
-		err := p.cleanup(ctx, slot)
-		if err != nil {
-			return fmt.Errorf("failed to return slot '%d': %w", slot.Idx, err)
-		}
-	}
-
-	return nil
+	return p.putBack(ctx, p.proxyReusedSlots, slot)
 }
 
 func (p *Pool) cleanup(ctx context.Context, slot *Slot) error {
@@ -778,7 +793,7 @@ func (p *Pool) Close(ctx context.Context) error {
 	// reusedSlots 系列无人 close（ReleaseSlot 的回收发送是常态路径），这里也
 	// 绝不能 close：Close 期间存活沙箱仍可能并发 ReleaseSlot，其 select 中
 	// done 与「向已关闭 channel 发送」同时 ready 时随机命中后者即 panic。
-	// 非阻塞排空即可；排空完成后才落入 channel 的槽位随进程退出丢弃。
+	// Drain without blocking; a slot sent after the drain is released by its sender, see putBack.
 	drain := func(ch chan *Slot) {
 		for {
 			select {

@@ -201,6 +201,22 @@ func (e *grpcE2BEngine) cleanupStaleCNIPool() {
 	if prefix == "" {
 		prefix = "e2b-"
 	}
+	// A sandbox that took an entry from the pool keeps the pool netns name, and it survives a restart of this
+	// process; its network must not be torn down here.
+	inUse := map[string]bool{}
+	if e.stateStore != nil {
+		pods, err := e.stateStore.LoadE2BPods()
+		if err != nil {
+			log.Printf("[GrpcE2BEngine] WARNING: skip stale CNI pool cleanup, load pod state: %v", err)
+			return
+		}
+		for _, pod := range pods {
+			if pod.CNIRecord != nil {
+				inUse[pod.CNIRecord.NetNSName] = true
+				inUse[filepath.Base(pod.CNIRecord.NetNSPath)] = true
+			}
+		}
+	}
 	entries, err := os.ReadDir(e.cniConfig.NetNSDir)
 	if err != nil {
 		if !os.IsNotExist(err) {
@@ -211,7 +227,7 @@ func (e *grpcE2BEngine) cleanupStaleCNIPool() {
 	for _, entry := range entries {
 		name := entry.Name()
 		suffix, ok := strings.CutPrefix(name, prefix+"pool")
-		if !ok {
+		if !ok || inUse[name] {
 			continue
 		}
 		if isHex8(suffix) {
