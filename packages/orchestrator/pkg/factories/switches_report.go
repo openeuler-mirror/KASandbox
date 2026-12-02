@@ -61,7 +61,6 @@ var switchSpecs = map[string]switchSpec{
 	"E2B_NUMA_SPREAD_WORKERS":       {kind: kindOne},
 	"E2B_MEMFD_COPY_PWRITE":         {kind: kindOne},
 	"E2B_SKIP_UNCHANGED_MAX_BLOCKS": {kind: kindInt},
-	"E2B_CACHE_SKIP_FSYNC":          {kind: kindEnum, values: []string{"1", "async"}},
 	"E2B_CACHE_META_SKIP_FSYNC":     {kind: kindOne},
 	"E2B_FS_STORE_LINK":             {kind: kindOne},
 	// Pause, checkpoint and resume

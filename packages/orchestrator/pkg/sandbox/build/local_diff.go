@@ -11,11 +11,8 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
 )
 
-// E2B_CACHE_SKIP_FSYNC (1, async) skips or backgrounds the fsync of cache diffs: the cache is emptied at every start.
-var (
-	cacheFsyncMode = os.Getenv("E2B_CACHE_SKIP_FSYNC")
-	skipCacheFsync = cacheFsyncMode == "1" || cacheFsyncMode == "async"
-)
+// skipCacheFsync skips the fsync of cache diffs, on with E2B_MEMFD_COPY_PWRITE: the cache is emptied at every start.
+var skipCacheFsync = os.Getenv("E2B_MEMFD_COPY_PWRITE") == "1"
 
 type LocalDiffFile struct {
 	*os.File
@@ -79,13 +76,6 @@ func (f *LocalDiffFile) CloseToDiff(
 		if err != nil {
 			return nil, fmt.Errorf("failed to sync file: %w", err)
 		}
-	} else if cacheFsyncMode == "async" {
-		go func(path string) {
-			if g, err := os.Open(path); err == nil {
-				_ = g.Sync()
-				_ = g.Close()
-			}
-		}(f.cachePath)
 	}
 
 	size, err := f.File.Stat()
