@@ -478,13 +478,10 @@ dnsmasq_add_address() {
 # 兼容 yum/dnf 安装 e2b-infra
 install_e2b() {
     info "开始安装 e2b-infra..."
-    pip install e2b==2.20.0
-    pip install e2b_code_interpreter==2.4.1
     # 单机替换相关文件
     local e2b_dir="/opt/e2b-infra"
     # 部署脚本已平铺于 deploy/ 并随分发流程同步至 $e2b_dir，install 不再重复拷贝
     # helm 目录随 RPM 包安装到 /opt/e2b-infra/helm，无需在此拷贝
-    python3 "$e2b_dir/patch_e2b.py"
     cp -fv "$e2b_dir/bin/orchestrator" /usr/bin/orchestrator
     cp -fv "$e2b_dir/bin/orchestrator" /usr/bin/template-manager
     chmod +x /usr/bin/orchestrator /usr/bin/template-manager
@@ -707,8 +704,6 @@ uninstall_nomad() {
 }
 
 uninstall_e2b() {
-    pip uninstall e2b==2.15.3 -y
-    pip uninstall e2b_code_interpreter==2.4.1 -y
     info "remove nbd"
     modprobe -r nbd
 }
@@ -764,9 +759,6 @@ install_client() {
     info "===== 开始批量安装客户端组件（本机IP：$HOST_IP）====="
     install_base_packages
     command -v setenforce >/dev/null 2>&1 && setenforce 0
-    pip install e2b==2.20.0
-    pip install e2b_code_interpreter==2.4.1
-    python3 $E2B_DIR/patch_e2b.py
     # 配置harbor证书
     configure_harbor_cert_trust
     cp -fv "$WORK_DIR/init-client.sh" "$E2B_DIR/init-client.sh"
