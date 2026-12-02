@@ -640,51 +640,25 @@ func TestNewCacheFromMemfdKeepOpen(t *testing.T) {
 	require.Equal(t, expected, got2)
 }
 
-func TestSpliceCopyWritesAtOffset(t *testing.T) {
-	t.Parallel()
-	const off = 4096
-	src := make([]byte, 3*splicePipeSize+12345)
-	_, err := rand.Read(src)
-	require.NoError(t, err)
-	f, err := os.CreateTemp(t.TempDir(), "splice")
-	require.NoError(t, err)
-	defer f.Close()
-	require.NoError(t, f.Truncate(off+int64(len(src))+off))
-	require.NoError(t, spliceCopy(f, src, off))
-	got := make([]byte, len(src)+2*off)
-	_, err = f.ReadAt(got, 0)
-	require.NoError(t, err)
-	assert.Equal(t, make([]byte, off), got[:off], "bytes before the offset must stay untouched")
-	assert.True(t, bytes.Equal(src, got[off:off+len(src)]), "spliced bytes differ from the source")
-	assert.Equal(t, make([]byte, off), got[off+len(src):], "bytes after the copy must stay untouched")
-}
-
-func setMemfdCopyMode(t *testing.T, pwrite, splice bool, spliceMax int64) {
+func setMemfdCopyPwrite(t *testing.T, pwrite bool) {
 	t.Helper()
-	op, os, om := memfdCopyPwrite, memfdCopySplice, memfdCopySpliceMax
-	t.Cleanup(func() { memfdCopyPwrite, memfdCopySplice, memfdCopySpliceMax = op, os, om })
-	memfdCopyPwrite, memfdCopySplice, memfdCopySpliceMax = pwrite, splice, spliceMax
+	saved := memfdCopyPwrite
+	t.Cleanup(func() { memfdCopyPwrite = saved })
+	memfdCopyPwrite = pwrite
 }
 
-//nolint:paralleltest // replaces the package's copy switches
+//nolint:paralleltest // replaces the package's copy switch
 func TestMemfdExportEveryCopyMode(t *testing.T) {
 	blockSize := int64(header.HugepageSize)
 	for _, mode := range []struct {
-		name           string
-		pwrite, splice bool
-		max            int64
-		inFlight       int64
+		name   string
+		pwrite bool
 	}{
-		{"mmap", false, false, 0, 0},
-		{"pwrite", true, false, 0, 0},
-		{"splice", false, true, 0, 0},
-		{"splice+pwrite", true, true, 10, 0},
-		{"splice over its bound falls back to pwrite", true, true, 10, 50},
+		{"mmap", false},
+		{"pwrite", true},
 	} {
 		t.Run(mode.name, func(t *testing.T) {
-			setMemfdCopyMode(t, mode.pwrite, mode.splice, mode.max)
-			memfdExportsInFlight.Add(mode.inFlight)
-			defer memfdExportsInFlight.Add(-mode.inFlight)
+			setMemfdCopyPwrite(t, mode.pwrite)
 			memfd, expected := newTestMemfd(t, blockSize*40)
 			dirty := roaring.New()
 			dirty.AddRange(1, 20) // more than one segment
@@ -708,42 +682,31 @@ func TestMemfdExportEveryCopyMode(t *testing.T) {
 
 // The mapping copy is left out: on a full disk it takes SIGBUS instead of an error.
 //
-//nolint:paralleltest // replaces the package's copy switches
+//nolint:paralleltest // replaces the package's copy switch
 func TestMemfdExportFullDisk(t *testing.T) {
 	if _, err := os.Stat("/dev/full"); err != nil {
 		t.Skipf("no /dev/full on this host: %v", err)
 	}
 	blockSize := int64(header.HugepageSize)
-	for _, mode := range []struct {
-		name           string
-		pwrite, splice bool
-	}{
-		{"pwrite", true, false},
-		{"splice then pwrite", true, true},
-		{"splice alone also falls back to pwrite", false, true},
-	} {
-		t.Run(mode.name, func(t *testing.T) {
-			setMemfdCopyMode(t, mode.pwrite, mode.splice, 0)
-			memfd, _ := newTestMemfd(t, blockSize*20)
-			t.Cleanup(func() { _ = memfd.Close() })
-			dirty := roaring.New()
-			dirty.AddRange(0, 18)
-			dir := t.TempDir()
-			cache, err := NewCache(int64(dirty.GetCardinality())*blockSize, blockSize, dir+"/cache", false)
-			require.NoError(t, err)
-			t.Cleanup(func() { _ = cache.Close() })
-			// /dev/full fails every write with ENOSPC. Through a link, as Cache.Close removes its file, which as root
-			// would be the device node itself.
-			full := dir + "/full"
-			require.NoError(t, os.Symlink("/dev/full", full))
-			cache.filePath = full
-			err = copyFromMemfd(context.Background(), cache, memfd, dirty, blockSize)
-			require.ErrorIs(t, err, unix.ENOSPC)
-			require.False(t, cache.isCached(0, int64(dirty.GetCardinality())*blockSize),
-				"a failed copy must not mark the whole cache as cached")
-			require.ErrorIs(t, exportFailure(t.Context(), cache.filePath, err), ErrMemoryExportFailed)
-		})
-	}
+	setMemfdCopyPwrite(t, true)
+	memfd, _ := newTestMemfd(t, blockSize*20)
+	t.Cleanup(func() { _ = memfd.Close() })
+	dirty := roaring.New()
+	dirty.AddRange(0, 18)
+	dir := t.TempDir()
+	cache, err := NewCache(int64(dirty.GetCardinality())*blockSize, blockSize, dir+"/cache", false)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = cache.Close() })
+	// /dev/full fails every write with ENOSPC. Through a link, as Cache.Close removes its file, which as root would be
+	// the device node itself.
+	full := dir + "/full"
+	require.NoError(t, os.Symlink("/dev/full", full))
+	cache.filePath = full
+	err = copyFromMemfd(context.Background(), cache, memfd, dirty, blockSize)
+	require.ErrorIs(t, err, unix.ENOSPC)
+	require.False(t, cache.isCached(0, int64(dirty.GetCardinality())*blockSize),
+		"a failed copy must not mark the whole cache as cached")
+	require.ErrorIs(t, exportFailure(t.Context(), cache.filePath, err), ErrMemoryExportFailed)
 }
 
 func TestExportFailureMarksTheLatchedError(t *testing.T) {

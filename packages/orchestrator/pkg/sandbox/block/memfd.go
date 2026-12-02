@@ -7,9 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"strconv"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/RoaringBitmap/roaring/v2"
@@ -21,7 +19,6 @@ import (
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/sys/unix"
 
-	"github.com/e2b-dev/infra/packages/shared/pkg/fallback"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	"github.com/e2b-dev/infra/packages/shared/pkg/numaspread"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage/header"
@@ -164,105 +161,12 @@ const (
 // memfdCopyPwrite writes with pwrite: through the mapping each 4K page faults and takes XFS's ilock in page_mkwrite.
 var memfdCopyPwrite = os.Getenv("E2B_MEMFD_COPY_PWRITE") == "1"
 
-// memfdCopySplice moves pages into the cache file with vmsplice and splice, skipping pwrite's copy from user memory.
-var memfdCopySplice = os.Getenv("E2B_MEMFD_COPY_SPLICE") == "1"
-
-// memfdCopySpliceMax bounds the exports that splice at once (0: no bound); the others use pwrite.
-var memfdCopySpliceMax = func() int64 {
-	if n, err := strconv.ParseInt(os.Getenv("E2B_MEMFD_COPY_SPLICE_MAX"), 10, 64); err == nil && n > 0 {
-		return n
-	}
-
-	return 0
-}()
-
 type spliceUnboundedKey struct{}
 
-// WithSpliceUnbounded lets a memfd export under ctx splice past E2B_MEMFD_COPY_SPLICE_MAX, for an export the guest
-// waits on; it still counts as in flight.
+// WithSpliceUnbounded marks a memfd export under ctx as one the guest waits on. Nothing reads the mark: the export no
+// longer splices, so E2B_INPLACE_SPLICE_UNBOUNDED has no effect.
 func WithSpliceUnbounded(ctx context.Context) context.Context {
 	return context.WithValue(ctx, spliceUnboundedKey{}, true)
-}
-
-func spliceUnbounded(ctx context.Context) bool {
-	v, _ := ctx.Value(spliceUnboundedKey{}).(bool)
-
-	return v
-}
-
-const splicePipeSize = 1 << 20
-
-var (
-	memfdExportsInFlight atomic.Int64
-	copySpliceFailLogged sync.Once
-)
-
-func spliceWriteAt(ctx context.Context, f *os.File, src []byte, off int64) bool {
-	err := spliceCopy(f, src, off)
-	if err != nil {
-		fallback.Note(ctx, "block.memfd_splice", fallback.Errno(err))
-		copySpliceFailLogged.Do(func() {
-			logger.L().Warn(ctx, "memfd copy splice failed; falling back to pwrite", zap.Int("bytes", len(src)), zap.Error(err))
-		})
-
-		return false
-	}
-
-	return true
-}
-
-func spliceCopy(f *os.File, src []byte, off int64) error {
-	var p [2]int
-	if err := unix.Pipe2(p[:], unix.O_CLOEXEC); err != nil {
-		return fmt.Errorf("pipe: %w", err)
-	}
-	defer unix.Close(p[0])
-	defer unix.Close(p[1])
-	size := 64 << 10
-	if n, err := unix.FcntlInt(uintptr(p[1]), unix.F_SETPIPE_SZ, splicePipeSize); err == nil {
-		size = n
-	}
-	rc, err := f.SyscallConn()
-	if err != nil {
-		return fmt.Errorf("raw conn: %w", err)
-	}
-	var copyErr error
-	// rc.Write holds f's write lock through the callback, so the workers' splices into one file run one at a time;
-	// the kernel's i_rwsem would serialize them anyway.
-	if err := rc.Write(func(out uintptr) bool {
-		copyErr = spliceLoop(int(out), p, size, src, off)
-
-		return true
-	}); err != nil {
-		return fmt.Errorf("raw write: %w", err)
-	}
-
-	return copyErr
-}
-
-func spliceLoop(out int, p [2]int, size int, src []byte, off int64) error {
-	for done := 0; done < len(src); {
-		iov := []unix.Iovec{{Base: &src[done]}}
-		iov[0].SetLen(min(size, len(src)-done))
-		in, err := unix.Vmsplice(p[1], iov, 0)
-		if err != nil {
-			return fmt.Errorf("vmsplice at %d: %w", done, err)
-		}
-		for left := in; left > 0; {
-			dst := off + int64(done)
-			w, err := unix.Splice(p[0], nil, out, &dst, left, unix.SPLICE_F_MOVE)
-			if err != nil {
-				return fmt.Errorf("splice at %d: %w", done, err)
-			}
-			if w == 0 {
-				return fmt.Errorf("splice at %d: no progress", done)
-			}
-			left -= int(w)
-			done += int(w)
-		}
-	}
-
-	return nil
 }
 
 // copyMemfdChunk bounds one memmove so a GC stop-the-world does not wait for a whole segment.
@@ -282,17 +186,8 @@ func copyFromMemfd(ctx context.Context, cache *Cache, memfd *Memfd, dirty *roari
 		}
 	}
 
-	splice := memfdCopySplice
-	if memfdCopySplice && memfdCopySpliceMax > 0 && len(segments) > 0 {
-		n := memfdExportsInFlight.Add(1)
-		defer memfdExportsInFlight.Add(-1)
-		splice = n <= memfdCopySpliceMax || spliceUnbounded(ctx)
-		if !splice {
-			fallback.Note(ctx, "block.memfd_splice", "busy")
-		}
-	}
 	var out *os.File
-	if (memfdCopyPwrite || memfdCopySplice) && len(segments) > 0 {
+	if memfdCopyPwrite && len(segments) > 0 {
 		f, err := os.OpenFile(cache.filePath, os.O_WRONLY, 0)
 		if err != nil {
 			return fmt.Errorf("open cache file for pwrite: %w", err)
@@ -314,13 +209,11 @@ func copyFromMemfd(ctx context.Context, cache *Cache, memfd *Memfd, dirty *roari
 			if err != nil {
 				return fmt.Errorf("memfd slice [%d,%d): %w", seg.from, seg.from+seg.size, err)
 			}
-			switch {
-			case out != nil && splice && spliceWriteAt(ctx, out, src, seg.to):
-			case out != nil:
+			if out != nil {
 				if _, err := out.WriteAt(src, seg.to); err != nil {
 					return fmt.Errorf("pwrite cache [%d,%d): %w", seg.to, seg.to+seg.size, err)
 				}
-			default:
+			} else {
 				copy((*cache.mmap)[seg.to:seg.to+seg.size], src)
 			}
 			cache.setIsCached(seg.to, seg.size)
