@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 
@@ -194,6 +195,45 @@ func TestRunPodSandboxRequiresTemplateAndPodUID(t *testing.T) {
 	req.Config.Metadata.Uid = ""
 	if _, err := instance.RunPodSandbox(context.Background(), req); status.Code(err) != codes.InvalidArgument {
 		t.Fatalf("missing UID code = %v, want InvalidArgument", status.Code(err))
+	}
+}
+
+func TestKubeletSandboxUsesAdmittedTemplateAndNewCreateOperation(t *testing.T) {
+	ctx := context.Background()
+	const nativeID = "019a0000-0000-7000-8000-000000000101"
+	var operations []string
+	lifecycle := &fakeLifecycle{
+		create: func(_ context.Context, req *runtimeapi.SandboxCreateRequest) (*runtimeapi.SandboxCreateResponse, error) {
+			operations = append(operations, req.GetOperationId())
+			spec := req.GetSpec()
+			if spec.GetMaxSandboxLengthHours() != 0 || spec.GetMetadata()[kubeletLifecycleKey] != kubeletLifecycleValue ||
+				spec.GetSource().GetTemplate().GetTemplateId() != "resolved-template" {
+				t.Fatalf("意外的 Kubernetes Sandbox 请求: %v", spec)
+			}
+			return &runtimeapi.SandboxCreateResponse{Sandbox: &runtimeapi.SandboxInfo{
+				NativeSandboxId: nativeID, ProductSandboxId: spec.GetProductSandboxId(),
+			}}, nil
+		},
+	}
+	instance, _ := newCRITestEngine(t, lifecycle)
+	req := criRunRequest(map[string]string{annTemplate: "alias", annAdmittedTemplate: "resolved-template"})
+	req.Config.LogDirectory = "/custom/pod/logs/default_pod-1_cri-1"
+	first, err := instance.RunPodSandbox(ctx, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// kubelet 重建同一个 Pod，旧 Sandbox 的后续清理必须继续走旧 ID。
+	req.Config.Metadata.Attempt = 1
+	next, err := instance.RunPodSandbox(ctx, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.GetPodSandboxId() == next.GetPodSandboxId() || len(operations) != 2 || operations[0] == operations[1] {
+		t.Fatalf("重建复用了旧 Sandbox 或 operation: %v %v %v", first, next, operations)
+	}
+	record, ok := instance.getPod(next.GetPodSandboxId())
+	if !ok || podMetadata(record).GetAttempt() != 1 || record.PodUID != "cri-1" {
+		t.Fatalf("重建未保留 Pod 归属和 attempt: %+v", record)
 	}
 }
 
@@ -406,6 +446,65 @@ func TestStopThenRemoveDoesNotRepeatRuntimeDelete(t *testing.T) {
 	}
 	if _, ok := instance.getPod("cri-1"); ok {
 		t.Fatal("pod route survived remove")
+	}
+}
+
+func TestStopPodSandboxBindsDeleteOperationToNativeInstance(t *testing.T) {
+	const (
+		firstNativeID  = "019a0000-0000-7000-8000-000000000720"
+		secondNativeID = "019a0000-0000-7000-8000-000000000721"
+	)
+	ctx := context.Background()
+	criID := strings.Repeat("a", 100)
+	operationTargets := map[string]string{"cri-stop:" + criID: firstNativeID}
+	var operationIDs []string
+	lifecycle := &fakeLifecycle{
+		delete: func(_ context.Context, req *runtimeapi.SandboxDeleteRequest) (*runtimeapi.OperationStatus, error) {
+			operationID, nativeID := req.GetOperationId(), req.GetNativeSandboxId()
+			if len(operationID) > 128 {
+				t.Fatalf("operation ID length = %d, want at most 128 bytes", len(operationID))
+			}
+			operationIDs = append(operationIDs, operationID)
+			if previous, ok := operationTargets[operationID]; ok && previous != nativeID {
+				return nil, status.Error(codes.AlreadyExists, "delete operation targets a different native sandbox")
+			}
+			operationTargets[operationID] = nativeID
+			if len(operationIDs) == 2 {
+				return nil, status.Error(codes.DeadlineExceeded, "delete response timed out")
+			}
+			return successfulDeleteOperation(req), nil
+		},
+	}
+	instance, _ := newCRITestEngine(t, lifecycle)
+	stop := &runtime.StopPodSandboxRequest{PodSandboxId: criID}
+	remove := &runtime.RemovePodSandboxRequest{PodSandboxId: criID}
+	if err := instance.putPod(podRecord{CRISandboxID: criID, NativeSandboxID: firstNativeID, State: criStateReady}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := instance.StopPodSandbox(ctx, stop); err != nil {
+		t.Fatalf("stop first sandbox: %v", err)
+	}
+	if _, err := instance.RemovePodSandbox(ctx, remove); err != nil {
+		t.Fatalf("remove first sandbox: %v", err)
+	}
+
+	if err := instance.putPod(podRecord{CRISandboxID: criID, NativeSandboxID: secondNativeID, State: criStateReady}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := instance.StopPodSandbox(ctx, stop); status.Code(err) != codes.DeadlineExceeded {
+		t.Fatalf("stop second sandbox: got %v, want DeadlineExceeded", err)
+	}
+	if record, ok := instance.getPod(criID); !ok || record.RuntimeDeleted || record.NativeSandboxID != secondNativeID {
+		t.Fatalf("sandbox record after timeout = %+v, found=%t", record, ok)
+	}
+	if _, err := instance.RemovePodSandbox(ctx, remove); err != nil {
+		t.Fatalf("remove second sandbox after timeout: %v", err)
+	}
+	if len(operationIDs) != 3 || operationIDs[0] == operationIDs[1] || operationIDs[1] != operationIDs[2] {
+		t.Fatalf("delete operation IDs = %q, want a new ID for the second sandbox and reuse on retry", operationIDs)
+	}
+	if _, ok := instance.getPod(criID); ok {
+		t.Fatal("second sandbox record survived remove")
 	}
 }
 
