@@ -396,7 +396,8 @@ gets a response, the sandbox is fully usable. Fresh creates are internally a *re
 template's base snapshot (cold boots happen for filesystem-only templates and builds, or when
 an explicit resume requests one — see pause and resume below; template creates never do).
 A resume whose Firecracker fails by itself before the VM runs is torn down and run again as a
-whole, once by default (`E2B_FC_START_RETRIES`, see [SWITCHES.md](SWITCHES.md)).
+whole, once, after a random wait of 10-20 ms; each such exit logs `firecracker exited by itself
+during sandbox start`.
 
 ### Sandbox traffic
 

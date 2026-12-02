@@ -11,7 +11,6 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -1388,30 +1387,9 @@ func minorAllowed(starting int64) bool {
 	return minorMaxStarting <= 0 || starting <= minorMaxStarting
 }
 
-// E2B_FC_START_RETRIES retries a resume whose Firecracker or helper failed by itself before the VM ran: in bursts of
+// fcStartRetries retries once a resume whose Firecracker or helper failed by itself before the VM ran: in bursts of
 // starts clone() fails now and then, and Firecracker panics or fails the snapshot load when it cannot spawn a thread.
-// ReportSwitches logs a value not taken as it stands.
-var fcStartRetries = parseFCStartRetries(os.Getenv("E2B_FC_START_RETRIES"))
-
-const (
-	defaultFCStartRetries = 1
-	maxFCStartRetries     = 5
-)
-
-// parseFCStartRetries parses E2B_FC_START_RETRIES: off, false and no are 0, a number above maxFCStartRetries is the
-// maximum, and an invalid value is the default.
-func parseFCStartRetries(v string) int {
-	v = strings.ToLower(strings.TrimSpace(v))
-	if v == "off" || v == "false" || v == "no" {
-		return 0
-	}
-	n, err := strconv.Atoi(v)
-	if err != nil || n < 0 {
-		return defaultFCStartRetries
-	}
-
-	return min(n, maxFCStartRetries)
-}
+const fcStartRetries = 1
 
 // retryFCStart runs start again, at most retries more times, while it fails with an fc.StartExitError and ctx is not
 // done. start must tear a failed attempt down before it returns, so each attempt acquires its resources anew.

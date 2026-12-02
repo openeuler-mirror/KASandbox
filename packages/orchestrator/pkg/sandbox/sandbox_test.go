@@ -70,36 +70,6 @@ func TestMinorAllowed(t *testing.T) {
 	assert.True(t, minorAllowed(100), "0 removes the limit")
 }
 
-func TestParseFCStartRetries(t *testing.T) {
-	t.Parallel()
-	tests := []struct {
-		value string
-		want  int
-	}{
-		{"", defaultFCStartRetries},
-		{"  ", defaultFCStartRetries},
-		{"0", 0},
-		{"1", 1},
-		{" 3 ", 3},
-		{"5", maxFCStartRetries},
-		{"6", maxFCStartRetries},
-		{"100", maxFCStartRetries},
-		{"off", 0},
-		{"OFF", 0},
-		{" False ", 0},
-		{"no", 0},
-		{"on", defaultFCStartRetries},
-		{"-1", defaultFCStartRetries},
-		{"1.5", defaultFCStartRetries},
-	}
-	for _, tt := range tests {
-		t.Run(fmt.Sprintf("%q", tt.value), func(t *testing.T) {
-			t.Parallel()
-			assert.Equal(t, tt.want, parseFCStartRetries(tt.value))
-		})
-	}
-}
-
 // startExitErr is what a resume returns when its Firecracker panicked during start.
 func startExitErr() error {
 	return fmt.Errorf("failed to start FC: %w", errors.Join(

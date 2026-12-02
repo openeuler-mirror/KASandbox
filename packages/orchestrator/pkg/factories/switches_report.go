@@ -18,12 +18,11 @@ import (
 type switchKind int
 
 const (
-	kindOne     switchKind = iota // on with "1" only
-	kindInt                       // an integer; the meaning of 0 and less depends on the switch
-	kindTruthy                    // 1/true/yes/on, 0/false/no/off
-	kindEnum                      // one of values
-	kindRetries                   // E2B_FC_START_RETRIES: off/false/no or 0-5
-	kindAny                       // any value
+	kindOne    switchKind = iota // on with "1" only
+	kindInt                      // an integer; the meaning of 0 and less depends on the switch
+	kindTruthy                   // 1/true/yes/on, 0/false/no/off
+	kindEnum                     // one of values
+	kindAny                      // any value
 )
 
 type switchSpec struct {
@@ -47,7 +46,6 @@ var switchSpecs = map[string]switchSpec{
 	"E2B_FC_DIRECT_HELPER":        {kind: kindTruthy, needs: []string{"E2B_FC_PREPARE_VM"}},
 	"E2B_FC_SLIM_MOUNT_NS":        {kind: kindOne},
 	"E2B_FC_SPAWNER":              {kind: kindInt},
-	"E2B_FC_START_RETRIES":        {kind: kindRetries},
 	"E2B_FC_EXIT_NETPOLL":         {kind: kindOne},
 	"SOCKET_WAIT_MODE":            {kind: kindEnum, values: []string{"inotify", "poll", "polling"}},
 	"SOCKET_WAIT_TIMEOUT_SECONDS": {kind: kindInt},
@@ -151,10 +149,6 @@ func valueProblem(name, value string, spec switchSpec) string {
 	case kindEnum:
 		if !slices.Contains(spec.values, v) {
 			return fmt.Sprintf("%s=%q is none of %s: the switch keeps its default", name, value, strings.Join(spec.values, ", "))
-		}
-	case kindRetries:
-		if n, err := strconv.Atoi(v); (err != nil || n < 0 || n > 5) && !slices.Contains([]string{"off", "false", "no"}, v) {
-			return fmt.Sprintf("%s=%q is neither 0 to 5 nor off/false/no", name, value)
 		}
 	case kindAny:
 	}

@@ -21,7 +21,6 @@ func TestCheckSwitches(t *testing.T) {
 		"SOCKET_WAIT_TIMEOUT_SECONDS=30s",
 		"E2B_INHERIT_PREFETCH=checkpoints",
 		"E2B_FC_DIRECT_HELPER=yes", // E2B_FC_PREPARE_VM is on by default
-		"E2B_FC_START_RETRIES=off",
 		"E2B_TAP_HOLDD=1",
 		"E2B_API_KEY=secret", // not a switch, not reported
 		"E2B_NBD_SKIP_FLUSHBUF=1",
