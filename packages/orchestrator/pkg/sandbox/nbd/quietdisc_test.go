@@ -112,6 +112,7 @@ func TestStopServingQuietClosesWhatTakesNoDeadline(t *testing.T) {
 }
 
 func TestKeptEndsGuardClosesAStuckDisconnect(t *testing.T) {
+	require.Equal(t, 1, nbdGenlAttrIndex, "NBD_ATTR_INDEX of include/uapi/linux/nbd-netlink.h, sent by the disconnect")
 	kfd, conn := pair(t)
 	kept, errs := stopServing([]io.Closer{conn}, true)
 	require.Empty(t, errs)
