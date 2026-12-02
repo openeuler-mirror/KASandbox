@@ -11,9 +11,6 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage/header"
 )
 
-// minorPrefetchSlots bounds the prefaults writing into shared guest memory across sandboxes; nil means no bound.
-var minorPrefetchSlots = block.EnvSlots("E2B_MINOR_PREFETCH_MAX")
-
 // ErrPrefaultBusy reports a prefault not tried, nothing installed: a writer holds or wants settleRequests. The caller
 // waits for it without the slots it holds (WaitSettled), which waiting here would keep from every other sandbox.
 var ErrPrefaultBusy = errors.New("prefault deferred: sandbox memory is being settled")
@@ -51,8 +48,8 @@ func (u *Userfaultfd) Prefault(ctx context.Context, offset int64, data []byte) (
 		(*h)(0, faultPhaseBeforePrefaultRLock)
 	}
 
-	// settleRequests.RLock, and a minor slot before it.
-	unlock, lockErr := u.lockForPrefault(ctx)
+	// settleRequests.RLock without waiting for a writer.
+	unlock, lockErr := u.lockForPrefault()
 	if lockErr != nil {
 		record = false
 
@@ -152,31 +149,14 @@ func (u *Userfaultfd) Prefault(ctx context.Context, offset int64, data []byte) (
 	return installed, nil
 }
 
-// lockForPrefault takes a minor slot, then settleRequests.RLock without waiting for a writer, so a prefault neither
-// holds off Close nor keeps its slots while a writer runs: it gives them back and returns ErrPrefaultBusy.
-func (u *Userfaultfd) lockForPrefault(ctx context.Context) (func(), error) {
-	minor := u.shared != nil && minorPrefetchSlots != nil
-	if minor {
-		select {
-		case minorPrefetchSlots <- struct{}{}:
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-	}
+// lockForPrefault takes settleRequests.RLock without waiting for a writer, so a prefault neither holds off Close nor
+// keeps its caller's slots while a writer runs: it returns ErrPrefaultBusy.
+func (u *Userfaultfd) lockForPrefault() (func(), error) {
 	if !u.settleRequests.TryRLock() {
-		if minor {
-			<-minorPrefetchSlots
-		}
-
 		return nil, ErrPrefaultBusy
 	}
 
-	return func() {
-		u.settleRequests.RUnlock()
-		if minor {
-			<-minorPrefetchSlots
-		}
-	}, nil
+	return u.settleRequests.RUnlock, nil
 }
 
 // WaitSettled returns once no writer holds or waits for settleRequests, holding nothing afterwards.

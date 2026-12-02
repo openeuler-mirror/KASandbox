@@ -201,7 +201,7 @@ func TestPageFillFromARetiredMirrorFails(t *testing.T) {
 	requirePopulate(t)
 	view, dst := retiredView(t)
 	require.ErrorIs(t, populateSourceForRead(view), unix.EFAULT)
-	require.ErrorIs(t, populateCopyGo(dst, view), unix.EFAULT)
+	require.ErrorIs(t, PopulateCopy(dst, view), unix.EFAULT)
 	var got byte
 	err := RunFaultSafe(context.Background(), func() error {
 		got = view[0]

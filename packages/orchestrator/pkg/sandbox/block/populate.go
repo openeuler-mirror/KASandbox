@@ -15,8 +15,9 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage/header"
 )
 
-// populateCopyGo is PopulateCopy in Go, copying in chunks so the goroutine can be preempted in between.
-func populateCopyGo(dst, src []byte) error {
+// PopulateCopy faults dst in for writing and copies src, if any, into it, in chunks so the goroutine can be preempted
+// in between; a memory fault in the copy is EFAULT.
+func PopulateCopy(dst, src []byte) error {
 	err := unix.Madvise(dst, unix.MADV_POPULATE_WRITE)
 	for err == unix.EINTR {
 		err = unix.Madvise(dst, unix.MADV_POPULATE_WRITE)

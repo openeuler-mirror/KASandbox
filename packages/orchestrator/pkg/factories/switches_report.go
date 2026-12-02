@@ -68,9 +68,7 @@ var switchSpecs = map[string]switchSpec{
 	"E2B_NBD_FAIL_FAST":        {kind: kindOne},
 	// Guest memory and the memfd export
 	"E2B_UFFD_MINOR_MAX_STARTING":   {kind: kindInt},
-	"E2B_MINOR_PREFETCH_MAX":        {kind: kindInt},
 	"E2B_UFFD_PREFETCH_COPIERS":     {kind: kindInt},
-	"E2B_PAGE_COPY_CGO":             {kind: kindOne},
 	"E2B_NUMA_TEMPLATE_MIRROR":      {kind: kindOne},
 	"E2B_NUMA_SPREAD_WORKERS":       {kind: kindOne},
 	"E2B_MEMFD_COPY_PWRITE":         {kind: kindOne},

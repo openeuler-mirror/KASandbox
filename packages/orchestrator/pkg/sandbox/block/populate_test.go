@@ -93,10 +93,10 @@ func anonPages(t *testing.T, size int) []byte {
 	return m
 }
 
-func TestPopulateCopyGoReportsUnreadableSource(t *testing.T) {
+func TestPopulateCopyReportsUnreadableSource(t *testing.T) {
 	src, dst := truncatedSource(t)
-	require.ErrorIs(t, populateCopyGo(dst, src), unix.EFAULT)
-	require.NoError(t, populateCopyGo(dst[:os.Getpagesize()], src[:os.Getpagesize()]))
+	require.ErrorIs(t, PopulateCopy(dst, src), unix.EFAULT)
+	require.NoError(t, PopulateCopy(dst[:os.Getpagesize()], src[:os.Getpagesize()]))
 }
 
 // The check would refuse the truncated page, so the copy runs without it.
