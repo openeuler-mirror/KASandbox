@@ -7,6 +7,8 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -74,9 +76,11 @@ func Wait(ctx context.Context, socketPath string) error {
 	}
 }
 
-// waitInotify waits with SOCKET_WAIT_MODE=inotify; done is false when inotify cannot be used, and Wait then polls.
+// waitInotify waits with inotify under E2B_FC_DIRECT_HELPER (1, true, yes, on); done is false when inotify cannot be
+// used, and Wait then polls.
 func waitInotify(ctx context.Context, socketPath string) (bool, error) {
-	if os.Getenv("SOCKET_WAIT_MODE") != "inotify" {
+	on := strings.ToLower(strings.TrimSpace(os.Getenv("E2B_FC_DIRECT_HELPER")))
+	if !slices.Contains([]string{"1", "true", "yes", "on"}, on) {
 		return false, nil
 	}
 	err := waitCreated(ctx, socketPath)
