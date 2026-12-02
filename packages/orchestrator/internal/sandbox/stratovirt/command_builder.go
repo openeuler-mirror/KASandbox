@@ -92,10 +92,10 @@ func (b *CommandBuilder) Build(
 
 	cmd := fmt.Sprintf(
 		"mount --make-rprivate / &&\n"+
-			"mount -t tmpfs tmpfs %s -o X-mount.mkdir &&\n\n"+
+			"mount -t tmpfs tmpfs %s -o X-mount.mkdir &&\n"+
 			"ln -s %s %s &&\n"+
 			"mkdir -p %s &&\n"+
-			"ln -s %s %s &&\n\n"+
+			"ln -s %s %s &&\n"+
 			"ip netns exec %s %s "+
 			"-disable-seccomp "+
 			"-machine type=%s "+
@@ -118,7 +118,7 @@ func (b *CommandBuilder) Build(
 		b.config.SandboxDir,
 		hostRootfsLinkPath,
 		rootfsPath,
-		filepath.Join(b.config.SandboxDir, versions.SandboxKernelDir()),
+		filepath.Dir(kernelPath),
 		hostKernelPath,
 		kernelPath,
 		slot.NamespaceID(),
