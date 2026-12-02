@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -41,6 +42,9 @@ type Process struct {
 	Versions Config
 
 	cmd *exec.Cmd
+	// pid is set once the process has started. Pid reads it, as it is called from other goroutines while the
+	// process is being started, when cmd.Process must not be read.
+	pid atomic.Int64
 
 	// closeNetnsFD 关闭拉起链 ExtraFiles 传入的 netns fd 的父进程副本，
 	// 在 cmd 启动后调用；无 fd 传入时为空操作
@@ -183,6 +187,7 @@ func (p *Process) configure(
 	if err != nil {
 		return fmt.Errorf("error starting fc process: %w", err)
 	}
+	p.pid.Store(int64(p.cmd.Process.Pid))
 	zap.L().Sugar().Infof("[ResumeSandbox] fc.configure cmd.Start cost: %.3f ms, pid=%d",
 		time.Since(tStart).Seconds()*1000, p.cmd.Process.Pid)
 
@@ -538,11 +543,12 @@ func (p *Process) Resume(
 }
 
 func (p *Process) Pid() (int, error) {
-	if p.cmd.Process == nil {
+	pid := p.pid.Load()
+	if pid <= 0 {
 		return 0, fmt.Errorf("fc process not started")
 	}
 
-	return p.cmd.Process.Pid, nil
+	return int(pid), nil
 }
 
 func (p *Process) Stop(ctx context.Context) error {

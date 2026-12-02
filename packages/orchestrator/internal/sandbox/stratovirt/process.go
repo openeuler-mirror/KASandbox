@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -45,7 +46,10 @@ var androidDiskNames = []string{storage.RootfsName, storage.PersistentName, stor
 type Process struct {
 	Versions Config
 
-	cmd       *exec.Cmd
+	cmd *exec.Cmd
+	// pid is set once the process has started. Pid reads it, as it is called from other goroutines while the
+	// process is being started, when cmd must not be read.
+	pid       atomic.Int64
 	qmpSocket string
 	qmpClient *qmpClient
 
@@ -342,6 +346,7 @@ func (p *Process) startProcess(
 	if err != nil {
 		return fmt.Errorf("error starting stratovirt process: %w", err)
 	}
+	p.pid.Store(int64(cmd.Process.Pid))
 
 	startCtx, cancelStart := context.WithCancelCause(ctx)
 	defer cancelStart(fmt.Errorf("stratovirt finished starting"))
@@ -498,11 +503,12 @@ func (p *Process) createSnapshotFromDir(ctx context.Context, dir string) error {
 }
 
 func (p *Process) Pid() (int, error) {
-	if p.cmd == nil || p.cmd.Process == nil {
+	pid := p.pid.Load()
+	if pid <= 0 {
 		return 0, fmt.Errorf("stratovirt process not started")
 	}
 
-	return p.cmd.Process.Pid, nil
+	return int(pid), nil
 }
 
 func (p *Process) Exit() *utils.ErrorOnce {
