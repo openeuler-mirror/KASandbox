@@ -11,9 +11,15 @@ fi
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REMOTE_SETUP_SCRIPT="${SCRIPT_DIR}/remote-worker-setup.sh"
 SSH_KEY="${HOME}/.ssh/id_rsa"
-SSH_OPTS="-o StrictHostKeyChecking=no -o ConnectTimeout=5 -o BatchMode=yes"
+SSH_OPTS="-o StrictHostKeyChecking=no -o ConnectTimeout=5 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o BatchMode=yes"
 SSH_CONTROL_PATH="${HOME}/.ssh/ctrl-%h-%p-%r"
 SSH_MUX_OPTS="-o ControlMaster=auto -o ControlPath=${SSH_CONTROL_PATH} -o ControlPersist=60"
+# 单条远程命令 / 传输的执行超时（秒，可用环境变量覆盖），避免连接已建立但命令卡死
+SSH_CMD_TIMEOUT="${SSH_CMD_TIMEOUT:-1800}"
+# 并行部署整批等待超时（秒），超时后终止未完成节点
+WAIT_TIMEOUT="${WAIT_TIMEOUT:-3600}"
+# kubectl 单次调用超时（秒），避免 API Server 不可达时阻塞
+KUBECTL_TIMEOUT="${KUBECTL_TIMEOUT:-60}"
 REGISTRY="${SERVER_IP}:30443"
 IMAGE="e2b-orchestration/orchestrator:latest"
 CERT_SRC="${CERT_SRC:-/etc/containerd/certs.d/${REGISTRY}}"
@@ -27,6 +33,8 @@ CRI_MULTIPLEX_BIN="${CRI_MULTIPLEX_BIN:-/opt/e2b-infra/bin/cri-multiplex}"
 CRI_MULTIPLEX_ORCHESTRATOR="${CRI_MULTIPLEX_ORCHESTRATOR:-localhost:5008}"
 KUBELET_FLAGS_FILE="${KUBELET_FLAGS_FILE:-/var/lib/kubelet/kubeadm-flags.env}"
 PARALLEL=1
+# 并行部署结果（失败节点列表），由 deploy_parallel 写入供 main 读取
+DEPLOY_FAILED=()
 
 # ========== 颜色定义 ==========
 RED='\033[0;31m'
@@ -55,19 +63,19 @@ ssh_close() {
 }
 
 ssh_run() {
-    ssh -i "$SSH_KEY" $SSH_OPTS $SSH_MUX_OPTS "root@$1" "${@:2}"
+    timeout -k 10 "$SSH_CMD_TIMEOUT" ssh -i "$SSH_KEY" $SSH_OPTS $SSH_MUX_OPTS "root@$1" "${@:2}"
 }
 
 scp_to() {
     local host="$1"
     shift
-    scp -i "$SSH_KEY" $SSH_OPTS $SSH_MUX_OPTS "$@"
+    timeout -k 10 "$SSH_CMD_TIMEOUT" scp -i "$SSH_KEY" $SSH_OPTS $SSH_MUX_OPTS "$@"
 }
 
 # ========== 函数：获取节点 IP ==========
 get_node_ip() {
     local node="$1"
-    kubectl get node "$node" -o jsonpath='{.status.addresses[?(@.type=="InternalIP")].address}'
+    timeout -k 5 "$KUBECTL_TIMEOUT" kubectl get node "$node" -o jsonpath='{.status.addresses[?(@.type=="InternalIP")].address}'
 }
 
 # ========== 函数：配置 SSH 免密 ==========
@@ -93,6 +101,29 @@ setup_ssh_key() {
         log_warn "配置 SSH 免密登录: root@${node_ip} ..."
         ssh-copy-id -i "${SSH_KEY}.pub" "root@${node_ip}" 2>/dev/null
     fi
+}
+
+# ========== 函数：串行预备 SSH 免密 ==========
+# 在进入并行阶段前，一次性生成密钥并逐个节点分发免密，避免并行子 shell
+# 并发 ssh-keygen 或交互式 ssh-copy-id 造成竞态/卡死。
+prepare_ssh_keys() {
+    local nodes=("$@")
+
+    if [ ! -f "$SSH_KEY" ]; then
+        log_warn "SSH 密钥不存在，正在生成: $SSH_KEY"
+        ssh-keygen -t rsa -b 4096 -f "$SSH_KEY" -N "" -q
+        log_info "SSH 密钥已生成"
+    fi
+
+    if [ ! -f "${SSH_KEY}.pub" ]; then
+        log_warn "SSH 公钥不存在，正在从私钥导出: ${SSH_KEY}.pub"
+        ssh-keygen -y -f "$SSH_KEY" > "${SSH_KEY}.pub"
+    fi
+
+    for node in "${nodes[@]}"; do
+        # 分发失败不中断，交由后续 deploy_node 快速失败并计入失败节点
+        setup_ssh_key "$node" || log_warn "节点 $node 免密配置未完成，稍后将跳过或失败"
+    done
 }
 
 # ========== 函数：前置检查 ==========
@@ -131,7 +162,12 @@ deploy_node() {
 
     log_header "部署节点: $node (IP: $node_ip)"
 
-    setup_ssh_key "$node"
+    # 免密已在 prepare_ssh_keys 阶段串行配置；此处只做快速校验，避免并行
+    # 子 shell 里执行交互式 ssh-copy-id 因读 tty 而被 SIGTTIN 停住
+    if ! ssh -i "$SSH_KEY" $SSH_OPTS "root@${node_ip}" "exit" 2>/dev/null; then
+        log_error "无法免密登录 root@${node_ip}，请确认 SSH key 已分发"
+        return 1
+    fi
     ssh_open "${node_ip}"
 
     local step_total=7
@@ -217,8 +253,8 @@ deploy_node() {
     # sandbox 标签仅 k8s/nomad 模式被 API 节点发现（k8sDiscovery）消费；
     # systemd 模式节点池改走 ORCHESTRATOR_STATIC_NODES 静态清单，跳过打标
     if [ "${ORCHESTRATOR_TYPE:-k8s}" != "systemd" ]; then
-        kubectl label node "$node" node-role.kubernetes.io/sandbox=true --overwrite
-        kubectl label node "$node" node-role.kubernetes.io/${BUILD_NODE_POOL}= --overwrite
+        timeout -k 5 "$KUBECTL_TIMEOUT" kubectl label node "$node" node-role.kubernetes.io/sandbox=true --overwrite
+        timeout -k 5 "$KUBECTL_TIMEOUT" kubectl label node "$node" node-role.kubernetes.io/${BUILD_NODE_POOL}= --overwrite
     fi
 
     log_info "标签设置完成"
@@ -231,41 +267,61 @@ deploy_node() {
 deploy_parallel() {
     local nodes=("$@")
     local pids=()
+    local pid_nodes=()
     local tmpdir
     tmpdir=$(mktemp -d)
 
     for node in "${nodes[@]}"; do
         (
-            # 显式捕获返回码：deploy_parallel 经 "|| true" 调用时函数体内 set -e 失效，
-            # 不能依赖失败中断子 shell 来兜底
+            # 显式捕获返回码，不依赖子 shell 的 set -e
             if deploy_node "$node" > "${tmpdir}/${node}.log" 2>&1; then
                 echo "0" > "${tmpdir}/${node}.status"
             else
                 echo "1" > "${tmpdir}/${node}.status"
             fi
         ) &
-        pids+=($!)
+        pids+=("$!")
+        pid_nodes+=("$node")
     done
 
+    # 带超时等待：单个节点卡死时不拖住整批
+    local deadline=$(( $(date +%s) + WAIT_TIMEOUT ))
+    local i pid
+    for i in "${!pids[@]}"; do
+        pid="${pids[$i]}"
+        while kill -0 "$pid" 2>/dev/null && [ ! -f "${tmpdir}/${pid_nodes[$i]}.status" ]; do
+            if [ "$(date +%s)" -ge "$deadline" ]; then
+                log_error "并行部署等待超过 ${WAIT_TIMEOUT}s，终止未完成节点: ${pid_nodes[$i]} 及其后续节点"
+                break 2
+            fi
+            sleep 2
+        done
+    done
+
+    # 终止仍在运行的子 shell（含其 timeout/ssh/scp 子进程）
+    for pid in "${pids[@]}"; do
+        if kill -0 "$pid" 2>/dev/null; then
+            pkill -TERM -P "$pid" 2>/dev/null || true
+            kill -TERM "$pid" 2>/dev/null || true
+        fi
+    done
     for pid in "${pids[@]}"; do
         wait "$pid" 2>/dev/null || true
     done
 
-    local failed=()
+    # 汇总：无 status 文件（被超时终止/异常退出）或 status != 0 的节点记为失败
+    DEPLOY_FAILED=()
     for node in "${nodes[@]}"; do
-        if [ -f "${tmpdir}/${node}.status" ]; then
+        if [ -f "${tmpdir}/${node}.log" ]; then
             cat "${tmpdir}/${node}.log"
-            if [ "$(cat "${tmpdir}/${node}.status")" != "0" ]; then
-                failed+=("$node")
-            fi
-        else
-            cat "${tmpdir}/${node}.log"
-            failed+=("$node")
+        fi
+        if [ ! -f "${tmpdir}/${node}.status" ] || [ "$(cat "${tmpdir}/${node}.status")" != "0" ]; then
+            DEPLOY_FAILED+=("$node")
         fi
     done
 
     rm -rf "$tmpdir"
-    return ${#failed[@]}
+    return 0
 }
 
 # ========== 主流程 ==========
@@ -282,7 +338,10 @@ show_usage() {
   $0 --parallel worker1 worker2 worker8
 
 环境变量:
-  E2B_INFRA_SRC    本地 e2b-infra 代码路径 (默认: /home/e2b)
+  E2B_INFRA_SRC      本地 e2b-infra 代码路径 (默认: /home/e2b)
+  SSH_CMD_TIMEOUT    单条远程命令/传输超时秒数 (默认: 1800)
+  WAIT_TIMEOUT       并行部署整批等待超时秒数 (默认: 3600)
+  KUBECTL_TIMEOUT    kubectl 单次调用超时秒数 (默认: 60)
 
 部署流程:
   1. 分发 e2b-infra 代码包到目标节点
@@ -316,21 +375,21 @@ main() {
     log_header "多节点部署"
     echo "目标节点: ${nodes[*]}"
     echo "本地 e2b-infra 路径: $INFRA_SRC"
-    echo "部署模式: $([ $PARALLEL -eq 0 ] && echo '并行' || echo '串行')"
+    echo "部署模式: $(if [ $PARALLEL -eq 0 ] && [ ${#nodes[@]} -gt 1 ]; then echo '并行'; else echo '串行'; fi)"
 
     preflight_check || exit 1
+
+    # 串行生成并分发 SSH 免密，避免并行阶段 ssh-keygen/ssh-copy-id 竞态或卡死
+    log_step "准备" "串行配置 SSH 免密..."
+    prepare_ssh_keys "${nodes[@]}"
 
     local failed=()
 
     if [ $PARALLEL -eq 0 ] && [ ${#nodes[@]} -gt 1 ]; then
-        deploy_parallel "${nodes[@]}" || true
-        for node in "${nodes[@]}"; do
-            local node_ip
-            node_ip=$(get_node_ip "$node" 2>/dev/null) || true
-            if ! ssh -i "$SSH_KEY" $SSH_OPTS $SSH_MUX_OPTS "root@${node_ip}" "test -d ${DEPLOY_DIR}" 2>/dev/null; then
-                failed+=("$node")
-            fi
-        done
+        deploy_parallel "${nodes[@]}"
+        if [ ${#DEPLOY_FAILED[@]} -gt 0 ]; then
+            failed+=("${DEPLOY_FAILED[@]}")
+        fi
     else
         for node in "${nodes[@]}"; do
             if ! deploy_node "$node"; then

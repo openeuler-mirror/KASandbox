@@ -14,6 +14,17 @@ export http_proxy="${HTTP_PROXY}"
 export https_proxy="${HTTP_PROXY}"
 mkdir -p ${DEPLOY_DIR}
 
+# 安装 rpm 包依赖的 glog / gflags 运行时库，避免 rpm -ivh 因缺少 so 失败
+echo "[$(date '+%H:%M:%S')] 安装 rpm 依赖 (glog + gflags)"
+if command -v dnf >/dev/null 2>&1; then
+    dnf install -y glog gflags
+elif command -v yum >/dev/null 2>&1; then
+    yum install -y glog gflags
+else
+    echo "  错误: 找不到 dnf/yum，无法安装 glog/gflags" >&2
+    exit 1
+fi
+
 if ls /home/e2b/*.rpm >/dev/null 2>&1; then
     rpm -ivh /home/e2b/*.rpm --force
 else
