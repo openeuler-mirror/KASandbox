@@ -1,7 +1,9 @@
 package featureflags
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"net"
 	"net/url"
@@ -92,6 +94,24 @@ func validateFlagOverride(key string, value ldvalue.Value) error {
 // OverridesApply reports whether Override* calls take effect (only without LAUNCH_DARKLY_API_KEY).
 func OverridesApply() bool {
 	return launchDarklyApiKey == ""
+}
+
+// ParseOverrides parses a JSON object of flag key to value, each checked against its flag; blank is none.
+func ParseOverrides(raw []byte) (map[string]ldvalue.Value, error) {
+	want := map[string]ldvalue.Value{}
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return want, nil
+	}
+	if err := json.Unmarshal(raw, &want); err != nil {
+		return nil, fmt.Errorf("parse: %w", err)
+	}
+	for key, value := range want {
+		if err := validateFlagOverride(key, value); err != nil {
+			return nil, err
+		}
+	}
+
+	return want, nil
 }
 
 type JSONFlag struct {

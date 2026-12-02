@@ -129,18 +129,6 @@ stops the orchestrator at start. The overrides only apply when
 `LAUNCH_DARKLY_API_KEY` is not set; otherwise the orchestrator logs that it
 ignores them and uses LaunchDarkly.
 
-`E2B_FF_OVERRIDES_FILE` names a file holding such a JSON object that the
-orchestrator reads again every 5 s and applies on top of the values set at
-start, so that a feature behind a flag can be turned off on a running node,
-for example with `{"uffd-minor":false,"use-memfd":false}`. Each change is
-logged as a warning (`feature flag set by the overrides file`). A key removed
-from the file, or the file removed, gives the flag back the value it had
-before (`feature flag no longer set by the overrides file`). A file that does
-not parse, or sets an unknown flag or a value of the wrong type, is logged as
-an error and changes nothing. Like `E2B_FF_OVERRIDES` it only applies without
-`LAUNCH_DARKLY_API_KEY`. A flag change takes effect for the next operation
-that reads the flag: sandboxes already running keep what they have.
-
 Flags added or changed in this tree:
 
 | Flag | Default | Effect |
@@ -166,13 +154,11 @@ starts.
 
 - A feature behind a flag (`uffd-minor`, `use-memfd`,
   `memfd-export-skip-unchanged`, `pause-resume-prefetch-harvest`,
-  `in-place-checkpoint`, `defer-memory-export`, ...) can be turned off on a
-  running node: without LaunchDarkly, write it to the file named by
-  `E2B_FF_OVERRIDES_FILE`, for example `{"uffd-minor":false,"use-memfd":false}`;
-  it applies to the next operation that reads the flag, within 5 s. Sandboxes
-  already running keep what they have. This is the first step when the guest
-  memory paths misbehave: new resumes go back to private memory and
-  `UFFDIO_COPY`.
+  `in-place-checkpoint`, `defer-memory-export`, ...) is turned off, without
+  LaunchDarkly, in `E2B_FF_OVERRIDES`, for example
+  `{"uffd-minor":false,"use-memfd":false}`, with a restart as for a switch.
+  This is the first step when the guest memory paths misbehave: new resumes go
+  back to private memory and `UFFDIO_COPY`.
 - An environment switch changes with a restart of the orchestrator. Drain the
   node first: the api places no new sandboxes on a draining node, and its
   Pauses wait for their uploads. Wait until the outstanding work the node reports is 0 (it
@@ -196,8 +182,7 @@ Log lines to know: `switch misconfigured` and `effective switches` at start;
 `fc spawner gone, starting it again after a backoff`; `tap keeper exited` and
 `tap keeper did not answer, killing it`; `pinned mount namespace holder
 exited`; `memory export to the local cache failed`; `numa template mirror
-released: the node is short of memory`; `feature flag set by the overrides
-file`.
+released: the node is short of memory`.
 
 ### After a crash or a kill
 

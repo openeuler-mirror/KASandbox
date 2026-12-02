@@ -54,7 +54,7 @@ func TestSwitchTableMatchesTheDocs(t *testing.T) {
 	}
 	require.NotEmpty(t, documented)
 	for name := range switchSpecs {
-		if strings.HasPrefix(name, "E2B_FF_") && name != "E2B_FF_OVERRIDES_FILE" {
+		if strings.HasPrefix(name, "E2B_FF_") {
 			continue // the E2B_FF_* variables are described in prose
 		}
 		assert.True(t, documented[name] || strings.Contains(doc, "`"+name+"`"), "%s is checked but not documented", name)

@@ -219,3 +219,13 @@ func TestValidateFlagOverride(t *testing.T) {
 	require.ErrorContains(t, validateFlagOverride(MemoryPrefetchMaxFetchWorkers.Key(), ldvalue.Float64(1.5)), "takes an integer")
 	require.ErrorContains(t, validateFlagOverride(ResumePrefetchSourceFlag.Key(), ldvalue.Int(1)), "takes a string")
 }
+
+func TestParseOverrides(t *testing.T) {
+	t.Parallel()
+	want, err := ParseOverrides([]byte(`{"uffd-minor":false}`))
+	require.NoError(t, err)
+	require.Equal(t, ldvalue.Bool(false), want["uffd-minor"])
+	empty, err := ParseOverrides([]byte(" \n"))
+	require.NoError(t, err)
+	require.Empty(t, empty)
+}

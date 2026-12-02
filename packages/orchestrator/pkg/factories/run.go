@@ -559,8 +559,6 @@ func run(config cfg.Config, opts Options) (success bool) {
 	featureFlags.SetDeploymentName(config.DomainName)
 	featureFlags.RegisterContextProvider(orchestratorContextProvider(nodeID, commitSHA))
 	featureFlags.RegisterContextProvider(instanceGroupContextProvider(config.InstanceGroupName))
-	// E2B_FF_OVERRIDES_FILE: flags an operator can change on a running node.
-	go featureflags.WatchOverridesFile(ctx, featureFlags, os.Getenv("E2B_FF_OVERRIDES_FILE"))
 
 	// External sandbox logger routes through LaunchDarkly (LogsWriteConfigFlag),
 	// falling back to the fixed collector address. Created here so it can use the
