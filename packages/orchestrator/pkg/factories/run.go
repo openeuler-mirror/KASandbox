@@ -61,6 +61,7 @@ import (
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/service/machineinfo"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/startupreclaim"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/constants"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/metadata"
 	tmplserver "github.com/e2b-dev/infra/packages/orchestrator/pkg/template/server"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/volumes"
 	"github.com/e2b-dev/infra/packages/shared/pkg/env"
@@ -496,6 +497,7 @@ func run(config cfg.Config, opts Options) (success bool) {
 	}(globalLogger)
 	logger.ReplaceGlobals(ctx, globalLogger)
 	ReportSwitches(ctx)
+	metadata.PassSkipFsyncToFirecracker()
 
 	sbxLoggerInternal := sbxlogger.NewLogger(
 		ctx,

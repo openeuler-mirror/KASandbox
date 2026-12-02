@@ -71,8 +71,7 @@ var switchSpecs = map[string]switchSpec{
 	"E2B_INHERIT_PREFETCH":           {kind: kindEnum, values: []string{"checkpoint", "pause", "all"}},
 	"E2B_HARVEST_FAULT_ONLY":         {kind: kindOne},
 	// Read by Firecracker
-	"FC_SNAPSHOT_SKIP_FSYNC": {kind: kindOne},
-	"FC_PREGROW_STACK_KB":    {kind: kindInt},
+	"FC_PREGROW_STACK_KB": {kind: kindInt},
 	// Feature flags without LaunchDarkly
 	"E2B_FF_OVERRIDES":                     {kind: kindAny},
 	"E2B_FF_USE_SYNC_WP":                   {kind: kindTruthy},

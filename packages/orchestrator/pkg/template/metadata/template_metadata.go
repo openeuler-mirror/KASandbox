@@ -332,9 +332,23 @@ func (t Template) ReplaceFile(path string) error {
 	return nil
 }
 
-// E2B_CACHE_META_SKIP_FSYNC=1 skips the fsyncs of the snapshot metadata in the node-local cache. Safe only while each
-// process writes under a random directory it never reuses: a file a power loss truncated is not read again.
+// E2B_CACHE_META_SKIP_FSYNC=1 skips the fsyncs of the snapshot metadata in the node-local cache, and through
+// PassSkipFsyncToFirecracker the fsync of the microVM state file next to it. Safe only while each process writes under
+// a random directory it never reuses: a file a power loss truncated is not read again.
 var skipCacheMetaFsync = os.Getenv("E2B_CACHE_META_SKIP_FSYNC") == "1"
+
+// firecrackerSkipFsyncEnv is read by the Firecracker of v1.14.4_optimized: a snapshot does not fsync its state file.
+const firecrackerSkipFsyncEnv = "FC_SNAPSHOT_SKIP_FSYNC"
+
+// PassSkipFsyncToFirecracker sets FC_SNAPSHOT_SKIP_FSYNC in the process environment as E2B_CACHE_META_SKIP_FSYNC says,
+// unsetting it when off. Every Firecracker start inherits that environment, so it has to run before the first.
+func PassSkipFsyncToFirecracker() {
+	if skipCacheMetaFsync {
+		_ = os.Setenv(firecrackerSkipFsyncEnv, "1")
+	} else {
+		_ = os.Unsetenv(firecrackerSkipFsyncEnv)
+	}
+}
 
 func (t Template) ToCacheFile(path string) error {
 	if !skipCacheMetaFsync {
