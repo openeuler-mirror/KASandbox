@@ -19,11 +19,7 @@ type AdjustableSemaphore struct {
 
 	used  int64
 	limit int64
-	fifo  *fifoWaiters // set by NewFIFOAdjustableSemaphore
-}
-
-type fifoWaiters struct {
-	list.List
+	fifo  *list.List // of *fifoWaiter, set by NewFIFOAdjustableSemaphore
 }
 
 type fifoWaiter struct {
@@ -49,7 +45,7 @@ func NewFIFOAdjustableSemaphore(limit int64) (*AdjustableSemaphore, error) {
 	if err != nil {
 		return nil, err
 	}
-	s.fifo = &fifoWaiters{}
+	s.fifo = list.New()
 
 	return s, nil
 }
@@ -189,12 +185,4 @@ func (s *AdjustableSemaphore) grantLocked() {
 		s.fifo.Remove(e)
 		close(w.ready)
 	}
-}
-
-// Stats returns how much of the semaphore is held and its current limit.
-func (s *AdjustableSemaphore) Stats() (used, limit int64) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	return s.used, s.limit
 }

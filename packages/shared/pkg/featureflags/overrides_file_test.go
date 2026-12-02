@@ -6,7 +6,6 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
-	"time"
 
 	"github.com/launchdarkly/go-sdk-common/v3/ldcontext"
 	"github.com/launchdarkly/go-sdk-common/v3/ldvalue"
@@ -35,25 +34,28 @@ func TestOverridesFileLayer(t *testing.T) {
 	// A value set at start, as E2B_FF_OVERRIDES does.
 	OverrideFlagByKey(overridesFileTestInt.Key(), ldvalue.Int(9))
 	l := newOverridesLayer(current)
-	l.apply(ctx, overridesRead{raw: []byte(`{"test-overrides-file-bool":false,"test-overrides-file-int":3}`)})
+	l.apply(ctx, []byte(`{"test-overrides-file-bool":false,"test-overrides-file-int":3}`), nil)
 	require.False(t, c.BoolFlag(ctx, overridesFileTestBool))
 	require.Equal(t, 3, c.IntFlag(ctx, overridesFileTestInt))
-	l.apply(ctx, overridesRead{raw: []byte(`{"test-overrides-file-bool":false,"test-overrides-file-int":4}`)})
+	l.apply(ctx, []byte(`{"test-overrides-file-bool":false,"test-overrides-file-int":4}`), nil)
 	require.Equal(t, 4, c.IntFlag(ctx, overridesFileTestInt))
-	for _, bad := range []overridesRead{
+	for _, bad := range []struct {
+		raw []byte
+		err error
+	}{
 		{raw: []byte(`{"test-overrides-file-bool":`)},
 		{raw: []byte(`{"no-such-flag-anywhere":true}`)},
 		{raw: []byte(`{"test-overrides-file-int":"many"}`)},
 		{err: errors.New("permission denied")},
 	} {
-		l.apply(ctx, bad)
+		l.apply(ctx, bad.raw, bad.err)
 		require.False(t, c.BoolFlag(ctx, overridesFileTestBool))
 		require.Equal(t, 4, c.IntFlag(ctx, overridesFileTestInt))
 	}
-	l.apply(ctx, overridesRead{raw: []byte(`{"test-overrides-file-bool":false}`)})
+	l.apply(ctx, []byte(`{"test-overrides-file-bool":false}`), nil)
 	require.Equal(t, 9, c.IntFlag(ctx, overridesFileTestInt), "the start value")
 	require.False(t, c.BoolFlag(ctx, overridesFileTestBool))
-	l.apply(ctx, overridesRead{})
+	l.apply(ctx, nil, nil)
 	require.True(t, c.BoolFlag(ctx, overridesFileTestBool), "the default")
 	require.Equal(t, 9, c.IntFlag(ctx, overridesFileTestInt))
 }
@@ -61,31 +63,17 @@ func TestOverridesFileLayer(t *testing.T) {
 func TestReadOverridesFile(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
-	missing := readOverridesFile(filepath.Join(dir, "none.json"))
-	require.NoError(t, missing.err)
-	require.Nil(t, missing.raw)
+	raw, err := readOverridesFile(filepath.Join(dir, "none.json"))
+	require.NoError(t, err)
+	require.Nil(t, raw)
 	path := filepath.Join(dir, "ff.json")
 	require.NoError(t, os.WriteFile(path, []byte(`{"uffd-minor":false}`), 0o600))
-	read := readOverridesFile(path)
-	require.NoError(t, read.err)
-	want, err := parseOverrides(read)
+	raw, err = readOverridesFile(path)
+	require.NoError(t, err)
+	want, err := ParseOverrides(raw)
 	require.NoError(t, err)
 	require.Equal(t, ldvalue.Bool(false), want["uffd-minor"])
-	empty, err := parseOverrides(overridesRead{raw: []byte(" \n")})
+	empty, err := ParseOverrides([]byte(" \n"))
 	require.NoError(t, err)
 	require.Empty(t, empty)
-}
-
-func TestWatchOverridesFileWithoutPath(t *testing.T) {
-	t.Parallel()
-	done := make(chan struct{})
-	go func() {
-		WatchOverridesFile(t.Context(), nil, "")
-		close(done)
-	}()
-	select {
-	case <-done:
-	case <-time.After(time.Second):
-		t.Fatal("WatchOverridesFile without a path did not return")
-	}
 }

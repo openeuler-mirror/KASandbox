@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"go.uber.org/zap"
+	"golang.org/x/sys/unix"
 
 	"github.com/e2b-dev/infra/packages/shared/pkg/fallback"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
@@ -34,15 +35,21 @@ var (
 	syncFile      = func(f *os.File) error { return f.Sync() }
 	markUnsynced  = func(f *os.File, bootID string) error { return setUnsyncedXattr(f, bootID) }
 	clearUnsynced = removeUnsyncedXattr
+	// warnNoBootID and warnNoMark say once why a link writes the data back first, holding up the snapshot.
+	warnNoBootID, warnNoMark sync.Once
 )
 
-func hostBootID() string {
+func hostBootID() (string, error) {
 	b, err := os.ReadFile(bootIDPath)
 	if err != nil {
-		return ""
+		return "", fmt.Errorf("read the boot ID: %w", err)
+	}
+	id := strings.TrimSpace(string(b))
+	if id == "" {
+		return "", fmt.Errorf("%s is empty", bootIDPath)
 	}
 
-	return strings.TrimSpace(string(b))
+	return id, nil
 }
 
 // storeFileLink links src to dst and returns the size of src; when it returns false the caller copies.
@@ -63,8 +70,19 @@ func storeFileLink(src, dst string) (int64, bool) {
 
 		return 0, false
 	}
-	bootID := hostBootID()
-	late := bootID != "" && markUnsynced(f, bootID) == nil
+	late := false
+	if bootID, err := hostBootID(); err != nil {
+		warnNoBootID.Do(func() {
+			logger.L().Warn(context.Background(), "linked memfile objects are written back before the link: no boot ID", zap.Error(err))
+		})
+	} else if err := markUnsynced(f, bootID); err != nil {
+		warnNoMark.Do(func() {
+			logger.L().Warn(context.Background(), "linked memfile objects are written back before the link: no mark",
+				zap.Error(fmt.Errorf("set %s: %w", unsyncedXattr, err)))
+		})
+	} else {
+		late = true
+	}
 	if !late {
 		if err := syncFile(f); err != nil {
 			f.Close()
@@ -201,9 +219,9 @@ func WaitLinkWriteBacks(ctx context.Context) error {
 // RecoverLinkedObjects writes back and unmarks the memfile objects under roots marked with this boot's ID, and
 // removes those marked with another one, whose data may never have reached the disk.
 func RecoverLinkedObjects(roots ...string) (writtenBack, removed int, errs []error) {
-	bootID := hostBootID()
-	if bootID == "" {
-		return 0, 0, []error{fmt.Errorf("no boot ID in %s: linked objects not checked", bootIDPath)}
+	bootID, err := hostBootID()
+	if err != nil {
+		return 0, 0, []error{fmt.Errorf("no boot ID, linked objects not checked: %w", err)}
 	}
 	for _, root := range roots {
 		walkErr := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
@@ -266,4 +284,31 @@ func writeBackNow(path string) error {
 	}
 
 	return clearUnsynced(f)
+}
+
+func setUnsyncedXattr(f *os.File, bootID string) error {
+	return unix.Fsetxattr(int(f.Fd()), unsyncedXattr, []byte(bootID), 0)
+}
+
+func removeUnsyncedXattr(f *os.File) error {
+	err := unix.Fremovexattr(int(f.Fd()), unsyncedXattr)
+	if errors.Is(err, unix.ENODATA) {
+		return nil
+	}
+
+	return err
+}
+
+// getUnsyncedXattr returns the mark of the file at path, or "" without one or without user xattrs.
+func getUnsyncedXattr(path string) (string, error) {
+	buf := make([]byte, 128)
+	n, err := unix.Lgetxattr(path, unsyncedXattr, buf)
+	switch {
+	case errors.Is(err, unix.ENODATA), errors.Is(err, unix.ENOTSUP):
+		return "", nil
+	case err != nil:
+		return "", err
+	}
+
+	return string(buf[:n]), nil
 }

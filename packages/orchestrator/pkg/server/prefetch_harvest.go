@@ -241,14 +241,6 @@ func (s *Server) harvestResumePrefetchAsync(
 	// with no customer-visible change before enabling prefetch on resume.
 	consume := s.featureFlags.BoolFlag(ctx, featureflags.PauseResumePrefetchConsumeFlag)
 	harvester := s.newPrefetchHarvester()
-	// Count the waiting harvest for orchestrator.sandbox.start_slots.
-	acquire := harvester.acquire
-	harvester.acquire = func(ctx context.Context) error {
-		harvestSlotWaiting.Add(1)
-		defer harvestSlotWaiting.Add(-1)
-
-		return acquire(ctx)
-	}
 
 	if res.prefetchReady == nil {
 		res.prefetchReady = make(chan struct{})
@@ -447,13 +439,7 @@ func (h *prefetchHarvester) resumeMapping(
 	if err := h.acquire(ctx); err != nil {
 		return nil, harvestSkipped, fmt.Errorf("acquire start slot: %w", err)
 	}
-	var released bool
-	release := func() {
-		if !released {
-			released = true
-			h.release()
-		}
-	}
+	release := sync.OnceFunc(h.release)
 	defer release()
 
 	// Load the just-written snapshot from the LOCAL cache (warm): the harvest

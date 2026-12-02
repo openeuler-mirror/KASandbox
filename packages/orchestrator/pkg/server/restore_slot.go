@@ -9,8 +9,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/metric"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
@@ -61,29 +59,13 @@ func (s *Server) acquireInflightCreate(ctx context.Context) (func(), error) {
 	}
 	ctx, cancel := context.WithTimeout(ctx, acquireTimeout)
 	defer cancel()
-	if err := acquireSlot(ctx, s.inflightCreates, &inflightSlotWaiting); err != nil {
+	if err := s.inflightCreates.Acquire(ctx, 1); err != nil {
 		telemetry.ReportEvent(ctx, "too many sandboxes in flight on node")
 
 		return nil, status.Errorf(codes.ResourceExhausted, "too many sandboxes starting on this node, please retry")
 	}
 
 	return func() { s.inflightCreates.Release(1) }, nil
-}
-
-// acquireStartSlot takes a starting slot and returns the function that gives it back; with snapshotSlotScopeVM
-// fc.Process.Resume gives it back when the VM runs, through the gate the returned ctx carries.
-func (s *Server) acquireStartSlot(ctx context.Context) (context.Context, func(), error) {
-	err := s.waitForAcquire(ctx)
-	if err != nil {
-		return ctx, nil, err
-	}
-	if snapshotSlotScopeVM {
-		ctx, leave := heldRestoreSlot(ctx, s.startingSandboxes)
-
-		return ctx, leave, nil
-	}
-
-	return ctx, func() { s.startingSandboxes.Release(1) }, nil
 }
 
 // heldRestoreSlot hands a starting slot already taken to fc.Process.Resume, which gives it back when the VM runs.
@@ -110,7 +92,7 @@ func (r *restoreSlot) Enter(ctx context.Context) error {
 	// A slot taken here is a create's restore-scoped one, so it waits as a create does (startSlotWait).
 	ctx, cancel := context.WithTimeout(ctx, startSlotWait)
 	defer cancel()
-	if err := acquireSlot(ctx, r.sem, &startSlotWaiting); err != nil {
+	if err := r.sem.Acquire(ctx, 1); err != nil {
 		telemetry.ReportEvent(ctx, "too many starting sandboxes on node")
 
 		return errNoStartSlot
@@ -163,60 +145,4 @@ func startSlotWaitFromEnv() time.Duration {
 	}
 
 	return time.Duration(ms) * time.Millisecond
-}
-
-// Requests waiting for a starting slot and for an in-flight slot, for the start slot gauge.
-var (
-	startSlotWaiting    atomic.Int64
-	inflightSlotWaiting atomic.Int64
-	// harvestSlotWaiting: E2B_HARVEST_MAX_CONCURRENT slots, or starting slots without it.
-	harvestSlotWaiting atomic.Int64
-)
-
-// acquireSlot takes one unit of sem, counting the caller in waiting while it waits.
-func acquireSlot(ctx context.Context, sem *utils.AdjustableSemaphore, waiting *atomic.Int64) error {
-	if sem.TryAcquire(1) {
-		return nil
-	}
-	waiting.Add(1)
-	defer waiting.Add(-1)
-
-	return sem.Acquire(ctx, 1)
-}
-
-const startSlotsMetricName = "orchestrator.sandbox.start_slots"
-
-// registerStartSlotGauge reports the held, limit and waiting counts of the starting, in-flight and harvest slots.
-func registerStartSlotGauge(meter metric.Meter, s *Server) error {
-	gauge, err := meter.Int64ObservableGauge(
-		startSlotsMetricName,
-		metric.WithDescription("Starting and in-flight create slots on the node: held, limit and waiting requests."),
-		metric.WithUnit("{slot}"),
-	)
-	if err != nil {
-		return err
-	}
-	observe := func(obs metric.Observer, slot string, sem *utils.AdjustableSemaphore, waiting *atomic.Int64) {
-		state := func(name string, v int64) {
-			obs.ObserveInt64(gauge, v, metric.WithAttributes(attribute.String("slot", slot), attribute.String("state", name)))
-		}
-		if sem != nil {
-			used, limit := sem.Stats()
-			state("used", used)
-			state("limit", limit)
-		}
-		state("waiting", waiting.Load())
-	}
-	_, err = meter.RegisterCallback(func(_ context.Context, obs metric.Observer) error {
-		observe(obs, "starting", s.startingSandboxes, &startSlotWaiting)
-		if s.inflightCreates != nil {
-			observe(obs, "inflight", s.inflightCreates, &inflightSlotWaiting)
-		}
-		// Without its own semaphore (nil) a harvest waits for starting slots; only its waiting is reported here.
-		observe(obs, "harvest", harvestSem, &harvestSlotWaiting)
-
-		return nil
-	}, gauge)
-
-	return err
 }

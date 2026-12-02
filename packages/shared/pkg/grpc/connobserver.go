@@ -41,16 +41,6 @@ func initConnectionMetrics() error {
 }
 
 func ObserveConnection(ctx context.Context, conn *grpc.ClientConn, target string) {
-	observeConnectionAs(ctx, conn, target, true)
-}
-
-// ObserveConnectionState is ObserveConnection without the channelz gauge registration: the gauge labels
-// connections by the address they dial, so an extra connection to a registered address would relabel them all.
-func ObserveConnectionState(ctx context.Context, conn *grpc.ClientConn, target string) {
-	observeConnectionAs(ctx, conn, target, false)
-}
-
-func observeConnectionAs(ctx context.Context, conn *grpc.ClientConn, target string, registerChannelz bool) {
 	if conn == nil {
 		return
 	}
@@ -60,9 +50,7 @@ func observeConnectionAs(ctx context.Context, conn *grpc.ClientConn, target stri
 		target = "unknown"
 	}
 
-	if registerChannelz {
-		RegisterChannelzTarget(conn, target)
-	}
+	RegisterChannelzTarget(conn, target)
 
 	if err := initConnectionMetrics(); err != nil {
 		logger.L().Warn(ctx, "failed to initialize gRPC connection observability metrics", zap.Error(err))

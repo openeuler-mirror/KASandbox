@@ -73,20 +73,14 @@ func TestWaitIgnoresCallerDeadline(t *testing.T) {
 }
 
 func TestWaitUsesTheDefaultForABadTimeout(t *testing.T) {
-	for _, v := range []string{"300s", "0", "-1"} {
+	// 9223372037 s overflows a time.Duration.
+	for _, v := range []string{"300s", "0", "-1", "9223372037"} {
 		t.Setenv("SOCKET_WAIT_TIMEOUT_SECONDS", v)
 		path := filepath.Join(t.TempDir(), "fc.sock")
-		require.NoError(t, os.WriteFile(path, nil, 0o600))
+		go func() {
+			time.Sleep(30 * time.Millisecond)
+			_ = os.WriteFile(path, nil, 0o600)
+		}()
 		require.NoError(t, Wait(context.Background(), path), v)
 	}
-}
-
-func TestWaitUsesTheDefaultForATimeoutThatOverflows(t *testing.T) {
-	t.Setenv("SOCKET_WAIT_TIMEOUT_SECONDS", "9223372037")
-	path := filepath.Join(t.TempDir(), "fc.sock")
-	go func() {
-		time.Sleep(30 * time.Millisecond)
-		_ = os.WriteFile(path, nil, 0o600)
-	}()
-	require.NoError(t, Wait(context.Background(), path))
 }

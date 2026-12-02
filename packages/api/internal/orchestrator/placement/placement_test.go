@@ -311,8 +311,10 @@ func TestPlaceSandbox_AllRefusedBacksOffThenRetries(t *testing.T) {
 	assert.Equal(t, int64(4), calls.Load(), "three refusals, then the create")
 	// Waits of at least 10, 20 and 20 ms.
 	assert.GreaterOrEqual(t, took, 50*time.Millisecond)
-	for _, excluded := range seen {
-		assert.NotContains(t, excluded, node.ID, "the node is chosen again after each backoff")
+	// Each refusal leaves no node to choose, which backs off; the choice after it has the node again.
+	require.Len(t, seen, 7)
+	for i := 0; i < len(seen); i += 2 {
+		assert.NotContains(t, seen[i], node.ID, "the node is chosen again after each backoff")
 	}
 }
 

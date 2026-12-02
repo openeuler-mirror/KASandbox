@@ -1,7 +1,6 @@
 package socket
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -10,7 +9,6 @@ import (
 	"path/filepath"
 	"sync"
 	"time"
-	"unsafe"
 
 	"go.uber.org/zap"
 	"golang.org/x/sys/unix"
@@ -110,29 +108,16 @@ func waitCreated(ctx context.Context, path string) error {
 	}
 	stop := context.AfterFunc(ctx, func() { _ = f.SetReadDeadline(time.Now()) })
 	defer stop()
-	name := []byte(filepath.Base(path))
 	buf := make([]byte, 64*(unix.SizeofInotifyEvent+unix.NAME_MAX+1))
 	for {
-		n, err := f.Read(buf)
-		if err != nil {
+		if _, err := f.Read(buf); err != nil {
 			if ctx.Err() != nil {
 				return fmt.Errorf("cancelled wait for socket '%s': %w, cause: %w", path, ctx.Err(), context.Cause(ctx))
 			}
 
 			return errNoNotify
 		}
-		for off := 0; off+unix.SizeofInotifyEvent <= n; {
-			ev := (*unix.InotifyEvent)(unsafe.Pointer(&buf[off]))
-			end := off + unix.SizeofInotifyEvent + int(ev.Len)
-			if end > n {
-				break
-			}
-			if bytes.Equal(bytes.TrimRight(buf[off+unix.SizeofInotifyEvent:end], "\x00"), name) {
-				return nil
-			}
-			off = end
-		}
-		// Queue overflow or an event for another file: check directly.
+		// Any event, for this file, another one or a queue overflow: check the file itself.
 		if _, err := os.Stat(path); err == nil {
 			return nil
 		}

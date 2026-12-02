@@ -289,15 +289,3 @@ func TestCheckpointRequestBodyOverTheWire(t *testing.T) { //nolint:paralleltest 
 		}
 	})
 }
-
-// httptest.ResponseRecorder cannot set read deadlines (http.ErrNotSupported).
-func TestReadRequestBodyWithoutDeadlineSupport(t *testing.T) {
-	t.Parallel()
-	r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "http://sandbox"+rpcPrefix+deleteMethod, strings.NewReader(`{"checkpointId":"ckpt_1"}`))
-	w := httptest.NewRecorder()
-	body, err := readRequestBody(w, r)
-	require.NoError(t, err)
-	assert.JSONEq(t, `{"checkpointId":"ckpt_1"}`, string(body))
-	assert.Equal(t, http.StatusOK, w.Code)
-	assert.Empty(t, w.Body.String())
-}

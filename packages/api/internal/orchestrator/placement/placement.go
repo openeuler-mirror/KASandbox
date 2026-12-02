@@ -136,13 +136,6 @@ func placeSandbox(
 		if node != nil {
 			telemetry.ReportEvent(ctx, "Placing sandbox on the preferred node", telemetry.WithNodeID(node.ID))
 		} else {
-			if refused.exhausted(clusterNodes, nodesExcluded) {
-				if !refused.backoff(ctx) {
-					return deadline()
-				}
-
-				continue
-			}
 			if len(nodesExcluded) >= len(clusterNodes) {
 				if lastCreateErr != nil {
 					return failed(SandboxCreateError{Attempts: attempt, LastErr: lastCreateErr})
@@ -269,21 +262,6 @@ func (r *refusalRound) excluded(hard map[string]struct{}) map[string]struct{} {
 	}
 
 	return all
-}
-
-func (r *refusalRound) exhausted(nodes []*nodemanager.Node, hard map[string]struct{}) bool {
-	if len(r.refused) == 0 {
-		return false
-	}
-	for _, n := range nodes {
-		_, isHard := hard[n.ID]
-		_, isRefused := r.refused[n.ID]
-		if !isHard && !isRefused {
-			return false
-		}
-	}
-
-	return true
 }
 
 func (r *refusalRound) pending() bool { return len(r.refused) > 0 }

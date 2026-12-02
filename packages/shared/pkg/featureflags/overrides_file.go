@@ -6,9 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
-	"sort"
-	"sync"
+	"slices"
 	"time"
 
 	"github.com/launchdarkly/go-sdk-common/v3/ldcontext"
@@ -41,7 +41,8 @@ func WatchOverridesFile(ctx context.Context, c *Client, path string) {
 	t := time.NewTicker(OverridesFileEvery)
 	defer t.Stop()
 	for {
-		layer.apply(ctx, readOverridesFile(path))
+		raw, err := readOverridesFile(path)
+		layer.apply(ctx, raw, err)
 		select {
 		case <-ctx.Done():
 			return
@@ -50,23 +51,17 @@ func WatchOverridesFile(ctx context.Context, c *Client, path string) {
 	}
 }
 
-// overridesRead is one read of the overrides file; raw is nil when the file does not exist.
-type overridesRead struct {
-	raw []byte
-	err error
-}
-
-func readOverridesFile(path string) overridesRead {
+// readOverridesFile reads the overrides file; raw is nil when the file does not exist.
+func readOverridesFile(path string) ([]byte, error) {
 	raw, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
-		return overridesRead{}
+		return nil, nil
 	}
 
-	return overridesRead{raw: raw, err: err}
+	return raw, err
 }
 
 type overridesLayer struct {
-	mu      sync.Mutex
 	current func(key string) ldvalue.Value
 	before  map[string]ldvalue.Value
 	applied map[string]ldvalue.Value
@@ -78,13 +73,15 @@ func newOverridesLayer(current func(key string) ldvalue.Value) *overridesLayer {
 	return &overridesLayer{current: current, before: map[string]ldvalue.Value{}, applied: map[string]ldvalue.Value{}}
 }
 
-func (l *overridesLayer) apply(ctx context.Context, read overridesRead) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if read.err == nil && read.raw != nil && bytes.Equal(read.raw, l.last) {
+func (l *overridesLayer) apply(ctx context.Context, raw []byte, readErr error) {
+	if readErr == nil && raw != nil && bytes.Equal(raw, l.last) {
 		return
 	}
-	want, err := parseOverrides(read)
+	var want map[string]ldvalue.Value
+	err := readErr
+	if err == nil {
+		want, err = ParseOverrides(raw)
+	}
 	if err != nil {
 		if msg := err.Error(); msg != l.lastErr {
 			l.lastErr = msg
@@ -93,8 +90,8 @@ func (l *overridesLayer) apply(ctx context.Context, read overridesRead) {
 
 		return
 	}
-	l.last, l.lastErr = read.raw, ""
-	for _, key := range sortedKeys(want) {
+	l.last, l.lastErr = raw, ""
+	for _, key := range slices.Sorted(maps.Keys(want)) {
 		value := want[key]
 		if old, ok := l.applied[key]; ok && old.Equal(value) {
 			continue
@@ -106,7 +103,7 @@ func (l *overridesLayer) apply(ctx context.Context, read overridesRead) {
 		l.applied[key] = value
 		logger.L().Warn(ctx, "feature flag set by the overrides file", zap.String("flag", key), zap.String("value", value.JSONString()))
 	}
-	for _, key := range sortedKeys(l.applied) {
+	for _, key := range slices.Sorted(maps.Keys(l.applied)) {
 		if _, ok := want[key]; ok {
 			continue
 		}
@@ -118,32 +115,20 @@ func (l *overridesLayer) apply(ctx context.Context, read overridesRead) {
 	}
 }
 
-func parseOverrides(read overridesRead) (map[string]ldvalue.Value, error) {
-	if read.err != nil {
-		return nil, read.err
-	}
+// ParseOverrides parses a JSON object of flag key to value, each checked against its flag; blank is none.
+func ParseOverrides(raw []byte) (map[string]ldvalue.Value, error) {
 	want := map[string]ldvalue.Value{}
-	if len(bytes.TrimSpace(read.raw)) == 0 {
+	if len(bytes.TrimSpace(raw)) == 0 {
 		return want, nil
 	}
-	if err := json.Unmarshal(read.raw, &want); err != nil {
+	if err := json.Unmarshal(raw, &want); err != nil {
 		return nil, fmt.Errorf("parse: %w", err)
 	}
 	for key, value := range want {
-		if err := ValidateFlagOverride(key, value); err != nil {
+		if err := validateFlagOverride(key, value); err != nil {
 			return nil, err
 		}
 	}
 
 	return want, nil
-}
-
-func sortedKeys(m map[string]ldvalue.Value) []string {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-
-	return keys
 }

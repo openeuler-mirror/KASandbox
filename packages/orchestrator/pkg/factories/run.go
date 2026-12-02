@@ -495,7 +495,7 @@ func run(config cfg.Config, opts Options) (success bool) {
 		}
 	}(globalLogger)
 	logger.ReplaceGlobals(ctx, globalLogger)
-	ReportSwitches(ctx, tel.MeterProvider.Meter("github.com/e2b-dev/infra/packages/orchestrator/pkg/factories"))
+	ReportSwitches(ctx)
 
 	sbxLoggerInternal := sbxlogger.NewLogger(
 		ctx,

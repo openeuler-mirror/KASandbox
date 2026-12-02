@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/launchdarkly/go-sdk-common/v3/ldvalue"
+	"github.com/launchdarkly/go-server-sdk/v7/testhelpers/ldtestdata"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/attribute"
@@ -23,6 +25,7 @@ import (
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/fc"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/network"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/service"
+	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	"github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator"
 	orchestratorinfo "github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator-info"
 	"github.com/e2b-dev/infra/packages/shared/pkg/id"
@@ -282,7 +285,7 @@ func TestRecordExecutionDuration(t *testing.T) {
 	assert.Equal(t, time.Minute.Milliseconds(), sum[string(sandbox.StopReasonKilled)])
 }
 
-//nolint:paralleltest // replaces package switches and reads the shared waiting counts
+//nolint:paralleltest // replaces package switches
 func TestSlotsAreConserved(t *testing.T) {
 	savedScope, savedAtResume := snapshotSlotScopeVM, checkpointSlotAtResume
 	savedWait, savedAdmission, savedResumeWait := startSlotWait, checkpointAdmissionWait, checkpointResumeSlotWait
@@ -307,12 +310,8 @@ func TestSlotsAreConserved(t *testing.T) {
 				})
 			}
 			wg.Wait()
-			used, _ := starting.Stats()
-			require.Zero(t, used, "starting slots, scope %s %+v", scope, flags)
-			used, _ = inflight.Stats()
-			require.Zero(t, used, "in-flight slots, scope %s %+v", scope, flags)
-			require.Zero(t, startSlotWaiting.Load())
-			require.Zero(t, inflightSlotWaiting.Load())
+			require.True(t, starting.TryAcquire(3), "starting slots, scope %s %+v", scope, flags)
+			require.True(t, inflight.TryAcquire(4), "in-flight slots, scope %s %+v", scope, flags)
 		}
 	}
 }
@@ -378,7 +377,6 @@ func TestNodeLeavingMakesPausesWaitForTheirUpload(t *testing.T) {
 	require.False(t, s.nodeLeaving())
 	s.info.SetStatus(context.Background(), orchestratorinfo.ServiceInfoStatus_Draining)
 	require.True(t, s.nodeLeaving())
-	require.True(t, s.pauseWaitsForUpload(context.Background()))
 	s = &Server{info: &service.ServiceInfo{}}
 	s.info.SetStatus(context.Background(), orchestratorinfo.ServiceInfoStatus_ShuttingDown)
 	require.True(t, s.nodeLeaving())
@@ -386,15 +384,42 @@ func TestNodeLeavingMakesPausesWaitForTheirUpload(t *testing.T) {
 
 //nolint:paralleltest // shares the package's upload tracking
 func TestPendingUploadsNameTheBuildsLeftBehind(t *testing.T) {
-	a := trackUpload("build-pending-a")
-	b := trackUpload("build-pending-b")
-	again := trackUpload("build-pending-a")
+	a := trackPausedExport("build-pending-a", func() {})
+	b := trackPausedExport("build-pending-b", func() {})
 	require.Subset(t, pendingUploads(), []string{"build-pending-a", "build-pending-b"})
 	a()
-	a()
-	require.Contains(t, pendingUploads(), "build-pending-a", "one of its two uploads still runs")
-	again()
-	b()
 	require.NotContains(t, pendingUploads(), "build-pending-a")
+	require.Contains(t, pendingUploads(), "build-pending-b")
+	b()
 	require.NotContains(t, pendingUploads(), "build-pending-b")
+}
+
+func TestPausedExportIsExpeditedUntilItsUploadEnds(t *testing.T) {
+	t.Parallel()
+	calls := 0
+	untrack := trackPausedExport("build-expedite-1", func() { calls++ })
+	expeditePausedExport("build-expedite-1")
+	expeditePausedExport("build-other")
+	require.Equal(t, 1, calls)
+	untrack()
+	expeditePausedExport("build-expedite-1")
+	require.Equal(t, 1, calls, "forgotten once the upload ended")
+}
+
+func TestCheckpointReadsTheAsyncFlagOnce(t *testing.T) {
+	t.Parallel()
+	td := ldtestdata.DataSource()
+	set := func(on bool) {
+		td.Update(td.Flag(featureflags.PeerToPeerAsyncCheckpointFlag.Key()).ValueForAll(ldvalue.Bool(on)))
+	}
+	set(false)
+	ff, err := featureflags.NewClientWithDatasource(td)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ff.Close(context.WithoutCancel(t.Context())) })
+	s := &Server{featureFlags: ff}
+	res := &snapshotResult{}
+	require.False(t, s.checkpointUploadsAsync(t.Context(), res))
+	set(true)
+	require.False(t, s.checkpointUploadsAsync(t.Context(), res), "the answer of this checkpoint stands")
+	require.True(t, s.checkpointUploadsAsync(t.Context(), &snapshotResult{}), "the next checkpoint reads the flag again")
 }

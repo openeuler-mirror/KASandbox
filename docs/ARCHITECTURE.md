@@ -120,6 +120,9 @@ The control-plane entry point (Gin, OpenAPI-generated from `spec/openapi.yml`, p
   commitment/usage, pick the lowest. A node that refuses with ResourceExhausted is skipped for
   the rest of that request's round; once every node left has refused, the request backs off
   (100 ms doubling up to 2 s) and tries them again until its deadline. Tunable live via feature flags.
+  The API keeps four gRPC connections to each node and sends its creates over them in turn, so a
+  burst does not queue on one HTTP/2 connection; a turn that falls on a failing extra connection
+  goes over the main one, whose state the node's health follows.
 - **State**: writes sandbox records to Redis (source of truth for *running* sandboxes) and the
   sandbox→node **routing catalog** (`sandbox:catalog:{id}`) in Redis that client-proxy reads. This
   API-written record is the default routing source; the orchestrator-written
@@ -202,21 +205,10 @@ Key mechanisms (all under `pkg/sandbox/`):
 - **Lazy memory / UFFD** (`uffd/`): on resume, Firecracker restores the VM without loading
   memory; a userfaultfd handler serves page faults directly from the template's memfile, so only
   touched pages are read. An optional prefetcher warms known-hot pages. With the `uffd-minor`
-  flag (off by default), Firecracker backs guest memory with a memfd, and for huge page memory
-  the handler writes each page into the memfd once and maps it with UFFDIO_CONTINUE instead of
-  UFFDIO_COPY. By default only a resume with no other resume in flight does so
-  (`E2B_UFFD_MINOR_MAX_STARTING`); the others copy the pages with UFFDIO_COPY. With the
-  `memfd-export-skip-unchanged` flag (off by default), pause leaves memfd blocks that still
-  match the parent out of the memory diff; `E2B_INPLACE_SKIP_UNCHANGED=1` applies it to the
-  in-place checkpoint export as well. The memfd needs a Firecracker build that accepts
-  `use_memfd` on snapshot load. Builds with memfd reverted keep the version number, so the
-  orchestrator also looks for that field name in the Firecracker binary; without it, guest
-  memory stays private and `uffd-minor` has no effect, with nothing logged. The memfd and
-  `uffd-minor` also need a kernel with the hugetlb fault mutex fix 0217c7fb4de4; the 6.6.0-132.*
-  kernels lack it and need the `klp_uffd_hash` live patch, enabled and past its transition, before
-  the flags are turned on (`docs/SWITCHES.md`). The orchestrator does not check this. The live
-  patch source is `scripts/gongguan/kmod/klp_uffd_hash` in the source repository,
-  fqy_Sandbox/e2b-2026.30-openeuler; the exported packaging patches leave that directory out.
+  flag (off by default), huge page guest memory is backed by a memfd, as with `use-memfd`, and
+  the handler maps each page into it with UFFDIO_CONTINUE instead of copying it with
+  UFFDIO_COPY. The Firecracker build and the kernel these flags need, and the switches that
+  tune them, are in [SWITCHES.md](SWITCHES.md).
 - **Copy-on-write rootfs** (`rootfs/`, `nbd/`, `block/`): the template rootfs stays read-only;
   writes go to a per-sandbox COW cache exposed to Firecracker as an NBD block device served by
   an in-process userspace NBD server. On pause, the dirty blocks are exported as a diff.
@@ -227,11 +219,8 @@ Key mechanisms (all under `pkg/sandbox/`):
   and a tap device, unique host-side IP (from a /16), NAT, and per-slot nftables egress firewall
   (with SNI/Host-inspecting TCP firewall for domain allow/deny lists). Slots are pooled and
   reused; slot indexes are allocated locally against the node's netns state (leftover
-  namespaces from a previous run are torn down by startup reclaim). With `E2B_TAP_HOLD=1` (off
-  by default), a single long-running `fc-netns-exec --tap-keeper` process holds the tap queue of
-  every slot in the pool; a Firecracker restored from a snapshot gets a copy of its slot's queue
-  instead of opening the tap by name (when its binary supports that), so its exit no longer
-  detaches the queue.
+  namespaces from a previous run are torn down by startup reclaim). With `E2B_TAP_HOLD=1` a tap
+  keeper process holds the tap queues of the pooled slots (see [SWITCHES.md](SWITCHES.md)).
 - **Sandbox proxy** (:5007, `pkg/proxy/`): reverse-proxies incoming traffic from client-proxy to
   the sandbox's slot IP and requested port over HTTP or configured HTTPS, enforcing per-sandbox
   traffic access tokens. HTTPS backends may use self-signed certificates.
@@ -406,12 +395,8 @@ The API blocks on the gRPC `Create`, which itself blocks on envd's `/init` — w
 gets a response, the sandbox is fully usable. Fresh creates are internally a *resume* of the
 template's base snapshot (cold boots happen for filesystem-only templates and builds, or when
 an explicit resume requests one — see pause and resume below; template creates never do).
-When Firecracker, or the helper that execs it, fails before the VM runs because it could not
-create a thread (as its output or its API error says), or dies on a signal other than SIGTERM
-and SIGKILL, the orchestrator tears that attempt down and runs the whole resume again, once by
-default (`E2B_FC_START_RETRIES`); other start failures and cold boots are not retried. A death
-by SIGTERM or SIGKILL is never retried, whoever sent it (a stop, the OOM killer or a cgroup
-kill), since these cannot be told apart.
+A resume whose Firecracker fails by itself before the VM runs is torn down and run again as a
+whole, once by default (`E2B_FC_START_RETRIES`, see [SWITCHES.md](SWITCHES.md)).
 
 ### Sandbox traffic
 
@@ -532,11 +517,8 @@ sequenceDiagram
 - **Resume**: same path as creation, but placement prefers the **origin node** — if the snapshot
   is still in its local cache, resume avoids any object-storage reads. `Checkpoint` is a
   pause+resume in place used to persist state while keeping the sandbox running.
-  `E2B_INPLACE_CHECKPOINT=1` (off by default) takes that in-place path without `use_sync_wp`,
-  the `in-place-checkpoint` flag and the Firecracker release gate when `defer-memory-export` is
-  off: the memory diff is exported synchronously while the VM is paused, the checkpoint takes no
-  start slot, and with `E2B_INHERIT_PREFETCH` (checkpoint/all) the produced build inherits the
-  source template's init prefetch as on the resume-fresh path.
+  `E2B_INPLACE_CHECKPOINT=1` takes that in-place path also without `use_sync_wp` (see
+  [SWITCHES.md](SWITCHES.md)).
 - **Explicit filesystem-only resume**: `memory: false` on resume/connect demands a cold boot
   (`RebootSandbox`) even when the snapshot includes memory, as a self-serve rescue when the
   restored memory state is unusable. Gated per team by the `fs-only-resume-api` flag; when off

@@ -35,8 +35,7 @@ page. It logs an error `switch misconfigured` for each value a switch does not
 take (such as `E2B_TAP_HOLD=true`, which leaves it off) and for each switch that
 is on without one it needs, a warning naming the `E2B_` variables that are no
 switch (a misspelled name), and one line `effective switches` with every
-switch set. The gauge `orchestrator.config.switch{name,value}` reports the same
-set.
+switch set.
 
 ## Start limits
 
@@ -44,8 +43,8 @@ set.
 |---|---|---|---|---|
 | `MAX_STARTING_INSTANCES_PER_NODE` (packaged) | the flag `max-starting-instances-per-node`, 30 | positive integer | Sandbox starts that may run at once on the node (creates from a template, resumes from a snapshot, checkpoints); the others wait up to the acquire timeout (a create: `E2B_START_SLOT_WAIT_MS`) and then fail with ResourceExhausted. A positive value overrides the flag, which is then no longer refreshed. A value that does not parse is logged as an error and the flag is used; 0 or a negative value makes the orchestrator fail at start. | |
 | `MAX_STARTING_INSTANCES_SCOPE` | `create` | `create`, `vm`, `restore`; any other value is `create` | How much of a create from a template holds its starting slot: the whole create; from the start until the VM runs, leaving the envd wait outside; or only from the snapshot load until the VM runs. With `restore` the Firecracker starts are not bounded, which was slower on Kunpeng 950. | |
-| `E2B_MAX_INFLIGHT_CREATES` | no cap | integer; 0 or less is no cap; a value that is not a number makes the orchestrator fail at start | Creates and resumes in flight on the node, counted from before the starting slot until Create returns. It bounds the envd wait once the starting slot is given back early (`MAX_STARTING_INSTANCES_SCOPE=vm`, `E2B_SNAPSHOT_SLOT_SCOPE_VM=1`). A checkpoint that resumes a new Firecracker counts from its resume with `E2B_CHECKPOINT_SLOT_AT_RESUME=1`, and as a whole with only `E2B_SNAPSHOT_SLOT_SCOPE_VM=1`; an in-place checkpoint never counts. A create waits for this slot before the starting slot, and holds no starting slot meanwhile. | |
-| `E2B_START_SLOT_WAIT_MS` | 300000 (the acquire timeout) | positive integer, in ms; 0, negative or not a number is the default | How long a create, from a template or from a snapshot, waits for its in-flight slot and its starting slot together before it is refused with ResourceExhausted. The default is as long as the api's own deadline, so a create queued on a saturated node was never placed elsewhere; 10000-20000 lets the api try another node. Checkpoints and the prefetch harvest keep their own waits. The gauge `orchestrator.sandbox.start_slots{slot,state}` reports the slots held, the limit and the requests waiting, for the starting and the in-flight slots. | |
+| `E2B_MAX_INFLIGHT_CREATES` | no cap | integer; 0 or less is no cap; a value that is not a number makes the orchestrator fail at start | Creates and resumes in flight on the node, counted from before the starting slot until Create returns. It bounds the envd wait once the starting slot is given back early (`MAX_STARTING_INSTANCES_SCOPE=vm`, `E2B_SNAPSHOT_SLOT_SCOPE_VM=1`). A checkpoint that resumes a new Firecracker counts from its resume with `E2B_CHECKPOINT_SLOT_AT_RESUME=1`, and as a whole with only `E2B_SNAPSHOT_SLOT_SCOPE_VM=1`; an in-place checkpoint never counts. A create waits for this slot before the starting slot, and holds no starting slot meanwhile. In production set it to the in-flight count the node was measured to hold, 128 to 192 on Kunpeng 950, so that an overload is refused and placed elsewhere instead of timing out in envd in batches. | |
+| `E2B_START_SLOT_WAIT_MS` | 300000 (the acquire timeout) | positive integer, in ms; 0, negative or not a number is the default | How long a create, from a template or from a snapshot, waits for its in-flight slot and its starting slot together before it is refused with ResourceExhausted. The default is as long as the api's own deadline, so a create queued on a saturated node was never placed elsewhere; in production set 10000 to 20000, so that a saturated node turns creates away while the api still has time to place them on another node. Checkpoints and the prefetch harvest keep their own waits. | |
 | `E2B_SNAPSHOT_SLOT_SCOPE_VM` | off | `1` | A resume from a snapshot and a checkpoint hold their starting slot only until the VM runs, as `MAX_STARTING_INSTANCES_SCOPE=vm` does for creates from a template. | |
 | `E2B_CHECKPOINT_SLOT_AT_RESUME` | off | `1` | A checkpoint that resumes a new Firecracker takes its starting slot right before that resume instead of at the beginning, so its pause half holds none. It still waits, at most 10 s, for a free slot before the pause, giving it back at once, so a full node refuses it with ResourceExhausted while the sandbox is untouched. After the snapshot the resume waits at most 60 s for its slots and then goes ahead without them, since failing there would lose the sandbox. | |
 
@@ -123,14 +122,14 @@ it writes through the mapping as the packaged release does.
 
 | Variable | Default | Values | Effect | Needs |
 |---|---|---|---|---|
-| `E2B_PAUSE_DEFER_FC_EXIT` | off | `1` | A stop sends the signal and leaves the wait for the Firecracker exit and the uffd stop to the background; the cgroup, the network slot and the NBD device are released only after the exit. A slot in an external (CNI) network namespace is still torn down at the stop. If Firecracker never exits, these stay held, as without the switch. This background teardown is not counted in `outstanding_work`, and the shutdown drain does not wait for it. | `E2B_NBD_ASYNC_TEARDOWN`, without which the rootfs close still waits for the exit |
+| `E2B_PAUSE_DEFER_FC_EXIT` | off | `1` | A stop sends the signal and leaves the wait for the Firecracker exit and the uffd stop to the background; the cgroup, the network slot and the NBD device are released only after the exit. A slot in an external (CNI) network namespace is still torn down at the stop. If Firecracker never exits, these stay held, as without the switch. This background teardown is counted in `outstanding_work` (`orchestrator.background.inflight{kind=deferred_cleanup}`), but the shutdown drain does not wait for it. | `E2B_NBD_ASYNC_TEARDOWN`, without which the rootfs close still waits for the exit |
 | `E2B_PAUSE_DEFER_FC_EXIT_MIN` | 0 | 0 or more | Defers the exit only when the peak of concurrent pauses, checkpoints included, within the last 3 s is at least N. A stop that does not defer waits for the exit only until N pauses are in flight, and then defers the rest of the wait. | `E2B_PAUSE_DEFER_FC_EXIT` |
 | `E2B_PAUSE_DEFER_FC_EXIT_AFTER_MS` | 0 (no bound) | milliseconds | A stop that does not defer waits for the exit at most N ms, and then defers the rest of the wait. A quick exit is still waited for. | `E2B_PAUSE_DEFER_FC_EXIT` |
 | `E2B_INHERIT_PREFETCH` | off | `checkpoint`, `pause` or `all` | The snapshots those operations produce start with the startup prefetch list of the source sandbox's template; a list collected later replaces it. | |
 | `E2B_CACHE_SKIP_FSYNC` | off | `1`, `async` | Diff files written to the node-local cache are not fsynced; with `async` the fsync runs in the background. These files are only read by the same process. | |
 | `E2B_CACHE_META_SKIP_FSYNC` | off | `1` | Snapshot metadata written to the node-local cache, and its directory on an atomic replace, is not fsynced. Safe only while each orchestrator process writes into a directory of its own that is never reused. | |
-| `FC_SNAPSHOT_SKIP_FSYNC` | off | `1` | Read by Firecracker: the microVM state file a snapshot writes into the node-local cache is not fsynced. Safe under the same condition as `E2B_CACHE_META_SKIP_FSYNC`, since the state file sits next to the metadata in the directory of one cache entry. See "Environment variables" in `firecracker/fc-source/docs/snapshotting/snapshot-support.md`. | |
-| `FC_PREGROW_STACK_KB` | off | KiB, up to 4096 | Read by Firecracker: before a snapshot load maps guest memory, the main thread's stack is grown by this much, so that restoring the devices does not grow it page by page under the write side of the process mmap_lock while the uffd handler's `UFFDIO_COPY` calls hold the read side. See "Environment variables" in `firecracker/fc-source/docs/snapshotting/snapshot-support.md`. | |
+| `FC_SNAPSHOT_SKIP_FSYNC` | off | `1` | Read by Firecracker: the microVM state file a snapshot writes into the node-local cache is not fsynced. Safe under the same condition as `E2B_CACHE_META_SKIP_FSYNC`, since the state file sits next to the metadata in the directory of one cache entry. See `firecracker/fc-versions/v1.14.4_optimized/README.md`. | |
+| `FC_PREGROW_STACK_KB` | off | KiB, up to 4096 | Read by Firecracker: before a snapshot load maps guest memory, the main thread's stack is grown by this much, so that restoring the devices does not grow it page by page under the write side of the process mmap_lock while the uffd handler's `UFFDIO_COPY` calls hold the read side. See `firecracker/fc-versions/v1.14.4_optimized/README.md`. | |
 | `E2B_FS_STORE_LINK` | off | `1` | The local storage backend stores the memory diff of a snapshot (the `memfile` object) as a hard link to its file in the node-local cache instead of a copy: linked under a temporary name and renamed over the object, so an existing object is replaced, never written through. It takes effect only when the storage directory (`LOCAL_TEMPLATE_STORAGE_BASE_PATH`) and the cache directory are on one file system; otherwise, and on any other failure, the file is copied as before. Relies on nothing writing a cache file once its export has ended. The cache file's data is written back (fsync) in the background 35 s after the link, once the kernel has written most of it back on its own, so that the write-back does not slow the snapshots that follow: the file is first marked with the host's boot ID (xattr `user.e2b.unsynced`), and the mark is removed once its data is on disk. The next start of the orchestrator writes back the objects still marked with its own boot ID and removes those marked with another one, so that a host crash leaves no object rather than one that reads zeros where the data had not reached the disk; it loses the objects linked in the last 35 s or so. Where the file system keeps no user xattrs the data is written back before the link, which holds a snapshot until it is done. A graceful stop does not wait out the 35 s: it writes the waiting objects back at once. The disk-pressure eviction of the cache passes over a diff whose file is linked this way, since deleting it frees no space. | local storage |
 | `E2B_HARVEST_MAX_CONCURRENT` | off | positive integer | The prefetch harvest after a pause takes a slot from a semaphore of its own, at most N at once, instead of a starting slot. | `pause-resume-prefetch-harvest` |
 | `E2B_HARVEST_RELEASE_BEFORE_REAP` | off | `1` | The harvest gives its slot back once the trace is collected, before its throwaway sandbox is stopped. | `pause-resume-prefetch-harvest` |
@@ -168,7 +167,6 @@ Flags added or changed in this tree:
 |---|---|---|
 | `uffd-minor` | false | Backs huge page guest memory with a memfd, as `use-memfd` does, and has the uffd handler write each page into its own mapping of the memfd and map it with `UFFDIO_CONTINUE` instead of `UFFDIO_COPY`. Needs huge pages and the Firecracker of this tree, which registers such memory for minor faults when the kernel supports it; otherwise the handler copies as before. |
 | `memfd-export-skip-unchanged` | false | The memfd export leaves out the dirty blocks equal to the memory the sandbox was resumed from; with `memfd-background-copy` the comparison runs off the pause. Not applied when memfile dedup is on. |
-| `max-starting-instances-per-node` | 30 | Starting slots per node when `MAX_STARTING_INSTANCES_PER_NODE` is not set. |
 
 ## Set by the orchestrator
 
@@ -202,13 +200,7 @@ starts.
   job's `kill_timeout` of 10 minutes covers the uploads still running.
 - Turn a switch off together with the switches that need it (the "Needs"
   column): the start check logs `switch misconfigured` for any switch left on
-  without one it needs. Groups that go together: the `E2B_FW_*` switches with
-  `E2B_FW_PER_OP_CONN` (and `E2B_FW_KEEPER_CLOSE` with `E2B_TAP_HOLD`); the
-  `E2B_NBD_SKIP_FLUSHBUF` and `E2B_PAUSE_DEFER_FC_EXIT*` switches with
-  `E2B_NBD_ASYNC_TEARDOWN`;
-  `E2B_MEMFD_COPY_SPLICE_MAX` and `E2B_INPLACE_SPLICE_UNBOUNDED` with
-  `E2B_MEMFD_COPY_SPLICE`; `E2B_CHECKPOINT_EXPEDITE_EXPORT` with
-  `E2B_SKIP_UNCHANGED_MAX_BLOCKS`.
+  without one it needs.
 
 ### What to watch
 
@@ -217,18 +209,16 @@ starts.
 | `orchestrator.fallback{path,reason}` | An optimization fell back to the slower path, for example `fc.spawner`, `fc.start_chain`, `network.tap_hold`, `network.tap_keeper`, `uffd.minor`, `block.skip_unchanged`, `block.memfd_splice`, `storage.fs_link`, `nbd.fail_fast`, `server.checkpoint_slot`. A path that keeps counting runs degraded. |
 | `orchestrator.helper.alive{helper}` | The Firecracker spawners (with `of`, how many there should be), the tap keeper and the mount namespace holder that run. Spawners and the keeper are started again after a backoff; the holder is not, and its starts count as `fc.start_chain` `holder_gone` until a restart. |
 | `orchestrator.resume.memory_mode{mode,reason}` | Resumes on `memfd-minor`, `memfd-copy` or `private` memory, and why not on `memfd-minor`. |
-| `orchestrator.sandbox.start_slots{slot,state}` | Starting, in-flight and harvest slots: used, limit and requests waiting. Waiting that stays above 0 turns creates away after `E2B_START_SLOT_WAIT_MS`. |
 | `orchestrator.block.limiter{name,state}` | The comparison slots and the splice bound of the memory export, used and limit. |
 | `orchestrator.background.inflight{kind}` | Background teardowns and deferred cleanups not ended. |
 | `orchestrator.memfd.export_failed` | Background memory exports that failed: the snapshot of that pause is lost. |
-| `orchestrator.config.switch{name,value}` | The switches the node runs with. |
 
 Log lines to know: `switch misconfigured` and `effective switches` at start;
 `fc spawner gone, starting it again after a backoff`; `tap keeper exited` and
 `tap keeper did not answer, killing it`; `pinned mount namespace holder
-exited`; `memory export to the local cache failed`; `the kernel no longer
-passes the hugetlb fault mutex check`; `numa template mirror released: the
-node is short of memory`; `feature flag set by the overrides file`.
+exited`; `memory export to the local cache failed`; `numa template mirror
+released: the node is short of memory`; `feature flag set by the overrides
+file`.
 
 ### After a crash or a kill
 
@@ -245,8 +235,7 @@ remains (`pgrep -x firecracker`), no NBD device is connected
 `/proc/meminfo` is back to `HugePages_Total` once no sandbox runs.
 
 The node serves again only once this reclaim is done. `startup resource
-reclaim completed` gives what it took back and how long each step took
-(`took`). On Kunpeng 950, after a SIGKILL with 60 sandboxes, the reclaim took
+reclaim completed` gives what it took back. On Kunpeng 950, after a SIGKILL with 60 sandboxes, the reclaim took
 9 s, most of it the network slots of the whole pool (removed with one
 iptables-restore per table, then 16 at a time), and the node was ready 73 s
 after the kill: nomad waits about 16 s before it starts the task again, and
@@ -259,67 +248,3 @@ ones to end by themselves; it does not stop them. A node with sandboxes running 
 `kill_timeout` and is then killed together with them (10 minutes in the
 benchmark job). Before restarting a node, pause or delete its sandboxes; the
 drain then ends within seconds and the restart took about a minute.
-
-## Benchmark configuration
-
-The Kunpeng 950 benchmarks of this tree ran the orchestrator with the following
-set, on top of the job's other settings, with `E2B_FC_NETNS_EXEC_HELPER` and
-`FIRECRACKER_VERSIONS_DIR` pointing at the build under test. `GOMAXPROCS` and
-`GOGC` are Go runtime settings rather than switches: without the first the
-runtime schedules for every host CPU, and the second makes garbage collections
-less frequent. The pool sizes of the packaged release let a batch of 500 creates
-take prepared NBD devices and network slots.
-
-```
-MAX_STARTING_INSTANCES_PER_NODE=64
-MAX_STARTING_INSTANCES_SCOPE=vm
-E2B_MAX_INFLIGHT_CREATES=512
-GOMAXPROCS=64
-GOGC=400
-SOCKET_WAIT_MODE=inotify
-NBD_POOL_SIZE=600
-NETWORK_POOL_NEW_SLOTS_SIZE=800
-NETWORK_POOL_REUSED_SLOTS_SIZE=800
-E2B_FF_OVERRIDES={"uffd-minor":true}
-E2B_FC_DIRECT_HELPER=1
-E2B_FC_SLIM_MOUNT_NS=1
-E2B_SLOT_DISABLE_IPV6=1
-E2B_VETH_SINGLE_QUEUE=1
-E2B_NETWORK_POOL_QUIET_MS=3000
-E2B_TAP_HOLD=1
-E2B_FW_PER_OP_CONN=1
-E2B_FW_ASYNC_CLOSE=1
-E2B_FW_KEEPER_CLOSE=1
-E2B_NBD_ASYNC_TEARDOWN=1
-E2B_NBD_CONNECT_OWN_CONN=1
-E2B_NBD_SKIP_FLUSHBUF=1
-E2B_UFFD_MINOR_MAX_STARTING=1000
-E2B_MINOR_PREFETCH_MAX=16
-E2B_PAGE_COPY_CGO=1
-E2B_NUMA_TEMPLATE_MIRROR=1
-E2B_MEMFD_COPY_PWRITE=1
-E2B_MEMFD_COPY_SPLICE=1
-E2B_MEMFD_COPY_SPLICE_MAX=10
-E2B_PAUSE_DEFER_FC_EXIT=1
-E2B_PAUSE_DEFER_FC_EXIT_MIN=16
-E2B_SNAPSHOT_SLOT_SCOPE_VM=1
-E2B_CHECKPOINT_SLOT_AT_RESUME=1
-E2B_INHERIT_PREFETCH=all
-E2B_CACHE_SKIP_FSYNC=1
-E2B_HARVEST_MAX_CONCURRENT=32
-E2B_HARVEST_DENIED_SLOTS=1
-E2B_HARVEST_RELEASE_BEFORE_REAP=1
-E2B_THROWAWAY_SLOT_RETURN_NOW=1
-```
-
-A production node differs from this set in two start limits. `E2B_MAX_INFLIGHT_CREATES=512` is above
-any burst the benchmarks drove, so it does not bound the envd wait at all; set it to the in-flight
-count the node was measured to hold, 128 to 192 on Kunpeng 950, so that an overload is refused and
-placed elsewhere instead of timing out in envd in batches. Set `E2B_START_SLOT_WAIT_MS` to 10000 to
-20000, so that a saturated node turns creates away while the api still has time to place them on
-another node.
-
-The last four have no effect in this set, since it does not turn on
-`pause-resume-prefetch-harvest`. The pause and resume combinations of the
-snapshot benchmarks add flags to `E2B_FF_OVERRIDES`, for example
-`{"defer-rootfs-export":true,"use-memfd":true,"memfd-background-copy":true,"memfd-export-skip-unchanged":true,"uffd-minor":true}`.

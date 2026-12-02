@@ -52,7 +52,6 @@ func (n *Node) StatusInfo() StatusInfo {
 
 	status := n.status.Status
 	if status == api.NodeStatusReady {
-		// Only the main connection counts: SandboxForCreate routes around a failing extra connection.
 		switch n.client.Connection.GetState() {
 		case connectivity.Shutdown:
 			status = api.NodeStatusUnhealthy

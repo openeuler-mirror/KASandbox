@@ -8,8 +8,6 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
-	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
-	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
@@ -17,43 +15,6 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator"
 	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
 )
-
-func TestRestoreSlotLeaveReleasesOnce(t *testing.T) {
-	sem, err := utils.NewAdjustableSemaphore(1)
-	require.NoError(t, err)
-	slot := &restoreSlot{sem: sem}
-	require.NoError(t, slot.Enter(context.Background()))
-	require.False(t, sem.TryAcquire(1), "the slot is held")
-	slot.Leave()
-	slot.Leave()
-	require.True(t, sem.TryAcquire(1), "the slot is back")
-	require.False(t, sem.TryAcquire(1), "released once, not twice")
-}
-
-func TestRestoreSlotEnterIsNoopWhenHeld(t *testing.T) {
-	sem, err := utils.NewAdjustableSemaphore(1)
-	require.NoError(t, err)
-	require.True(t, sem.TryAcquire(1))
-	// The vm scope acquires at the start of the create and hands a held slot on.
-	slot := &restoreSlot{sem: sem}
-	slot.held.Store(true)
-	require.NoError(t, slot.Enter(context.Background()))
-	slot.Leave()
-	require.True(t, sem.TryAcquire(1))
-}
-
-func TestRestoreSlotEnterGivesUp(t *testing.T) {
-	sem, err := utils.NewAdjustableSemaphore(1)
-	require.NoError(t, err)
-	require.True(t, sem.TryAcquire(1))
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
-	defer cancel()
-	slot := &restoreSlot{sem: sem}
-	err = slot.Enter(ctx)
-	require.Equal(t, codes.ResourceExhausted, status.Code(err))
-	slot.Leave()
-	require.False(t, sem.TryAcquire(1), "a slot that was never taken is not released")
-}
 
 func TestNewInflightCreates(t *testing.T) {
 	sem, err := newInflightCreates()
@@ -103,43 +64,29 @@ func TestStartSlotRefusalSurvivesTheResumeErrors(t *testing.T) {
 	require.NoError(t, startSlotRefusal(status.Error(codes.ResourceExhausted, "storage quota")))
 }
 
-func TestCheckpointSlotAtResumeAdmission(t *testing.T) {
-	saved := checkpointSlotAtResume
-	checkpointSlotAtResume = true
-	t.Cleanup(func() { checkpointSlotAtResume = saved })
-	sem, err := utils.NewAdjustableSemaphore(1)
-	require.NoError(t, err)
-	s := &Server{startingSandboxes: sem}
-	_, inPlace, release, err := s.checkpointStartSlot(context.Background(), false)
-	require.NoError(t, err)
-	require.False(t, inPlace)
-	require.True(t, sem.TryAcquire(1), "admission gives the slot back at once")
-	release()
-	// A cancelled ctx stands for a full node.
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	_, _, _, err = s.checkpointStartSlot(ctx, false)
-	require.Equal(t, codes.ResourceExhausted, status.Code(err))
-}
-
 //nolint:paralleltest // replaces the package's checkpoint switches
-func TestCheckpointAdmissionIsShortAndNeedsTimeLeft(t *testing.T) {
+func TestCheckpointSlotAtResumeAdmission(t *testing.T) {
 	saved, savedWait := checkpointSlotAtResume, checkpointAdmissionWait
 	checkpointSlotAtResume, checkpointAdmissionWait = true, 20*time.Millisecond
 	t.Cleanup(func() { checkpointSlotAtResume, checkpointAdmissionWait = saved, savedWait })
 	sem, err := utils.NewAdjustableSemaphore(1)
 	require.NoError(t, err)
-	require.True(t, sem.TryAcquire(1))
 	s := &Server{startingSandboxes: sem}
+	_, inPlace, release, err := s.checkpointStartSlot(t.Context(), false)
+	require.NoError(t, err)
+	require.False(t, inPlace)
+	require.True(t, sem.TryAcquire(1), "admission gives the slot back at once")
+	release()
+	// The slot the test now holds makes a full node.
 	start := time.Now()
-	_, _, _, err = s.checkpointStartSlot(context.Background(), false)
+	_, _, _, err = s.checkpointStartSlot(t.Context(), false)
 	require.Equal(t, codes.ResourceExhausted, status.Code(err))
 	require.Less(t, time.Since(start), 5*time.Second, "bounded by checkpointAdmissionWait")
-	require.NoError(t, checkpointTimeLeft(context.Background()), "no deadline")
-	ctx, cancel := context.WithTimeout(context.Background(), 2*checkpointMinTimeLeft)
+	require.NoError(t, checkpointTimeLeft(t.Context()), "no deadline")
+	ctx, cancel := context.WithTimeout(t.Context(), 2*checkpointMinTimeLeft)
 	defer cancel()
 	require.NoError(t, checkpointTimeLeft(ctx))
-	short, cancelShort := context.WithTimeout(context.Background(), checkpointMinTimeLeft/2)
+	short, cancelShort := context.WithTimeout(t.Context(), checkpointMinTimeLeft/2)
 	defer cancelShort()
 	require.Equal(t, codes.ResourceExhausted, status.Code(checkpointTimeLeft(short)))
 }
@@ -179,6 +126,7 @@ func TestEnterBootSlot(t *testing.T) {
 	require.NoError(t, enterBootSlot(fc.WithRestoreGate(context.Background(), slot)))
 	require.False(t, sem.TryAcquire(1), "restore scope: the boot holds the slot")
 	slot.Leave()
+	slot.Leave() // a no-op: a second release would panic
 	require.True(t, sem.TryAcquire(1), "given back when the create returns")
 	sem.Release(1)
 	// The vm scope takes the slot at the start of the create and hands it on held.
@@ -191,8 +139,11 @@ func TestEnterBootSlot(t *testing.T) {
 	// No slot within the wait: refused as a full node.
 	cctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	err = enterBootSlot(fc.WithRestoreGate(cctx, &restoreSlot{sem: sem}))
+	refused := &restoreSlot{sem: sem}
+	err = enterBootSlot(fc.WithRestoreGate(cctx, refused))
 	require.Equal(t, codes.ResourceExhausted, status.Code(err))
+	refused.Leave()
+	require.False(t, sem.TryAcquire(1), "a slot that was never taken is not released")
 }
 
 //nolint:paralleltest // mutates process env
@@ -209,7 +160,7 @@ func TestStartSlotWaitFromEnv(t *testing.T) {
 	}
 }
 
-//nolint:paralleltest // replaces startSlotWait and reads the shared waiting counts
+//nolint:paralleltest // replaces startSlotWait
 func TestCreateSlotsWaitAtMostStartSlotWait(t *testing.T) {
 	saved := startSlotWait
 	startSlotWait = 200 * time.Millisecond
@@ -221,20 +172,12 @@ func TestCreateSlotsWaitAtMostStartSlotWait(t *testing.T) {
 		inflight, err := utils.NewAdjustableSemaphore(2)
 		require.NoError(t, err)
 		s := &Server{startingSandboxes: starting, inflightCreates: inflight}
-		before := startSlotWaiting.Load()
-		done := make(chan error, 1)
 		start := time.Now()
-		go func() {
-			_, _, err := s.acquireCreateSlots(context.Background(), snapshot)
-			done <- err
-		}()
-		require.Eventually(t, func() bool { return startSlotWaiting.Load() > before }, time.Second, 5*time.Millisecond, "counted as waiting")
-		err = <-done
+		_, _, err = s.acquireCreateSlots(context.Background(), snapshot)
 		require.Equal(t, codes.ResourceExhausted, status.Code(err), "snapshot=%v", snapshot)
 		took := time.Since(start)
 		require.GreaterOrEqual(t, took, startSlotWait)
 		require.Less(t, took, 5*time.Second)
-		require.Equal(t, before, startSlotWaiting.Load(), "no longer waiting")
 		require.True(t, inflight.TryAcquire(2), "the in-flight slot was given back")
 	}
 	starting, err := utils.NewAdjustableSemaphore(1)
@@ -248,39 +191,4 @@ func TestCreateSlotsWaitAtMostStartSlotWait(t *testing.T) {
 	require.Equal(t, codes.ResourceExhausted, status.Code(err))
 	require.Less(t, time.Since(start), 5*time.Second)
 	require.True(t, starting.TryAcquire(1), "no starting slot was taken")
-}
-
-//nolint:paralleltest // reads the shared waiting counts
-func TestStartSlotGauge(t *testing.T) {
-	starting, err := utils.NewAdjustableSemaphore(4)
-	require.NoError(t, err)
-	require.True(t, starting.TryAcquire(3))
-	inflight, err := utils.NewAdjustableSemaphore(8)
-	require.NoError(t, err)
-	require.True(t, inflight.TryAcquire(5))
-	reader := sdkmetric.NewManualReader()
-	provider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
-	t.Cleanup(func() { _ = provider.Shutdown(context.Background()) })
-	require.NoError(t, registerStartSlotGauge(provider.Meter("test"), &Server{startingSandboxes: starting, inflightCreates: inflight}))
-	var rm metricdata.ResourceMetrics
-	require.NoError(t, reader.Collect(t.Context(), &rm))
-	got := map[string]int64{}
-	for _, sm := range rm.ScopeMetrics {
-		for _, m := range sm.Metrics {
-			if m.Name != startSlotsMetricName {
-				continue
-			}
-			for _, dp := range m.Data.(metricdata.Gauge[int64]).DataPoints {
-				slot, _ := dp.Attributes.Value("slot")
-				state, _ := dp.Attributes.Value("state")
-				got[slot.AsString()+"/"+state.AsString()] = dp.Value
-			}
-		}
-	}
-	require.Equal(t, int64(3), got["starting/used"])
-	require.Equal(t, int64(4), got["starting/limit"])
-	require.Equal(t, int64(5), got["inflight/used"])
-	require.Equal(t, int64(8), got["inflight/limit"])
-	require.Contains(t, got, "starting/waiting")
-	require.Contains(t, got, "inflight/waiting")
 }

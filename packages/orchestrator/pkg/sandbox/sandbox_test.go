@@ -36,7 +36,7 @@ func TestHarvestFaultOnlySkipsTheThrowawayOnly(t *testing.T) {
 	require.False(t, optionsOf(WithoutLiveRegistration()).copiesPrefetchLists())
 	require.True(t, optionsOf().copiesPrefetchLists())
 	require.True(t, optionsOf(WithDenyEgress()).copiesPrefetchLists())
-	require.True(t, optionsOf(WithNodeMirror()).copiesPrefetchLists())
+	require.True(t, optionsOf(WithNodeMirror(true)).copiesPrefetchLists())
 }
 
 func TestResumeMemoryMode(t *testing.T) {

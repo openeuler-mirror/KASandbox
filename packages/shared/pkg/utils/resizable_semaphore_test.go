@@ -392,9 +392,7 @@ func TestFIFOSemaphoreServesWaitersInOrder(t *testing.T) {
 		require.Equal(t, want, <-got)
 	}
 	s.Release(1)
-	used, limit := s.Stats()
-	require.Zero(t, used)
-	require.Equal(t, int64(1), limit)
+	require.True(t, s.TryAcquire(1), "every unit is back")
 }
 
 func TestFIFOSemaphoreCancelledWaiterLeavesTheQueue(t *testing.T) {
@@ -431,8 +429,7 @@ func TestFIFOSemaphoreSetLimitServesTheQueue(t *testing.T) {
 	require.NoError(t, s.SetLimit(3))
 	require.ElementsMatch(t, []int{0, 1}, []int{<-got, <-got})
 	require.Zero(t, queued(s))
-	used, _ := s.Stats()
-	require.Equal(t, int64(3), used)
+	require.False(t, s.TryAcquire(1), "the three units are held")
 }
 
 func TestFIFOSemaphoreConservesUnits(t *testing.T) {
@@ -452,16 +449,6 @@ func TestFIFOSemaphoreConservesUnits(t *testing.T) {
 		})
 	}
 	wg.Wait()
-	used, _ := s.Stats()
-	require.Zero(t, used)
 	require.Zero(t, queued(s))
-}
-
-func TestPlainSemaphoreHasNoQueue(t *testing.T) {
-	t.Parallel()
-	s, err := NewAdjustableSemaphore(1)
-	require.NoError(t, err)
-	require.Nil(t, s.fifo)
-	require.True(t, s.TryAcquire(1))
-	s.Release(1)
+	require.True(t, s.TryAcquire(4), "every unit is back")
 }

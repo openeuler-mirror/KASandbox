@@ -423,19 +423,16 @@ func PinUploads(keys ...DiffStoreKey) func() {
 		uploadPins.n[k]++
 	}
 	uploadPins.mu.Unlock()
-	var once sync.Once
 
-	return func() {
-		once.Do(func() {
-			uploadPins.mu.Lock()
-			defer uploadPins.mu.Unlock()
-			for _, k := range keys {
-				if uploadPins.n[k]--; uploadPins.n[k] <= 0 {
-					delete(uploadPins.n, k)
-				}
+	return sync.OnceFunc(func() {
+		uploadPins.mu.Lock()
+		defer uploadPins.mu.Unlock()
+		for _, k := range keys {
+			if uploadPins.n[k]--; uploadPins.n[k] <= 0 {
+				delete(uploadPins.n, k)
 			}
-		})
-	}
+		}
+	})
 }
 
 func uploadPinned(key DiffStoreKey) bool {

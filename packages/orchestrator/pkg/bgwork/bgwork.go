@@ -37,14 +37,11 @@ func Track(kind string) func() {
 	c := counter(kind)
 	c.Add(1)
 	total.Add(1)
-	var once sync.Once
 
-	return func() {
-		once.Do(func() {
-			c.Add(-1)
-			total.Add(-1)
-		})
-	}
+	return sync.OnceFunc(func() {
+		c.Add(-1)
+		total.Add(-1)
+	})
 }
 
 // Inflight is the background work that has not ended.

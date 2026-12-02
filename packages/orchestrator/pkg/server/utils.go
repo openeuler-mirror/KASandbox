@@ -18,7 +18,7 @@ func (s *Server) waitForAcquire(ctx context.Context) error {
 	ctx, span := tracer.Start(ctx, "wait-for-acquire")
 	defer span.End()
 
-	err := acquireSlot(ctx, s.startingSandboxes, &startSlotWaiting)
+	err := s.startingSandboxes.Acquire(ctx, 1)
 	if err != nil {
 		telemetry.ReportEvent(ctx, "too many resuming sandboxes on node")
 

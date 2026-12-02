@@ -2,7 +2,6 @@ package clusters
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"sync/atomic"
 
@@ -70,25 +69,23 @@ func (a *GRPCClient) SandboxForCreate() orchestratorgrpc.SandboxServiceClient {
 	return a.createClients[i]
 }
 
-const createObserveSuffix = "-create"
-
 func (a *GRPCClient) Init(ctx context.Context) {
 	e2bgrpc.ObserveConnection(ctx, a.Connection, a.observeTarget)
 	for _, conn := range a.createConns {
-		// Only the state: these dial the main connection's address, which the channelz gauge already counts.
-		e2bgrpc.ObserveConnectionState(ctx, conn, a.observeTarget+createObserveSuffix)
 		// Connect now, not on the first create (the main one connects on the node's first ServiceInfo call).
 		conn.Connect()
 	}
 }
 
 func (a *GRPCClient) Close() error {
-	var errs []error
-	for _, conn := range append([]*grpc.ClientConn{a.Connection}, a.createConns...) {
-		if err := conn.Close(); err != nil {
-			errs = append(errs, fmt.Errorf("failed to close Connection: %w", err))
-		}
+	// Close fails only on a connection already closed.
+	for _, conn := range a.createConns {
+		_ = conn.Close()
+	}
+	err := a.Connection.Close()
+	if err != nil {
+		return fmt.Errorf("failed to close Connection: %w", err)
 	}
 
-	return errors.Join(errs...)
+	return nil
 }

@@ -1,6 +1,7 @@
 package checkpoint
 
 import (
+	"bytes"
 	"context"
 	"crypto/subtle"
 	"encoding/json"
@@ -136,7 +137,6 @@ func (s *Service) ServeCheckpoint(w http.ResponseWriter, r *http.Request, sandbo
 
 	var (
 		err       error
-		body      []byte
 		stats     = &callStats{}
 		operation = r.URL.Path[len(rpcPrefix):]
 		start     = time.Now()
@@ -145,21 +145,21 @@ func (s *Service) ServeCheckpoint(w http.ResponseWriter, r *http.Request, sandbo
 	switch operation {
 	case createMethod:
 		operation = "create"
-		if body, err = readRequestBody(w, r); err == nil {
-			err = s.withCheckpointGuard(w, sbx, func() error { return s.create(w, r, body, sbx, stats) })
+		if err = readRequestBody(w, r); err == nil {
+			err = s.withCheckpointGuard(w, sbx, func() error { return s.create(w, r, sbx, stats) })
 		}
 	case restoreMethod:
 		operation = "restore"
-		if body, err = readRequestBody(w, r); err == nil {
-			err = s.withCheckpointGuard(w, sbx, func() error { return s.restore(w, r, body, sbx, stats) })
+		if err = readRequestBody(w, r); err == nil {
+			err = s.withCheckpointGuard(w, sbx, func() error { return s.restore(w, r, sbx, stats) })
 		}
 	case listMethod:
 		operation = "list"
 		err = s.list(w, sbx)
 	case deleteMethod:
 		operation = "delete"
-		if body, err = readRequestBody(w, r); err == nil {
-			err = s.delete(w, body, sbx)
+		if err = readRequestBody(w, r); err == nil {
+			err = s.delete(w, r, sbx)
 		}
 	default:
 		writeError(w, http.StatusNotFound, "unimplemented", fmt.Sprintf("unknown method %s", r.URL.Path))
@@ -175,10 +175,10 @@ func (s *Service) ServeCheckpoint(w http.ResponseWriter, r *http.Request, sandbo
 // readRequestBody reads a request body before the handler takes any lock, and answers the client itself on failure.
 // The proxy sets no read timeouts, so size and pace are bounded here: an endless body would grow the heap, and a
 // trickled one read in the handlers would hold the sandbox's update and checkpoint locks or its store lock.
-func readRequestBody(w http.ResponseWriter, r *http.Request) ([]byte, error) {
+func readRequestBody(w http.ResponseWriter, r *http.Request) error {
 	rc := http.NewResponseController(w)
 	if err := rc.SetReadDeadline(time.Now().Add(requestReadTimeout)); err != nil && !errors.Is(err, http.ErrNotSupported) {
-		return nil, writeError(w, http.StatusBadRequest, "invalid_argument", fmt.Sprintf("failed to read request: %s", err))
+		return writeError(w, http.StatusBadRequest, "invalid_argument", fmt.Sprintf("failed to read request: %s", err))
 	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxRequestBody))
 	if err != nil {
@@ -186,35 +186,33 @@ func readRequestBody(w http.ResponseWriter, r *http.Request) ([]byte, error) {
 		// closes the connection, and a stalled client must not hold that up.
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
-			return nil, writeError(w, http.StatusRequestEntityTooLarge, "resource_exhausted", fmt.Sprintf("request is larger than %d bytes", maxRequestBody))
+			return writeError(w, http.StatusRequestEntityTooLarge, "resource_exhausted", fmt.Sprintf("request is larger than %d bytes", maxRequestBody))
 		}
 
-		return nil, writeError(w, http.StatusBadRequest, "invalid_argument", fmt.Sprintf("failed to read request: %s", err))
+		return writeError(w, http.StatusBadRequest, "invalid_argument", fmt.Sprintf("failed to read request: %s", err))
 	}
 	// Disarm the deadline: with the body read, net/http reads the connection to notice the client going away, and the
 	// deadline would fail that read and cancel the request's context.
 	_ = rc.SetReadDeadline(time.Time{})
+	r.Body = io.NopCloser(bytes.NewReader(body))
 
-	return body, nil
+	return nil
 }
 
 func authorize(r *http.Request, sbx *sandbox.Sandbox) error {
-	if token := sbx.Config.GetNetworkIngress().GetTrafficAccessToken(); token != "" {
-		raw := r.Header.Get(trafficAccessTokenHeader)
-		if subtle.ConstantTimeCompare([]byte(raw), []byte(token)) != 1 {
-			return fmt.Errorf("invalid or missing traffic access token")
-		}
-	}
 	// The checkpoint RPCs are control operations like envd's own API, so they take the envd access token the same way;
 	// the health probe stays open, as it is on envd.
-	if r.URL.Path == healthRoute {
+	if token := sbx.Config.Envd.AccessToken; r.URL.Path != healthRoute && token != nil && *token != "" &&
+		subtle.ConstantTimeCompare([]byte(r.Header.Get(envdAccessTokenHeader)), []byte(*token)) != 1 {
+		return fmt.Errorf("invalid or missing access token")
+	}
+	token := sbx.Config.GetNetworkIngress().GetTrafficAccessToken()
+	if token == "" {
 		return nil
 	}
-	if token := sbx.Config.Envd.AccessToken; token != nil && *token != "" {
-		raw := r.Header.Get(envdAccessTokenHeader)
-		if subtle.ConstantTimeCompare([]byte(raw), []byte(*token)) != 1 {
-			return fmt.Errorf("invalid or missing access token")
-		}
+	raw := r.Header.Get(trafficAccessTokenHeader)
+	if subtle.ConstantTimeCompare([]byte(raw), []byte(token)) != 1 {
+		return fmt.Errorf("invalid or missing traffic access token")
 	}
 
 	return nil
@@ -246,10 +244,15 @@ func fullRootEnabled() bool {
 	}
 }
 
-func (s *Service) create(w http.ResponseWriter, r *http.Request, body []byte, sbx *sandbox.Sandbox, stats *callStats) error {
+func (s *Service) create(w http.ResponseWriter, r *http.Request, sbx *sandbox.Sandbox, stats *callStats) error {
 	// The VM is paused partway through. A client that gives up on the request
 	// must not leave it that way, so the work is not tied to the request.
 	ctx := context.WithoutCancel(r.Context())
+
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		return writeError(w, http.StatusBadRequest, "invalid_argument", fmt.Sprintf("failed to read request: %s", err))
+	}
 
 	var req struct {
 		Name string `json:"name"`
@@ -398,12 +401,12 @@ func (s *Service) failCreate(ctx context.Context, entry *Entry, memMode string, 
 // scenarios a rebuild would serve (a dead process, a torn VM) are explicitly
 // outside what checkpoint restore promises and belong to e2b's own snapshot
 // machinery.
-func (s *Service) restore(w http.ResponseWriter, r *http.Request, body []byte, sbx *sandbox.Sandbox, stats *callStats) error {
+func (s *Service) restore(w http.ResponseWriter, r *http.Request, sbx *sandbox.Sandbox, stats *callStats) error {
 	// Same as create: a restore must not be abandoned mid-flight because the
 	// client gave up.
 	ctx := context.WithoutCancel(r.Context())
 
-	id, err := checkpointIDFrom(body)
+	id, err := checkpointIDFrom(r)
 	if err != nil {
 		return writeError(w, http.StatusBadRequest, "invalid_argument", err.Error())
 	}
@@ -535,8 +538,8 @@ func (s *Service) list(w http.ResponseWriter, sbx *sandbox.Sandbox) error {
 	return nil
 }
 
-func (s *Service) delete(w http.ResponseWriter, body []byte, sbx *sandbox.Sandbox) error {
-	id, err := checkpointIDFrom(body)
+func (s *Service) delete(w http.ResponseWriter, r *http.Request, sbx *sandbox.Sandbox) error {
+	id, err := checkpointIDFrom(r)
 	if err != nil {
 		return writeError(w, http.StatusBadRequest, "invalid_argument", err.Error())
 	}
@@ -555,7 +558,12 @@ func (s *Service) delete(w http.ResponseWriter, body []byte, sbx *sandbox.Sandbo
 	return nil
 }
 
-func checkpointIDFrom(body []byte) (string, error) {
+func checkpointIDFrom(r *http.Request) (string, error) {
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		return "", fmt.Errorf("failed to read request: %w", err)
+	}
+
 	// protojson emits lowerCamelCase, but accepts the proto field name too, so
 	// both spellings have to be understood here.
 	var req struct {

@@ -310,9 +310,6 @@ func New(ctx context.Context, cfg ServiceConfig) (*Server, error) {
 		return nil, fmt.Errorf("failed to register orchestrator sandbox resource gauges: %w", err)
 	}
 
-	if err := registerStartSlotGauge(meter, server); err != nil {
-		return nil, fmt.Errorf("failed to register start slot gauge: %w", err)
-	}
 	go server.refreshStartingSandboxesLimit(ctx)
 
 	return server, nil
@@ -376,8 +373,6 @@ func (s *Server) drainUploads(ctx context.Context, uploadsDone <-chan struct{}) 
 
 // DrainSandboxes waits for the live sandboxes on this node to exit on their own
 // during a graceful shutdown, then waits for their lifecycle cleanup to finish.
-// Part of that cleanup runs in background goroutines (bgwork) not waited for here, and may still run after the drain
-// while the network and NBD device pools close.
 // It does not reject new sandbox starts; that admission gating is layered in
 // separately. It returns ctx.Err() if ctx is cancelled before the node empties.
 func (s *Server) DrainSandboxes(ctx context.Context) error {

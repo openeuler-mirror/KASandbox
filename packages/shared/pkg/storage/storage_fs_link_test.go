@@ -295,7 +295,23 @@ func TestRecoverLinkedObjects(t *testing.T) {
 	again := object("b5", MemfileName, "boot-a")
 	_, _, errs = RecoverLinkedObjects(root)
 	require.Len(t, errs, 1)
+	require.ErrorIs(t, errs[0], os.ErrNotExist)
 	require.FileExists(t, again)
+}
+
+//nolint:paralleltest // replaces the package's boot ID path
+func TestHostBootID(t *testing.T) {
+	fakeBootID(t, "boot-a")
+	id, err := hostBootID()
+	require.NoError(t, err)
+	require.Equal(t, "boot-a", id)
+	bootIDPath = filepath.Join(t.TempDir(), "missing")
+	_, err = hostBootID()
+	require.ErrorIs(t, err, os.ErrNotExist, "a failed read is an error, not an empty ID")
+	bootIDPath = filepath.Join(t.TempDir(), "empty")
+	require.NoError(t, os.WriteFile(bootIDPath, []byte("\n"), 0o644))
+	_, err = hostBootID()
+	require.Error(t, err)
 }
 
 //nolint:paralleltest // replaces the package's link switches

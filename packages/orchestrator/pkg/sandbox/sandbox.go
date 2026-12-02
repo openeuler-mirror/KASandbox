@@ -1329,10 +1329,10 @@ func WithDeferredLiveRegistration() ResumeOption {
 	return func(o *resumeOptions) { o.deferMarkRunning = true }
 }
 
-// WithNodeMirror reads the template memory through the per-node mirror when it is enabled. Only for creates from a
-// template: a snapshot is resumed once, and mirroring it would take the mirror from the template.
-func WithNodeMirror() ResumeOption {
-	return func(o *resumeOptions) { o.nodeMirror = true }
+// WithNodeMirror(true) reads the template memory through the per-node mirror when it is enabled. Only for creates from
+// a template: a snapshot is resumed once, and mirroring it would take the mirror from the template.
+func WithNodeMirror(on bool) ResumeOption {
+	return func(o *resumeOptions) { o.nodeMirror = on }
 }
 
 // ThrowawayResumeOptions are the resume options for a caller-reaped throwaway

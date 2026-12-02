@@ -150,15 +150,7 @@ func (o *fsObject) StoreFile(ctx context.Context, path string, opts ...PutOption
 		return ft, checksum, err
 	}
 
-	if n, linked := storeFileLink(path, o.path); linked {
-		logger.L().Debug(ctx, "Stored file to filesystem",
-			zap.String("object", o.path),
-			zap.String("source", path),
-			zap.Int64("size_uncompressed", n),
-			zap.String("compression", "none"),
-			zap.Bool("linked", true),
-		)
-
+	if _, linked := storeFileLink(path, o.path); linked { //nolint:contextcheck // its write-back and warnings outlive the request
 		return nil, [32]byte{}, nil
 	}
 	r, err := os.Open(path)

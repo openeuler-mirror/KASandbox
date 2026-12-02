@@ -6,9 +6,9 @@ import (
 	"context"
 	"errors"
 	"io/fs"
-	"sync"
 	"time"
 
+	"github.com/jellydator/ttlcache/v3"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
@@ -67,44 +67,25 @@ const lostExportTTL = 24 * time.Hour
 // lostExportsMax bounds the record, reached only with a broken cache disk; the oldest entries go first.
 const lostExportsMax = 4096
 
-// lostExports holds the builds whose memory export into the local cache failed (block.ErrMemoryExportFailed), with the
-// time: their snapshot never reached storage and the local copy cannot be read, so a resume of them here can only fail.
-// The template itself is left alone, as a sandbox resumed from it by a checkpoint may still use it.
-var lostExports = struct {
-	sync.Mutex
-	at map[string]time.Time
-}{at: make(map[string]time.Time)}
+// lostExports holds the builds whose memory export into the local cache failed (block.ErrMemoryExportFailed): their
+// snapshot never reached storage and the local copy cannot be read, so a resume of them here can only fail. The
+// template itself is left alone, as a sandbox resumed from it by a checkpoint may still use it.
+var lostExports = ttlcache.New[string, struct{}](
+	ttlcache.WithTTL[string, struct{}](lostExportTTL),
+	ttlcache.WithCapacity[string, struct{}](lostExportsMax),
+)
 
 // markLostExport records buildID when uploadErr is a failed memory export.
 func markLostExport(buildID string, uploadErr error) {
 	if buildID == "" || !errors.Is(uploadErr, block.ErrMemoryExportFailed) {
 		return
 	}
-	now := time.Now()
-	lostExports.Lock()
-	defer lostExports.Unlock()
-	if len(lostExports.at) >= lostExportsMax {
-		var oldest string
-		for id, t := range lostExports.at {
-			if now.Sub(t) >= lostExportTTL {
-				delete(lostExports.at, id)
-			} else if oldest == "" || t.Before(lostExports.at[oldest]) {
-				oldest = id
-			}
-		}
-		if len(lostExports.at) >= lostExportsMax {
-			delete(lostExports.at, oldest)
-		}
-	}
-	lostExports.at[buildID] = now
+	lostExports.Set(buildID, struct{}{}, ttlcache.DefaultTTL)
 }
 
 // lostExportRefusal refuses, before any slot is taken, a resume of a build whose memory export failed on this node.
 func lostExportRefusal(sandboxID, buildID string) error {
-	lostExports.Lock()
-	at, ok := lostExports.at[buildID]
-	lostExports.Unlock()
-	if !ok || time.Since(at) >= lostExportTTL {
+	if !lostExports.Has(buildID) { // unlike Get, Has does not extend the entry's TTL
 		return nil
 	}
 

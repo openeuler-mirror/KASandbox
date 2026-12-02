@@ -212,12 +212,12 @@ func TestParseLogsReadConfig(t *testing.T) {
 
 func TestValidateFlagOverride(t *testing.T) {
 	t.Parallel()
-	require.NoError(t, ValidateFlagOverride(UseMemFdFlag.Key(), ldvalue.Bool(true)))
-	require.NoError(t, ValidateFlagOverride(MemoryPrefetchMaxFetchWorkers.Key(), ldvalue.Int(8)))
-	require.NoError(t, ValidateFlagOverride(ResumePrefetchSourceFlag.Key(), ldvalue.String("memfd")))
-	require.NoError(t, ValidateFlagOverride(CleanNFSCache.Key(), ldvalue.FromJSONMarshal(map[string]int{"a": 1})))
-	require.ErrorContains(t, ValidateFlagOverride("use-memfdd", ldvalue.Bool(true)), "unknown flag")
-	require.ErrorContains(t, ValidateFlagOverride(UseMemFdFlag.Key(), ldvalue.String("true")), "takes a bool")
-	require.ErrorContains(t, ValidateFlagOverride(MemoryPrefetchMaxFetchWorkers.Key(), ldvalue.Float64(1.5)), "takes an integer")
-	require.ErrorContains(t, ValidateFlagOverride(ResumePrefetchSourceFlag.Key(), ldvalue.Int(1)), "takes a string")
+	require.NoError(t, validateFlagOverride(UseMemFdFlag.Key(), ldvalue.Bool(true)))
+	require.NoError(t, validateFlagOverride(MemoryPrefetchMaxFetchWorkers.Key(), ldvalue.Int(8)))
+	require.NoError(t, validateFlagOverride(ResumePrefetchSourceFlag.Key(), ldvalue.String("memfd")))
+	require.NoError(t, validateFlagOverride(CleanNFSCache.Key(), ldvalue.FromJSONMarshal(map[string]int{"a": 1})))
+	require.ErrorContains(t, validateFlagOverride("use-memfdd", ldvalue.Bool(true)), "unknown flag")
+	require.ErrorContains(t, validateFlagOverride(UseMemFdFlag.Key(), ldvalue.String("true")), "takes a bool")
+	require.ErrorContains(t, validateFlagOverride(MemoryPrefetchMaxFetchWorkers.Key(), ldvalue.Float64(1.5)), "takes an integer")
+	require.ErrorContains(t, validateFlagOverride(ResumePrefetchSourceFlag.Key(), ldvalue.Int(1)), "takes a string")
 }

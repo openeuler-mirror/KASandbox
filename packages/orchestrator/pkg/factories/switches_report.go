@@ -8,8 +8,6 @@ import (
 	"strconv"
 	"strings"
 
-	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/metric"
 	"go.uber.org/zap"
 
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
@@ -227,7 +225,7 @@ func checkSwitches(env []string) (set, problems, unknown []string) {
 }
 
 // ReportSwitches checks and reports the switches of the process environment.
-func ReportSwitches(ctx context.Context, meter metric.Meter) {
+func ReportSwitches(ctx context.Context) {
 	set, problems, unknown := checkSwitches(os.Environ())
 	for _, p := range problems {
 		logger.L().Error(ctx, "switch misconfigured", zap.String("problem", p))
@@ -236,20 +234,4 @@ func ReportSwitches(ctx context.Context, meter metric.Meter) {
 		logger.L().Warn(ctx, "E2B_ variables that are no switch of the orchestrator; misspelled?", zap.Strings("names", unknown))
 	}
 	logger.L().Info(ctx, "effective switches", zap.Strings("set", set), zap.Int("problems", len(problems)))
-	gauge, err := meter.Int64ObservableGauge("orchestrator.config.switch",
-		metric.WithDescription("Switches set in the orchestrator's environment, 1 each, by name and value"))
-	if err != nil {
-		return
-	}
-	_, _ = meter.RegisterCallback(func(_ context.Context, o metric.Observer) error {
-		for _, kv := range set {
-			name, value, _ := strings.Cut(kv, "=")
-			if len(value) > 64 {
-				value = value[:64]
-			}
-			o.ObserveInt64(gauge, 1, metric.WithAttributes(attribute.String("name", name), attribute.String("value", value)))
-		}
-
-		return nil
-	}, gauge)
 }

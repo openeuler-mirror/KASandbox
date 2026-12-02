@@ -9,7 +9,6 @@ import (
 	"io/fs"
 	"syscall"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -36,6 +35,8 @@ func TestIsRetryableUploadErr(t *testing.T) {
 		{"parent cancelled", context.Canceled, false},
 		{"deferred seal failed", build.ErrDeferredSealFailed, false},
 		{"deferred seal failed wrapped", fmt.Errorf("rootfs diff path: %w", build.ErrDeferredSealFailed), false},
+		{"memory export ENOSPC", exportFailed(unix.ENOSPC), false},
+		{"memory export EIO", exportFailed(unix.EIO), false},
 		{"local file removed", fmt.Errorf("rootfs.ext4 upload: %w", fmt.Errorf("failed to open local file /orchestrator/build/x: %w",
 			&fs.PathError{Op: "open", Path: "/orchestrator/build/x", Err: syscall.ENOENT})), false},
 		{"local file permission denied", fmt.Errorf("memfile upload: %w",
@@ -58,13 +59,6 @@ func exportFailed(cause error) error {
 	return fmt.Errorf("memfile diff path: %w", fmt.Errorf("%w: %w", block.ErrMemoryExportFailed, cause))
 }
 
-func TestFailedMemoryExportIsNotRetried(t *testing.T) {
-	t.Parallel()
-	require.False(t, isRetryableUploadErr(exportFailed(unix.ENOSPC)))
-	require.False(t, isRetryableUploadErr(exportFailed(unix.EIO)))
-	require.True(t, isRetryableUploadErr(errors.New("storage: 503")), "other errors are still retried")
-}
-
 //nolint:paralleltest // shares the package's record of lost exports
 func TestLostExportRefusesItsResume(t *testing.T) {
 	markLostExport("build-lost-export", exportFailed(unix.EIO))
@@ -76,30 +70,4 @@ func TestLostExportRefusesItsResume(t *testing.T) {
 	require.NoError(t, lostExportRefusal("sbx-2", "build-upload-503"))
 	require.NoError(t, lostExportRefusal("sbx-3", "build-ok"))
 	require.NoError(t, lostExportRefusal("sbx-4", "build-unknown"))
-	lostExports.Lock()
-	lostExports.at["build-lost-export"] = time.Now().Add(-lostExportTTL)
-	lostExports.Unlock()
-	require.NoError(t, lostExportRefusal("sbx-1", "build-lost-export"), "expired")
-}
-
-//nolint:paralleltest // shares the package's record of lost exports
-func TestLostExportsStayBounded(t *testing.T) {
-	lostExports.Lock()
-	saved := lostExports.at
-	lostExports.at = make(map[string]time.Time)
-	for i := range lostExportsMax {
-		lostExports.at[fmt.Sprintf("old-%d", i)] = time.Now().Add(-time.Hour + time.Duration(i)*time.Millisecond)
-	}
-	lostExports.Unlock()
-	t.Cleanup(func() {
-		lostExports.Lock()
-		lostExports.at = saved
-		lostExports.Unlock()
-	})
-	markLostExport("build-new", exportFailed(unix.EIO))
-	lostExports.Lock()
-	defer lostExports.Unlock()
-	require.Len(t, lostExports.at, lostExportsMax)
-	require.Contains(t, lostExports.at, "build-new")
-	require.NotContains(t, lostExports.at, "old-0", "the oldest went")
 }

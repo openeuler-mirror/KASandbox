@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io/fs"
 	"maps"
+	"os"
 	"slices"
 	"sync"
 	"time"
@@ -334,14 +335,6 @@ func (s *Server) Create(ctx context.Context, req *orchestrator.SandboxCreateRequ
 			func(o rootfs.RecoverOutcome) { fsRecovery = o },
 		)
 	} else {
-		resumeOpts := []sandbox.ResumeOption{
-			// Defer routing until after the resume-time envd upgrade's
-			// post-/init (see markSandboxLive below).
-			sandbox.WithDeferredLiveRegistration(),
-		}
-		if !req.GetSandbox().GetSnapshot() {
-			resumeOpts = append(resumeOpts, sandbox.WithNodeMirror())
-		}
 		sbx, err = s.sandboxFactory.ResumeSandbox(
 			ctx,
 			template,
@@ -350,7 +343,10 @@ func (s *Server) Create(ctx context.Context, req *orchestrator.SandboxCreateRequ
 			req.GetStartTime().AsTime(),
 			req.GetEndTime().AsTime(),
 			req.GetSandbox(),
-			resumeOpts...,
+			// Defer routing until after the resume-time envd upgrade's
+			// post-/init (see markSandboxLive below).
+			sandbox.WithDeferredLiveRegistration(),
+			sandbox.WithNodeMirror(!req.GetSandbox().GetSnapshot()),
 		)
 	}
 	if err != nil {
@@ -1018,7 +1014,7 @@ func (s *Server) Pause(ctx context.Context, in *orchestrator.SandboxPauseRequest
 	// harvest has published a same-node Prefetch overlay (when harvest+consume
 	// are enabled), so the next resume can actually consume it.
 	// On a node that is leaving it always waits, and an upload that did not land fails the Pause.
-	if s.pauseWaitsForUpload(ctx) {
+	if s.nodeLeaving() || s.featureFlags.BoolFlag(ctx, featureflags.PauseWaitUploadFlag) {
 		if waitErr := res.upload.Wait(ctx); waitErr != nil {
 			sbxlogger.I(sbx).Warn(ctx, "pause-wait-upload: snapshot upload failed", zap.Error(waitErr))
 			if s.nodeLeaving() {
@@ -1698,13 +1694,11 @@ func (s *Server) uploadSnapshotAsync(ctx context.Context, sbx *sandbox.Sandbox, 
 	s.uploadsInFlight.Add(1)
 	untrackExport := trackPausedExport(res.meta.Template.BuildID, res.expediteMemoryExport)
 	unpinDiffs := pinUploadDiffs(res.meta.Template.BuildID)
-	untrackUpload := trackUpload(res.meta.Template.BuildID)
 	s.uploadsWG.Go(func() {
 		defer releaseWork()
 		defer s.uploadsInFlight.Add(-1)
 		defer untrackExport()
 		defer unpinDiffs()
-		defer untrackUpload()
 
 		spanCtx, span := tracer.Start(uploadCtx, "upload snapshot")
 		defer span.End()
@@ -2386,7 +2380,7 @@ func (s *Server) acquireCreateSlots(ctx context.Context, snapshot bool) (context
 
 		return scoped(fc.WithRestoreGate(ctx, slot), slot.Leave)
 	default:
-		if err := acquireSlot(waitCtx, s.startingSandboxes, &startSlotWaiting); err != nil {
+		if err := s.startingSandboxes.Acquire(waitCtx, 1); err != nil {
 			releaseInflight()
 			telemetry.ReportEvent(ctx, "too many starting sandboxes on node")
 
@@ -2428,11 +2422,15 @@ func (s *Server) checkpointStartSlot(ctx context.Context, inPlace bool) (context
 			return ctx, inPlace, nil, err
 		}
 	}
-	ctx, release, err := s.acquireStartSlot(ctx)
-	if err != nil {
+	if err := s.waitForAcquire(ctx); err != nil {
 		releaseInflight()
 
 		return ctx, inPlace, nil, err
+	}
+	release := func() { s.startingSandboxes.Release(1) }
+	if snapshotSlotScopeVM {
+		// fc.Process.Resume gives the slot back when the VM runs, through the gate ctx carries.
+		ctx, release = heldRestoreSlot(ctx, s.startingSandboxes)
 	}
 
 	return ctx, inPlace, func() { release(); releaseInflight() }, nil
@@ -2503,47 +2501,40 @@ func (s *Server) nodeLeaving() bool {
 	}
 }
 
-// pauseWaitsForUpload reports whether a Pause waits for its upload: with pause-wait-upload, and always on a leaving
-// node, where the snapshot could still die with the process after the api was told the sandbox is paused.
-func (s *Server) pauseWaitsForUpload(ctx context.Context) bool {
-	return s.nodeLeaving() || s.featureFlags.BoolFlag(ctx, featureflags.PauseWaitUploadFlag)
-}
+// E2B_CHECKPOINT_EXPEDITE_EXPORT=1 expedites the export of a resume-fresh checkpoint's snapshot: the resume waits for
+// its diff header, so the shared E2B_SKIP_UNCHANGED_MAX_BLOCKS bound would queue it behind every other comparison.
+var checkpointExpediteExport = os.Getenv("E2B_CHECKPOINT_EXPEDITE_EXPORT") == "1"
 
-// uploadingBuilds counts the builds whose snapshot upload runs in the background, for the shutdown log.
-var uploadingBuilds struct {
-	mu sync.Mutex
-	n  map[string]int
-}
+// pausedExports maps the build of a pause whose memory export may still run to its ExpediteExport, until the snapshot's
+// upload ends: a resume of it here waits for the memfile header while holding its starting slot. The prefetch harvest's
+// throwaway resume does not expedite: it follows every pause, and would undo the bound.
+var pausedExports sync.Map // build ID -> func()
 
-// trackUpload records build as uploading until the returned function is called.
-func trackUpload(build string) func() {
-	uploadingBuilds.mu.Lock()
-	if uploadingBuilds.n == nil {
-		uploadingBuilds.n = make(map[string]int)
+// trackPausedExport records expedite for build and returns the function that forgets it.
+func trackPausedExport(build string, expedite func()) func() {
+	if build == "" {
+		return func() {}
 	}
-	uploadingBuilds.n[build]++
-	uploadingBuilds.mu.Unlock()
-	var once sync.Once
+	pausedExports.Store(build, expedite)
 
-	return func() {
-		once.Do(func() {
-			uploadingBuilds.mu.Lock()
-			defer uploadingBuilds.mu.Unlock()
-			if uploadingBuilds.n[build]--; uploadingBuilds.n[build] <= 0 {
-				delete(uploadingBuilds.n, build)
-			}
-		})
+	return func() { pausedExports.Delete(build) }
+}
+
+// expeditePausedExport calls the ExpediteExport recorded for build; it is safe to repeat and after the export ended.
+func expeditePausedExport(build string) {
+	if v, ok := pausedExports.Load(build); ok {
+		v.(func())()
 	}
 }
 
-// pendingUploads lists the builds whose upload has not ended, sorted.
+// pendingUploads lists the builds whose upload has not ended, sorted, for the shutdown log.
 func pendingUploads() []string {
-	uploadingBuilds.mu.Lock()
-	defer uploadingBuilds.mu.Unlock()
-	builds := make([]string, 0, len(uploadingBuilds.n))
-	for b := range uploadingBuilds.n {
-		builds = append(builds, b)
-	}
+	var builds []string
+	pausedExports.Range(func(build, _ any) bool {
+		builds = append(builds, build.(string))
+
+		return true
+	})
 	slices.Sort(builds)
 
 	return builds
@@ -2558,3 +2549,64 @@ func pinUploadDiffs(buildID string) func() {
 
 	return build.PinUploads(build.GetDiffStoreKey(buildID, build.Memfile), build.GetDiffStoreKey(buildID, build.Rootfs))
 }
+
+// checkpointEarlyUpload (E2B_CHECKPOINT_EARLY_UPLOAD=1) uploads a resume-fresh checkpoint's data objects right after
+// the snapshot; the metadata (it gets the prefetch mapping collected after the resume) and the header swap wait for
+// the upload step.
+var checkpointEarlyUpload = os.Getenv("E2B_CHECKPOINT_EARLY_UPLOAD") == "1"
+
+// checkpointUploadsAsync reads PeerToPeerAsyncCheckpointFlag once per checkpoint: a flip between the early upload and
+// runCheckpointUpload would start the bodies for a synchronous upload and then cancel them under a background one.
+func (s *Server) checkpointUploadsAsync(ctx context.Context, res *snapshotResult) bool {
+	if res.asyncCheckpoint == nil {
+		async := s.featureFlags.BoolFlag(ctx, featureflags.PeerToPeerAsyncCheckpointFlag)
+		res.asyncCheckpoint = &async
+	}
+
+	return *res.asyncCheckpoint
+}
+
+// startCheckpointBodies starts the early upload of res's data objects. The caller defers the returned function, which
+// stops an upload Run has not consumed, for the paths that fail before the upload step.
+func (s *Server) startCheckpointBodies(ctx context.Context, res *snapshotResult) func() {
+	if !checkpointEarlyUpload || res.upload == nil || s.checkpointUploadsAsync(ctx, res) {
+		return func() {}
+	}
+	upCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), uploadTimeout)
+	if !res.upload.StartBodies(upCtx) {
+		cancel()
+
+		return func() {}
+	}
+
+	return func() {
+		res.upload.StopBodies()
+		cancel()
+	}
+}
+
+// E2B_INHERIT_PREFETCH (checkpoint, pause or all) gives the snapshots of those operations the startup prefetch list
+// of the source template, which SameVersionTemplate drops; the memory layout is unchanged, so its offsets still apply.
+var inheritPrefetch = os.Getenv("E2B_INHERIT_PREFETCH")
+
+func inheritPrefetchFor(kind string) bool {
+	return inheritPrefetch == "all" || inheritPrefetch == kind
+}
+
+// inheritParentPrefetch overlays the prefetch list of sbx's template on buildID, whose snapshot is already cached.
+func (s *Server) inheritParentPrefetch(ctx context.Context, sbx *sandbox.Sandbox, buildID string) {
+	meta, err := sbx.Template.Metadata()
+	if err != nil || meta.Prefetch == nil || meta.Prefetch.Memory == nil {
+		return
+	}
+	if err := s.templateCache.SetPrefetchOverlay(buildID, meta.Prefetch); err != nil {
+		logger.L().Warn(ctx, "failed to inherit parent prefetch", logger.WithBuildID(buildID), zap.Error(err))
+	}
+}
+
+// E2B_INPLACE_CHECKPOINT=1 forces the in-place checkpoint (pause, synchronous export, resume the same FC). Without
+// sync WP the dirty set comes from the pagemap RPC and applyInPlaceExportUnion keeps the exports cumulative, so each
+// is complete; the FC version gate only covers the deferred export's balloon pause API. processMemorySnapshot defers
+// only use_sync_wp exports, so a forced one stays synchronous even if defer-memory-export flips between the reads.
+// It takes no start slot: one held through the export would queue a burst's last checkpoints behind the first.
+var inPlaceCheckpointForced = os.Getenv("E2B_INPLACE_CHECKPOINT") == "1"
