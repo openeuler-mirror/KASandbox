@@ -27,6 +27,9 @@ const maxRequestsInProgress = 4096
 
 var ErrUnexpectedEventType = errors.New("unexpected event type")
 
+// ErrSourceRead marks a fault that could not be served because its page data could not be read from the source.
+var ErrSourceRead = errors.New("failed to read from source")
+
 // uffdCopySize returns the destination alignment and length used for a single
 // UFFDIO_COPY.
 //
@@ -378,7 +381,7 @@ func (u *Userfaultfd) faultPage(
 	source block.Slicer,
 	onFailure func() error,
 	accessType block.AccessType,
-) error {
+) (err error) {
 	span := trace.SpanFromContext(ctx)
 
 	// The RLock must be called inside the goroutine to ensure RUnlock runs via defer,
@@ -391,6 +394,14 @@ func (u *Userfaultfd) faultPage(
 	defer func() {
 		if r := recover(); r != nil {
 			u.logger.Error(ctx, "UFFD serve panic", zap.Any("copy_size", copySize), zap.Any("panic", r))
+
+			// The fault stays unanswered and the faulting thread would block for good, so fail the page server
+			// like any other serving error.
+			var signalErr error
+			if onFailure != nil {
+				signalErr = onFailure()
+			}
+			err = errors.Join(fmt.Errorf("UFFD serve panic: %v", r), signalErr)
 		}
 	}()
 
@@ -406,7 +417,7 @@ func (u *Userfaultfd) faultPage(
 		span.RecordError(joinedErr)
 		u.logger.Error(ctx, "UFFD serve data fetch error", zap.Error(joinedErr))
 
-		return fmt.Errorf("failed to read from source: %w", joinedErr)
+		return fmt.Errorf("%w: %w", ErrSourceRead, joinedErr)
 	}
 
 	// A single UFFDIO_COPY must not read past the source slice, so make sure the
@@ -424,7 +435,7 @@ func (u *Userfaultfd) faultPage(
 		span.RecordError(joinedErr)
 		u.logger.Error(ctx, "UFFD serve data fetch error", zap.Error(joinedErr))
 
-		return fmt.Errorf("failed to read from source: %w", joinedErr)
+		return fmt.Errorf("%w: %w", ErrSourceRead, joinedErr)
 	}
 
 	var copyMode CULong

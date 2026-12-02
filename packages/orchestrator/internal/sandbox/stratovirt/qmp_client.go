@@ -92,10 +92,18 @@ func (c *qmpClient) connect(ctx context.Context) error {
 		} `json:"QMP"`
 	}
 
-	if err := c.decoder.Decode(&greeting); err != nil {
+	// The greeting is sent only after the VMM has initialised guest memory, which blocks for good on an unserved
+	// page fault. Unblock the read as soon as ctx is cancelled instead of waiting for the full read deadline.
+	stopWatch := context.AfterFunc(ctx, func() { _ = conn.SetReadDeadline(time.Now()) })
+	err = c.decoder.Decode(&greeting)
+	stopWatch()
+	if err != nil {
 		conn.Close()
 		c.conn = nil
 		c.decoder = nil
+		if cause := context.Cause(ctx); cause != nil {
+			return fmt.Errorf("error reading QMP greeting: %w; cause: %w", err, cause)
+		}
 		return fmt.Errorf("error reading QMP greeting: %w", err)
 	}
 

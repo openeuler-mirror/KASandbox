@@ -69,6 +69,13 @@ type Dispatch struct {
 	shuttingDown     bool
 	shuttingDownLock sync.Mutex
 	fatal            chan error
+	onReadError      func(error)
+}
+
+// SetReadErrorHandler registers fn to be called for every read the provider fails to serve; the kernel answers
+// such a read with EIO. It must be set before Handle starts.
+func (d *Dispatch) SetReadErrorHandler(fn func(error)) {
+	d.onReadError = fn
 }
 
 func NewDispatch(fp io.ReadWriter, prov Provider) *Dispatch {
@@ -258,6 +265,10 @@ func (d *Dispatch) cmdRead(ctx context.Context, cmdHandle uint64, cmdFrom uint64
 			return d.writeResponse(1, handle, []byte{})
 		case err := <-errchan:
 			if err != nil {
+				if d.onReadError != nil {
+					d.onReadError(fmt.Errorf("nbd read at offset %d, length %d: %w", from, length, err))
+				}
+
 				return d.writeResponse(1, handle, []byte{})
 			}
 		}

@@ -89,6 +89,14 @@ func (b *File) ReadAt(ctx context.Context, p []byte, off int64) (n int, err erro
 			return 0, fmt.Errorf("failed to read from source: %w", err)
 		}
 
+		// A source holding less data than the header maps (for example a truncated object) returns no bytes and
+		// no error; without this check the loop never advances and spins forever while the NBD request it serves
+		// times out in the kernel with EIO.
+		if buildN == 0 {
+			return 0, fmt.Errorf("failed to read from source: no data at offset %d of build %s: %w",
+				mappedOffset, buildID, io.ErrUnexpectedEOF)
+		}
+
 		n += buildN
 	}
 

@@ -1,11 +1,15 @@
 package server
 
 import (
+	"errors"
+	"fmt"
 	"reflect"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/emptypb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
@@ -121,4 +125,16 @@ func TestGetSandboxExecutionData(t *testing.T) {
 	assert.Equal(t, int64(512), result["memory_mb"])
 	assert.IsType(t, int64(0), result["execution_time"])
 	assert.Positive(t, result["execution_time"].(int64))
+}
+
+// Create and Checkpoint both start a VM through ResumeSandbox; a data-serving failure is Unavailable for both.
+func TestSandboxDataServeStatus(t *testing.T) {
+	t.Parallel()
+
+	err := fmt.Errorf("resume: %w", fmt.Errorf("%w: rootfs: read failed", sandbox.ErrSandboxDataServeFailed))
+	st := sandboxDataServeStatus(t.Context(), "sbx-1", err)
+	assert.Equal(t, codes.Unavailable, status.Code(st))
+	assert.Contains(t, status.Convert(st).Message(), "rootfs: read failed")
+
+	assert.NoError(t, sandboxDataServeStatus(t.Context(), "sbx-1", errors.New("vmm failed")), "other errors keep their own handling")
 }

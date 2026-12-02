@@ -22,6 +22,7 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/hostkernel"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
+	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
 )
 
 const (
@@ -73,6 +74,8 @@ type DirectPathMount struct {
 	socksServer []io.Closer
 
 	handlersWg sync.WaitGroup
+
+	readFailure *utils.ErrorOnce
 }
 
 func NewDirectPathMount(b block.Device, devicePool *DevicePool, featureFlags *featureflags.Client) *DirectPathMount {
@@ -84,6 +87,21 @@ func NewDirectPathMount(b block.Device, devicePool *DevicePool, featureFlags *fe
 		socksClient:  make([]*os.File, 0),
 		socksServer:  make([]io.Closer, 0),
 		deviceIndex:  math.MaxUint32,
+		readFailure:  utils.NewErrorOnce(),
+	}
+}
+
+// ReadFailure is set with the first read the backend failed to serve (the kernel answered it with EIO).
+func (d *DirectPathMount) ReadFailure() *utils.ErrorOnce {
+	return d.readFailure
+}
+
+func (d *DirectPathMount) reportReadFailure(ctx context.Context, deviceIndex uint32) func(error) {
+	return func(err error) {
+		if d.readFailure.SetError(err) == nil {
+			logger.L().Error(ctx, "nbd backend failed to serve a read, the device returns EIO",
+				zap.Uint32("device_index", deviceIndex), zap.Error(err))
+		}
 	}
 }
 
@@ -180,6 +198,7 @@ func (d *DirectPathMount) Open(ctx context.Context) (retDeviceIndex uint32, err 
 			server.Close()
 
 			dispatch := NewDispatch(serverc, d.Backend)
+			dispatch.SetReadErrorHandler(d.reportReadFailure(ctx, deviceIndex))
 			// Start reading commands on the socket and dispatching them to our provider
 			d.handlersWg.Go(func() {
 				handleErr := dispatch.Handle(ctx)
