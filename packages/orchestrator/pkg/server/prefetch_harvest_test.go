@@ -214,21 +214,19 @@ func TestHarvestRun_ConsumePersistsAndReaps(t *testing.T) {
 	require.True(t, p.uploadCalled, "remote metadata must be re-uploaded")
 }
 
-func TestHarvestRun_ReleaseBeforeReap(t *testing.T) {
-	old := harvestReleaseBeforeReap
-	t.Cleanup(func() { harvestReleaseBeforeReap = old })
-	for _, early := range []bool{false, true} {
-		harvestReleaseBeforeReap = early
-		p := newHarvestProbe()
-		var releasedAtStop bool
-		p.inst.onStop = func() { releasedAtStop = p.released }
-		_, outcome, err := p.run(t.Context(), true)
-		require.NoError(t, err)
-		require.Equal(t, harvestSuccess, outcome)
-		require.True(t, p.inst.stopped && p.inst.closed, "throwaway must be reaped")
-		require.True(t, p.released, "start slot must be released")
-		require.Equal(t, early, releasedAtStop)
-	}
+// TestHarvestRun_ReleasesAfterTheReap: the start slot is held until the throwaway has been stopped.
+func TestHarvestRun_ReleasesAfterTheReap(t *testing.T) {
+	t.Parallel()
+
+	p := newHarvestProbe()
+	var releasedAtStop bool
+	p.inst.onStop = func() { releasedAtStop = p.released }
+	_, outcome, err := p.run(t.Context(), true)
+	require.NoError(t, err)
+	require.Equal(t, harvestSuccess, outcome)
+	require.True(t, p.inst.stopped && p.inst.closed, "throwaway must be reaped")
+	require.True(t, p.released, "start slot must be released")
+	require.False(t, releasedAtStop, "start slot released before the throwaway was stopped")
 }
 
 // TestHarvestRun_ThrowawayIdentity checks the throwaway resume runtime: it is

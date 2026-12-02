@@ -182,10 +182,6 @@ var harvestSem = func() *utils.AdjustableSemaphore {
 	return sem
 }()
 
-// E2B_HARVEST_RELEASE_BEFORE_REAP=1 gives the slot back once the trace is collected, before the throwaway is stopped:
-// a Firecracker exit can take seconds on a busy node (RCU grace periods), blocking real starts meanwhile.
-var harvestReleaseBeforeReap = os.Getenv("E2B_HARVEST_RELEASE_BEFORE_REAP") == "1"
-
 func (s *Server) newPrefetchHarvester() *prefetchHarvester {
 	h := &prefetchHarvester{
 		resumer:   factoryResumer{factory: s.sandboxFactory},
@@ -439,8 +435,7 @@ func (h *prefetchHarvester) resumeMapping(
 	if err := h.acquire(ctx); err != nil {
 		return nil, harvestSkipped, fmt.Errorf("acquire start slot: %w", err)
 	}
-	release := sync.OnceFunc(h.release)
-	defer release()
+	defer h.release()
 
 	// Load the just-written snapshot from the LOCAL cache (warm): the harvest
 	// pays no cold GCS/NFS fetch, only a local re-fault. isSnapshot=true mirrors
@@ -510,9 +505,6 @@ func (h *prefetchHarvester) resumeMapping(
 	// ResumeSandbox blocks on WaitForEnvd -> initEnvd, so by here the trace
 	// covers the full resume-through-envd-init working set.
 	prefetchData, err := resumedSbx.MemoryPrefetchData(ctx)
-	if harvestReleaseBeforeReap {
-		release()
-	}
 	if err != nil {
 		return nil, harvestCollectFailed, fmt.Errorf("collect prefetch data: %w", err)
 	}
