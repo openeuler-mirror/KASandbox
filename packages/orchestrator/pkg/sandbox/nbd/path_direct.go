@@ -17,14 +17,18 @@ import (
 	"time"
 
 	"github.com/Merovius/nbd/nbdnl"
+	"github.com/mdlayher/genetlink"
+	"github.com/mdlayher/netlink"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/metric"
+	"go.opentelemetry.io/otel/trace"
 	"go.uber.org/zap"
 	"golang.org/x/sys/unix"
 
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/block"
+	"github.com/e2b-dev/infra/packages/shared/pkg/fallback"
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	"github.com/e2b-dev/infra/packages/shared/pkg/hostkernel"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
@@ -489,13 +493,20 @@ func (d *DirectPathMount) Close(ctx context.Context) error {
 	ctx, span := tracer.Start(ctx, "direct-path-mount-close")
 	defer span.End()
 
-	return errors.Join(d.Quiesce(withinClose(ctx)), d.Teardown(ctx))
+	return errors.Join(d.quiesce(ctx), d.Teardown(ctx))
 }
 
 // Quiesce closes the device descriptor and stops the server; once it returns, the backend cache content is final.
 func (d *DirectPathMount) Quiesce(ctx context.Context) error {
-	ctx, span, endSpan := startQuiesceSpan(ctx)
-	defer endSpan()
+	ctx, span := tracer.Start(ctx, "direct-path-mount-quiesce")
+	defer span.End()
+
+	return d.quiesce(ctx)
+}
+
+// quiesce is Quiesce recording on the span of ctx, so that a full Close leaves one span with every step.
+func (d *DirectPathMount) quiesce(ctx context.Context) error {
+	span := trace.SpanFromContext(ctx)
 	var errs []error
 
 	idx := d.deviceIndex
@@ -537,8 +548,7 @@ func (d *DirectPathMount) Quiesce(ctx context.Context) error {
 		})
 
 		telemetry.ReportEvent(ctx, "flushing NBD device writeback")
-		syncErr := d.deviceFile.Sync()
-		if syncErr != nil {
+		if syncErr := d.deviceFile.Sync(); syncErr != nil {
 			// Mark the span the way Flush does: the backend is missing writes
 			// the guest was told had landed. The error also returns below.
 			span.SetAttributes(attribute.Int64("nbd.device_index", int64(idx)))
@@ -550,16 +560,14 @@ func (d *DirectPathMount) Quiesce(ctx context.Context) error {
 
 		if !skipFlushBuf {
 			stage.Store("invalidate")
-			invalidateErr := invalidateDevice(d.deviceFile)
-			if invalidateErr != nil {
+			if invalidateErr := invalidateDevice(d.deviceFile); invalidateErr != nil {
 				errs = append(errs, fmt.Errorf("flush NBD device buffers: %w", invalidateErr))
 			}
 		}
 
 		stage.Store("descriptor_close")
 		telemetry.ReportEvent(ctx, "closing NBD device descriptor")
-		err := d.deviceFile.Close()
-		if err != nil {
+		if err := d.deviceFile.Close(); err != nil {
 			errs = append(errs, fmt.Errorf("error closing NBD device: %w", err))
 		}
 
@@ -737,4 +745,218 @@ func closeSocketPairs(socksClient []*os.File, socksServer []io.Closer) error {
 	}
 
 	return errors.Join(errs...)
+}
+
+// quietDisconnect keeps the server ends open until the disconnect is requested, so the kernel logs no error for it.
+var quietDisconnect = os.Getenv("E2B_NBD_QUIET_DISCONNECT") == "1"
+
+// quietDisconnectGrace bounds a disconnect with kept server ends: unread requests may fill the socket, and the kernel
+// would then block sending NBD_CMD_DISC under genl_mutex. Closing the ends fails those sends at once.
+const quietDisconnectGrace = 2 * time.Second
+
+type readDeadliner interface {
+	SetReadDeadline(t time.Time) error
+}
+
+// stopServing closes the server ends; with quiet, an end that takes a read deadline gets one in the past instead,
+// failing every read, and is returned in kept for the caller to close after the disconnect.
+func stopServing(conns []io.Closer, quiet bool) (kept *keptEnds, errs []error) {
+	var keep []io.Closer
+	for _, c := range conns {
+		if quiet {
+			if rd, ok := c.(readDeadliner); ok && rd.SetReadDeadline(time.Unix(1, 0)) == nil {
+				keep = append(keep, c)
+
+				continue
+			}
+			// Closed now: the kernel logs the disconnect of this socket.
+			fallback.Note(nil, "nbd.quiet_disconnect", "deadline") //nolint:staticcheck // no ctx here
+		}
+		if err := c.Close(); err != nil {
+			errs = append(errs, fmt.Errorf("error closing server pair: %w", err))
+		}
+	}
+	if len(keep) == 0 {
+		return nil, errs
+	}
+
+	return &keptEnds{conns: keep}, errs
+}
+
+// keptEnds are the server ends Quiesce left open. A nil *keptEnds holds none.
+type keptEnds struct {
+	once  sync.Once
+	conns []io.Closer
+	errs  []error
+}
+
+// close closes the ends once; later calls wait for the first and return its errors.
+func (k *keptEnds) close() []error {
+	if k == nil {
+		return nil
+	}
+	k.once.Do(func() {
+		for _, c := range k.conns {
+			if err := c.Close(); err != nil {
+				k.errs = append(k.errs, fmt.Errorf("error closing server pair: %w", err))
+			}
+		}
+	})
+
+	return k.errs
+}
+
+// guard closes the ends if stop is not called within grace.
+func (k *keptEnds) guard(grace time.Duration) (stop func()) {
+	if k == nil {
+		return func() {}
+	}
+	t := time.AfterFunc(grace, func() { k.close() })
+
+	return func() { t.Stop() }
+}
+
+// failFastDeadConn disconnects a device as soon as no handler serves its connections, failing its commands at once.
+var failFastDeadConn = os.Getenv("E2B_NBD_FAIL_FAST") == "1"
+
+// connWatch, once armed, calls onDead at most once, when the last handler of a connect attempt stops on its own.
+// onDead runs under mu, so after disarm returns it is neither running nor going to run.
+type connWatch struct {
+	mu      sync.Mutex
+	live    int
+	armed   bool
+	stopped bool
+	idx     uint32
+	onDead  func(idx uint32)
+}
+
+func (w *connWatch) add() {
+	w.mu.Lock()
+	w.live++
+	w.mu.Unlock()
+}
+
+// done records that a handler returned; deliberate means the stop was asked for.
+func (w *connWatch) done(deliberate bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.live--
+	if deliberate {
+		w.stopped = true
+	}
+	w.fireLocked()
+}
+
+func (w *connWatch) arm(idx uint32, onDead func(idx uint32)) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.armed, w.idx, w.onDead = true, idx, onDead
+	w.fireLocked()
+}
+
+// disarm ends the watch; the mount calls it before it stops the handlers or gives the device back.
+func (w *connWatch) disarm() {
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	w.stopped = true
+	w.mu.Unlock()
+}
+
+func (w *connWatch) fireLocked() {
+	if !w.armed || w.stopped || w.live > 0 {
+		return
+	}
+	w.stopped = true
+	w.onDead(w.idx)
+}
+
+// disconnectDead runs under the watch's lock; Teardown then only waits for the device to be released.
+func (d *DirectPathMount) disconnectDead(ctx context.Context, idx uint32) {
+	if err := disconnectNetlink(idx); err != nil {
+		logger.L().Warn(ctx, "no NBD connection of the device is served, disconnect failed",
+			zap.Uint32("device_index", idx), zap.Error(err))
+		fallback.Note(ctx, "nbd.fail_fast", "disconnect_failed")
+
+		return
+	}
+	fallback.Note(ctx, "nbd.fail_fast", "disconnected")
+	d.disconnectSent = true
+	logger.L().Warn(ctx, "no NBD connection of the device is served, disconnected it",
+		zap.Uint32("device_index", idx))
+}
+
+// asyncTeardown leaves the NBD disconnect and the device return of a rootfs close to the background.
+var asyncTeardown = os.Getenv("E2B_NBD_ASYNC_TEARDOWN") == "1"
+
+// skipFlushBuf leaves BLKFLSBUF out of the rootfs close. Safe: nbd_config_put drops the device cache when the last
+// reference goes, and no new connection attaches to the device before, so nothing reads the previous sandbox's pages.
+var skipFlushBuf = asyncTeardown && os.Getenv("E2B_NBD_SKIP_FLUSHBUF") == "1"
+
+// SkipFlushBuf reports whether the rootfs close skips BLKFLSBUF.
+func SkipFlushBuf() bool {
+	return skipFlushBuf
+}
+
+// AsyncTeardown reports whether a rootfs close moves the disconnect to the background.
+func AsyncTeardown() bool {
+	return asyncTeardown
+}
+
+func disconnectNetlink(idx uint32) error {
+	if !asyncTeardown {
+		return nbdnl.Disconnect(idx)
+	}
+
+	return disconnectOwnConn(idx)
+}
+
+// nbd genetlink numbers of include/uapi/linux/nbd-netlink.h, as in nbdnl.
+const (
+	nbdGenlFamily        = "nbd"
+	nbdGenlCmdDisconnect = 2
+	nbdGenlAttrIndex     = 1
+)
+
+// nbdFamily caches the nbd family ID; 0, which generic netlink never assigns, means not looked up yet.
+var nbdFamily atomic.Uint32
+
+// nbdFamilyID caches only a successful lookup, so disconnects before the nbd module is loaded retry later.
+func nbdFamilyID(c *genetlink.Conn) (uint16, error) {
+	if id := nbdFamily.Load(); id != 0 {
+		return uint16(id), nil
+	}
+	f, err := c.GetFamily(nbdGenlFamily)
+	if err != nil {
+		return 0, err
+	}
+	nbdFamily.Store(uint32(f.ID))
+
+	return f.ID, nil
+}
+
+func disconnectOwnConn(idx uint32) error {
+	c, err := genetlink.Dial(nil)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	family, err := nbdFamilyID(c)
+	if err != nil {
+		return err
+	}
+	e := netlink.NewAttributeEncoder()
+	e.Uint32(nbdGenlAttrIndex, idx)
+	body, err := e.Encode()
+	if err != nil {
+		return err
+	}
+	// nbd_genl_disconnect sends no reply, so request a netlink acknowledgement.
+	_, err = c.Execute(genetlink.Message{
+		Header: genetlink.Header{Command: nbdGenlCmdDisconnect},
+		Data:   body,
+	}, family, netlink.Request|netlink.Acknowledge)
+
+	return err
 }

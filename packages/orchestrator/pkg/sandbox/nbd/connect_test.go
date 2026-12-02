@@ -7,7 +7,9 @@ import (
 	"time"
 
 	"github.com/Merovius/nbd/nbdnl"
+	"github.com/mdlayher/genetlink"
 	"github.com/mdlayher/netlink"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -73,11 +75,65 @@ func TestConnectBody(t *testing.T) {
 	require.Equal(t, uint64(4096), got[attrBlockSizeBytes])
 	require.Equal(t, uint64(30), got[attrTimeout])
 	require.Equal(t, uint64(10), got[attrDeadConnTimout])
-	body, err = connectBody(nbdnl.IndexAny, []uint32{11}, 1<<20, 0, 0)
+}
+
+func withConnPool(t *testing.T, on bool) {
+	t.Helper()
+	old := connectConnPool
+	connectConnPool = on
+	t.Cleanup(func() {
+		connectConnPool = old
+		genlPool.mu.Lock()
+		idle := genlPool.idle
+		genlPool.idle = nil
+		genlPool.mu.Unlock()
+		for _, c := range idle {
+			c.Close()
+		}
+	})
+}
+
+func idleConns() int {
+	genlPool.mu.Lock()
+	defer genlPool.mu.Unlock()
+
+	return len(genlPool.idle)
+}
+
+func TestGenlConnPoolOffCloses(t *testing.T) { //nolint:paralleltest // sets connectConnPool
+	withConnPool(t, false)
+	c, err := getGenlConn()
 	require.NoError(t, err)
-	d, err = netlink.NewAttributeDecoder(body)
+	putGenlConn(c, true)
+	assert.Equal(t, 0, idleConns())
+}
+
+func TestGenlConnPoolReuses(t *testing.T) { //nolint:paralleltest // sets connectConnPool
+	withConnPool(t, true)
+	c, err := getGenlConn()
 	require.NoError(t, err)
-	for d.Next() {
-		require.NotEqual(t, uint16(attrIndex), d.Type(), "no index for any")
+	putGenlConn(c, true)
+	require.Equal(t, 1, idleConns())
+	again, err := getGenlConn()
+	require.NoError(t, err)
+	assert.Same(t, c, again)
+	assert.Equal(t, 0, idleConns())
+	_, err = again.GetFamily("nlctrl")
+	require.NoError(t, err)
+	putGenlConn(again, false)
+	assert.Equal(t, 0, idleConns(), "an unclean conn is not pooled")
+}
+
+func TestGenlConnPoolBounded(t *testing.T) { //nolint:paralleltest // sets connectConnPool
+	withConnPool(t, true)
+	conns := make([]*genetlink.Conn, 0, genlPoolMax+2)
+	for range genlPoolMax + 2 {
+		c, err := genetlink.Dial(nil)
+		require.NoError(t, err)
+		conns = append(conns, c)
 	}
+	for _, c := range conns {
+		putGenlConn(c, true)
+	}
+	assert.Equal(t, genlPoolMax, idleConns())
 }

@@ -1,8 +1,8 @@
 package nbd
 
 import (
-	"errors"
 	"os"
+	"sync"
 
 	"github.com/Merovius/nbd/nbdnl"
 	"github.com/mdlayher/genetlink"
@@ -23,7 +23,8 @@ const (
 	nbdGenlSockFD          = 1
 )
 
-// connectNetlink has the same parameters and semantics as nbdnl.Connect.
+// connectNetlink is nbdnl.Connect for the device idx. The kernel connects that very device or fails, so the index in
+// its reply is idx and is not read.
 func connectNetlink(idx uint32, socks []*os.File, size uint64, cf nbdnl.ClientFlags, sf nbdnl.ServerFlags, opts ...nbdnl.ConnectOption) (uint32, error) {
 	if !connectOwnConn {
 		return nbdnl.Connect(idx, socks, size, cf, sf, opts...)
@@ -46,7 +47,7 @@ func connectNetlink(idx uint32, socks []*os.File, size uint64, cf nbdnl.ClientFl
 	if err != nil {
 		return 0, err
 	}
-	msgs, err := c.Execute(genetlink.Message{
+	_, err = c.Execute(genetlink.Message{
 		Header: genetlink.Header{Command: nbdGenlCmdConnect},
 		Data:   body,
 	}, family, netlink.Request)
@@ -54,33 +55,14 @@ func connectNetlink(idx uint32, socks []*os.File, size uint64, cf nbdnl.ClientFl
 		return 0, err
 	}
 	clean = true
-	for _, m := range msgs {
-		d, err := netlink.NewAttributeDecoder(m.Data)
-		if err != nil {
-			return 0, err
-		}
-		for d.Next() {
-			if d.Type() == nbdGenlAttrIndex {
-				idx = d.Uint32()
-			}
-		}
-		if err := d.Err(); err != nil {
-			return 0, err
-		}
-	}
-	if idx == nbdnl.IndexAny {
-		return 0, errors.New("no index returned by kernel")
-	}
 
 	return idx, nil
 }
 
-// connectBody encodes the NBD_CMD_CONNECT attributes as nbdnl.Connect does.
+// connectBody encodes the NBD_CMD_CONNECT attributes as nbdnl.Connect does for a given index.
 func connectBody(idx uint32, fds []uint32, size uint64, cf nbdnl.ClientFlags, sf nbdnl.ServerFlags, opts ...nbdnl.ConnectOption) ([]byte, error) {
 	e := netlink.NewAttributeEncoder()
-	if idx != nbdnl.IndexAny {
-		e.Uint32(nbdGenlAttrIndex, idx)
-	}
+	e.Uint32(nbdGenlAttrIndex, idx)
 	e.Uint64(nbdGenlAttrSizeBytes, size)
 	e.Do(nbdGenlAttrSockets, func() ([]byte, error) {
 		se := netlink.NewAttributeEncoder()
@@ -102,4 +84,51 @@ func connectBody(idx uint32, fds []uint32, size uint64, cf nbdnl.ClientFlags, sf
 	}
 
 	return e.Encode()
+}
+
+// connectConnPool keeps the connection of a finished connect for the next one: closing a netlink socket waits
+// for the netlink table lock, behind every broadcast in progress.
+var connectConnPool = os.Getenv("E2B_NBD_CONNECT_CONN_POOL") == "1"
+
+const genlPoolMax = 256
+
+var genlPool struct {
+	mu   sync.Mutex
+	idle []*genetlink.Conn
+}
+
+func getGenlConn() (*genetlink.Conn, error) {
+	if connectConnPool {
+		genlPool.mu.Lock()
+		if n := len(genlPool.idle); n > 0 {
+			c := genlPool.idle[n-1]
+			genlPool.idle = genlPool.idle[:n-1]
+			genlPool.mu.Unlock()
+
+			return c, nil
+		}
+		genlPool.mu.Unlock()
+	}
+
+	return genetlink.Dial(nil)
+}
+
+// putGenlConn pools c only when clean: its request got its reply, so nothing is left queued on the socket.
+func putGenlConn(c *genetlink.Conn, clean bool) {
+	if !connectConnPool {
+		c.Close()
+
+		return
+	}
+	if clean {
+		genlPool.mu.Lock()
+		if len(genlPool.idle) < genlPoolMax {
+			genlPool.idle = append(genlPool.idle, c)
+			genlPool.mu.Unlock()
+
+			return
+		}
+		genlPool.mu.Unlock()
+	}
+	go c.Close()
 }

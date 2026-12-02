@@ -65,15 +65,6 @@ func noteKeeperFailureLocked(permanent bool) time.Duration {
 	return backoff
 }
 
-func keeperStartFailed(ctx context.Context, permanent bool, err error) {
-	keeperRestart.mu.Lock()
-	backoff := noteKeeperFailureLocked(permanent)
-	keeperRestart.mu.Unlock()
-	logger.L().Error(ctx, "tap keeper not started, taps are opened by name",
-		zap.Bool("tried_again", !permanent), zap.Duration("retry_in", backoff), zap.Error(err))
-	fallback.Note(ctx, "network.tap_keeper", "start")
-}
-
 func keeperExited(k *tapKeeper, err error) {
 	keeperRestart.mu.Lock()
 	backoff := time.Duration(0)
@@ -104,7 +95,7 @@ func restartKeeper(old *tapKeeper) *tapKeeper {
 	k, permanent, err := startTapKeeperFunc(ctx, *helper)
 	if err != nil {
 		backoff := noteKeeperFailureLocked(permanent)
-		logger.L().Error(ctx, "tap keeper not started again, taps are opened by name",
+		logger.L().Error(ctx, "tap keeper not started, taps are opened by name",
 			zap.Bool("tried_again", !permanent), zap.Duration("retry_in", backoff), zap.Error(err))
 		fallback.Note(ctx, "network.tap_keeper", "start")
 
@@ -112,7 +103,6 @@ func restartKeeper(old *tapKeeper) *tapKeeper {
 	}
 	keeperRestart.startedAt = time.Now()
 	keeper.Store(k)
-	logger.L().Warn(ctx, "tap keeper started again")
 
 	return k
 }

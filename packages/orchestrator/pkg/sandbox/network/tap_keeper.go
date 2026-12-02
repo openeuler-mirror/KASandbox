@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -43,18 +42,12 @@ var keeper atomic.Pointer[tapKeeper]
 
 // StartTapKeeper starts the tap keeper when E2B_TAP_HOLD is set; without one Firecracker opens the TAPs by name, and a
 // failed start is retried later. Call it before the network pool starts filling.
-func StartTapKeeper(ctx context.Context, helper string) {
+func StartTapKeeper(_ context.Context, helper string) {
 	if !tapHold || helper == "" || helper == "disabled" || helper == "ip-netns-exec" {
 		return
 	}
 	keeperRestart.helper.Store(&helper)
-	k, permanent, err := startTapKeeper(ctx, helper)
-	if err != nil {
-		keeperStartFailed(ctx, permanent, err)
-
-		return
-	}
-	keeper.Store(k)
+	restartKeeper(nil) //nolint:contextcheck // the first start is a restart without a keeper to replace
 }
 
 // startTapKeeper starts a tap keeper process; permanent reports a failure that a later start cannot get past.
@@ -226,7 +219,7 @@ func (s *Slot) holdTap(ctx context.Context) {
 		return
 	}
 	s.tap.fd, s.tap.owner = 0, nil
-	reply, err := k.request(fmt.Sprintf("O %d %s %s", s.Idx, filepath.Join(NetNamespacesDir, s.NamespaceID()), s.TapName()))
+	reply, err := k.request(fmt.Sprintf("O %d %s %s", s.Idx, s.NamespacePath(), s.TapName()))
 	if err != nil {
 		logger.L().Warn(ctx, "tap keeper: cannot hold the tap queue", zap.Int("slot_index", s.Idx), zap.Error(err))
 
@@ -318,24 +311,23 @@ func (s *Slot) TakeTapQueue() *os.File {
 	}
 	// On every failure below the keeper must drop its queue: Firecracker then opens this single-queue tap by name,
 	// which fails with EBUSY while the keeper still has it attached.
-	fd, err := unix.PidfdGetfd(k.pidfd, kfd, 0)
-	if err != nil {
-		logger.L().Warn(context.Background(), "tap keeper: pidfd_getfd failed", zap.Int("slot_index", s.Idx), zap.Error(err))
-		fallback.Note(context.Background(), "network.tap_hold", "getfd")
+	fail := func(log func(context.Context, string, ...zap.Field), msg, reason string, err error) *os.File {
+		log(context.Background(), msg, zap.Int("slot_index", s.Idx), zap.Error(err))
+		fallback.Note(context.Background(), "network.tap_hold", reason)
 		s.ReleaseHeldTap(context.Background())
 
 		return nil
 	}
+	fd, err := unix.PidfdGetfd(k.pidfd, kfd, 0)
+	if err != nil {
+		return fail(logger.L().Warn, "tap keeper: pidfd_getfd failed", "getfd", err)
+	}
 	// Keeper descriptors match slots only by the order of its replies, and every slot's tap is tap0: check the
 	// namespace, since another slot's queue would carry another sandbox's traffic.
-	if err := checkTapQueueNetns(fd, filepath.Join(NetNamespacesDir, s.NamespaceID())); err != nil {
+	if err := checkTapQueueNetns(fd, s.NamespacePath()); err != nil {
 		unix.Close(fd)
-		logger.L().Error(context.Background(), "tap keeper: held queue is not the slot's tap",
-			zap.Int("slot_index", s.Idx), zap.Error(err))
-		fallback.Note(context.Background(), "network.tap_hold", "netns")
-		s.ReleaseHeldTap(context.Background())
 
-		return nil
+		return fail(logger.L().Error, "tap keeper: held queue is not the slot's tap", "netns", err)
 	}
 	// The queue's open file description, non-blocking flag included, is shared with the keeper and Firecracker: set the
 	// flag here to drain the leftover frames; Firecracker sets it again itself.
@@ -345,11 +337,8 @@ func (s *Slot) TakeTapQueue() *os.File {
 	}
 	if err != nil {
 		unix.Close(fd)
-		logger.L().Warn(context.Background(), "tap keeper: cannot set the tap queue non-blocking", zap.Int("slot_index", s.Idx), zap.Error(err))
-		fallback.Note(context.Background(), "network.tap_hold", "flags")
-		s.ReleaseHeldTap(context.Background())
 
-		return nil
+		return fail(logger.L().Warn, "tap keeper: cannot set the tap queue non-blocking", "flags", err)
 	}
 	buf := make([]byte, 64*1024)
 	for {

@@ -20,16 +20,16 @@ import (
 )
 
 type fwSwitches struct {
-	perOp, async, keeperClose, sticky, gate bool
+	perOp, async, keeperClose, sticky, gate, ctFlush bool
 }
 
 // setFWSwitches sets the firewall socket switches for one test, which must not run in parallel.
 func setFWSwitches(t *testing.T, s fwSwitches) {
 	t.Helper()
-	saved := fwSwitches{fwPerOpConn, fwAsyncClose, fwKeeperClose, fwStickyConn, fwCloseGate}
-	fwPerOpConn, fwAsyncClose, fwKeeperClose, fwStickyConn, fwCloseGate = s.perOp, s.async, s.keeperClose, s.sticky, s.gate
+	saved := fwSwitches{fwPerOpConn, fwAsyncClose, fwKeeperClose, fwStickyConn, fwCloseGate, fwStickyCtFlush}
+	fwPerOpConn, fwAsyncClose, fwKeeperClose, fwStickyConn, fwCloseGate, fwStickyCtFlush = s.perOp, s.async, s.keeperClose, s.sticky, s.gate, s.ctFlush
 	t.Cleanup(func() {
-		fwPerOpConn, fwAsyncClose, fwKeeperClose, fwStickyConn, fwCloseGate = saved.perOp, saved.async, saved.keeperClose, saved.sticky, saved.gate
+		fwPerOpConn, fwAsyncClose, fwKeeperClose, fwStickyConn, fwCloseGate, fwStickyCtFlush = saved.perOp, saved.async, saved.keeperClose, saved.sticky, saved.gate, saved.ctFlush
 	})
 }
 
@@ -200,7 +200,7 @@ func TestStickyConn_KeptFromFirstRuleChangeToTableDelete(t *testing.T) { //nolin
 func TestStickyConn_ReleasedForATenantWithoutRules(t *testing.T) { //nolint:paralleltest // sets package switches; nftables.Conn.AddSet bumps a package-global set ID without locking
 	setFWSwitches(t, fwSwitches{perOp: true, sticky: true, gate: true})
 	f := useFakeNftConns(t)
-	pool := newDeniedTestPool(&fakeStorage{}, 1)
+	pool := newDeniedTestPool(&fakeStorage{})
 	// The last tenant had rules, so the slot holds its sticky conn (1).
 	slot := newTestSlot(1)
 	slot.Firewall = newFakeFirewall(t)
@@ -277,7 +277,7 @@ func TestStickyConn_SwitchesOff(t *testing.T) { //nolint:paralleltest // sets pa
 		assert.Nil(t, fw.pendingClose)
 		slot := newTestSlot(1)
 		slot.Firewall = fw
-		pool := newDeniedTestPool(&fakeStorage{}, 1)
+		pool := newDeniedTestPool(&fakeStorage{})
 		pool.reusedSlots <- slot
 		_, err := pool.Get(t.Context(), nil, EgressClassSandbox)
 		require.NoError(t, err)
@@ -477,7 +477,7 @@ func installFakeKeeper(t *testing.T, maxFDs int, release <-chan struct{}) <-chan
 // newRealStickyConn opens a sticky conn on a real netfilter socket, which needs no privileges until a commit.
 func newRealStickyConn(t *testing.T) (*nftables.Conn, *netlink.Conn, uint64) {
 	t.Helper()
-	conn, nl, err := newStickyConn()
+	conn, nl, err := newLastingConn("sticky")
 	if err != nil {
 		t.Skipf("cannot open a netfilter netlink socket: %v", err)
 	}
@@ -495,7 +495,7 @@ func TestCloseGate_WaitsForTheKeeperToCloseTheSocket(t *testing.T) { //nolint:pa
 	received := installFakeKeeper(t, maxPassedFDsForTest, closeKeeper)
 	conn, nl, ino := newRealStickyConn(t)
 	require.Equal(t, 1, socketCopies(t, ino))
-	done := releaseStickyConn(conn, nl, true, nil)
+	done := releaseLasting(conn, nl, true, nil)
 	require.NotNil(t, done)
 	fds := <-received
 	require.Len(t, fds, 2)
@@ -517,7 +517,7 @@ func TestCloseGate_KeeperWithoutRelease(t *testing.T) { //nolint:paralleltest //
 	setFWSwitches(t, fwSwitches{perOp: true, keeperClose: true, sticky: true, gate: true})
 	received := installFakeKeeper(t, 0, nil)
 	conn, nl, ino := newRealStickyConn(t)
-	done := releaseStickyConn(conn, nl, true, nil)
+	done := releaseLasting(conn, nl, true, nil)
 	require.NotNil(t, done)
 	assert.Nil(t, <-received)
 	requireClosedSoon(t, done, "gate with a keeper that refuses the socket")
@@ -529,11 +529,11 @@ func TestCloseGate_DoesNotHangOnAKeeperThatTakesOneDescriptor(t *testing.T) { //
 	closeKeeper := make(chan struct{})
 	received := installFakeKeeper(t, 1, closeKeeper)
 	defer close(closeKeeper)
-	_, release, err := newLastingConn()
+	conn, nl, err := newLastingConn("lasting")
 	if err != nil {
 		t.Skipf("cannot open a netfilter netlink socket: %v", err)
 	}
-	done := release(true, nil)
+	done := releaseLasting(conn, nl, true, nil)
 	require.NotNil(t, done)
 	fds := <-received
 	require.Len(t, fds, 1)
@@ -548,26 +548,17 @@ func TestCloseGate_WithoutTheKeeper(t *testing.T) { //nolint:paralleltest // set
 	keeper.Store(nil)
 	t.Cleanup(func() { keeper.Store(saved) })
 	conn, nl, ino := newRealStickyConn(t)
-	done := releaseStickyConn(conn, nl, true, nil)
+	done := releaseLasting(conn, nl, true, nil)
 	require.NotNil(t, done)
 	requireClosedSoon(t, done, "gate without the keeper")
 	assert.Zero(t, socketCopies(t, ino))
 	conn, nl, ino = newRealStickyConn(t)
-	assert.Nil(t, releaseStickyConn(conn, nl, false, nil))
+	assert.Nil(t, releaseLasting(conn, nl, false, nil))
 	require.Eventually(t, func() bool { return socketCopies(t, ino) == 0 }, 2*time.Second, 10*time.Millisecond)
 }
 
-// setStickyCtFlush sets E2B_FW_STICKY_CT_FLUSH for one test, which must not run in parallel.
-func setStickyCtFlush(t *testing.T, on bool) {
-	t.Helper()
-	saved := fwStickyCtFlush
-	fwStickyCtFlush = on
-	t.Cleanup(func() { fwStickyCtFlush = saved })
-}
-
 func TestStickyCtFlush_ThroughTheStickyConn(t *testing.T) { //nolint:paralleltest // sets package switches; nftables.Conn.AddSet bumps a package-global set ID without locking
-	setFWSwitches(t, fwSwitches{perOp: true, sticky: true, gate: true})
-	setStickyCtFlush(t, true)
+	setFWSwitches(t, fwSwitches{perOp: true, sticky: true, gate: true, ctFlush: true})
 	f := useFakeNftConns(t)
 	fw := newFakeFirewall(t)
 	require.NoError(t, fw.DenyEgress(t.Context()))
@@ -587,8 +578,7 @@ func TestStickyCtFlush_ThroughTheStickyConn(t *testing.T) { //nolint:paralleltes
 }
 
 func TestStickyCtFlush_OpensTheStickyConn(t *testing.T) { //nolint:paralleltest // sets package switches; nftables.Conn.AddSet bumps a package-global set ID without locking
-	setFWSwitches(t, fwSwitches{perOp: true, sticky: true})
-	setStickyCtFlush(t, true)
+	setFWSwitches(t, fwSwitches{perOp: true, sticky: true, ctFlush: true})
 	f := useFakeNftConns(t)
 	fw := newFakeFirewall(t)
 	require.Nil(t, fw.sticky)
@@ -599,8 +589,7 @@ func TestStickyCtFlush_OpensTheStickyConn(t *testing.T) { //nolint:paralleltest 
 }
 
 func TestStickyCtFlush_FailureLeavesItToTheCaller(t *testing.T) { //nolint:paralleltest // sets package switches; nftables.Conn.AddSet bumps a package-global set ID without locking
-	setFWSwitches(t, fwSwitches{perOp: true, sticky: true, gate: true})
-	setStickyCtFlush(t, true)
+	setFWSwitches(t, fwSwitches{perOp: true, sticky: true, gate: true, ctFlush: true})
 	f := useFakeNftConns(t)
 	fw := newFakeFirewall(t)
 	require.NoError(t, fw.DenyEgress(t.Context()))
@@ -616,15 +605,13 @@ func TestStickyCtFlush_SwitchesOff(t *testing.T) { //nolint:paralleltest // sets
 	for _, tc := range []struct {
 		name string
 		sw   fwSwitches
-		on   bool
 	}{
-		{"switch off", fwSwitches{perOp: true, sticky: true}, false},
-		{"no sticky conns", fwSwitches{perOp: true}, true},
-		{"no per-operation conns", fwSwitches{sticky: true}, true},
+		{"switch off", fwSwitches{perOp: true, sticky: true}},
+		{"no sticky conns", fwSwitches{perOp: true, ctFlush: true}},
+		{"no per-operation conns", fwSwitches{sticky: true, ctFlush: true}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			setFWSwitches(t, tc.sw)
-			setStickyCtFlush(t, tc.on)
 			f := useFakeNftConns(t)
 			fw := newFakeFirewall(t)
 			opened := f.opened()

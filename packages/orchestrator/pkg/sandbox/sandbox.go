@@ -1555,7 +1555,7 @@ func (f *Factory) resumeSandbox(
 		// A deny-egress throwaway takes a slot of the pool's deny-egress queue without the original's rules
 		// (E2B_HARVEST_DENIED_SLOTS): the deny-egress chain replaces them all.
 		slotNetwork = nil
-		if p, ok := slotPool.(network.DeniedSlotPool); ok {
+		if p, ok := slotPool.(*network.Pool); ok {
 			slotPool = deniedFirstPool{p}
 		}
 	}
@@ -4483,7 +4483,7 @@ func getNetworkSlot(
 
 // deniedFirstPool takes slots from the pool's deny-egress queue first; a throwaway passes no network config to Get.
 type deniedFirstPool struct {
-	network.DeniedSlotPool
+	*network.Pool
 }
 
 func (p deniedFirstPool) Get(ctx context.Context, _ *orchestrator.SandboxNetworkConfig, class network.EgressClass) (*network.Slot, error) {

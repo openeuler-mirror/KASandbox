@@ -19,10 +19,12 @@ import (
 // is the safety guarantee for the pause-resume prefetch harvest: its throwaway
 // sandbox must not be able to reach the network at all, not even the
 // orchestrator's own in-sandbox IP (which fronts the NFS proxy/portmapper/
-// hyperloop). The ONLY accept is ESTABLISHED/RELATED return traffic in the
-// reply direction, so the orchestrator can still drive the resume by connecting
-// INTO the guest; no accept may let the guest open a connection outward or pass
-// one that it, or a previous tenant of the slot, opened before.
+// hyperloop). The ONLY accept is ESTABLISHED/RELATED return traffic, so the
+// orchestrator can still drive the resume by connecting INTO the guest; there
+// must be no destination/set accept that would let the guest open a connection
+// outward.
+// The accept matches the reply direction only, so no connection the guest, or a
+// previous tenant of the slot, opened before passes either.
 //
 // It builds a real slot netns + nftables ruleset, so it needs root; it skips
 // otherwise — same gating as the other privileged integration tests in this

@@ -37,26 +37,14 @@ func ReclaimLeakedSlots(netnsDir string, config Config, egressProxy EgressProxy)
 
 		leaked = append(leaked, slot)
 	}
-	reclaimed, removeFailures := removeLeakedSlots(leaked)
+	reclaimed, removeFailures := removeLeakedSlots(leaked, DeleteSlotsHostRules, (*Slot).removeNetwork)
 
 	return reclaimed, append(failures, removeFailures...)
 }
 
-var reclaimWorkers = closeCleanupWorkers
-
 // removeLeakedSlots tears down leaked slots as Pool.Close does: all their host rules with one iptables-restore per
 // table, since each iptables -D rewrites the whole table under the xtables lock, then the rest in parallel.
-func removeLeakedSlots(slots []*Slot) (int, []error) {
-	return removeLeakedSlotsWith(slots, DeleteSlotsHostRules, func(slot *Slot, deleteHostRules bool) error {
-		if slot.ExternalNetNS {
-			return slot.RemoveNetwork()
-		}
-
-		return slot.removeNetwork(deleteHostRules)
-	})
-}
-
-func removeLeakedSlotsWith(
+func removeLeakedSlots(
 	slots []*Slot,
 	deleteRules func([]*Slot) error,
 	remove func(slot *Slot, deleteHostRules bool) error,
@@ -64,19 +52,11 @@ func removeLeakedSlotsWith(
 	if len(slots) == 0 {
 		return 0, nil
 	}
-	own := make([]*Slot, 0, len(slots))
-	for _, slot := range slots {
-		if !slot.ExternalNetNS {
-			own = append(own, slot)
-		}
-	}
 	deleteHostRules := false
-	if len(own) > 0 {
-		if err := deleteRules(own); err != nil {
-			deleteHostRules = true
-			logger.L().Warn(context.Background(), "startup reclaim: batch delete of host iptables rules failed, deleting them per slot",
-				zap.Int("slots", len(own)), zap.Error(err))
-		}
+	if err := deleteRules(slots); err != nil {
+		deleteHostRules = true
+		logger.L().Warn(context.Background(), "startup reclaim: batch delete of host iptables rules failed, deleting them per slot",
+			zap.Int("slots", len(slots)), zap.Error(err))
 	}
 	var (
 		mu        sync.Mutex
@@ -85,7 +65,7 @@ func removeLeakedSlotsWith(
 		failures  []error
 	)
 	queue := make(chan *Slot)
-	for range max(reclaimWorkers, 1) {
+	for range closeCleanupWorkers {
 		wg.Go(func() {
 			for slot := range queue {
 				err := remove(slot, deleteHostRules)

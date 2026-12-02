@@ -16,11 +16,3 @@ type PoolInterface interface {
 	ReturnAsync(ctx context.Context, slot *Slot, releasedFn ReleaseNotify, returnDelay time.Duration) error
 	Close(ctx context.Context) error
 }
-
-// DeniedSlotPool is a pool that keeps deny-egress slots for throwaways; the v2 pool does not implement it.
-type DeniedSlotPool interface {
-	PoolInterface
-	GetDenied(ctx context.Context, class EgressClass) (*Slot, error)
-}
-
-var _ DeniedSlotPool = (*Pool)(nil)

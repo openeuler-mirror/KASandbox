@@ -12,48 +12,11 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// The fake keeper closes the descriptors it received when the test ends.
+//
+//nolint:paralleltest // replaces the package's keeper
 func TestTapKeeperPass(t *testing.T) {
-	sp, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET|unix.SOCK_CLOEXEC, 0)
-	require.NoError(t, err)
-	k := &tapKeeper{conn: os.NewFile(uintptr(sp[0]), "tap-keeper")}
-	defer k.conn.Close()
-	defer unix.Close(sp[1])
-	var pipe [2]int
-	require.NoError(t, unix.Pipe2(pipe[:], unix.O_CLOEXEC))
-	defer unix.Close(pipe[0])
-	defer unix.Close(pipe[1])
-	got := make(chan []int, 1)
-	go func() {
-		buf := make([]byte, 16)
-		oob := make([]byte, unix.CmsgSpace(4))
-		n, oobn, _, _, err := unix.Recvmsg(sp[1], buf, oob, unix.MSG_CMSG_CLOEXEC)
-		var fds []int
-		if err == nil && string(buf[:n]) == "R" {
-			if msgs, err := unix.ParseSocketControlMessage(oob[:oobn]); err == nil && len(msgs) == 1 {
-				fds, _ = unix.ParseUnixRights(&msgs[0])
-			}
-		}
-		got <- fds
-		_, _ = unix.Write(sp[1], []byte("OK"))
-	}()
-	require.NoError(t, k.pass(pipe[1]))
-	fds := <-got
-	require.Len(t, fds, 1)
-	defer unix.Close(fds[0])
-	_, err = unix.Write(fds[0], []byte("x"))
-	require.NoError(t, err)
-	buf := make([]byte, 1)
-	n, err := unix.Read(pipe[0], buf)
-	require.NoError(t, err)
-	assert.Equal(t, 1, n)
-}
-
-func TestTapKeeperPassSeveral(t *testing.T) {
-	sp, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET|unix.SOCK_CLOEXEC, 0)
-	require.NoError(t, err)
-	k := &tapKeeper{conn: os.NewFile(uintptr(sp[0]), "tap-keeper")}
-	defer k.conn.Close()
-	defer unix.Close(sp[1])
+	received := installFakeKeeper(t, maxPassedFDsForTest, nil)
 	var first, second [2]int
 	require.NoError(t, unix.Pipe2(first[:], unix.O_CLOEXEC))
 	defer unix.Close(first[0])
@@ -61,27 +24,11 @@ func TestTapKeeperPassSeveral(t *testing.T) {
 	require.NoError(t, unix.Pipe2(second[:], unix.O_CLOEXEC))
 	defer unix.Close(second[0])
 	defer unix.Close(second[1])
-	got := make(chan []int, 1)
-	go func() {
-		buf := make([]byte, 16)
-		oob := make([]byte, unix.CmsgSpace(4*8))
-		n, oobn, _, _, err := unix.Recvmsg(sp[1], buf, oob, unix.MSG_CMSG_CLOEXEC)
-		var fds []int
-		if err == nil && string(buf[:n]) == "R" {
-			if msgs, err := unix.ParseSocketControlMessage(oob[:oobn]); err == nil && len(msgs) == 1 {
-				fds, _ = unix.ParseUnixRights(&msgs[0])
-			}
-		}
-		got <- fds
-		_, _ = unix.Write(sp[1], []byte("OK"))
-	}()
-	require.NoError(t, k.pass(first[1], second[1]))
-	fds := <-got
+	require.NoError(t, keeper.Load().pass(first[1], second[1]))
+	fds := <-received
 	require.Len(t, fds, 2)
-	defer unix.Close(fds[0])
-	defer unix.Close(fds[1])
 	for i, read := range []int{first[0], second[0]} {
-		_, err = unix.Write(fds[i], []byte{byte('a' + i)})
+		_, err := unix.Write(fds[i], []byte{byte('a' + i)})
 		require.NoError(t, err)
 		buf := make([]byte, 1)
 		n, err := unix.Read(read, buf)
@@ -89,30 +36,8 @@ func TestTapKeeperPassSeveral(t *testing.T) {
 		require.Equal(t, 1, n)
 		assert.Equal(t, byte('a'+i), buf[0], "descriptor %d arrived out of order", i)
 	}
-}
-
-func TestTapKeeperPassError(t *testing.T) {
-	sp, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET|unix.SOCK_CLOEXEC, 0)
-	require.NoError(t, err)
-	k := &tapKeeper{conn: os.NewFile(uintptr(sp[0]), "tap-keeper")}
-	defer k.conn.Close()
-	defer unix.Close(sp[1])
-	go func() {
-		buf := make([]byte, 16)
-		oob := make([]byte, unix.CmsgSpace(4))
-		_, oobn, _, _, _ := unix.Recvmsg(sp[1], buf, oob, 0)
-		if msgs, err := unix.ParseSocketControlMessage(oob[:oobn]); err == nil {
-			for i := range msgs {
-				if fds, err := unix.ParseUnixRights(&msgs[i]); err == nil {
-					for _, fd := range fds {
-						unix.Close(fd)
-					}
-				}
-			}
-		}
-		_, _ = unix.Write(sp[1], []byte("ERR no descriptor passed"))
-	}()
-	assert.Error(t, k.pass(0))
+	installFakeKeeper(t, 0, nil)
+	assert.Error(t, keeper.Load().pass(first[1]))
 }
 
 func TestCheckTapQueueNetns(t *testing.T) {

@@ -685,12 +685,16 @@ func (p *Pool) recycle(ctx context.Context, slot *Slot) error {
 	}
 
 	// A slot that still denies egress waits for the next throwaway; a full queue resets it as usual.
-	queued, cause := p.tryQueueDenied(ctx, slot)
-	if queued {
-		return nil
-	}
-	if cause != nil {
-		return p.cleanupWith(ctx, slot, cause)
+	if p.deniedSlots != nil && slot.EgressDenied() {
+		// Once queued, the slot can be taken at once.
+		slot.holdTap(ctx)
+		queued, cause := p.tryReuse(ctx, slot, p.deniedSlots)
+		if queued {
+			return nil
+		}
+		if cause != nil {
+			return p.cleanupWith(ctx, slot, cause)
+		}
 	}
 	if err := slot.ResetInternet(ctx); err != nil {
 		return p.cleanupWith(ctx, slot, fmt.Errorf("error resetting slot internet access: %w", err))
@@ -698,7 +702,7 @@ func (p *Pool) recycle(ctx context.Context, slot *Slot) error {
 	// Starts that open the TAP by name, such as template builds, drop the held queue; hold it again on the way back.
 	slot.holdTap(ctx)
 
-	reused, cause := p.tryReuse(ctx, slot)
+	reused, cause := p.tryReuse(ctx, slot, p.reusedSlots)
 	if reused {
 		return nil
 	}
@@ -711,7 +715,8 @@ func (p *Pool) recycle(ctx context.Context, slot *Slot) error {
 // with Close's Lock so a send can never race the drain; cleanup stays
 // outside the lock so Close is never pinned by slow iptables/netlink
 // teardown.
-func (p *Pool) tryReuse(ctx context.Context, slot *Slot) (reused bool, cause error) {
+// With p.deniedSlots as slots it queues a slot that still denies egress instead.
+func (p *Pool) tryReuse(ctx context.Context, slot *Slot, slots chan *Slot) (reused bool, cause error) {
 	p.closeMu.RLock()
 	defer p.closeMu.RUnlock()
 
@@ -724,53 +729,15 @@ func (p *Pool) tryReuse(ctx context.Context, slot *Slot) (reused bool, cause err
 		return false, ctx.Err()
 	case <-p.done:
 		return false, ErrClosed
-	case p.reusedSlots <- slot:
+	case slots <- slot:
 		returnedSlotCounter.Add(ctx, 1)
-		reusableSlotsAvailableCounter.Add(ctx, 1)
-
-		return true, nil
-	default:
-		return false, nil
-	}
-}
-
-// tryQueueDenied puts a slot that still denies egress into the deny-egress queue, under the same lock as tryReuse; a
-// full queue or a slot that no longer denies egress gives false with a nil cause.
-func (p *Pool) tryQueueDenied(ctx context.Context, slot *Slot) (queued bool, cause error) {
-	if p.deniedSlots == nil || !slot.EgressDenied() {
-		return false, nil
-	}
-	// Once queued, the slot can be taken at once.
-	slot.holdTap(ctx)
-	p.closeMu.RLock()
-	defer p.closeMu.RUnlock()
-	if p.closed {
-		return false, ErrClosed
-	}
-	select {
-	case <-ctx.Done():
-		return false, ctx.Err()
-	case <-p.done:
-		return false, ErrClosed
-	case p.deniedSlots <- slot:
-		returnedSlotCounter.Add(ctx, 1)
-
-		return true, nil
-	default:
-		return false, nil
-	}
-}
-
-// drainDenied empties the deny-egress queue for Close.
-func (p *Pool) drainDenied() []*Slot {
-	var slots []*Slot
-	for {
-		select {
-		case slot := <-p.deniedSlots:
-			slots = append(slots, slot)
-		default:
-			return slots
+		if slots == p.reusedSlots {
+			reusableSlotsAvailableCounter.Add(ctx, 1)
 		}
+
+		return true, nil
+	default:
+		return false, nil
 	}
 }
 
@@ -836,12 +803,13 @@ drain:
 		case slot := <-p.reusedSlots:
 			reusableSlotsAvailableCounter.Add(ctx, -1)
 			slots = append(slots, slot)
+		case slot := <-p.deniedSlots:
+			slots = append(slots, slot)
 		default:
 			break drain
 		}
 	}
 
-	slots = append(slots, p.drainDenied()...)
 	var errs []error
 
 	// Every host iptables delete rewrites the whole table under the xtables

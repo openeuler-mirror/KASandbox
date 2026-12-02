@@ -339,10 +339,10 @@ func TestWaitQuietWakesWhenThePoolRunsLow(t *testing.T) {
 	}
 }
 
-// newDeniedTestPool is a pool with a deny-egress queue of the given size; it leaves /run/netns alone.
-func newDeniedTestPool(storage *fakeStorage, denied int) *Pool {
+// newDeniedTestPool is a pool with a deny-egress queue of one slot; it leaves /run/netns alone.
+func newDeniedTestPool(storage *fakeStorage) *Pool {
 	pool := NewPool(2, 4, storage, Config{IsolateNetNSDir: "false"})
-	pool.deniedSlots = make(chan *Slot, denied)
+	pool.deniedSlots = make(chan *Slot, 1)
 
 	return pool
 }
@@ -360,7 +360,7 @@ func newDeniedTestSlot(idx int) *Slot {
 func TestRecycle_QueuesADeniedSlotWithoutReset(t *testing.T) {
 	t.Parallel()
 	storage := &fakeStorage{}
-	pool := newDeniedTestPool(storage, 1)
+	pool := newDeniedTestPool(storage)
 	slot := newDeniedTestSlot(1)
 	require.NoError(t, pool.recycle(t.Context(), slot))
 	require.Len(t, pool.deniedSlots, 1)
@@ -372,7 +372,7 @@ func TestRecycle_QueuesADeniedSlotWithoutReset(t *testing.T) {
 
 func TestRecycle_KeepsOtherSlotsOutOfTheDeniedQueue(t *testing.T) {
 	t.Parallel()
-	pool := newDeniedTestPool(&fakeStorage{}, 1)
+	pool := newDeniedTestPool(&fakeStorage{})
 	slot := newTestSlot(1)
 	require.NoError(t, pool.recycle(t.Context(), slot))
 	assert.Empty(t, pool.deniedSlots)
@@ -382,36 +382,20 @@ func TestRecycle_KeepsOtherSlotsOutOfTheDeniedQueue(t *testing.T) {
 
 func TestTryQueueDenied(t *testing.T) {
 	t.Parallel()
-	t.Run("switch off", func(t *testing.T) {
-		t.Parallel()
-		pool := newDeniedTestPool(&fakeStorage{}, 1)
-		pool.deniedSlots = nil
-		queued, cause := pool.tryQueueDenied(t.Context(), newDeniedTestSlot(1))
-		assert.False(t, queued)
-		assert.NoError(t, cause)
-	})
-	t.Run("egress not denied", func(t *testing.T) {
-		t.Parallel()
-		pool := newDeniedTestPool(&fakeStorage{}, 1)
-		queued, cause := pool.tryQueueDenied(t.Context(), newTestSlot(1))
-		assert.False(t, queued)
-		assert.NoError(t, cause)
-		assert.Empty(t, pool.deniedSlots)
-	})
 	t.Run("queue full", func(t *testing.T) {
 		t.Parallel()
-		pool := newDeniedTestPool(&fakeStorage{}, 1)
+		pool := newDeniedTestPool(&fakeStorage{})
 		pool.deniedSlots <- newDeniedTestSlot(1)
-		queued, cause := pool.tryQueueDenied(t.Context(), newDeniedTestSlot(2))
+		queued, cause := pool.tryReuse(t.Context(), newDeniedTestSlot(2), pool.deniedSlots)
 		assert.False(t, queued)
 		assert.NoError(t, cause)
 		assert.Len(t, pool.deniedSlots, 1)
 	})
 	t.Run("pool closed", func(t *testing.T) {
 		t.Parallel()
-		pool := newDeniedTestPool(&fakeStorage{}, 1)
+		pool := newDeniedTestPool(&fakeStorage{})
 		pool.closed = true
-		queued, cause := pool.tryQueueDenied(t.Context(), newDeniedTestSlot(1))
+		queued, cause := pool.tryReuse(t.Context(), newDeniedTestSlot(1), pool.deniedSlots)
 		assert.False(t, queued)
 		require.ErrorIs(t, cause, ErrClosed)
 		assert.Empty(t, pool.deniedSlots)
@@ -420,7 +404,7 @@ func TestTryQueueDenied(t *testing.T) {
 
 func TestGetDenied_TakesTheQueuedSlotFirst(t *testing.T) {
 	t.Parallel()
-	pool := newDeniedTestPool(&fakeStorage{}, 1)
+	pool := newDeniedTestPool(&fakeStorage{})
 	denied, reused := newDeniedTestSlot(1), newTestSlot(2)
 	pool.deniedSlots <- denied
 	pool.reusedSlots <- reused
@@ -433,7 +417,7 @@ func TestGetDenied_TakesTheQueuedSlotFirst(t *testing.T) {
 
 func TestGetDenied_FallsBackToGet(t *testing.T) {
 	t.Parallel()
-	pool := newDeniedTestPool(&fakeStorage{}, 1)
+	pool := newDeniedTestPool(&fakeStorage{})
 	reused := newTestSlot(2)
 	pool.reusedSlots <- reused
 	got, err := pool.GetDenied(t.Context(), EgressClassSandbox)
@@ -444,24 +428,12 @@ func TestGetDenied_FallsBackToGet(t *testing.T) {
 
 func TestGet_SkipsTheDeniedQueue(t *testing.T) {
 	t.Parallel()
-	pool := newDeniedTestPool(&fakeStorage{}, 1)
+	pool := newDeniedTestPool(&fakeStorage{})
 	pool.deniedSlots <- newDeniedTestSlot(1)
 	close(pool.newSlots)
 	_, err := pool.Get(t.Context(), nil, EgressClassSandbox)
 	require.ErrorIs(t, err, ErrClosed)
 	assert.Len(t, pool.deniedSlots, 1)
-}
-
-func TestDrainDenied(t *testing.T) {
-	t.Parallel()
-	pool := newDeniedTestPool(&fakeStorage{}, 2)
-	a, b := newDeniedTestSlot(1), newDeniedTestSlot(2)
-	pool.deniedSlots <- a
-	pool.deniedSlots <- b
-	assert.ElementsMatch(t, []*Slot{a, b}, pool.drainDenied())
-	assert.Empty(t, pool.deniedSlots)
-	pool.deniedSlots = nil
-	assert.Empty(t, pool.drainDenied())
 }
 
 func TestDeniedSlotsSize(t *testing.T) {
