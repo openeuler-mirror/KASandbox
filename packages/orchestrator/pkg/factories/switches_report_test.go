@@ -17,7 +17,7 @@ func TestCheckSwitches(t *testing.T) {
 		"PATH=/usr/bin",
 		"E2B_TAP_HOLD=true",
 		"E2B_FW_KEEPER_CLOSE=1",
-		"E2B_FW_PER_OP_CONN=1",
+		"E2B_FC_SLIM_MOUNT_NS=1",
 		"SOCKET_WAIT_TIMEOUT_SECONDS=30s",
 		"E2B_INHERIT_PREFETCH=checkpoints",
 		"E2B_FC_DIRECT_HELPER=yes", // E2B_FC_PREPARE_VM is on by default

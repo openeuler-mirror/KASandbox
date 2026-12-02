@@ -68,7 +68,8 @@ const helperGoMaxProcsEnv = "GOMAXPROCS=1"
 // mountPrivateEnv lets fc-netns-exec --prepare-vm skip mount --make-rprivate /; an older helper ignores it.
 const mountPrivateEnv = "E2B_FC_MOUNT_PRIVATE"
 
-// slimMountNS (E2B_FC_SLIM_MOUNT_NS) makes the pinned mount namespace cheaper to copy at every start.
+// slimMountNS (E2B_FC_SLIM_MOUNT_NS) makes the pinned mount namespace cheaper to copy at every start. The switch also
+// has the slot firewall open its socket per operation (network/firewall.go).
 var slimMountNS = os.Getenv("E2B_FC_SLIM_MOUNT_NS") == "1"
 
 // prepareVMEnv controls whether fc-netns-exec --prepare-vm replaces the bash

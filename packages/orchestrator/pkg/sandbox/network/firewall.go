@@ -29,8 +29,9 @@ import (
 
 const tableName = "slot-firewall"
 
-// fwPerOpConn opens the slot firewall's netlink socket per operation, so an idle pooled slot holds no descriptor.
-var fwPerOpConn = os.Getenv("E2B_FW_PER_OP_CONN") == "1"
+// fwPerOpConn opens the slot firewall's netlink socket per operation, so an idle pooled slot holds no descriptor; on
+// with E2B_FC_SLIM_MOUNT_NS.
+var fwPerOpConn = os.Getenv("E2B_FC_SLIM_MOUNT_NS") == "1"
 
 // fwKeeperClose has the tap keeper close lasting sockets, so a Firecracker forked meanwhile never runs their release.
 var fwKeeperClose = os.Getenv("E2B_FW_KEEPER_CLOSE") == "1"
