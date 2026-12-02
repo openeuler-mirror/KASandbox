@@ -65,13 +65,11 @@ var switchSpecs = map[string]switchSpec{
 	"E2B_HARVEST_DENIED_SLOTS":      {kind: kindOne},
 	"E2B_THROWAWAY_SLOT_RETURN_NOW": {kind: kindOne},
 	// NBD rootfs
-	"E2B_NBD_ASYNC_TEARDOWN":    {kind: kindOne},
-	"E2B_NBD_SKIP_FLUSHBUF":     {kind: kindOne, needs: []string{"E2B_NBD_ASYNC_TEARDOWN"}},
-	"E2B_NBD_CONNECT_OWN_CONN":  {kind: kindOne},
-	"E2B_NBD_CONNECT_CONN_POOL": {kind: kindOne, needs: []string{"E2B_NBD_CONNECT_OWN_CONN"}},
-	"E2B_NBD_QUIET_DISCONNECT":  {kind: kindOne},
-	"E2B_NBD_WRITE_BUF_POOL":    {kind: kindOne},
-	"E2B_NBD_FAIL_FAST":         {kind: kindOne},
+	"E2B_NBD_ASYNC_TEARDOWN":   {kind: kindOne},
+	"E2B_NBD_SKIP_FLUSHBUF":    {kind: kindOne, needs: []string{"E2B_NBD_ASYNC_TEARDOWN"}},
+	"E2B_NBD_QUIET_DISCONNECT": {kind: kindOne},
+	"E2B_NBD_WRITE_BUF_POOL":   {kind: kindOne},
+	"E2B_NBD_FAIL_FAST":        {kind: kindOne},
 	// Guest memory and the memfd export
 	"E2B_UFFD_MINOR_MAX_STARTING":   {kind: kindInt},
 	"E2B_MINOR_PREFETCH_MAX":        {kind: kindInt},

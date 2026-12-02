@@ -288,7 +288,7 @@ func (d *DirectPathMount) Open(ctx context.Context) (retDeviceIndex uint32, err 
 		serverFlags := nbdnl.FlagHasFlags | nbdnl.FlagCanMulticonn |
 			nbdnl.FlagSendTrim | flagSendWriteZeroes
 
-		idx, connectErr := connectNetlink(deviceIndex, d.socksClient, uint64(size), 0, serverFlags, opts...)
+		idx, connectErr := nbdnl.Connect(deviceIndex, d.socksClient, uint64(size), 0, serverFlags, opts...)
 		if connectErr == nil {
 			// The idx should be the same as deviceIndex, because we are connecting to it,
 			// but we will use the one returned by nbdnl
