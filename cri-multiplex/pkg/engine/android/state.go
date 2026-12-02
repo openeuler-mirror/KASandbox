@@ -119,27 +119,6 @@ func deleteAndroidPodState(records []AndroidPodState, sandboxID string) []Androi
 	return out
 }
 
-func cloneAndroidPodStates(values []AndroidPodState) []AndroidPodState {
-	if len(values) == 0 {
-		return nil
-	}
-	out := make([]AndroidPodState, len(values))
-	for i, v := range values {
-		out[i] = v
-		out[i].Labels = copyStringMap(v.Labels)
-		out[i].Annotations = copyStringMap(v.Annotations)
-		out[i].ContainerLabels = copyStringMap(v.ContainerLabels)
-		out[i].ContainerAnnotations = copyStringMap(v.ContainerAnnotations)
-		if v.CNIRecord != nil {
-			rec := *v.CNIRecord
-			rec.DNS = append([]string(nil), v.CNIRecord.DNS...)
-			rec.ResultJSON = append([]byte(nil), v.CNIRecord.ResultJSON...)
-			out[i].CNIRecord = &rec
-		}
-	}
-	return out
-}
-
 // PathForTest 暴露 state.json 路径给跨包测试（不使用内部字段）。
 
 func androidPodStateFromRecords(pod *AndroidSandboxRecord, container *AndroidContainerRecord) AndroidPodState {

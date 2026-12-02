@@ -292,13 +292,6 @@ func isCleanupNotFound(err error) bool {
 		strings.Contains(msg, "bad rule")
 }
 
-func collectCleanupError(errs *[]error, resource string, err error) {
-	if err == nil || isCleanupNotFound(err) {
-		return
-	}
-	*errs = append(*errs, fmt.Errorf("%s: %w", resource, err))
-}
-
 func minDuration(a, b time.Duration) time.Duration {
 	if a < b {
 		return a

@@ -65,10 +65,3 @@ func (e *Engine) Status(ctx context.Context, req *runtime.StatusRequest) (*runti
 func (e *Engine) UpdateRuntimeConfig(context.Context, *runtime.UpdateRuntimeConfigRequest) (*runtime.UpdateRuntimeConfigResponse, error) {
 	return &runtime.UpdateRuntimeConfigResponse{}, nil
 }
-
-func boolString(value bool) string {
-	if value {
-		return "true"
-	}
-	return "false"
-}
