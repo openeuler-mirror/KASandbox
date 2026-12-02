@@ -2373,8 +2373,6 @@ func (s *Sandbox) Pause(
 ) (st *Snapshot, e error) {
 	s.checkpointMu.Lock()
 	defer s.checkpointMu.Unlock()
-	pauseStarted()
-	defer pauseFinished()
 	var pauseOpts pauseOptions
 	for _, opt := range opts {
 		opt(&pauseOpts)

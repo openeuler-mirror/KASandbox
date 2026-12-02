@@ -16,6 +16,7 @@ import (
 
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/bgwork"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/cfg"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/rootfs"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
 )
@@ -93,6 +94,59 @@ func (c *Cleanup) deferUntilFCExit(ctx context.Context, f func(ctx context.Conte
 	}()
 
 	return nil
+}
+
+// E2B_PAUSE_DEFER_FC_EXIT=1 stops a sandbox without waiting for the Firecracker exit (two RCU expedited grace periods).
+// A CNI slot is still torn down at the stop: the container runtime may delete its namespace once the stop returns.
+var deferFCExit = os.Getenv("E2B_PAUSE_DEFER_FC_EXIT") == "1"
+
+// stopFC stops FC and reports whether it left the wait for the exit to the background (E2B_PAUSE_DEFER_FC_EXIT). The
+// caller then kills no cgroup: it would SIGKILL FC right after the SIGTERM, and removing the cgroup after the exit kills
+// what is left. A sandbox without cleanup does not defer.
+func (s *Sandbox) stopFC(ctx context.Context) (deferred bool, err error) {
+	if !deferFCExit || s.cleanup == nil {
+		return false, s.process.Stop(ctx)
+	}
+	s.cleanup.armFCExit(s.Runtime.SandboxID)
+	waitExit, err := s.stopNoWait(ctx)
+	go s.finishFCExit(context.WithoutCancel(ctx), waitExit)
+
+	return true, err
+}
+
+// finishFCExit waits for FC to exit (nil waitExit: already recorded), stops uffd and then opens the FC exit gate.
+func (s *Sandbox) finishFCExit(ctx context.Context, waitExit func() error) {
+	defer s.cleanup.fcExited()
+	if waitExit != nil {
+		if err := waitExit(); err != nil {
+			// Usually a thread stuck in D state. Opening the gate now would hand the slot, tap and NBD device to the
+			// next sandbox while this Firecracker still holds them.
+			logger.L().Warn(ctx, "background wait for fc exit failed, waiting for the process to exit", zap.Error(err), logger.WithSandboxID(s.Runtime.SandboxID))
+			<-s.process.Exit().Done()
+		}
+	}
+	if err := s.Resources.memory.Stop(); err != nil {
+		logger.L().Warn(ctx, "failed to stop uffd after fc exit", zap.Error(err), logger.WithSandboxID(s.Runtime.SandboxID))
+	}
+}
+
+// gateRootfsOnFCExit makes the disconnect and return of the rootfs device wait for the FC exit while the gate is armed.
+func gateRootfsOnFCExit(p rootfs.Provider, cleanup *Cleanup) {
+	if g, ok := p.(interface {
+		SetExitWait(wait func(context.Context))
+	}); ok {
+		g.SetExitWait(cleanup.waitFCExit)
+	}
+}
+
+// stopNoWait signals the VMM to stop and returns the wait for its exit; nil
+// when it has already stopped. A VMM other than Firecracker stops fully here.
+func (s *Sandbox) stopNoWait(ctx context.Context) (func() error, error) {
+	if p := s.fcProcess(); p != nil {
+		return p.StopNoWait(ctx)
+	}
+
+	return nil, s.process.Stop(ctx)
 }
 
 func (c *Cleanup) AddNoContext(ctx context.Context, f func() error) {
