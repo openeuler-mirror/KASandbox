@@ -182,7 +182,7 @@ While a node is `Draining` or `ShuttingDown`, a Pause returns only once its snap
 (as with the `pause-wait-upload` flag) and fails if the upload did not land, and no prefetch
 harvest starts: until uploaded, the snapshot is only in the node-local cache, which the next
 start empties. A shutdown that stops waiting for uploads logs the builds left behind. The packaged
-Nomad job sets `kill_timeout = "10m"` for this drain; the client's `max_kill_timeout` must allow it.
+Nomad job sets `kill_timeout = "3m"` for this drain; the client's `max_kill_timeout` must allow it.
 
 `InfoService.ServiceInfo` reports optional `outstanding_work` for sandbox, template-builder, and
 mixed-role nodes. It counts overlapping work holds, not distinct sandboxes or builds, and includes

@@ -197,7 +197,7 @@ starts.
   node first: the api places no new sandboxes on a draining node, and its
   Pauses wait for their uploads. Wait until the outstanding work the node reports is 0 (it
   includes the background teardowns and deferred cleanups), then restart; the
-  job's `kill_timeout` of 10 minutes covers the uploads still running.
+  job's `kill_timeout` of 3 minutes bounds the uploads still running.
 - Turn a switch off together with the switches that need it (the "Needs"
   column): the start check logs `switch misconfigured` for any switch left on
   without one it needs.
@@ -244,6 +244,6 @@ with the time the node was away.
 A graceful stop (SIGTERM, as nomad sends it) first drains: the node reports
 ShuttingDown, so the api places no new sandbox on it, and waits for the live
 ones to end by themselves; it does not stop them. A node with sandboxes running therefore waits until the job's
-`kill_timeout` and is then killed together with them (10 minutes in the
-benchmark job). Before restarting a node, pause or delete its sandboxes; the
+`kill_timeout` and is then killed together with them (3 minutes in the
+packaged job). Before restarting a node, pause or delete its sandboxes; the
 drain then ends within seconds and the restart took about a minute.
