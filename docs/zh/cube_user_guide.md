@@ -87,7 +87,8 @@ Cube-only 最少：`cubesandbox` + 带 `-cube-enabled` 的 cri-multiplex；CRI �
 
 | 场景 | 推荐路径 | 说明 |
 |------|----------|------|
-| 单机冒烟 / 压测 | [7. 本机验证](#7-本机验证cube-verify) | [5.2](#52-rpm-安装src-openeulercubesandbox) 的 RPM 落盘后跑 `install.sh`，再跑 `cube-verify/run_all.sh` |
+| 单机冒烟 | [7.2](#72-启动与生命周期冒烟) | [5.2](#52-rpm-安装src-openeulercubesandbox) 的 RPM 落盘后跑 `install.sh`，再跑 `cube-verify/run_all.sh`（默认 01+02） |
+| 单机压测 | [7.3](#73-压测脚本) | 单独跑 `run_stability.sh`。它不在 `run_all.sh` 里 |
 | K8S 节点生产形态 | [8. 部署：K8S 模式](#8-部署k8s-模式) | 节点装 Cubelet + `k8s-deploy.sh cri-multiplex` |
 | SDK / REST 建沙箱 | [9.1](#91-cubesandbox--e2b-兼容-sdk) | CubeAPI `:3000`，模板需 READY |
 
@@ -124,7 +125,8 @@ cubemastercli tpl create-from-image \
   --alias cube-selfbuild-v1
 cubemastercli tpl watch --job-id <job_id>   # 等到 READY
 
-cd /path/to/KASandbox/cri-multiplex/cube-verify && ./run_all.sh
+# 源码树见 §7.1
+cd KASandbox/cri-multiplex/cube-verify && ./run_all.sh
 ```
 
 ### 2.3 K8S 快速上手
@@ -179,6 +181,7 @@ kubectl get runtimeclass cube
 | `:9999` | Cubelet CubeboxMgr | cri-multiplex / 工具直连 |
 | `:3000` | CubeAPI | 健康检查、模板 resolve、SDK |
 | `:8089` | CubeMaster（常见） | 管理面（以实际部署为准） |
+| `:3010` | CubeOps | 节点注册。模板停在 `DISTRIBUTING` 时先看这个口 |
 | `/run/cri-multiplex.sock` | cri-multiplex（K8S） | kubelet runtime endpoint |
 | `/tmp/cube-verify/cri.sock` | cube-verify 默认 | 本机冒烟用 |
 | 沙箱内 `:49983` | envd | SDK 数据面；Admin Extra 会带回 |
@@ -190,7 +193,7 @@ kubectl get runtimeclass cube
 | RPM / 源仓 | 装什么 | 装到哪 | 是否含 Cubelet |
 |------------|--------|--------|----------------|
 | **`cubesandbox`**（[src-openeuler/CubeSandbox](https://atomgit.com/src-openeuler/CubeSandbox)） | Cubelet / CubeMaster / CubeAPI / shim / guest 等 | `/usr/local/services/cubetoolbox` | **是** |
-| **`KASandbox`**（[src-openeuler/KASandbox](https://atomgit.com/src-openeuler/KASandbox)） | cri-multiplex、e2b-webhook、`k8s-deploy.sh` 等 | **`/opt/e2b-infra`** | **否** |
+| **`KASandbox`**（[src-openeuler/KASandbox](https://atomgit.com/src-openeuler/KASandbox)，24.03 LTS SP5 及之后） | cri-multiplex、e2b-webhook、`k8s-deploy.sh` 等 | **`/opt/e2b-infra`** | **否** |
 | **`e2b-infra`**（[src-openeuler/e2b-infra](https://atomgit.com/src-openeuler/e2b-infra)） | E2B 编排（可选） | 同一 `/opt/e2b-infra` | **否** |
 
 基线上游 [CubeSandbox](https://github.com/TencentCloud/CubeSandbox) **v0.7.2**；src-openeuler RPM 另含 resolve / CRI 护栏等补丁（§5.1 在线脚本没有）。`rpm -i` 只落盘，须再跑 `install.sh` / `install-compute.sh`。
@@ -234,9 +237,9 @@ ls -la /dev/kvm
 `install.sh` 会向上查找承载 `/data/cubelet` 的文件系统；不是 `xfs` 会 `die` 退出。
 
 ```bash
-# 检查（目录尚不存在时，看父路径所在 FS）
+# -T：目录本身不是挂载点时也能看到所在文件系统
 mkdir -p /data/cubelet
-findmnt -no FSTYPE,TARGET /data/cubelet
+findmnt -T -no FSTYPE,TARGET /data/cubelet
 # 或：df -T /data/cubelet
 # 期望 FSTYPE = xfs
 ```
@@ -249,7 +252,7 @@ lsblk
 sudo mkfs.xfs -f <DISK>
 sudo mkdir -p /data/cubelet
 sudo mount <DISK> /data/cubelet
-findmnt -no FSTYPE,SOURCE,TARGET /data/cubelet   # 应为 xfs
+findmnt -T -no FSTYPE,SOURCE,TARGET /data/cubelet   # 应为 xfs
 
 # 开机自动挂载（用实际 UUID）
 UUID=$(blkid -s UUID -o value <DISK>)
@@ -296,7 +299,7 @@ COMPOSE_ARCH=$([ "$ARCH" = x86_64 ] && echo x86_64 || echo aarch64)
 sudo curl -fsSL -o /usr/local/bin/docker-compose \
   "https://github.com/docker/compose/releases/download/v2.40.2/docker-compose-linux-${COMPOSE_ARCH}"
 sudo chmod +x /usr/local/bin/docker-compose
-# 兼容 `docker compose`：可选
+# §4.2.4 的验收要跑 `docker compose version`，这个软链需要做
 sudo mkdir -p /usr/local/lib/docker/cli-plugins
 sudo ln -sfn /usr/local/bin/docker-compose /usr/local/lib/docker/cli-plugins/docker-compose
 
@@ -335,7 +338,7 @@ docker info >/dev/null && echo "docker ok"
 
 ```bash
 test -e /dev/kvm && echo "kvm ok"
-findmnt -no FSTYPE /data/cubelet | grep -qx xfs && echo "xfs ok"
+findmnt -T -no FSTYPE /data/cubelet | grep -qx xfs && echo "xfs ok"
 docker version --format '{{.Server.Version}}'
 docker compose version
 ```
@@ -377,13 +380,15 @@ sudo ./install.sh                 # 控制面 / 单机
 
 推荐装 [src-openeuler/CubeSandbox](https://atomgit.com/src-openeuler/CubeSandbox) 的 `cubesandbox-0.7.2`（含 resolve / CRI 护栏补丁）。EulerMaker 出正式包；本地编包把 Source/patch 放入 `~/rpmbuild/SOURCES` 后 `rpmbuild -ba cubesandbox.spec`。
 
+openEuler 24.03 LTS SP5 及之后，EPOL 源已配置时可以 `sudo dnf install -y cubesandbox`，再执行下面的 `install.sh`。源没配上时用本地包：
+
 ```bash
 sudo rpm -ivh cubesandbox-0.7.2-*.rpm
 cd /usr/local/services/cubetoolbox/one-click
 sudo ./install.sh
 ```
 
-首次 `install.sh` 会拉 MySQL 等镜像并初始化，可能要数分钟：`journalctl -u cube-sandbox-mysql -f`。
+首次 `install.sh` 会拉 MySQL 等镜像并初始化，可能要数分钟。看最近日志：`journalctl -u cube-sandbox-mysql -n 80 --no-pager`。要跟着刷再用 `-f`。
 
 > **同版本号（Version）升级注意**  
 > 若只升高 `Release`（例如 `0.7.2-3` → `0.7.2-4`），`install.sh` 仍按版本键 `v0.7.2` 管理 guest inventory：目标目录已存在时会跳过刷新，RPM 新带入的 guest / agent **不会**自动覆盖 `/data/cubelet/root/component_versions` 下的旧树。此后建沙箱可能失败（日志中可见 `reset guest time`、`MappingPastEof` 等），易被误判为安装未成功。  
@@ -611,39 +616,55 @@ cubemastercli tpl info --template-id <tpl-id> --json
 curl -sS "http://127.0.0.1:3000/templates/<tpl-id>" | jq .
 ```
 
-流水线：`PULLING` → `BUILDING` → `DISTRIBUTING` → `READY`。也可 `cubemastercli tpl commit` 从运行中沙箱固化（见官方文档）。
+流水线：`PULLING` → `BUILDING` → `DISTRIBUTING` → `READY`。HTTP 200 且 `.status` 为 `READY` 才可用；仍是前面几个状态就继续 `tpl watch`。404 表示这个 id 不存在。也可 `cubemastercli tpl commit` 从运行中沙箱固化（见官方文档）。
 
 ### 6.5 （可选）官方预置镜像捷径
 
 不想自构建时，可直接对公网预置镜像建模板（跳过 Harbor）：
 
-```text
-cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/sandbox-code:latest
+```bash
+cubemastercli tpl create-from-image \
+  --image cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/sandbox-code:latest \
+  --writable-layer-size 1G \
+  --expose-port 49999 \
+  --expose-port 49983 \
+  --probe 49999 \
+  --probe-path /health \
+  --alias sandbox-code
+cubemastercli tpl watch --job-id <job_id>
 ```
 
-境外可换 `cube-sandbox-int.tencentcloudcr.com/...`。probe 同样用 `49999` / `49983`。本机 e2e / cube-verify 默认 alias：`sandbox-code`（`CUBE_E2E_TEMPLATE` 可覆盖）。
+境外把镜像换成 `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/sandbox-code:latest`。本机 e2e / cube-verify 默认 alias 就是这个 `sandbox-code`（`CUBE_E2E_TEMPLATE` 可覆盖）。
 
 ---
 
 ## 7. 本机验证（cube-verify）
 
-前提：控制面已起、模板 READY。
+前提：控制面已起、模板 READY。RPM 不含 `cube-verify`。`run_all.sh` 需要 Go（客户端是 `go run .`）。
 
 ### 7.1 编译 / 安装 cri-multiplex
 
+openEuler 24.03 LTS SP5 及之后，EPOL 源已配置时，包装到 `/opt/e2b-infra`。这只装 cri-multiplex，没有 `cube-verify`。
+
 ```bash
-cd /path/to/KASandbox && ./build.sh -c    # 或 cd cri-multiplex && ./build.sh
-# 或：rpm -ivh KASandbox-*.rpm && ls /opt/e2b-infra/bin/cri-multiplex
+# 24.03 LTS SP5 及之后
+sudo dnf install -y KASandbox
+ls /opt/e2b-infra/bin/cri-multiplex
+
+# 跑本章脚本用源码树
+git clone https://gitcode.com/openeuler/KASandbox.git
+cd KASandbox && ./build.sh -c    # 或 cd cri-multiplex && ./build.sh
 ```
 
 ### 7.2 启动与生命周期冒烟
 
 ```bash
-cd /path/to/KASandbox/cri-multiplex/cube-verify
+# 在 §7.1 clone 的仓库根执行。上一段已经 cd 进 KASandbox 时，不要再加一层目录。
+cd cri-multiplex/cube-verify
 # 默认模板 alias=sandbox-code；没有则：export CUBE_E2E_TEMPLATE=<READY alias|tpl-…>
 ./run_all.sh              # 01 启动 + 02 生命周期
 ./run_all.sh --keep       # 保留 multiplex
-./run_all.sh --all        # 01–06（含 §7.3）
+./run_all.sh --all        # 01–06，不含 run_stability.sh
 ```
 
 `run_all.sh` **不会**自动挑第一个 READY 模板（与 `run_stability.sh` 不同）。
@@ -669,27 +690,53 @@ cd /path/to/KASandbox/cri-multiplex/cube-verify
 ./run_all.sh --all        # 01–06 全量
 ```
 
-CRI 与原生 CubeBench 多轮对照用 `run_stability.sh`（不进 `run_all.sh`）。会停掉现有 `cri-multiplex`/`cube-e2e` 并自拉一份，**勿与服务 kubelet 的 multiplex 同机并行**。`BENCH_DIR` 指上游 CubeSandbox 树（含 `tests/perf/cubebench.sh`）。约 1 小时/5 轮；结束看 `ALL_STABILITY_OK`。
+CRI 与原生 CubeBench 多轮对照用 `run_stability.sh`（不进 `run_all.sh`）。会停掉现有 `cri-multiplex`/`cube-e2e` 并自拉一份，**勿与服务 kubelet 的 multiplex 同机并行**。`BENCH_DIR` 指上游 CubeSandbox 树（含 `tests/perf/cubebench.sh`）。
+
+通过条件是退出码 0，且 `$ROOT/run.log` 里出现 `ALL_STABILITY_OK`。失败时打印 `ALL_STABILITY_FAIL` 并以 1 退出。
+
+收尾（含失败和 Ctrl-C）会删掉相对开跑基线新增的模板、快照，以及 `$CUBELET_XFS/{snapshots,pause-snapshots}` 里的新目录，并停掉本次的 `/tmp/cube-verify` multiplex。开跑前已有的 READY 模板保留。
 
 ```bash
-cd /path/to/KASandbox/cri-multiplex/cube-verify
+git clone https://gitcode.com/openeuler/KASandbox.git
+git clone https://github.com/TencentCloud/CubeSandbox.git
+cd KASandbox/cri-multiplex/cube-verify
+( cd cube-e2e && go build -o cube-e2e . && sudo cp cube-e2e /opt/e2b-infra/bin/cube-e2e )
 ROUNDS=5 CUBE_PROXY_NODE_IP=<节点IP> \
-  BENCH_DIR=/path/to/TencentCloud/CubeSandbox \
-  CRI_BIN=/path/to/cube-e2e-and-cri-multiplex \
+  BENCH_DIR="$PWD/../../../CubeSandbox" \
+  CRI_BIN=/opt/e2b-infra/bin \
   ROOT=/home/cube/bench/stability \
   bash run_stability.sh
+echo "exit=$?"
 ```
+
+两个仓库要 clone 在同一层。RPM 里没有 `cube-e2e`，所以上面先编译，再和 `cri-multiplex` 放进同一个 `CRI_BIN`。
 
 | 变量 | 默认 | 作用 |
 |------|------|------|
 | `ROUNDS` | `5` | 轮数 |
-| `CUBE_PROXY_NODE_IP` | `127.0.0.1` | 原生 CubeBench 节点 IP |
-| `BENCH_DIR` | `/home/cube/bench` | 上游树（含 cubebench） |
-| `CRI_BIN` | `/home/cube/cri/bin` | `cube-e2e` + `cri-multiplex` |
-| `ROOT` | `/home/cube/bench/stability` | 输出（`summary.tsv`） |
-| `CUBELET_ADDR` | sock 或 `127.0.0.1:9999` | Cubelet |
-| `ENSURE_OE_XFS` | `0` | 仅特殊挂盘场景；普通机勿开 |
-| `CRI_CREATE_PAIRS` | `1 20\|10 20\|20 20\|50 50` | Create 档位 |
+| `CUBE_PROXY_NODE_IP` | `127.0.0.1` | 原生 CubeBench 用的节点 IP |
+| `BENCH_DIR` | `/home/cube/bench` | 含 `tests/perf/cubebench.sh` 的上游树 |
+| `CRI_BIN` | `/home/cube/cri/bin` | 放 `cube-e2e` 和 `cri-multiplex` 的目录 |
+| `ROOT` | `/home/cube/bench/stability` | 输出目录；汇总在 `$ROOT/summary.tsv`，失败在 `$ROOT/failures.txt`，明细在 `$ROOT/out/` |
+| `CUBELET_ADDR` | 未设置时，`$CUBELET_SOCK` 可连则用 `unix://` 该路径，否则 `127.0.0.1:9999` | cri-multiplex 连接的 Cubelet，和下面的探测是同一个 sock |
+| `CUBELET_READY_TIMEOUT` | `180` | 等 Cubelet 真正可连的秒数；超时退出 2 |
+| `CUBELET_SOCK` | `/data/cubelet/cubelet.sock` | 探测用的 unix sock；没设 `CUBELET_ADDR` 时连接也用它 |
+| `CUBELET_XFS` | `/data/cubelet/storage/xfs` | 快照目录根；只删基线之后的新目录 |
+| `ENSURE_OE_XFS` | `0` | 设为 `1` 时按 33468 的 openEuler 盘挂上 XFS；普通机器不要开 |
+| `CRI_CREATE_PAIRS` | `1 20\|10 20\|20 20\|50 50` | CRI Create 的 `c n` 档位（`\|` 分隔）；默认小规模，档位间清沙箱。旧大批量：`1 20\|10 200\|20 300\|50 500` |
+| `PATCH_CUBELET_QUOTA` | 关闭 | 设为 `1` 才改写 Cubelet 配额，并在退出时从备份恢复。默认不改 |
+
+脚本没清干净时，只删本次新建的 id，不要对整个 `snapshots/` 做 `rm -rf`：
+
+```bash
+cubemastercli --address 127.0.0.1 --port 8089 tpl list
+cubemastercli --address 127.0.0.1 --port 8089 tpl delete --template-id <tpl-...>
+cubemastercli --address 127.0.0.1 --port 8089 snapshot list
+cubemastercli --address 127.0.0.1 --port 8089 snapshot delete --snapshot-id <snap-...>
+cubecli unsafe rm --all
+```
+
+每一轮依次做：CRI Create（上表默认小规模）、原生 §3.2、原生 §4.1–§4.6、原生 §3.3、CRI 密度（上限 500）。正式轮次之前会先热身一次原生 §3.2，热身不进 `summary.tsv`。
 
 ---
 
@@ -748,6 +795,7 @@ spec:
 ```
 
 ```bash
+TID=<tpl-id>
 curl -sS "http://127.0.0.1:3000/templates/${TID}" | jq '.createRequest'
 # 按附录 C 映射到 annotations 后 kubectl apply
 ```
@@ -866,7 +914,7 @@ with Sandbox.create(os.environ["CUBE_TEMPLATE_ID"], timeout=120) as sb:
 PY
 ```
 
-模板需 READY，且镜像内 envd（或业务 probe 对应服务）可用。也可用 REST：`POST /sandboxes` + `X-API-Key`。详细 API 见 CubeSandbox 官方文档与 `sdk/`。
+模板需 READY，且镜像内 envd（或业务 probe 对应服务）可用。上面的示例打印出 `uname -a` 即建成。也可用 REST：`POST /sandboxes` + `X-API-Key`。详细 API 见 CubeSandbox 官方文档。
 
 ### 9.2 K8S Pod（runtimeClassName: cube）
 
@@ -880,7 +928,7 @@ PY
 
 ```bash
 systemctl status cri-multiplex
-journalctl -u cri-multiplex -f
+journalctl -u cri-multiplex -n 80 --no-pager
 systemctl status cube-sandbox-cubelet cube-sandbox-cubemaster cube-sandbox-cube-api
 ```
 
@@ -966,11 +1014,7 @@ cubemastercli tpl info --template-id <tpl-id> --json
 # —— 本机 CRI 冒烟 ——
 cd KASandbox/cri-multiplex/cube-verify && ./run_all.sh
 
-# —— CRI 与原生多轮对照（约 1 小时，不进 run_all.sh）——
-cd KASandbox/cri-multiplex/cube-verify
-ROUNDS=5 CUBE_PROXY_NODE_IP=<节点IP> \
-  BENCH_DIR=/path/to/TencentCloud/CubeSandbox \
-  bash run_stability.sh
+# —— CRI 与原生多轮对照：整段命令见 §7.3。退出码 0 且 run.log 里出现 ALL_STABILITY_OK 才算通过 ——
 
 # —— K8S ——
 export CRI_MULTIPLEX_CUBE_ENABLED=true
@@ -1037,7 +1081,7 @@ sudo /opt/e2b-infra/k8s-deploy.sh cri-multiplex-uninstall
 | `cube.dev/command` / `cube.dev/args` | JSON 数组字符串 |
 | `cube.master.rootfs.*` | rootfs / writable layer 等 |
 | `cube.master.template.spec_fingerprint` | 规格指纹 |
-| `cube.master.appsnapshot.version` | 常用 `v2` |
+| `cube.master.appsnapshot.version` | 引擎 Create 时固定写入 `v2` |
 | `sandbox.cri/backend` | CubeProvider 不注入此注解 |
 
 `e2b.dev/template-id`、`e2b.dev/build-id` 仍是 agent 占位。`e2b.dev/team-id` 由 webhook 写成 UUID，供 pause 使用，不是随意占位。路由仍靠 `RuntimeHandler=cube` 与 `cube.dev/*`。
