@@ -161,14 +161,6 @@ const (
 // memfdCopyPwrite writes with pwrite: through the mapping each 4K page faults and takes XFS's ilock in page_mkwrite.
 var memfdCopyPwrite = os.Getenv("E2B_MEMFD_COPY_PWRITE") == "1"
 
-type spliceUnboundedKey struct{}
-
-// WithSpliceUnbounded marks a memfd export under ctx as one the guest waits on. Nothing reads the mark: the export no
-// longer splices, so E2B_INPLACE_SPLICE_UNBOUNDED has no effect.
-func WithSpliceUnbounded(ctx context.Context) context.Context {
-	return context.WithValue(ctx, spliceUnboundedKey{}, true)
-}
-
 // copyMemfdChunk bounds one memmove so a GC stop-the-world does not wait for a whole segment.
 const copyMemfdChunk = 4 << 20
 

@@ -2167,10 +2167,6 @@ var syncWPUnsupportedWarned sync.Once
 // parents the template and the union is recorded before the skip, so a skipped block is compared again next time.
 var inPlaceSkipUnchanged = os.Getenv("E2B_INPLACE_SKIP_UNCHANGED") == "1"
 
-// E2B_INPLACE_SPLICE_UNBOUNDED=1 marks the synchronous in-place export as unbounded, which has no effect since the
-// export no longer splices.
-var inPlaceSpliceUnbounded = os.Getenv("E2B_INPLACE_SPLICE_UNBOUNDED") == "1"
-
 func startExecutionSpan(ctx context.Context) (context.Context, trace.Span) {
 	parentSpan := trace.SpanFromContext(ctx)
 
@@ -2646,11 +2642,7 @@ func (s *Sandbox) Pause(
 	// invoked after the guest has resumed in place (next to startSeal).
 	var startMemSeal func(context.Context)
 	if !pauseOpts.filesystemSnapshot {
-		memCtx := s.numaHome.With(ctx)
-		if pauseOpts.maintainSandbox && inPlaceSpliceUnbounded {
-			memCtx = block.WithSpliceUnbounded(memCtx)
-		}
-		mem, startMemSeal, err = s.processMemorySnapshot(memCtx, buildID, pauseOpts.maintainSandbox, cleanup)
+		mem, startMemSeal, err = s.processMemorySnapshot(s.numaHome.With(ctx), buildID, pauseOpts.maintainSandbox, cleanup)
 		if err != nil {
 			return nil, err
 		}
