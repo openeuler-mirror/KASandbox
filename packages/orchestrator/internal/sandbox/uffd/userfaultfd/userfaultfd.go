@@ -27,6 +27,9 @@ const maxRequestsInProgress = 4096
 
 var ErrUnexpectedEventType = errors.New("unexpected event type")
 
+// ErrSourceRead marks a fault that could not be served because its page data could not be read from the source.
+var ErrSourceRead = errors.New("failed to read from source")
+
 // uffdCopySize returns the destination alignment and length used for a single
 // UFFDIO_COPY.
 //
@@ -414,7 +417,7 @@ func (u *Userfaultfd) faultPage(
 		span.RecordError(joinedErr)
 		u.logger.Error(ctx, "UFFD serve data fetch error", zap.Error(joinedErr))
 
-		return fmt.Errorf("failed to read from source: %w", joinedErr)
+		return fmt.Errorf("%w: %w", ErrSourceRead, joinedErr)
 	}
 
 	// A single UFFDIO_COPY must not read past the source slice, so make sure the
@@ -432,7 +435,7 @@ func (u *Userfaultfd) faultPage(
 		span.RecordError(joinedErr)
 		u.logger.Error(ctx, "UFFD serve data fetch error", zap.Error(joinedErr))
 
-		return fmt.Errorf("failed to read from source: %w", joinedErr)
+		return fmt.Errorf("%w: %w", ErrSourceRead, joinedErr)
 	}
 
 	var copyMode CULong

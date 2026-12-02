@@ -33,6 +33,7 @@ import (
 	"github.com/e2b-dev/infra/packages/orchestrator/internal/sandbox/template"
 	"github.com/e2b-dev/infra/packages/orchestrator/internal/sandbox/uffd"
 	"github.com/e2b-dev/infra/packages/orchestrator/internal/sandbox/uffd/prefetch"
+	"github.com/e2b-dev/infra/packages/orchestrator/internal/sandbox/uffd/userfaultfd"
 	"github.com/e2b-dev/infra/packages/orchestrator/internal/sandbox/vmm"
 	"github.com/e2b-dev/infra/packages/orchestrator/internal/template/metadata"
 	featureflags "github.com/e2b-dev/infra/packages/shared/pkg/feature-flags"
@@ -939,7 +940,7 @@ func (f *Factory) ResumeSandbox(
 
 		cause := errors.Join(uffdWaitErr, context.Cause(uffdStartCtx))
 		if uffdWaitErr != nil && starting {
-			cause = fmt.Errorf("%w: memory pages: %w", ErrSandboxDataServeFailed, uffdWaitErr)
+			cause = uffdStartFailure(uffdWaitErr)
 		}
 		cancelUffdStartCtx(fmt.Errorf("uffd process exited: %w", cause))
 
@@ -947,7 +948,7 @@ func (f *Factory) ResumeSandbox(
 		// unresolved fault: the VMM can neither finish starting nor handle SIGTERM. Kill it now instead of waiting
 		// for the VMM start-up and stop timeouts.
 		if uffdWaitErr != nil && starting {
-			killVMM(ctx, vmmHandle, runtime.SandboxID)
+			killVMM(ctx, vmmHandle, runtime.SandboxID, "memory pages")
 		}
 	}()
 
@@ -969,7 +970,7 @@ func (f *Factory) ResumeSandbox(
 			}
 
 			cancelUffdStartCtx(fmt.Errorf("%w: rootfs: %w", ErrSandboxDataServeFailed, readFailing.ReadFailure().Error()))
-			killVMM(ctx, vmmHandle, runtime.SandboxID)
+			killVMM(ctx, vmmHandle, runtime.SandboxID, "rootfs")
 		}()
 	}
 
@@ -1796,7 +1797,7 @@ func (f *Factory) GetEnvdInitRequestTimeout(ctx context.Context) time.Duration {
 // killVMM sends SIGKILL to a VMM that has not exited yet. VMMs are started as session leaders, so the whole process
 // group is killed (this also covers wrappers such as unshare or ip netns exec); a plain kill of the process is the
 // fallback.
-func killVMM(ctx context.Context, vmmHandle vmm.Process, sandboxID string) {
+func killVMM(ctx context.Context, vmmHandle vmm.Process, sandboxID string, failed string) {
 	pid, err := vmmHandle.Pid()
 	if err != nil {
 		return
@@ -1810,13 +1811,24 @@ func killVMM(ctx context.Context, vmmHandle vmm.Process, sandboxID string) {
 
 	if err := syscall.Kill(-pid, syscall.SIGKILL); err != nil {
 		if err := syscall.Kill(pid, syscall.SIGKILL); err != nil {
-			logger.L().Warn(ctx, "failed to kill VMM after a memory page serving failure",
-				logger.WithSandboxID(sandboxID), zap.Int("pid", pid), zap.Error(err))
+			logger.L().Warn(ctx, "failed to kill VMM after a data-serving failure",
+				logger.WithSandboxID(sandboxID), zap.String("failed", failed), zap.Int("pid", pid), zap.Error(err))
 
 			return
 		}
 	}
 
-	logger.L().Warn(ctx, "killed VMM after a memory page serving failure during start",
-		logger.WithSandboxID(sandboxID), zap.Int("pid", pid))
+	logger.L().Warn(ctx, "killed VMM after a data-serving failure during start",
+		logger.WithSandboxID(sandboxID), zap.String("failed", failed), zap.Int("pid", pid))
+}
+
+// uffdStartFailure is the cause a start fails with when the page server stops with err while the VMM is starting.
+// Only page data that could not be read is a data-serving failure; the page server also stops with an error when
+// the VMM fails on its own, and that keeps its own cause.
+func uffdStartFailure(err error) error {
+	if errors.Is(err, userfaultfd.ErrSourceRead) {
+		return fmt.Errorf("%w: memory pages: %w", ErrSandboxDataServeFailed, err)
+	}
+
+	return fmt.Errorf("memory page server stopped: %w", err)
 }
