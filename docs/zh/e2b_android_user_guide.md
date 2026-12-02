@@ -163,9 +163,9 @@ tar -xzvf cvd-host_package.tar.gz
 
 如果缺少bootloader.stratovirt可以从[u_boot_product - AtomGit](https://atomgit.com/super55/u_boot_product) 获取对应安卓版本的bootloader.stratovirt 放到 $CF_DIR/etc/bootloader_aarch64/ 目录下
 
-**关于 adb：** android-15/16 的 cvd-host_package.tar.gz 已移除 bin/adb（bin/adb_connector 等其余文件保持不变）。需要使用 adb 时，请统一使用 android-14 包中的 bin/adb（如 /cvd-host-packages/android-14/bin/adb），已验证其可正常连接 android-15/16 沙箱。
+Android 14/15/16 的 host 包均包含 `bin/adb`。连接设备时，请使用对应版本 host 包中的 ADB。
 
-## 4. 使用 Cuttlefish 和 QEMU 、stratovirt初始化验证 Android
+## 4. 使用 Cuttlefish、QEMU 和 StratoVirt 启动 Android
 
 在 \$CF_DIR 中启动 Cuttlefish。此步骤使用 QEMU 后端启动 Android，同时生成后续 StratoVirt 启动所需的运行时磁盘文件。
 
@@ -178,16 +178,16 @@ bash run_qemu.sh
 #另开一个终端检查qemu和host侧模拟服务有没有启动成功，
 ps aux|grep "$CF_DIR"
 #确认host模拟服务拉起即可，15和16当前剪裁后只剩下modem、vsock_proxy、secure_env；14、15版本通过run_qemu.sh可以正常拉起qemu进程，另开一个终端kill掉qemu进程，执行run_stratovirt2.sh即可
-#16版本由于sensor_fifo_vm（hvc13）管道没有类似--start_gnss_proxy=false控制开关，qemu进程会拉起失败，无影响，另开一个终端拉起stratovirt进程验证即可
+#16版本由于sensor_fifo_vm（hvc13）管道没有类似--start_gnss_proxy=false控制开关，qemu进程会拉起失败，无影响，另开一个终端启动 StratoVirt
 bash run_stratovirt2.sh
 ```
 
-新开终端，连接设备并检查 Android 状态。android-15/16 的包中不含 bin/adb，请使用 android-14 的 adb（见第 3 节关于 adb 的说明）：
+新开终端，按第 1 节设置与实例版本相同的 `CF_DIR`，使用该目录的 ADB 连接设备：
 
 ```bash
-/cvd-host-packages/android-14/bin/adb connect 127.0.0.1:6520
-/cvd-host-packages/android-14/bin/adb devices
-/cvd-host-packages/android-14/bin/adb shell
+"$CF_DIR/bin/adb" connect 127.0.0.1:6520
+"$CF_DIR/bin/adb" devices
+"$CF_DIR/bin/adb" -s 127.0.0.1:6520 shell
 ```
 
 如果devices显示该设备offline，则通过'cat \${CF_DIR}/cuttlefish/instances/cvd-1/internal/kernel-log-file' 查看下kernel的状态
