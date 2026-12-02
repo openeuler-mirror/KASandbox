@@ -20,16 +20,16 @@ import (
 )
 
 type fwSwitches struct {
-	perOp, async, keeperClose, sticky, gate, ctFlush bool
+	perOp, keeperClose, sticky, gate, ctFlush bool
 }
 
 // setFWSwitches sets the firewall socket switches for one test, which must not run in parallel.
 func setFWSwitches(t *testing.T, s fwSwitches) {
 	t.Helper()
-	saved := fwSwitches{fwPerOpConn, fwAsyncClose, fwKeeperClose, fwStickyConn, fwCloseGate, fwStickyCtFlush}
-	fwPerOpConn, fwAsyncClose, fwKeeperClose, fwStickyConn, fwCloseGate, fwStickyCtFlush = s.perOp, s.async, s.keeperClose, s.sticky, s.gate, s.ctFlush
+	saved := fwSwitches{fwPerOpConn, fwKeeperClose, fwStickyConn, fwCloseGate, fwStickyCtFlush}
+	fwPerOpConn, fwKeeperClose, fwStickyConn, fwCloseGate, fwStickyCtFlush = s.perOp, s.keeperClose, s.sticky, s.gate, s.ctFlush
 	t.Cleanup(func() {
-		fwPerOpConn, fwAsyncClose, fwKeeperClose, fwStickyConn, fwCloseGate, fwStickyCtFlush = saved.perOp, saved.async, saved.keeperClose, saved.sticky, saved.gate, saved.ctFlush
+		fwPerOpConn, fwKeeperClose, fwStickyConn, fwCloseGate, fwStickyCtFlush = saved.perOp, saved.keeperClose, saved.sticky, saved.gate, saved.ctFlush
 	})
 }
 
@@ -261,17 +261,17 @@ func TestStickyConn_ReleasedWithTheNamespaceGone(t *testing.T) { //nolint:parall
 
 func TestStickyConn_SwitchesOff(t *testing.T) { //nolint:paralleltest // sets package switches; nftables.Conn.AddSet bumps a package-global set ID without locking
 	t.Run("per-operation conns", func(t *testing.T) {
-		setFWSwitches(t, fwSwitches{perOp: true, async: true})
+		setFWSwitches(t, fwSwitches{perOp: true})
 		f := useFakeNftConns(t)
 		fw := newFakeFirewall(t)
 		require.Equal(t, 1, f.opened())
-		assert.Positive(t, f.sent(0), "the table was not created through the transient conn")
+		created := f.sent(0)
+		assert.Positive(t, created, "the table was not created through the transient conn")
 		assert.Nil(t, fw.sticky)
 		require.NoError(t, fw.ApplyRules(t.Context(), false, nil, nil))
 		require.NoError(t, fw.DenyEgress(t.Context()))
-		require.Equal(t, 3, f.opened())
-		assert.Positive(t, f.sent(1))
-		assert.Positive(t, f.sent(2))
+		assert.Equal(t, 1, f.opened(), "a rule change opened a conn of its own")
+		assert.Greater(t, f.sent(0), created)
 		assert.Same(t, f.conn(0), fw.conn)
 		assert.Nil(t, fw.sticky)
 		assert.Nil(t, fw.pendingClose)
@@ -525,7 +525,7 @@ func TestCloseGate_KeeperWithoutRelease(t *testing.T) { //nolint:paralleltest //
 }
 
 func TestCloseGate_DoesNotHangOnAKeeperThatTakesOneDescriptor(t *testing.T) { //nolint:paralleltest // sets package switches and the keeper
-	setFWSwitches(t, fwSwitches{perOp: true, async: true, keeperClose: true, gate: true})
+	setFWSwitches(t, fwSwitches{perOp: true, keeperClose: true, gate: true})
 	closeKeeper := make(chan struct{})
 	received := installFakeKeeper(t, 1, closeKeeper)
 	defer close(closeKeeper)

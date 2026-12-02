@@ -32,9 +32,6 @@ const tableName = "slot-firewall"
 // fwPerOpConn opens the slot firewall's netlink socket per operation, so an idle pooled slot holds no descriptor.
 var fwPerOpConn = os.Getenv("E2B_FW_PER_OP_CONN") == "1"
 
-// fwAsyncClose commits through a lasting socket closed in the background, after the rules have taken effect.
-var fwAsyncClose = os.Getenv("E2B_FW_ASYNC_CLOSE") == "1"
-
 // fwKeeperClose has the tap keeper close lasting sockets, so a Firecracker forked meanwhile never runs their release.
 var fwKeeperClose = os.Getenv("E2B_FW_KEEPER_CLOSE") == "1"
 
@@ -240,8 +237,8 @@ func (fw *Firewall) flushConntrack(ctx context.Context) bool {
 	return true
 }
 
-// lastingConnForFlush swaps in a lasting connection for this operation: the sticky one, which stays open, or with
-// fwAsyncClose a new one, closed in the background by the returned finish function. The caller holds fw.mu.
+// lastingConnForFlush swaps in the sticky connection, which stays open, for this operation; the returned function
+// swaps it back. The caller holds fw.mu.
 func (fw *Firewall) lastingConnForFlush() func() {
 	if stickyConnActive() {
 		if sticky := fw.useSticky(); sticky != nil {
@@ -251,20 +248,8 @@ func (fw *Firewall) lastingConnForFlush() func() {
 			return func() { fw.conn = orig }
 		}
 	}
-	if !fwAsyncClose || !fwPerOpConn {
-		return func() {}
-	}
-	conn, nl, err := newLastingConn("lasting")
-	if err != nil {
-		return func() {}
-	}
-	orig := fw.conn
-	fw.conn = conn
 
-	return func() {
-		fw.conn = orig
-		fw.recordPendingClose(releaseLasting(conn, nl, true, fw.pendingClose))
-	}
+	return func() {}
 }
 
 // dupSocketFD returns a close-on-exec duplicate of the netlink socket, or -1 if it cannot.

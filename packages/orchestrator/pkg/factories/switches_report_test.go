@@ -18,7 +18,7 @@ func TestCheckSwitches(t *testing.T) {
 		"E2B_TAP_HOLD=true",
 		"E2B_FW_KEEPER_CLOSE=1",
 		"E2B_FW_PER_OP_CONN=1",
-		"E2B_NETWORK_POOL_QUIET_MS=3s",
+		"SOCKET_WAIT_TIMEOUT_SECONDS=30s",
 		"E2B_INHERIT_PREFETCH=checkpoints",
 		"E2B_FC_DIRECT_HELPER=yes", // E2B_FC_PREPARE_VM is on by default
 		"E2B_FC_START_RETRIES=off",
@@ -33,7 +33,7 @@ func TestCheckSwitches(t *testing.T) {
 	assert.ElementsMatch(t, []string{
 		`E2B_TAP_HOLD="true": only 1 turns it on, so it is off`,
 		"E2B_FW_KEEPER_CLOSE is on but has no effect without E2B_TAP_HOLD",
-		`E2B_NETWORK_POOL_QUIET_MS="3s" is not an integer: the switch keeps its default`,
+		`SOCKET_WAIT_TIMEOUT_SECONDS="30s" is not an integer: the switch keeps its default`,
 		`E2B_INHERIT_PREFETCH="checkpoints" is none of checkpoint, pause, all: the switch keeps its default`,
 		"E2B_NBD_SKIP_FLUSHBUF is on but has no effect without E2B_NBD_ASYNC_TEARDOWN",
 	}, problems)

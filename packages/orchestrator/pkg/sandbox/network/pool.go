@@ -9,7 +9,6 @@ import (
 	"os"
 	"strconv"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/caarlos0/env/v11"
@@ -30,16 +29,6 @@ const (
 	ReturnDelay = 3 * time.Second
 )
 
-// poolQuiet makes the refill wait for slot activity to pause, as building a slot holds rtnl across RCU grace periods.
-var poolQuiet = func() time.Duration {
-	ms, err := strconv.Atoi(os.Getenv("E2B_NETWORK_POOL_QUIET_MS"))
-	if err != nil || ms < 0 {
-		return 0
-	}
-
-	return time.Duration(ms) * time.Millisecond
-}()
-
 // harvestDeniedSlots keeps the slots of harvest throwaways in their deny-egress state from one throwaway to the next.
 var harvestDeniedSlots = os.Getenv("E2B_HARVEST_DENIED_SLOTS") == "1"
 
@@ -56,43 +45,6 @@ func deniedSlotsSize() int {
 	}
 
 	return n
-}
-
-// lastSlotActivity is the time of the last slot take or return in nanoseconds since slotActivityBase, on the monotonic
-// clock so that a wall clock step does not move the quiet period; 0 means none yet.
-var (
-	slotActivityBase = time.Now()
-	lastSlotActivity atomic.Int64
-)
-
-func markSlotActivity() {
-	if poolQuiet > 0 {
-		lastSlotActivity.Store(int64(time.Since(slotActivityBase)))
-	}
-}
-
-// poolQuietRecheck bounds each sleep of waitQuiet, so that a burst draining the new-slot pool meanwhile is noticed.
-const poolQuietRecheck = 50 * time.Millisecond
-
-// waitQuiet waits before a refill until slot takes and returns die down while the new-slot pool is at least a quarter
-// full. It returns false when the pool closes or ctx is done.
-func (p *Pool) waitQuiet(ctx context.Context) bool {
-	for poolQuiet > 0 && len(p.newSlots) > 0 && len(p.newSlots) >= cap(p.newSlots)/4 {
-		last := lastSlotActivity.Load()
-		idle := time.Since(slotActivityBase) - time.Duration(last)
-		if last == 0 || idle >= poolQuiet {
-			break
-		}
-		select {
-		case <-p.done:
-			return false
-		case <-ctx.Done():
-			return false
-		case <-time.After(min(poolQuiet-idle, poolQuietRecheck)):
-		}
-	}
-
-	return true
 }
 
 var (
@@ -413,9 +365,6 @@ func (p *Pool) populateLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		default:
-			if !p.waitQuiet(ctx) {
-				return
-			}
 			if !p.reserveWarmSlot() {
 				// The pool is full; check again once a slot may have been taken.
 				select {
@@ -505,7 +454,6 @@ func (p *Pool) Get(ctx context.Context, network *orchestrator.SandboxNetworkConf
 // get is Get; with releaseIdle, a slot handed to a tenant without rules releases its sticky firewall socket: the
 // next commit to its namespace is at the earliest the tenant's own update or the next tenant's Get.
 func (p *Pool) get(ctx context.Context, network *orchestrator.SandboxNetworkConfig, class EgressClass, releaseIdle bool) (*Slot, error) {
-	markSlotActivity()
 	var slot *Slot
 
 	select {
@@ -587,7 +535,6 @@ func (p *Pool) GetDenied(ctx context.Context, class EgressClass) (*Slot, error) 
 	case <-p.done:
 		return nil, ErrClosed
 	case slot := <-p.deniedSlots:
-		markSlotActivity()
 		acquiredSlots.Add(ctx, 1, metric.WithAttributes(attribute.String("pool", "denied")))
 		telemetry.ReportEvent(ctx, "deny-egress network slot")
 		// The rules stay; only the DSCP class can differ between tenants.
@@ -654,7 +601,6 @@ func (p *Pool) tryTrackReturn() bool {
 // returning them. Close waits for all in-flight returns before draining the
 // pool. If the pool is already closed the slot is cleaned up synchronously.
 func (p *Pool) ReturnAsync(ctx context.Context, slot *Slot, releasedFn ReleaseNotify, returnDelay time.Duration) error {
-	markSlotActivity()
 	if !p.tryTrackReturn() {
 		return p.returnSlot(ctx, slot, releasedFn, returnDelay)
 	}

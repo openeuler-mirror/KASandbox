@@ -96,9 +96,6 @@ func disableIPv6(ifaces ...string) error {
 	return nil
 }
 
-// vethSingleQueue creates each veth end with one TX and one RX queue rather than one per CPU.
-var vethSingleQueue = os.Getenv("E2B_VETH_SINGLE_QUEUE") == "1"
-
 func (s *Slot) CreateNetwork(ctx context.Context) (retErr error) {
 	if s.ExternalNetNS {
 		return s.CreateExternalNetNSNetwork(ctx)
@@ -166,10 +163,6 @@ func (s *Slot) CreateNetwork(ctx context.Context) (retErr error) {
 	// Create the Veth and Vpeer
 	vethAttrs := netlink.NewLinkAttrs()
 	vethAttrs.Name = s.VethName()
-	if vethSingleQueue {
-		vethAttrs.NumTxQueues = 1
-		vethAttrs.NumRxQueues = 1
-	}
 	veth := &netlink.Veth{
 		LinkAttrs: vethAttrs,
 		PeerName:  s.VpeerName(),

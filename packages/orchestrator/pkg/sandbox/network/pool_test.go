@@ -302,43 +302,6 @@ func TestShouldIsolateNetNSDir(t *testing.T) {
 	}
 }
 
-func TestWaitQuietWakesWhenThePoolRunsLow(t *testing.T) {
-	saved := poolQuiet
-	poolQuiet = 3 * time.Second
-	t.Cleanup(func() { poolQuiet = saved })
-	small := &Pool{newSlots: make(chan *Slot, 3), done: make(chan struct{})}
-	markSlotActivity()
-	start := time.Now()
-	require.True(t, small.waitQuiet(t.Context()))
-	require.Less(t, time.Since(start), time.Second)
-	p := &Pool{newSlots: make(chan *Slot, 8), done: make(chan struct{})}
-	for range 4 {
-		p.newSlots <- &Slot{}
-	}
-	markSlotActivity()
-	returned := make(chan time.Duration, 1)
-	start = time.Now()
-	go func() {
-		p.waitQuiet(t.Context())
-		returned <- time.Since(start)
-	}()
-	time.Sleep(100 * time.Millisecond)
-	select {
-	case <-returned:
-		t.Fatal("waitQuiet returned while the pool was still a quarter full and busy")
-	default:
-	}
-	for range 3 {
-		<-p.newSlots
-	}
-	select {
-	case d := <-returned:
-		require.Less(t, d, time.Second)
-	case <-time.After(2 * time.Second):
-		t.Fatal("waitQuiet kept sleeping after the pool ran low")
-	}
-}
-
 // newDeniedTestPool is a pool with a deny-egress queue of one slot; it leaves /run/netns alone.
 func newDeniedTestPool(storage *fakeStorage) *Pool {
 	pool := NewPool(2, 4, storage, Config{IsolateNetNSDir: "false"})

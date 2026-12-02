@@ -52,12 +52,9 @@ var switchSpecs = map[string]switchSpec{
 	"SOCKET_WAIT_MODE":            {kind: kindEnum, values: []string{"inotify", "poll", "polling"}},
 	"SOCKET_WAIT_TIMEOUT_SECONDS": {kind: kindInt},
 	// Network slots and firewall (the pool sizes are checked with the rest of the configuration)
-	"E2B_NETWORK_POOL_QUIET_MS":     {kind: kindInt},
 	"E2B_SLOT_DISABLE_IPV6":         {kind: kindOne},
-	"E2B_VETH_SINGLE_QUEUE":         {kind: kindOne},
 	"E2B_TAP_HOLD":                  {kind: kindOne},
 	"E2B_FW_PER_OP_CONN":            {kind: kindOne},
-	"E2B_FW_ASYNC_CLOSE":            {kind: kindOne, needs: []string{"E2B_FW_PER_OP_CONN"}},
 	"E2B_FW_KEEPER_CLOSE":           {kind: kindOne, needs: []string{"E2B_FW_PER_OP_CONN", "E2B_TAP_HOLD"}},
 	"E2B_FW_STICKY_CONN":            {kind: kindOne, needs: []string{"E2B_FW_PER_OP_CONN"}},
 	"E2B_FW_STICKY_CT_FLUSH":        {kind: kindOne, needs: []string{"E2B_FW_STICKY_CONN"}},
