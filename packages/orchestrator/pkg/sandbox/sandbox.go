@@ -6,9 +6,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -1359,7 +1362,7 @@ func (f *Factory) ResumeSandbox(
 	starting := resumesInFlight.Add(1)
 	defer resumesInFlight.Add(-1)
 
-	return retryFCStart(ctx, runtime.SandboxID, fcStartRetries(ctx), func(ctx context.Context, attempt int) (*Sandbox, error) {
+	return retryFCStart(ctx, runtime.SandboxID, fcStartRetries, func(ctx context.Context, attempt int) (*Sandbox, error) {
 		// A failed attempt runs its cleanup before it returns; only the first attempt counts the per-start counters.
 		attemptOpts := append(opts[:len(opts):len(opts)], func(o *resumeOptions) {
 			o.attempt, o.starting = attempt, starting
@@ -1367,6 +1370,103 @@ func (f *Factory) ResumeSandbox(
 
 		return f.resumeSandbox(ctx, t, config, runtime, startedAt, endAt, apiConfigToStore, attemptOpts...)
 	})
+}
+
+// resumesInFlight counts the sandboxes between the start of ResumeSandbox and its return.
+var resumesInFlight atomic.Int64
+
+// minorMaxStarting (E2B_UFFD_MINOR_MAX_STARTING) is how many resumes may be in flight for one to use uffd-minor:
+// during a burst the handlers' page writes queue behind each other and UFFDIO_COPY is faster.
+var minorMaxStarting = minorMaxStartingFromEnv()
+
+func minorMaxStartingFromEnv() int64 {
+	v, err := strconv.ParseInt(os.Getenv("E2B_UFFD_MINOR_MAX_STARTING"), 10, 64)
+	if err != nil {
+		return 1
+	}
+
+	return v
+}
+
+// minorAllowed reports whether a resume that saw starting resumes in flight may use uffd-minor.
+func minorAllowed(starting int64) bool {
+	return minorMaxStarting <= 0 || starting <= minorMaxStarting
+}
+
+// E2B_FC_START_RETRIES retries a resume whose Firecracker or helper failed by itself before the VM ran: in bursts of
+// starts clone() fails now and then, and Firecracker panics or fails the snapshot load when it cannot spawn a thread.
+// ReportSwitches logs a value not taken as it stands.
+var fcStartRetries = parseFCStartRetries(os.Getenv("E2B_FC_START_RETRIES"))
+
+const (
+	defaultFCStartRetries = 1
+	maxFCStartRetries     = 5
+)
+
+// parseFCStartRetries parses E2B_FC_START_RETRIES: off, false and no are 0, a number above maxFCStartRetries is the
+// maximum, and an invalid value is the default.
+func parseFCStartRetries(v string) int {
+	v = strings.ToLower(strings.TrimSpace(v))
+	if v == "off" || v == "false" || v == "no" {
+		return 0
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 0 {
+		return defaultFCStartRetries
+	}
+
+	return min(n, maxFCStartRetries)
+}
+
+// retryFCStart runs start again, at most retries more times, while it fails with an fc.StartExitError and ctx is not
+// done. start must tear a failed attempt down before it returns, so each attempt acquires its resources anew.
+func retryFCStart(
+	ctx context.Context,
+	sandboxID string,
+	retries int,
+	start func(ctx context.Context, attempt int) (*Sandbox, error),
+) (*Sandbox, error) {
+	for attempt := 0; ; attempt++ {
+		sbx, err := start(ctx, attempt)
+		var startExit *fc.StartExitError
+		if err == nil || !errors.As(err, &startExit) {
+			return sbx, err
+		}
+		retry := attempt < retries && ctx.Err() == nil
+		logger.L().Warn(ctx, "firecracker exited by itself during sandbox start",
+			logger.WithSandboxID(sandboxID),
+			zap.Int("attempt", attempt+1),
+			zap.Int("max_attempts", retries+1),
+			zap.Bool("retry", retry),
+			zap.String("exit_reason", startExit.Reason()),
+			zap.String("output_tail", startExit.Output),
+			zap.Error(err),
+		)
+		if !retry || !waitFCStartRetry(ctx, attempt) {
+			return sbx, err
+		}
+	}
+}
+
+// The wait before a retry is random, between half and all of fcStartRetryBackoff doubling up to fcStartRetryBackoffMax,
+// so that the starts a burst failed do not retry into the same burst.
+var (
+	fcStartRetryBackoff    = 20 * time.Millisecond
+	fcStartRetryBackoffMax = 200 * time.Millisecond
+)
+
+// waitFCStartRetry waits before the retry after attempt; false if ctx ended.
+func waitFCStartRetry(ctx context.Context, attempt int) bool {
+	d := min(fcStartRetryBackoff<<min(attempt, 8), fcStartRetryBackoffMax)
+	d = d/2 + rand.N(d/2+1)
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
 }
 
 // resumeSandbox is one attempt of ResumeSandbox.
@@ -1588,15 +1688,16 @@ func (f *Factory) resumeSandbox(
 		zap.L().Sugar().Debugf("[ResumeSandbox] create NBD providers cost: %.3f ms, traceID=%s", time.Since(tNBD).Seconds()*1000, traceID)
 		gateRootfsOnFCExit(overlay, cleanup)
 
-		// Start before Add: Add runs the close at once after a failed resume.
+		telemetry.ReportEvent(ctx, "created rootfs overlay")
+
 		go func() {
 			runErr := overlay.Start(execCtx)
 			if runErr != nil {
 				sbxLogger.Error(ctx, "rootfs overlay error", zap.Error(runErr))
 			}
 		}()
+		// Start before Add: Add runs the close at once after a failed resume.
 		cleanup.Add(ctx, overlay.Close)
-		telemetry.ReportEvent(ctx, "created rootfs overlay")
 
 		return overlay, nil
 	})
@@ -1782,7 +1883,9 @@ func (f *Factory) resumeSandbox(
 		)
 	}
 	// Before the slot returns: a resume failing before Firecracker starts must not keep its netns fd and TAP queue.
-	cleanup.AddNoContext(ctx, func() error { releaseStartFiles(fcHandle); return nil })
+	if p, ok := fcHandle.(*fc.Process); ok {
+		cleanup.AddNoContext(ctx, func() error { p.ReleaseStartFiles(); return nil })
+	}
 
 	resumeThrottleConfig := featureflags.GetTCPFirewallEgressThrottleConfig(ctx, f.featureFlags)
 	resumeDriveThrottleConfig := featureflags.GetBlockDriveThrottleConfig(ctx, f.featureFlags)
@@ -2068,13 +2171,12 @@ func resumeMemoryMode(memfd, wantMinor, minor bool, privateBecause string) (mode
 
 var syncWPUnsupportedWarned sync.Once
 
-// releaseStartFiles closes the parent's copies of the descriptors of a VM process that never started. It takes any,
-// as other VMM implementations have no such descriptors.
-func releaseStartFiles(process any) {
-	if p, ok := process.(interface{ ReleaseStartFiles() }); ok {
-		p.ReleaseStartFiles()
-	}
-}
+// E2B_INPLACE_SKIP_UNCHANGED=1 applies memfd-export-skip-unchanged to the in-place export. Safe as every in-place diff
+// parents the template and the union is recorded before the skip, so a skipped block is compared again next time.
+var inPlaceSkipUnchanged = os.Getenv("E2B_INPLACE_SKIP_UNCHANGED") == "1"
+
+// E2B_INPLACE_SPLICE_UNBOUNDED=1 lets the synchronous in-place export splice above E2B_MEMFD_COPY_SPLICE_MAX.
+var inPlaceSpliceUnbounded = os.Getenv("E2B_INPLACE_SPLICE_UNBOUNDED") == "1"
 
 func startExecutionSpan(ctx context.Context) (context.Context, trace.Span) {
 	parentSpan := trace.SpanFromContext(ctx)
@@ -2130,21 +2232,11 @@ func (s *Sandbox) doStop(ctx context.Context) error {
 		}
 	}
 
-	// Defer the wait for the Firecracker exit at once, or get the channel closed when a burst of pauses starts.
-	// A sandbox without cleanup does not defer.
-	var pauseBurst <-chan struct{}
-	if s.cleanup != nil {
-		var deferNow bool
-		if deferNow, pauseBurst = fcExitDeferral(); deferNow {
-			return s.stopDeferringExit(ctx)
-		}
-	}
-	deferred, fcStopErr := s.stopFCUntilPauseBurst(ctx, pauseBurst)
+	deferred, fcStopErr := s.stopFC(ctx)
 	if fcStopErr != nil {
 		errs = append(errs, fmt.Errorf("failed to stop FC: %w", fcStopErr))
 	}
 	if deferred {
-		// A burst of pauses started while this stop waited for the exit.
 		return errors.Join(errs...)
 	}
 
@@ -2512,8 +2604,7 @@ func (s *Sandbox) Pause(
 		// Destroy path: no resume cleanup exists (resumeOnError is false), so
 		// the ambiguity above has no consumer; keep the plain request-scoped
 		// call.
-		err := s.process.Pause(ctx)
-		if err != nil {
+		if err := s.process.Pause(ctx); err != nil {
 			return nil, fmt.Errorf("failed to pause VM: %w", err)
 		}
 	}

@@ -5,17 +5,13 @@ package fc
 import (
 	"bytes"
 	"context"
-	"debug/elf"
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
-	"syscall"
 	txtTemplate "text/template"
 	"time"
 
@@ -145,109 +141,55 @@ func (sb *StartScriptBuilder) firecrackerCommand(args startScriptArgs, rootfsPat
 }
 
 var (
+	// usableNetnsExecHelpers caches by path whether the helper runs; WarmupPinnedMountNS probes it at startup.
 	usableNetnsExecHelpers sync.Map
-	// unusableNetnsExecHelpers holds when each helper was last found unusable.
-	unusableNetnsExecHelpers sync.Map
-	missingNetnsExecHelper   sync.Once
 	// probeNetnsExecHelperMu makes the starts that come together wait for one probe of a helper.
 	probeNetnsExecHelperMu sync.Mutex
 )
 
-const (
-	netnsExecHelperRecheck      = time.Minute
-	netnsExecHelperProbeTimeout = 5 * time.Second
-)
+const netnsExecHelperProbeTimeout = 5 * time.Second
 
 // netnsExecHelperUsable reports whether the helper is an executable that runs; without one every start would fail
-// (exit 127 or 126), so the script uses ip netns exec instead. An unusable helper is checked again after
-// netnsExecHelperRecheck, and one that could not be started for want of resources on the next start.
+// (exit 127 or 126), so the script uses ip netns exec instead.
 func netnsExecHelperUsable(path string) bool {
-	if usable, known := knownNetnsExecHelper(path); known {
-		return usable
+	if usable, ok := usableNetnsExecHelpers.Load(path); ok {
+		return usable.(bool)
 	}
 	probeNetnsExecHelperMu.Lock()
 	defer probeNetnsExecHelperMu.Unlock()
-	if usable, known := knownNetnsExecHelper(path); known {
-		return usable
+	if usable, ok := usableNetnsExecHelpers.Load(path); ok {
+		return usable.(bool)
 	}
 	// LookPath also resolves a bare name in PATH, as the start script's shell does.
 	resolved, err := exec.LookPath(path)
-	lasting := true
 	if err == nil {
-		lasting, err = probeNetnsExecHelper(resolved)
+		err = probeNetnsExecHelper(resolved)
 	}
 	if err != nil {
-		if lasting {
-			unusableNetnsExecHelpers.Store(path, time.Now())
-		}
-		missingNetnsExecHelper.Do(func() {
-			zap.L().Warn("fc netns exec helper is not usable, starting firecracker with ip netns exec",
-				zap.String("path", path), zap.Error(err))
-		})
-
-		return false
+		zap.L().Warn("fc netns exec helper is not usable, starting firecracker with ip netns exec",
+			zap.String("path", path), zap.Error(err))
 	}
-	unusableNetnsExecHelpers.Delete(path)
-	usableNetnsExecHelpers.Store(path, struct{}{})
+	usableNetnsExecHelpers.Store(path, err == nil)
 
-	return true
+	return err == nil
 }
 
-func knownNetnsExecHelper(path string) (usable, known bool) {
-	if _, ok := usableNetnsExecHelpers.Load(path); ok {
-		return true, true
-	}
-	if at, ok := unusableNetnsExecHelpers.Load(path); ok && time.Since(at.(time.Time)) < netnsExecHelperRecheck {
-		return false, true
-	}
-
-	return false, false
-}
-
-// probeNetnsExecHelper runs the helper without arguments, which must exit 2 with its usage. lasting is false when
-// the helper could not be started for a reason that says nothing about it, such as fork failing with EAGAIN.
-func probeNetnsExecHelper(path string) (lasting bool, err error) {
-	if err := checkNetnsExecHelperArch(path); err != nil {
-		return true, err
-	}
+// probeNetnsExecHelper runs the helper without arguments, which must exit 2 with its usage.
+func probeNetnsExecHelper(path string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), netnsExecHelperProbeTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, path)
-	cmd.Env = append(os.Environ(), "GOMAXPROCS=1")
-	err = cmd.Run()
+	cmd.Env = append(os.Environ(), helperGoMaxProcsEnv)
+	err := cmd.Run()
 	var exitErr *exec.ExitError
 	switch {
 	case errors.As(err, &exitErr) && exitErr.ExitCode() == 2:
-		return false, nil
+		return nil
 	case err == nil:
-		return true, errors.New("exited 0 without arguments, expected the usage exit 2")
-	case errors.As(err, &exitErr), ctx.Err() != nil,
-		errors.Is(err, fs.ErrNotExist), errors.Is(err, fs.ErrPermission), errors.Is(err, syscall.ENOEXEC):
-		return true, err
+		return errors.New("exited 0 without arguments, expected the usage exit 2")
 	default:
-		return false, err
+		return err
 	}
-}
-
-var netnsExecHelperMachine = map[string]elf.Machine{"amd64": elf.EM_X86_64, "arm64": elf.EM_AARCH64}
-
-// checkNetnsExecHelperArch rejects an ELF helper built for another architecture, which a binfmt handler such as
-// qemu-user would run, slowly, with the usage exit 2. Other files, such as scripts, are left to the probe.
-func checkNetnsExecHelperArch(path string) error {
-	want, ok := netnsExecHelperMachine[runtime.GOARCH]
-	if !ok {
-		return nil
-	}
-	f, err := elf.Open(path)
-	if err != nil {
-		return nil
-	}
-	defer f.Close()
-	if f.Machine != want {
-		return fmt.Errorf("built for %s, this host runs %s", f.Machine, want)
-	}
-
-	return nil
 }
 
 // GenerateScript builds and executes the start script template with the provided arguments

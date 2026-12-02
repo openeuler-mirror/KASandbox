@@ -269,6 +269,21 @@ func storePausePeak(peak int64, at time.Time) {
 	pausePeak, pausePeakAt = peak, at
 }
 
+// loadPausePeak returns pausePeak and pausePeakAt as one pair.
+func loadPausePeak() (peak int64, at time.Time) {
+	pausePeakMu.Lock()
+	defer pausePeakMu.Unlock()
+
+	return pausePeak, pausePeakAt
+}
+
+// shouldDeferFCExit is the decision of fcExitDeferral; keepPauseState resets the burst channel it makes.
+func shouldDeferFCExit() bool {
+	deferNow, _ := fcExitDeferral()
+
+	return deferNow
+}
+
 type stopRecordingMemory struct {
 	uffd.MemoryBackend
 

@@ -3,104 +3,145 @@
 package fc
 
 import (
+	"encoding/json"
+	"io"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
-	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/e2b-dev/infra/packages/shared/pkg/fc/models"
 )
 
-// stubDirtyTrackingProbes stubs both probes for the test and returns the paths the Firecracker probe was asked about.
-func stubDirtyTrackingProbes(t *testing.T, hardware bool, fcCheckpoints func(string) bool) *[]string {
-	t.Helper()
-	oldHardware, oldFirecracker := hardwareDirtyTrackingProbe, checkpointFirecrackerProbe
-	t.Cleanup(func() { hardwareDirtyTrackingProbe, checkpointFirecrackerProbe = oldHardware, oldFirecracker })
-	asked := &[]string{}
-	hardwareDirtyTrackingProbe = func() bool { return hardware }
-	checkpointFirecrackerProbe = func(path string) bool {
-		*asked = append(*asked, path)
-
-		return fcCheckpoints(path)
-	}
-
-	return asked
+//nolint:paralleltest // sets trackDirtyPagesEnabled and FC_TRACK_DIRTY_PAGES
+func TestTrackDirtyPagesEnabledFollowsTheBinary(t *testing.T) {
+	saved := trackDirtyPagesEnabled
+	t.Cleanup(func() { trackDirtyPagesEnabled = saved })
+	dir := t.TempDir()
+	stock := filepath.Join(dir, "stock")
+	require.NoError(t, os.WriteFile(stock, []byte("snapshot_type snapshot_path mem_file_path"), 0o755))
+	withCheckpoints := filepath.Join(dir, "checkpoints")
+	require.NoError(t, os.WriteFile(withCheckpoints, []byte("snapshot_type snapshot_path mem_file_path dirty_bitmap_path"), 0o755))
+	t.Setenv("FC_TRACK_DIRTY_PAGES", "")
+	require.NoError(t, os.Unsetenv("FC_TRACK_DIRTY_PAGES"))
+	// Unset, it follows the hardware, and then the binary.
+	trackDirtyPagesEnabled = true
+	assert.False(t, TrackDirtyPagesEnabled(stock))
+	assert.True(t, TrackDirtyPagesEnabled(withCheckpoints))
+	assert.False(t, TrackDirtyPagesEnabled(filepath.Join(dir, "missing")))
+	trackDirtyPagesEnabled = false
+	assert.False(t, TrackDirtyPagesEnabled(withCheckpoints))
+	// Forced on, every binary gets it.
+	t.Setenv("FC_TRACK_DIRTY_PAGES", "true")
+	trackDirtyPagesEnabled = true
+	assert.True(t, TrackDirtyPagesEnabled(stock))
 }
 
-func setTrackDirtyPagesEnv(t *testing.T, value *string) {
-	t.Helper()
-	if value == nil {
-		t.Setenv("FC_TRACK_DIRTY_PAGES", "")
-		require.NoError(t, os.Unsetenv("FC_TRACK_DIRTY_PAGES"))
-
-		return
-	}
-	t.Setenv("FC_TRACK_DIRTY_PAGES", *value)
-}
-
-//nolint:paralleltest // replaces package-level probes and sets FC_TRACK_DIRTY_PAGES
-func TestTrackDirtyPagesFollowsTheFirecrackerBinary(t *testing.T) {
-	const fcPath = "/fc-versions/v1.14.4/firecracker"
-	str := func(s string) *string { return &s }
-	cases := []struct {
-		name          string
-		env           *string
-		hardware      bool
-		fcCheckpoints bool
-		want          bool
-		probesBinary  bool
+func TestFirecrackerBinaryMarkers(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		marker   string
+		supports func(path string) bool
 	}{
-		{name: "unset, hardware and a checkpoint Firecracker: on", hardware: true, fcCheckpoints: true, want: true, probesBinary: true},
-		{name: "unset, hardware but a Firecracker without checkpoints: off", hardware: true, fcCheckpoints: false, want: false, probesBinary: true},
-		{name: "unset, no hardware, checkpoint Firecracker: off", hardware: false, fcCheckpoints: true, want: false},
-		{name: "unset, no hardware, no checkpoints: off", hardware: false, fcCheckpoints: false, want: false},
-		{name: "true forces on without hardware or checkpoints", env: str("true"), want: true},
-		{name: "true forces on with hardware and no checkpoints", env: str("true"), hardware: true, want: true},
-		{name: "false forces off with hardware and checkpoints", env: str("false"), hardware: true, fcCheckpoints: true, want: false},
-		{name: "any other value forces off", env: str("1"), hardware: true, fcCheckpoints: true, want: false},
-		{name: "empty forces off", env: str(""), hardware: true, fcCheckpoints: true, want: false},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			asked := stubDirtyTrackingProbes(t, tc.hardware, func(string) bool { return tc.fcCheckpoints })
-			setTrackDirtyPagesEnv(t, tc.env)
-			require.Equal(t, tc.want, trackDirtyPages(probeDirtyTrackingHost(), fcPath))
-			if tc.probesBinary {
-				require.Equal(t, []string{fcPath}, *asked, "the decision must come from this sandbox's binary")
-			} else {
-				require.Empty(t, *asked, "the binary must not be read when it cannot change the answer")
-			}
+		{"use_memfd", func(path string) bool { return FCSupportsMemfd("v1.14.4", path) }},
+		{"dirty_bitmap_path", FCSupportsCheckpoints},
+		{"use_sync_wp", FCSupportsSyncWP},
+		{fcTapFDEnv, func(path string) bool { return firecrackerHas(path, fcTapFDEnv) }},
+	} {
+		t.Run(tc.marker, func(t *testing.T) {
+			t.Parallel()
+			path := filepath.Join(t.TempDir(), "firecracker")
+			require.NoError(t, os.WriteFile(path, []byte("an older build"), 0o755))
+			require.False(t, tc.supports(path))
+			// A binary replaced in place is read again.
+			require.NoError(t, os.WriteFile(path, []byte("a newer build that reads "+tc.marker), 0o755))
+			require.True(t, tc.supports(path))
+			require.False(t, tc.supports(filepath.Join(t.TempDir(), "missing")))
 		})
 	}
 }
 
-//nolint:paralleltest // replaces package-level probes and sets FC_TRACK_DIRTY_PAGES
-func TestTrackDirtyPagesIsPerBinaryAndCached(t *testing.T) {
-	stubDirtyTrackingProbes(t, true, FCSupportsCheckpoints)
-	setTrackDirtyPagesEnv(t, nil)
-	host := probeDirtyTrackingHost()
-	require.True(t, host.Hardware)
-	require.False(t, host.EnvSet)
+func TestFirecrackerTakesTapFDSharesOneProbe(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "firecracker")
+	require.NoError(t, os.WriteFile(path, []byte("a build that reads "+fcTapFDEnv), 0o755))
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Go(func() { assert.True(t, firecrackerHas(path, fcTapFDEnv)) })
+	}
+	wg.Wait()
+	entries := 0
+	fcBinaryMarkers.Range(func(k, _ any) bool {
+		if k.(fcBinaryKey).path == path {
+			entries++
+		}
+
+		return true
+	})
+	require.Equal(t, 1, entries)
+	// A directory passes the stat but not the read, so it is not remembered.
 	dir := t.TempDir()
-	stock := filepath.Join(dir, "stock")
-	require.NoError(t, os.WriteFile(stock, []byte("snapshot_type snapshot_path mem_file_path xxxxxxxxxxxxxxxxx"), 0o755))
-	withCheckpoints := filepath.Join(dir, "checkpoints")
-	require.NoError(t, os.WriteFile(withCheckpoints, []byte("snapshot_type snapshot_path mem_file_path dirty_bitmap_path"), 0o755))
-	require.False(t, trackDirtyPages(host, stock))
-	require.True(t, trackDirtyPages(host, withCheckpoints))
-	require.False(t, trackDirtyPages(host, filepath.Join(dir, "missing")))
-	// Same size and modification time: the cached answer stands.
-	info, err := os.Stat(withCheckpoints)
-	require.NoError(t, err)
-	require.NoError(t, os.WriteFile(withCheckpoints, []byte("snapshot_type snapshot_path mem_file_path xxxxxxxxxxxxxxxxx"), 0o755))
-	require.NoError(t, os.Chtimes(withCheckpoints, time.Time{}, info.ModTime()))
-	require.True(t, trackDirtyPages(host, withCheckpoints))
+	require.False(t, firecrackerHas(dir, fcTapFDEnv))
+	fcBinaryMarkers.Range(func(k, _ any) bool {
+		assert.NotEqual(t, dir, k.(fcBinaryKey).path)
+
+		return true
+	})
 }
 
-func TestTrackDirtyPagesReasonNamesTheRule(t *testing.T) {
+func TestAPIClientSendsItsOwnDirtyTracking(t *testing.T) {
 	t.Parallel()
-	require.Contains(t, dirtyTrackingReason(DirtyTrackingHost{Hardware: true}), "dirty_bitmap_path")
-	require.Contains(t, dirtyTrackingReason(DirtyTrackingHost{}), "off for every VM")
-	require.Contains(t, dirtyTrackingReason(DirtyTrackingHost{EnvSet: true, Env: "true", Hardware: false}), "on for every VM")
-	require.Contains(t, dirtyTrackingReason(DirtyTrackingHost{EnvSet: true, Env: "false", Hardware: true}), "off for every VM")
+	for _, tracking := range []bool{false, true} {
+		t.Run(map[bool]string{false: "off", true: "on"}[tracking], func(t *testing.T) {
+			t.Parallel()
+			dir, err := os.MkdirTemp("", "fc") //nolint:usetesting // t.TempDir embeds the subtest name and overflows the unix sun_path limit
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = os.RemoveAll(dir) })
+			socket := dir + "/fc.sock"
+			ln, err := new(net.ListenConfig).Listen(t.Context(), "unix", socket)
+			require.NoError(t, err)
+			var mu sync.Mutex
+			bodies := map[string]map[string]any{}
+			record := func(w http.ResponseWriter, r *http.Request) {
+				raw, err := io.ReadAll(r.Body)
+				if err != nil {
+					w.WriteHeader(http.StatusBadRequest)
+
+					return
+				}
+				body := map[string]any{}
+				_ = json.Unmarshal(raw, &body)
+				mu.Lock()
+				bodies[r.URL.Path] = body
+				mu.Unlock()
+				w.WriteHeader(http.StatusNoContent)
+			}
+			mux := http.NewServeMux()
+			mux.HandleFunc("PUT /machine-config", record)
+			mux.HandleFunc("PUT /snapshot/load", record)
+			srv := &http.Server{Handler: mux}
+			go func() { _ = srv.Serve(ln) }()
+			t.Cleanup(func() { _ = srv.Close() })
+			c := newApiClient(socket)
+			c.trackDirtyPages = tracking
+			require.NoError(t, c.setMachineConfig(t.Context(), 2, 512, false))
+			backendType := models.MemoryBackendBackendTypeUffd
+			backendPath := dir + "/uffd.sock"
+			require.NoError(t, c.loadSnapshotWithBackend(t.Context(), dir+"/snapfile", &models.MemoryBackend{
+				BackendPath: &backendPath,
+				BackendType: &backendType,
+			}))
+			mu.Lock()
+			defer mu.Unlock()
+			require.Equal(t, tracking, bodies["/machine-config"]["track_dirty_pages"])
+			// enable_diff_snapshots is omitted when false.
+			diff, _ := bodies["/snapshot/load"]["enable_diff_snapshots"].(bool)
+			require.Equal(t, tracking, diff)
+		})
+	}
 }

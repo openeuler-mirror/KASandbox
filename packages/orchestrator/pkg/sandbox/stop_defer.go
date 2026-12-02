@@ -5,7 +5,6 @@ package sandbox
 import (
 	"context"
 	"errors"
-	"fmt"
 	"os"
 	"strconv"
 	"sync"
@@ -80,35 +79,8 @@ func pauseFinished() {
 	pausesInFlight.Add(-1)
 }
 
-// loadPausePeak returns pausePeak and pausePeakAt as one pair.
-func loadPausePeak() (peak int64, at time.Time) {
-	pausePeakMu.Lock()
-	defer pausePeakMu.Unlock()
-
-	return pausePeak, pausePeakAt
-}
-
-func shouldDeferFCExit() bool {
-	if !deferFCExit {
-		return false
-	}
-	pausePeakMu.Lock()
-	defer pausePeakMu.Unlock()
-
-	return shouldDeferFCExitLocked()
-}
-
-// shouldDeferFCExitLocked is shouldDeferFCExit with pausePeakMu held.
-func shouldDeferFCExitLocked() bool {
-	n := pausesInFlight.Load()
-	if time.Since(pausePeakAt) <= pauseBurstWindow {
-		n = max(n, pausePeak)
-	}
-
-	return n >= deferFCExitMin
-}
-
-// fcExitDeferral decides like shouldDeferFCExit, and for a stop that does not defer returns a channel closed at
+// fcExitDeferral reports whether a stop defers the wait for the FC exit at once: the pauses in flight, or their peak
+// within pauseBurstWindow, reach deferFCExitMin. For a stop that does not, it returns a channel closed at
 // deferFCExitMin pauses in flight; both under one hold of pausePeakMu, which a start takes only after counting.
 func fcExitDeferral() (deferNow bool, burst <-chan struct{}) {
 	if !deferFCExit {
@@ -116,7 +88,11 @@ func fcExitDeferral() (deferNow bool, burst <-chan struct{}) {
 	}
 	pausePeakMu.Lock()
 	defer pausePeakMu.Unlock()
-	if shouldDeferFCExitLocked() {
+	n := pausesInFlight.Load()
+	if time.Since(pausePeakAt) <= pauseBurstWindow {
+		n = max(n, pausePeak)
+	}
+	if n >= deferFCExitMin {
 		return true, nil
 	}
 	if pauseBurst == nil {
@@ -126,22 +102,23 @@ func fcExitDeferral() (deferNow bool, burst <-chan struct{}) {
 	return false, pauseBurst
 }
 
-func (s *Sandbox) stopDeferringExit(ctx context.Context) error {
-	s.cleanup.armFCExit(s.Runtime.SandboxID)
-	waitExit, fcStopErr := s.stopNoWait(ctx)
-	// No cgroup kill here: it would SIGKILL Firecracker right after the SIGTERM. Removing the cgroup after the exit
-	// kills what is left.
-	go s.finishFCExit(context.WithoutCancel(ctx), waitExit)
-	if fcStopErr != nil {
-		return fmt.Errorf("failed to stop FC: %w", fcStopErr)
+// stopFC stops FC and reports whether it left the wait for the exit to the background (E2B_PAUSE_DEFER_FC_EXIT), at
+// once or when a burst of pauses starts or deferFCExitAfter passes while it waits. The caller then kills no cgroup: it
+// would SIGKILL FC right after the SIGTERM, and removing the cgroup after the exit kills what is left. Arming the gate
+// after the SIGTERM is enough: the cleanups after the stop are the first to check it. A sandbox without cleanup does
+// not defer.
+func (s *Sandbox) stopFC(ctx context.Context) (deferred bool, err error) {
+	var burst <-chan struct{}
+	if s.cleanup != nil {
+		var deferNow bool
+		if deferNow, burst = fcExitDeferral(); deferNow {
+			s.cleanup.armFCExit(s.Runtime.SandboxID)
+			waitExit, fcStopErr := s.stopNoWait(ctx)
+			go s.finishFCExit(context.WithoutCancel(ctx), waitExit)
+
+			return true, fcStopErr
+		}
 	}
-
-	return nil
-}
-
-// stopFCUntilPauseBurst waits for the FC exit until burst closes or deferFCExitAfter passes, then defers the rest like
-// stopDeferringExit. Arming the gate this late is enough: the cleanups after the stop are the first to check it.
-func (s *Sandbox) stopFCUntilPauseBurst(ctx context.Context, burst <-chan struct{}) (deferred bool, err error) {
 	if burst == nil {
 		return false, s.process.Stop(ctx)
 	}

@@ -3,7 +3,6 @@ package fc
 import (
 	"fmt"
 	"os"
-	"sync"
 
 	"golang.org/x/sys/unix"
 )
@@ -15,57 +14,34 @@ const (
 	kvmCheckExtension          = 0xAE03 // _IO(KVMIO, 0x03)
 )
 
-// trackDirtyPages decides whether a VM started from the Firecracker binary at fcPath arms dirty page tracking.
+// trackDirtyPagesEnabled decides whether every microVM this orchestrator
+// starts arms dirty page tracking. That is what lets Firecracker produce Diff
+// snapshots, and therefore what makes an incremental checkpoint incremental:
+// with it off every checkpoint silently copies all of guest memory instead,
+// which on a 2 GiB sandbox is the difference between 40 MiB and 2 GiB written,
+// and between tens of milliseconds and a second and a half.
 //
-// Only the Diff snapshots of a sandbox-local checkpoint need it. It slows VM start and resume even where KVM tracks
-// dirty state in hardware (arm64 HDBSS, capability 502); elsewhere every first write to a clean page is a VM exit.
+// FC_TRACK_DIRTY_PAGES forces the answer either way. Left unset it follows the
+// hardware, because the cost does:
 //
-// FC_TRACK_DIRTY_PAGES=true arms it for every VM and any other value for none. Unset, it is armed with the KVM
-// capability and a binary with the checkpoint API (FCSupportsCheckpoints, cached per path, read only when needed).
-func trackDirtyPages(host DirtyTrackingHost, fcPath string) bool {
-	if host.EnvSet {
-		return host.Env == "true"
+//   - where the CPU tracks dirty state itself (arm64 HDBSS, KVM capability
+//     502) arming it is close to free, so it defaults on and a host that can
+//     do incremental checkpoints does them without anyone having to know;
+//   - where it does not, the kernel write-protects every clean page and takes
+//     a VM exit on its first write, a pure loss for sandboxes that never
+//     checkpoint, so it defaults off.
+var trackDirtyPagesEnabled, trackDirtyPagesReason = resolveTrackDirtyPages()
+
+func resolveTrackDirtyPages() (bool, string) {
+	if raw, ok := os.LookupEnv("FC_TRACK_DIRTY_PAGES"); ok {
+		return raw == "true", fmt.Sprintf("FC_TRACK_DIRTY_PAGES=%q", raw)
 	}
 
-	return host.Hardware && checkpointFirecrackerProbe(fcPath)
-}
-
-const trackDirtyPagesEnv = "FC_TRACK_DIRTY_PAGES"
-
-// The two probes behind the decision, replaced in tests.
-var (
-	hardwareDirtyTrackingProbe = hardwareDirtyTracking
-	checkpointFirecrackerProbe = FCSupportsCheckpoints
-)
-
-// DirtyTrackingHost is the part of the dirty page tracking decision shared by every VM on this node.
-type DirtyTrackingHost struct {
-	// EnvSet reports whether FC_TRACK_DIRTY_PAGES is set; Env is its value.
-	EnvSet bool
-	Env    string
-	// Hardware reports whether KVM tracks guest dirty state in hardware (capability 502).
-	Hardware bool
-}
-
-var dirtyTrackingHost = sync.OnceValue(probeDirtyTrackingHost)
-
-func probeDirtyTrackingHost() DirtyTrackingHost {
-	raw, ok := os.LookupEnv(trackDirtyPagesEnv)
-
-	return DirtyTrackingHost{EnvSet: ok, Env: raw, Hardware: hardwareDirtyTrackingProbe()}
-}
-
-func dirtyTrackingReason(host DirtyTrackingHost) string {
-	switch {
-	case host.EnvSet && host.Env == "true":
-		return fmt.Sprintf("%s=%q: on for every VM", trackDirtyPagesEnv, host.Env)
-	case host.EnvSet:
-		return fmt.Sprintf("%s=%q: off for every VM", trackDirtyPagesEnv, host.Env)
-	case host.Hardware:
-		return "hardware dirty state tracking present (KVM capability 502): on for VMs whose Firecracker binary supports checkpoints (dirty_bitmap_path), off for the others"
-	default:
-		return "no hardware dirty state tracking; software tracking costs a VM exit per clean page: off for every VM"
+	if hardwareDirtyTracking() {
+		return true, "hardware dirty state tracking present (KVM capability 502); armed for a Firecracker binary with the checkpoint API"
 	}
+
+	return false, "no hardware dirty state tracking; software tracking costs a VM exit per clean page"
 }
 
 // hardwareDirtyTracking asks KVM whether this host tracks guest dirty state in
@@ -84,13 +60,17 @@ func hardwareDirtyTracking() bool {
 	return errno == 0 && ret > 0
 }
 
-// TrackDirtyPagesEnabled reports whether a VM started from the Firecracker binary at fcPath gets dirty page tracking.
+// TrackDirtyPagesEnabled reports whether a VM started from the Firecracker binary at fcPath gets dirty page tracking
+// armed, which is what makes incremental (Diff) snapshots possible. Left to the hardware, only a binary with the
+// checkpoint API (FCSupportsCheckpoints) gets it: tracking slows VM start and resume even in hardware, and only a
+// local checkpoint takes Diff snapshots.
 func TrackDirtyPagesEnabled(fcPath string) bool {
-	return trackDirtyPages(dirtyTrackingHost(), fcPath)
+	_, forced := os.LookupEnv("FC_TRACK_DIRTY_PAGES")
+
+	return trackDirtyPagesEnabled && (forced || FCSupportsCheckpoints(fcPath))
 }
 
-// TrackDirtyPagesHost returns what the decision takes from the host.
-func TrackDirtyPagesHost() DirtyTrackingHost { return dirtyTrackingHost() }
-
-// TrackDirtyPagesReason says, for the logs, how TrackDirtyPagesEnabled decides on this node.
-func TrackDirtyPagesReason() string { return dirtyTrackingReason(dirtyTrackingHost()) }
+// TrackDirtyPagesReason explains how TrackDirtyPagesEnabled got its value. A
+// deployment that quietly lost incremental checkpoints should be able to say
+// why from its logs, instead of only being slow.
+func TrackDirtyPagesReason() string { return trackDirtyPagesReason }

@@ -70,8 +70,7 @@ func (c *apiClient) loadSnapshot(
 
 	telemetry.ReportEvent(ctx, "got snapfile path")
 
-	err := c.loadSnapshotWithBackend(ctx, snapfilePath, backend)
-	if err != nil {
+	if err := c.loadSnapshotWithBackend(ctx, snapfilePath, backend); err != nil {
 		return err
 	}
 

@@ -547,7 +547,7 @@ type spawnedCmd struct {
 	stopKill func() bool
 }
 
-// startSpawned starts cmd through s as cmd.Start would: nil stdio is /dev/null, another writer gets a copied pipe,
+// startSpawned starts cmd through s as cmd.Start would: stdin is /dev/null, stdout and stderr go through copied pipes,
 // ExtraFiles follow from 3 and execCtx kills the child. With sent false, cmd can still be started with cmd.Start.
 func startSpawned(s *spawnerClient, cmd *exec.Cmd, execCtx context.Context) (sp *spawnedCmd, sent bool, err error) {
 	if cmd.Err != nil {
@@ -570,32 +570,20 @@ func startSpawned(s *spawnerClient, cmd *exec.Cmd, execCtx context.Context) (sp 
 	files := []*os.File{stdin}
 	writers := make([]io.Writer, 0, 2)
 	for _, w := range []io.Writer{cmd.Stdout, cmd.Stderr} {
-		switch f := w.(type) {
-		case nil:
-			devNull, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
-			if err != nil {
-				closeAll(childEnds)
-				closeAll(readEnds)
-
-				return nil, false, err
-			}
-			childEnds = append(childEnds, devNull)
-			files = append(files, devNull)
-		case *os.File:
-			files = append(files, f)
-		default:
-			pr, pw, err := os.Pipe()
-			if err != nil {
-				closeAll(childEnds)
-				closeAll(readEnds)
-
-				return nil, false, err
-			}
-			childEnds = append(childEnds, pw)
-			readEnds = append(readEnds, pr)
-			writers = append(writers, w)
-			files = append(files, pw)
+		if w == nil {
+			w = io.Discard
 		}
+		pr, pw, err := os.Pipe()
+		if err != nil {
+			closeAll(childEnds)
+			closeAll(readEnds)
+
+			return nil, false, err
+		}
+		childEnds = append(childEnds, pw)
+		readEnds = append(readEnds, pr)
+		writers = append(writers, w)
+		files = append(files, pw)
 	}
 	files = append(files, cmd.ExtraFiles...)
 	env := cmd.Env

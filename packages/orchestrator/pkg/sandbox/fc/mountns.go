@@ -78,8 +78,10 @@ var slimMountNS = os.Getenv("E2B_FC_SLIM_MOUNT_NS") == "1"
 // probe also falls back to the script.
 const prepareVMEnv = "E2B_FC_PREPARE_VM"
 
-// directHelperEnv starts the --prepare-vm helper directly; it enters the pinned mount namespace itself (-mntns).
-const directHelperEnv = "E2B_FC_DIRECT_HELPER"
+// directHelper (E2B_FC_DIRECT_HELPER) starts the --prepare-vm helper directly; it enters the pinned mount namespace
+// itself (-mntns).
+var directHelper = slices.Contains([]string{"1", "true", "yes", "on"},
+	strings.ToLower(strings.TrimSpace(os.Getenv("E2B_FC_DIRECT_HELPER"))))
 
 var pinnedMountNS struct {
 	once        sync.Once
@@ -88,7 +90,7 @@ var pinnedMountNS struct {
 	cmd         *exec.Cmd
 	keepOpen    *os.File // write end of the pipe, open as long as the orchestrator runs
 	prepareVMOK bool     // result of the helper --prepare-vm probe
-	directOK    bool     // directHelperEnv is on and the helper -mntns probe passed
+	directOK    bool     // directHelper is on and the helper -mntns probe passed
 	warnOnce    sync.Once
 	// holderGone is set as soon as the holder has exited and been reaped.
 	// From then on its pid may belong to an unrelated process, so
@@ -105,22 +107,14 @@ func prepareVMEnabled() bool {
 	return true
 }
 
-func directHelperEnabled() bool {
-	switch strings.ToLower(strings.TrimSpace(os.Getenv(directHelperEnv))) {
-	case "1", "true", "yes", "on":
-		return true
-	}
-
-	return false
-}
-
-// fcTapFDSupport caches whether a Firecracker binary reads FC_TAP_FD; builds without it share the version number.
-var fcTapFDSupport sync.Map
+// fcBinaryMarkers caches what firecrackerHas found, by binary and marker: builds of one version differ in features.
+var fcBinaryMarkers sync.Map
 
 type fcBinaryKey struct {
-	path  string
-	size  int64
-	mtime int64
+	path   string
+	size   int64
+	mtime  int64
+	marker string
 }
 
 type binaryProbe struct {
@@ -128,29 +122,25 @@ type binaryProbe struct {
 	found bool
 }
 
-func firecrackerTakesTapFD(path string) bool {
-	return firecrackerHas(&fcTapFDSupport, path, fcTapFDEnv)
-}
-
 // firecrackerHas reports whether the Firecracker binary at path contains marker, reading each path, size and mtime
-// once however many starts ask.
-func firecrackerHas(cache *sync.Map, path, marker string) bool {
+// once per marker however many starts ask.
+func firecrackerHas(path, marker string) bool {
 	info, err := os.Stat(path)
 	if err != nil {
 		// Do not cache: a missing binary fails the start anyway.
 		return false
 	}
-	key := fcBinaryKey{path: path, size: info.Size(), mtime: info.ModTime().UnixNano()}
-	v, ok := cache.Load(key)
+	key := fcBinaryKey{path: path, size: info.Size(), mtime: info.ModTime().UnixNano(), marker: marker}
+	v, ok := fcBinaryMarkers.Load(key)
 	if !ok {
-		v, _ = cache.LoadOrStore(key, &binaryProbe{})
+		v, _ = fcBinaryMarkers.LoadOrStore(key, &binaryProbe{})
 	}
 	probe := v.(*binaryProbe)
 	probe.once.Do(func() {
 		data, err := os.ReadFile(path)
 		if err != nil {
 			// Do not cache a failed read either: the next start reads again.
-			cache.CompareAndDelete(key, probe)
+			fcBinaryMarkers.CompareAndDelete(key, probe)
 
 			return
 		}
@@ -186,7 +176,7 @@ func buildStartCommand(
 	// keeper lets go of the single-queue tap so that Firecracker can open it by name.
 	var tapQueue *os.File
 	if slot != nil && slot.HoldsTapQueue() {
-		if firecrackerTakesTapFD(fcPath) {
+		if firecrackerHas(fcPath, fcTapFDEnv) {
 			tapQueue = slot.TakeTapQueue()
 		} else {
 			slot.ReleaseHeldTap(ctx)
@@ -262,8 +252,7 @@ func buildStartCommand(
 		return fallback()
 	}
 
-	prepareVMOK, directOK := startHelperCaps(helper, pinPath)
-	noteStartChainSteps(ctx, prepArgv, prepareVMOK, directOK)
+	noteStartChainSteps(ctx, prepArgv)
 	// The slim holder is already private, and so is its copy; unshare's default --propagation private would walk the
 	// whole table again under the global namespace_sem.
 	unshare := []string{"unshare", "-m", "--"}
@@ -271,13 +260,13 @@ func buildStartCommand(
 		unshare = []string{"unshare", "-m", "--propagation", "unchanged", "--"}
 	}
 	inner := append(slices.Clone(unshare), "bash", "-c", startScript)
-	usePrep := len(prepArgv) > 0 && prepareVMOK && prepareVMEnabled()
+	usePrep := len(prepArgv) > 0 && pinnedMountNS.prepareVMOK && prepareVMEnabled()
 	if usePrep {
 		inner = append(slices.Clone(unshare), prepArgv...)
 	}
 
 	var cmd *exec.Cmd
-	if usePrep && directOK {
+	if usePrep && pinnedMountNS.directOK {
 		// prepArgv is the helper, --prepare-vm and the rest; -mntns goes right after --prepare-vm.
 		cmd = exec.CommandContext(execCtx,
 			prepArgv[0], append([]string{prepArgv[1], "-mntns", pinPath}, prepArgv[2:]...)...,
@@ -326,16 +315,16 @@ func noteStartChain(ctx context.Context, reason string) {
 }
 
 // noteStartChainSteps counts a pinned start that keeps a step the switches leave out, the helper having failed its probe.
-func noteStartChainSteps(ctx context.Context, prepArgv []string, prepareVMOK, directOK bool) {
+func noteStartChainSteps(ctx context.Context, prepArgv []string) {
 	if len(prepArgv) == 0 || !prepareVMEnabled() {
 		return
 	}
-	if !prepareVMOK {
+	if !pinnedMountNS.prepareVMOK {
 		fallback.Note(ctx, "fc.prepare_vm", "unsupported")
 
 		return
 	}
-	if directHelperEnabled() && !directOK {
+	if directHelper && !pinnedMountNS.directOK {
 		fallback.Note(ctx, "fc.direct_helper", "unsupported")
 	}
 }
@@ -375,9 +364,6 @@ func pinnedMountNSPath(ctx context.Context, helper string) (string, error) {
 	return pinnedMountNS.path, pinnedMountNS.err
 }
 
-const holderScriptDefault = `umount -l /run/netns 2>/dev/null
-read _ || true`
-
 // holderScript also unmounts the system mounts Firecracker never uses. Every start copies the table under the global
 // namespace_sem, zeroing per-CPU counters for each mount, and the helper's Go runtime reading mountinfo makes a
 // cgroup path for each mount under the global css_set_lock.
@@ -394,8 +380,8 @@ func setupPinnedMountNS(ctx context.Context, helper string) (string, error) {
 	// The holder: private propagation keeps its mount table from growing with
 	// the host; it first unmounts /run/netns so it references no netns (the
 	// start chain enters the netns by fd and does not need the directory); then
-	// it blocks reading stdin and exits on EOF when the orchestrator exits.
-	script := holderScriptDefault
+	// it blocks reading stdin and exits on EOF when the orchestrator exits
+	script := "umount -l /run/netns 2>/dev/null; read _ || true"
 	if slimMountNS {
 		script = holderScript
 	}
@@ -491,7 +477,7 @@ func setupPinnedMountNS(ctx context.Context, helper string) (string, error) {
 	}
 
 	// Probe 4: can the helper enter the pinned mount namespace itself (-mntns, E2B_FC_DIRECT_HELPER)
-	if pinnedMountNS.prepareVMOK && prepareVMEnabled() && directHelperEnabled() {
+	if pinnedMountNS.prepareVMOK && prepareVMEnabled() && directHelper {
 		directProbe := exec.CommandContext(ctx, helper, "--prepare-vm", "-mntns", nsPath, "--probe")
 		if out, err := directProbe.CombinedOutput(); err != nil {
 			zap.L().Warn("helper cannot enter the pinned mount namespace itself, keeping nsenter and unshare", zap.String("helper", helper), zap.Error(err), zap.String("output", strings.TrimSpace(string(out))))
@@ -500,7 +486,6 @@ func setupPinnedMountNS(ctx context.Context, helper string) (string, error) {
 			zap.L().Info("helper enters the pinned mount namespace itself, nsenter and unshare dropped from the start chain", zap.String("helper", helper))
 		}
 	}
-	recordHelperCaps(helper)
 	pinnedMountNS.cmd = cmd
 	pinnedMountNS.keepOpen = pipeW
 
@@ -544,74 +529,3 @@ var _ = utils.Must(otel.Meter("github.com/e2b-dev/infra/packages/orchestrator/pk
 
 			return nil
 		})))
-
-// helperCaps is what the --prepare-vm and -mntns probes found for one helper binary.
-type helperCaps struct {
-	key       fcBinaryKey
-	prepareVM bool
-	direct    bool
-}
-
-var helperProbes struct {
-	mu   sync.Mutex
-	caps atomic.Pointer[helperCaps]
-}
-
-const helperProbeTimeout = 5 * time.Second
-
-func helperBinaryKey(path string) (fcBinaryKey, bool) {
-	info, err := os.Stat(path)
-	if err != nil {
-		return fcBinaryKey{}, false
-	}
-
-	return fcBinaryKey{path: path, size: info.Size(), mtime: info.ModTime().UnixNano()}, true
-}
-
-func recordHelperCaps(helper string) {
-	key, ok := helperBinaryKey(helper)
-	if !ok {
-		key = fcBinaryKey{path: helper}
-	}
-	helperProbes.caps.Store(&helperCaps{key: key, prepareVM: pinnedMountNS.prepareVMOK, direct: pinnedMountNS.directOK})
-}
-
-// startHelperCaps reports what a start may ask of the helper. A helper replaced in place since the setup is probed
-// again, by one start while the others wait: an older one exits on -mntns, failing every start.
-func startHelperCaps(helper, nsPath string) (prepareVM, direct bool) {
-	caps := helperProbes.caps.Load()
-	if caps == nil {
-		return pinnedMountNS.prepareVMOK, pinnedMountNS.directOK
-	}
-	key, ok := helperBinaryKey(helper)
-	if !ok || key == caps.key {
-		return caps.prepareVM, caps.direct
-	}
-	helperProbes.mu.Lock()
-	defer helperProbes.mu.Unlock()
-	if caps = helperProbes.caps.Load(); caps.key == key {
-		return caps.prepareVM, caps.direct
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), helperProbeTimeout)
-	defer cancel()
-	next := &helperCaps{key: key}
-	if out, err := exec.CommandContext(ctx, helper, "--prepare-vm", "--probe").CombinedOutput(); err != nil {
-		zap.L().Warn("replaced helper does not support --prepare-vm, falling back to the bash start script",
-			zap.String("helper", helper), zap.Error(err), zap.String("output", strings.TrimSpace(string(out))))
-	} else {
-		next.prepareVM = true
-	}
-	if next.prepareVM && prepareVMEnabled() && directHelperEnabled() {
-		if out, err := exec.CommandContext(ctx, helper, "--prepare-vm", "-mntns", nsPath, "--probe").CombinedOutput(); err != nil {
-			zap.L().Warn("replaced helper cannot enter the pinned mount namespace itself, keeping nsenter and unshare",
-				zap.String("helper", helper), zap.Error(err), zap.String("output", strings.TrimSpace(string(out))))
-		} else {
-			next.direct = true
-		}
-	}
-	zap.L().Warn("the netns exec helper binary was replaced while the orchestrator runs; probed it again",
-		zap.String("helper", helper), zap.Bool("prepare_vm", next.prepareVM), zap.Bool("direct", next.direct))
-	helperProbes.caps.Store(next)
-
-	return next.prepareVM, next.direct
-}

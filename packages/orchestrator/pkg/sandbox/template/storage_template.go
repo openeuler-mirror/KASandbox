@@ -306,7 +306,7 @@ func (t *storageTemplate) Fetch(ctx context.Context, buildStore *build.DiffStore
 }
 
 func (t *storageTemplate) Close(ctx context.Context) error {
-	return closeTemplate(ctx, t, t.metafile.Wait)
+	return closeTemplate(ctx, t)
 }
 
 func (t *storageTemplate) Files() storage.CachePaths {

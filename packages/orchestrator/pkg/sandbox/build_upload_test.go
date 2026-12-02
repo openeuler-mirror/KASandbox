@@ -11,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/launchdarkly/go-server-sdk/v7/testhelpers/ldtestdata"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 
@@ -352,4 +353,48 @@ func TestNewUpload_FilesystemSnapshotSkipsMemfileCompressConfig(t *testing.T) {
 		_, err := NewUpload(t.Context(), nil, snap, nil, cfg, nil, storage.UseCaseBuild, storage.ObjectMetadata{})
 		require.Error(t, err)
 	})
+}
+
+func TestStartBodies_OnlySplitsUncompressedV3(t *testing.T) {
+	t.Parallel()
+	compressed := storage.CompressConfig{Enabled: true, Type: "zstd"}
+	for name, u := range map[string]*Upload{
+		"memfile compressed": {mem: compressed},
+		"rootfs compressed":  {root: compressed},
+		"v4 headers":         {useV4: true},
+		"already started":    {bodies: &bodyUpload{}},
+	} {
+		started := u.StartBodies(t.Context())
+		assert.False(t, started, name)
+	}
+}
+
+func TestStopBodies_NoopWithoutStart(t *testing.T) {
+	t.Parallel()
+	(&Upload{}).StopBodies()
+}
+
+func TestRunV3_ReturnsEarlyBodyError(t *testing.T) {
+	t.Parallel()
+	bodyErr := errors.New("body upload failed")
+	b := &bodyUpload{cancel: func() {}, done: make(chan struct{}), err: bodyErr}
+	close(b.done)
+	u := &Upload{bodies: b}
+	// The snapshot is nil: Run must return the body error before it touches it.
+	err := u.runV3(t.Context())
+	require.ErrorIs(t, err, bodyErr)
+}
+
+func TestRunV3_StopsWaitingOnContext(t *testing.T) {
+	t.Parallel()
+	cancelled := false
+	b := &bodyUpload{cancel: func() { cancelled = true }, done: make(chan struct{})}
+	u := &Upload{bodies: b}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	err := u.runV3(ctx)
+	require.ErrorIs(t, err, context.Canceled)
+	close(b.done)
+	u.StopBodies()
+	assert.True(t, cancelled)
 }

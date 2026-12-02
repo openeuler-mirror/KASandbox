@@ -99,13 +99,13 @@ func prepareVMMain(args []string) {
 		os.Exit(2)
 	}
 
-	if probe {
-		if mntns != "" {
-			if err := enterMountNS(mntns); err != nil {
-				fmt.Fprintf(os.Stderr, "fc-netns-exec: prepare-vm: %v\n", err)
-				os.Exit(1)
-			}
+	if mntns != "" {
+		if err := enterMountNS(mntns); err != nil {
+			fmt.Fprintf(os.Stderr, "fc-netns-exec: prepare-vm: %v\n", err)
+			os.Exit(1)
 		}
+	}
+	if probe {
 		fmt.Println("prepare-vm ok")
 		os.Exit(0)
 	}
@@ -121,12 +121,6 @@ func prepareVMMain(args []string) {
 		os.Exit(2)
 	}
 
-	if mntns != "" {
-		if err := enterMountNS(mntns); err != nil {
-			fmt.Fprintf(os.Stderr, "fc-netns-exec: prepare-vm: %v\n", err)
-			os.Exit(1)
-		}
-	}
 	if err := prep.run(); err != nil {
 		fmt.Fprintf(os.Stderr, "fc-netns-exec: prepare-vm: %v\n", err)
 		os.Exit(1)

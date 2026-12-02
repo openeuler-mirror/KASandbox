@@ -151,28 +151,29 @@ func TestConfigureReportsHelperExitStatus(t *testing.T) {
 	assert.Contains(t, startExit.Output, "failed to create new OS thread")
 }
 
-func TestConfigureDoesNotReportExitStatus(t *testing.T) {
+func TestConfigureDoesNotReportExitStatusOrKill(t *testing.T) {
 	t.Parallel()
-	for _, code := range []string{"0", "1"} {
-		t.Run("exit "+code, func(t *testing.T) {
+	for _, tc := range []struct {
+		name, script string
+		deadline     time.Duration
+	}{
+		{"exit 0", `echo "Invalid snapshot version" >&2; exit 0`, 0},
+		{"exit 1", `echo "Invalid snapshot version" >&2; exit 1`, 0},
+		{"KILL", "kill -KILL $$", 0},
+		{"TERM", "kill -TERM $$", 0},
+		// Killed after the caller's deadline, before its socket exists: configure still returns.
+		{"KILL after the deadline", "sleep 0.2; kill -KILL $$", 10 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			p := newStartTestProcess(t, `echo "Invalid snapshot version" >&2; exit `+code)
-			err := configureWithin(t, t.Context(), p)
-			require.Error(t, err)
-			var startExit *StartExitError
-			require.NotErrorAs(t, err, &startExit)
-			assert.Nil(t, p.startExit.Load())
-		})
-	}
-}
-
-func TestConfigureDoesNotReportKilledProcess(t *testing.T) {
-	t.Parallel()
-	for _, sig := range []string{"KILL", "TERM"} {
-		t.Run(sig, func(t *testing.T) {
-			t.Parallel()
-			p := newStartTestProcess(t, "kill -"+sig+" $$")
-			err := configureWithin(t, t.Context(), p)
+			ctx := t.Context()
+			if tc.deadline > 0 {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, tc.deadline)
+				defer cancel()
+			}
+			p := newStartTestProcess(t, tc.script)
+			err := configureWithin(t, ctx, p)
 			require.Error(t, err)
 			var startExit *StartExitError
 			require.NotErrorAs(t, err, &startExit)

@@ -31,10 +31,9 @@ type Cleanup struct {
 	// FC exit gate (E2B_PAUSE_DEFER_FC_EXIT): armed by a stop that does not wait for the FC exit, open once FC has
 	// exited and uffd stopped. While armed, cleanups that need FC gone (cgroup, network slot, NBD device) wait for it.
 	fcExitArmed atomic.Bool
-	fcExitMu    sync.Mutex
 	fcExitDone  chan struct{}
 	fcExitOnce  sync.Once
-	// fcExitSandboxID names the sandbox in the gate's warnings; set with fcExitDone, before the gate is first armed.
+	// fcExitSandboxID names the sandbox in the gate's warnings; set before the gate is armed, once, by the stop.
 	fcExitSandboxID string
 }
 
@@ -46,16 +45,11 @@ const (
 )
 
 func NewCleanup() *Cleanup {
-	return &Cleanup{}
+	return &Cleanup{fcExitDone: make(chan struct{})}
 }
 
 func (c *Cleanup) armFCExit(sandboxID string) {
-	c.fcExitMu.Lock()
-	if c.fcExitDone == nil {
-		c.fcExitDone = make(chan struct{})
-		c.fcExitSandboxID = sandboxID
-	}
-	c.fcExitMu.Unlock()
+	c.fcExitSandboxID = sandboxID
 	c.fcExitArmed.Store(true)
 }
 

@@ -350,7 +350,9 @@ func TestPidfdExitedRunningChild(t *testing.T) {
 func TestConfigureExitNetpollKilledBeforeSocket(t *testing.T) {
 	exitNetpoll = true
 	defer func() { exitNetpoll = false }()
-	TestConfigureReturnsWhenFirecrackerIsKilled(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Millisecond)
+	defer cancel()
+	require.Error(t, configureWithin(t, ctx, newStartTestProcess(t, "sleep 0.2; kill -KILL $$")))
 }
 
 func TestConfigureExitNetpollRecordsExit(t *testing.T) {
@@ -366,4 +368,35 @@ func TestConfigureExitNetpollRecordsExit(t *testing.T) {
 	}
 	require.NotNil(t, p.processState())
 	assert.Equal(t, 7, p.processState().ExitCode())
+}
+
+// boundSocket binds a Unix socket at path without listening, as Firecracker's API socket is before listen.
+func boundSocket(t *testing.T, path string) int {
+	t.Helper()
+	fd, err := syscall.Socket(syscall.AF_UNIX, syscall.SOCK_STREAM, 0)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = syscall.Close(fd) })
+	require.NoError(t, syscall.Bind(fd, &syscall.SockaddrUnix{Name: path}))
+
+	return fd
+}
+
+func TestWaitSocketAccepting(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "fc.sock")
+	fd := boundSocket(t, path)
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+		_ = syscall.Listen(fd, 1)
+	}()
+	require.NoError(t, waitSocketAccepting(t.Context(), path))
+}
+
+func TestWaitSocketAcceptingGivesUp(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "fc.sock")
+	boundSocket(t, path)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
+	defer cancel()
+	require.Error(t, waitSocketAccepting(ctx, path))
 }

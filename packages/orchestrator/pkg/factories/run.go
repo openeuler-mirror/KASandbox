@@ -728,12 +728,7 @@ func run(config cfg.Config, opts Options) (success bool) {
 	}
 	checkpointService := checkpoint.NewService(checkpointStore, sandboxes)
 	sandboxes.Subscribe(checkpointService)
-	// Dirty page tracking also depends on each VM's Firecracker binary; only the host side is known here.
-	dirtyTracking := fc.TrackDirtyPagesHost()
 	logger.L().Info(ctx, "checkpoint capabilities", zap.String("store", checkpointDir),
-		zap.Bool("fc_track_dirty_pages_set", dirtyTracking.EnvSet),
-		zap.String("fc_track_dirty_pages", dirtyTracking.Env),
-		zap.Bool("hardware_dirty_tracking", dirtyTracking.Hardware),
 		zap.String("track_dirty_pages_reason", fc.TrackDirtyPagesReason()))
 
 	// sandbox proxy

@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/cfg"
 )
 
 // Once the holder has exited and been reaped, holderGone is set, so starts
@@ -78,38 +80,15 @@ func TestReleaseStartFilesClosesTheStartChainFiles(t *testing.T) {
 	(&Process{}).ReleaseStartFiles()
 }
 
-// writeHelper replaces the helper at path by a rename, as a package upgrade does, with its own mtime.
-func writeHelper(t *testing.T, path, script string, mtime time.Time) {
-	t.Helper()
-	tmp := path + ".new"
-	require.NoError(t, os.WriteFile(tmp, []byte("#!/bin/sh\n"+script), 0o755))
-	require.NoError(t, os.Chtimes(tmp, mtime, mtime))
-	require.NoError(t, os.Rename(tmp, path))
-}
-
-//nolint:paralleltest // replaces the package's helper probe state
-func TestStartHelperCapsProbesAReplacedHelper(t *testing.T) {
-	t.Setenv(directHelperEnv, "1")
-	t.Setenv(prepareVMEnv, "")
-	saved := helperProbes.caps.Load()
-	t.Cleanup(func() { helperProbes.caps.Store(saved) })
-	const knowsMntns = `case "$*" in *--probe*) exit 0;; esac; exit 1`
-	const oldHelper = `case "$*" in *-mntns*) echo "flag provided but not defined: -mntns" >&2; exit 2;; *--probe*) exit 0;; esac; exit 1`
+func TestBuildStartCommandFallsBackWhenTheHelperDoesNotRun(t *testing.T) {
+	t.Parallel()
+	config, err := cfg.ParseBuilder()
+	require.NoError(t, err)
+	// Runs but is not the helper, so the script uses ip netns exec, which needs the host mount table.
 	helper := filepath.Join(t.TempDir(), "fc-netns-exec")
-	now := time.Now()
-	writeHelper(t, helper, knowsMntns, now)
-	key, ok := helperBinaryKey(helper)
-	require.True(t, ok)
-	helperProbes.caps.Store(&helperCaps{key: key, prepareVM: true, direct: true})
-	prep, direct := startHelperCaps(helper, "/proc/self/ns/mnt")
-	require.True(t, prep)
-	require.True(t, direct, "the probed binary: no probe again")
-	writeHelper(t, helper, oldHelper, now.Add(time.Second))
-	prep, direct = startHelperCaps(helper, "/proc/self/ns/mnt")
-	require.True(t, prep)
-	require.False(t, direct, "the older helper must not get -mntns")
-	writeHelper(t, helper, knowsMntns, now.Add(2*time.Second))
-	prep, direct = startHelperCaps(helper, "/proc/self/ns/mnt")
-	require.True(t, prep)
-	require.True(t, direct, "the newer helper gets the direct chain back")
+	require.NoError(t, os.WriteFile(helper, []byte("#!/bin/sh\nexit 1\n"), 0o755))
+	config.FirecrackerNetnsExecHelper = helper
+	cmd, done := buildStartCommand(t.Context(), t.Context(), config, "true", nil, true, []string{helper, "--prepare-vm"}, "/fc/firecracker")
+	defer done()
+	require.Equal(t, []string{"unshare", "-m", "--", "bash", "-c", "true"}, cmd.Args)
 }
