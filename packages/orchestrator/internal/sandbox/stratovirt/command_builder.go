@@ -104,7 +104,7 @@ func (b *CommandBuilder) Build(
 			"-append \"%s\" "+
 			"-object rng-random,id=objrng0,filename=/dev/urandom "+
 			"-device virtio-rng-device,id=rng0,rng=objrng0,max-bytes=%d,period=%d "+
-			"-drive file=%s,id=rootfs,readonly=off "+
+			"-drive file=%s,id=rootfs,readonly=off,aio=off,direct=off "+
 			"-device virtio-blk-device,drive=rootfs,id=blk "+
 			"-netdev tap,id=netdev,ifname=%s "+
 			"-device virtio-net-device,netdev=netdev,id=%s,mac=%s "+
