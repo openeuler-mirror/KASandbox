@@ -254,7 +254,7 @@ func (b *CommandBuilder) stratovirtCommand(args startScriptArgs, restoredSandbox
 	command := append([]string{args.NamespaceID}, args.StratoVirtArgv...)
 	ipNetnsExec := []string{"ip", "netns", "exec"}
 
-	helper := strings.TrimSpace(b.config.FirecrackerNetnsExecHelper)
+	helper := strings.TrimSpace(b.config.VMMNetnsExecHelper)
 	if helper == "" || helper == "disabled" || helper == "ip-netns-exec" {
 		return quoteCommandArgs(append(ipNetnsExec, command...))
 	}

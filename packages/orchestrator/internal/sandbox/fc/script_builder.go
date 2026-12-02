@@ -119,7 +119,7 @@ func (sb *StartScriptBuilder) firecrackerCommand(args startScriptArgs, rootfsPat
 		args.FirecrackerSocket,
 	)
 
-	helper := strings.TrimSpace(sb.builderConfig.FirecrackerNetnsExecHelper)
+	helper := strings.TrimSpace(sb.builderConfig.VMMNetnsExecHelper)
 	if helper == "" || helper == "disabled" || helper == "ip-netns-exec" {
 		return fmt.Sprintf("ip netns exec %s %s", args.NamespaceID, firecrackerArgs)
 	}
@@ -192,7 +192,7 @@ func (sb *StartScriptBuilder) getKernelPath(args startScriptArgs) string {
 	return filepath.Join(args.SandboxDir, args.SandboxKernelDir, args.SandboxKernelFile)
 }
 
-// PrepareVMArgv 生成 fc-netns-exec --prepare-vm 模式的完整 argv（含 helper
+// PrepareVMArgv 生成 vmm-netns-exec --prepare-vm 模式的完整 argv（含 helper
 // 自身与 firecracker 命令），用于把 V2 startScript 的 bash 准备链并入
 // helper。仅 V2 布局适用；V1 与模板构建 VM 仍走原脚本路径。
 func (sb *StartScriptBuilder) PrepareVMArgv(

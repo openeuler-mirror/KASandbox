@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"strings"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -20,7 +21,7 @@ const netnsDir = "/run/netns"
 // netnsFDEnv 外层启动链通过该环境变量把已打开的 netns fd 传给本 helper：
 // 拉起沙箱时 netns 由编排器在宿主视图打开并随 exec 传入（此时当前 mount ns
 // 里 /run/netns 可能不可见，不能再按路径打开）；setns 到相同 netns 是 no-op。
-const netnsFDEnv = "E2B_FC_NETNS_FD"
+const netnsFDEnv = "E2B_VMM_NETNS_FD"
 
 // prepareVMArgs 对应原 V2 startScript 中 bash 链执行的全部准备步骤：
 //
@@ -62,7 +63,7 @@ func main() {
 
 	joinNetns(namespace)
 
-	if os.Getenv("E2B_FC_START_SCRIPT_DIAG") == "1" {
+	if os.Getenv("E2B_VMM_START_SCRIPT_DIAG") == "1" {
 		printDiagMarker(namespace, commandArgs)
 	}
 
@@ -86,7 +87,7 @@ func prepareVMMain(args []string) {
 	fs.BoolVar(&probe, "probe", false, "probe prepare-vm capability and exit")
 
 	if err := fs.Parse(args); err != nil {
-		fmt.Fprintf(os.Stderr, "fc-netns-exec: prepare-vm: %v\n", err)
+		fmt.Fprintf(os.Stderr, "vmm-netns-exec: prepare-vm: %v\n", err)
 		os.Exit(2)
 	}
 
@@ -102,12 +103,12 @@ func prepareVMMain(args []string) {
 	}
 
 	if err := prep.validate(); err != nil {
-		fmt.Fprintf(os.Stderr, "fc-netns-exec: prepare-vm: %v\n", err)
+		fmt.Fprintf(os.Stderr, "vmm-netns-exec: prepare-vm: %v\n", err)
 		os.Exit(2)
 	}
 
 	if err := prep.run(); err != nil {
-		fmt.Fprintf(os.Stderr, "fc-netns-exec: prepare-vm: %v\n", err)
+		fmt.Fprintf(os.Stderr, "vmm-netns-exec: prepare-vm: %v\n", err)
 		os.Exit(1)
 	}
 
@@ -117,7 +118,7 @@ func prepareVMMain(args []string) {
 
 	joinNetns(namespace)
 
-	if os.Getenv("E2B_FC_START_SCRIPT_DIAG") == "1" {
+	if os.Getenv("E2B_VMM_START_SCRIPT_DIAG") == "1" {
 		printDiagMarker(namespace, commandArgs)
 	}
 
@@ -185,14 +186,14 @@ func joinNetns(namespace string) {
 	if fdEnv := os.Getenv(netnsFDEnv); fdEnv != "" {
 		fd, err := strconv.Atoi(fdEnv)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "fc-netns-exec: invalid %s %q: %v\n", netnsFDEnv, fdEnv, err)
+			fmt.Fprintf(os.Stderr, "vmm-netns-exec: invalid %s %q: %v\n", netnsFDEnv, fdEnv, err)
 			os.Exit(1)
 		}
 		if err := unix.Setns(fd, unix.CLONE_NEWNET); err != nil {
-			fmt.Fprintf(os.Stderr, "fc-netns-exec: setns(fd %d, CLONE_NEWNET): %v\n", fd, err)
+			fmt.Fprintf(os.Stderr, "vmm-netns-exec: setns(fd %d, CLONE_NEWNET): %v\n", fd, err)
 			os.Exit(1)
 		}
-		// 进入后即关闭，避免 fd 随 exec 泄漏进 firecracker
+		// 进入后即关闭，避免 fd 随 exec 泄漏进 VMM
 		unix.Close(fd)
 		os.Unsetenv(netnsFDEnv)
 
@@ -202,20 +203,20 @@ func joinNetns(namespace string) {
 	nsPath := namespacePath(namespace)
 	fd, err := unix.Open(nsPath, unix.O_RDONLY|unix.O_CLOEXEC, 0)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "fc-netns-exec: open network namespace %q: %v\n", nsPath, err)
+		fmt.Fprintf(os.Stderr, "vmm-netns-exec: open network namespace %q: %v\n", nsPath, err)
 		os.Exit(1)
 	}
 	defer unix.Close(fd)
 
 	if err := unix.Setns(fd, unix.CLONE_NEWNET); err != nil {
-		fmt.Fprintf(os.Stderr, "fc-netns-exec: setns(%q, CLONE_NEWNET): %v\n", nsPath, err)
+		fmt.Fprintf(os.Stderr, "vmm-netns-exec: setns(%q, CLONE_NEWNET): %v\n", nsPath, err)
 		os.Exit(1)
 	}
 }
 
 func execCommand(command string, commandArgs []string) {
 	if err := unix.Exec(command, commandArgs, os.Environ()); err != nil {
-		fmt.Fprintf(os.Stderr, "fc-netns-exec: exec %q: %v\n", command, err)
+		fmt.Fprintf(os.Stderr, "vmm-netns-exec: exec %q: %v\n", command, err)
 		os.Exit(1)
 	}
 }
@@ -229,11 +230,22 @@ func namespacePath(namespace string) string {
 }
 
 func printDiagMarker(namespace string, commandArgs []string) {
+	var socketPath string
+	switch filepath.Base(commandArgs[0]) {
+	case "firecracker":
+		socketPath = findArgValue(commandArgs, "--api-sock")
+	case "stratovirt":
+		address, _, _ := strings.Cut(findArgValue(commandArgs, "-qmp"), ",")
+		socketPath = strings.TrimPrefix(address, "unix:")
+	default:
+		return
+	}
+
 	fmt.Fprintf(
 		os.Stderr,
-		"e2b_fc_start_script_marker stage=inside_netns_before_firecracker_exec ns=%d socket=%s namespace=%s\n",
+		"e2b_vmm_start_script_marker stage=inside_netns_before_vmm_exec ns=%d socket=%s namespace=%s\n",
 		time.Now().UnixNano(),
-		findArgValue(commandArgs, "--api-sock"),
+		socketPath,
 		namespace,
 	)
 }

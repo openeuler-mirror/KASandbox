@@ -32,7 +32,7 @@ import (
 //     先进入 holder 的命名空间，再 unshare 复制出沙箱私有 mount ns——复制对象
 //     从数千项的宿主表变成冻结的小表，单次成本由随挂载数增长变为恒定。
 //  3. 目标 netns 由编排器在宿主视图打开后经 ExtraFiles 传入（子进程内为 fd 3，
-//     环境变量 E2B_FC_NETNS_FD 告知脚本里的 fc-netns-exec 直接按 fd setns），
+//     环境变量 E2B_VMM_NETNS_FD 告知脚本里的 vmm-netns-exec 直接按 fd setns），
 //     不依赖 /run/netns 在新 mount ns 中的可见性。
 //
 // holder 的生命周期由管道维系：其 stdin 是编排器持有的管道读端，编排器退出
@@ -43,13 +43,13 @@ import (
 // 不用 Go 直接 setns(CLONE_NEWNS)：内核禁止多线程进程进入 mount namespace。
 // 任何一步失败都降级为原 `unshare -m` 拉起路径，仅记录一次日志。
 
-// fcNetnsFDEnv 与 cmd/fc-netns-exec 的 netnsFDEnv 保持一致
-const fcNetnsFDEnv = "E2B_FC_NETNS_FD"
+// netnsFDEnv 与 cmd/vmm-netns-exec 的 netnsFDEnv 保持一致
+const netnsFDEnv = "E2B_VMM_NETNS_FD"
 
-// prepareVMEnv 控制是否用 fc-netns-exec --prepare-vm 合并 bash 准备链
+// prepareVMEnv 控制是否用 vmm-netns-exec --prepare-vm 合并 bash 准备链
 // （mount/mkdir/ln 五个工具进程 → helper 直接系统调用）。默认开启，置
 // 0/false 关闭；helper 探测不支持时也会自动回退原脚本路径。
-const prepareVMEnv = "E2B_FC_PREPARE_VM"
+const prepareVMEnv = "E2B_VMM_PREPARE_VM"
 
 var pinnedMountNS struct {
 	once        sync.Once
@@ -98,7 +98,7 @@ func BuildStartCommand(
 		), func() {}
 	}
 
-	helper := strings.TrimSpace(config.FirecrackerNetnsExecHelper)
+	helper := strings.TrimSpace(config.VMMNetnsExecHelper)
 	if helper == "" || helper == "disabled" || helper == "ip-netns-exec" || !restoredSandbox {
 		return fallback()
 	}
@@ -139,7 +139,7 @@ func BuildStartCommand(
 		"nsenter", append([]string{"--mount=" + pinPath}, inner...)...,
 	)
 	cmd.ExtraFiles = []*os.File{netnsFile}
-	cmd.Env = append(os.Environ(), fmt.Sprintf("%s=%d", fcNetnsFDEnv, 3))
+	cmd.Env = append(os.Environ(), fmt.Sprintf("%s=%d", netnsFDEnv, 3))
 
 	return cmd, func() { netnsFile.Close() }
 }
@@ -159,7 +159,7 @@ func netnsHostPath(slot *network.Slot) string {
 // 的挂载表冻结在最小规模且不引用任何 netns。不可用时仅记录日志，拉起路径
 // 会回退为直接 unshare -m。
 func WarmupPinnedMountNS(ctx context.Context, builderConfig cfg.BuilderConfig) {
-	helper := strings.TrimSpace(builderConfig.FirecrackerNetnsExecHelper)
+	helper := strings.TrimSpace(builderConfig.VMMNetnsExecHelper)
 	if helper == "" || helper == "disabled" || helper == "ip-netns-exec" {
 		return
 	}
@@ -245,7 +245,7 @@ func setupPinnedMountNS(ctx context.Context, helper string) (string, error) {
 		return "", fmt.Errorf("nsenter pinned mount ns failed: %w (%s)", err, strings.TrimSpace(string(out)))
 	}
 
-	// 探测 2：helper 是否支持 E2B_FC_NETNS_FD 模式（helper 与编排器可能
+	// 探测 2：helper 是否支持 E2B_VMM_NETNS_FD 模式（helper 与编排器可能
 	// 不是同批部署的版本，不支持则整体回退，避免拉起链路引用不存在的能力）
 	selfNetNS, err := os.Open("/proc/self/ns/net")
 	if err != nil {
@@ -255,13 +255,13 @@ func setupPinnedMountNS(ctx context.Context, helper string) (string, error) {
 	}
 	probe := exec.CommandContext(ctx, helper, "self", "/bin/true")
 	probe.ExtraFiles = []*os.File{selfNetNS}
-	probe.Env = append(os.Environ(), fmt.Sprintf("%s=%d", fcNetnsFDEnv, 3))
+	probe.Env = append(os.Environ(), fmt.Sprintf("%s=%d", netnsFDEnv, 3))
 	out, probeErr := probe.CombinedOutput()
 	selfNetNS.Close()
 	if probeErr != nil {
 		teardown()
 
-		return "", fmt.Errorf("helper %s does not support %s mode: %w (%s)", helper, fcNetnsFDEnv, probeErr, strings.TrimSpace(string(out)))
+		return "", fmt.Errorf("helper %s does not support %s mode: %w (%s)", helper, netnsFDEnv, probeErr, strings.TrimSpace(string(out)))
 	}
 
 	// 探测 3：helper 是否支持 --prepare-vm 合并准备链。不支持不算致命，
@@ -300,7 +300,7 @@ func PrepareVMArgv(
 	vmmArgv ...string,
 ) []string {
 	helperArgv := []string{
-		strings.TrimSpace(config.FirecrackerNetnsExecHelper),
+		strings.TrimSpace(config.VMMNetnsExecHelper),
 		"--prepare-vm",
 		"-sandbox-dir", config.SandboxDir,
 		"-rootfs-src", files.SandboxCacheRootfsLinkPath(config.StorageConfig),
