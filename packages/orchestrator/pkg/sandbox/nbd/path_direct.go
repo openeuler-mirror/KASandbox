@@ -467,7 +467,7 @@ func (d *DirectPathMount) Flush(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
-// SyncDevice writes the device back without dropping its cache, for the rootfs close under E2B_NBD_SKIP_FLUSHBUF.
+// SyncDevice writes the device back without dropping its cache, for the rootfs close under E2B_PAUSE_DEFER_FC_EXIT.
 func (d *DirectPathMount) SyncDevice(_ context.Context) error {
 	if d.deviceFile == nil {
 		return errors.New("no NBD device open to flush")
@@ -885,9 +885,10 @@ func (d *DirectPathMount) disconnectDead(ctx context.Context, idx uint32) {
 // asyncTeardown leaves the NBD disconnect and the device return of a rootfs close to the background.
 var asyncTeardown = os.Getenv("E2B_NBD_ASYNC_TEARDOWN") == "1"
 
-// skipFlushBuf leaves BLKFLSBUF out of the rootfs close. Safe: nbd_config_put drops the device cache when the last
-// reference goes, and no new connection attaches to the device before, so nothing reads the previous sandbox's pages.
-var skipFlushBuf = asyncTeardown && os.Getenv("E2B_NBD_SKIP_FLUSHBUF") == "1"
+// skipFlushBuf leaves BLKFLSBUF out of the rootfs close; on with E2B_PAUSE_DEFER_FC_EXIT. Safe: nbd_config_put drops
+// the device cache when the last reference goes, and no new connection attaches to the device before, so nothing reads
+// the previous sandbox's pages.
+var skipFlushBuf = asyncTeardown && os.Getenv("E2B_PAUSE_DEFER_FC_EXIT") == "1"
 
 func SkipFlushBuf() bool {
 	return skipFlushBuf

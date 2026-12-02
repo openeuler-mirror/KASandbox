@@ -15,29 +15,33 @@ func TestCheckSwitches(t *testing.T) {
 	t.Parallel()
 	set, problems, unknown := checkSwitches([]string{
 		"PATH=/usr/bin",
-		"E2B_TAP_HOLD=true",
+		"E2B_PAUSE_DEFER_FC_EXIT=true",
 		"E2B_FW_KEEPER_CLOSE=1",
 		"E2B_FC_SLIM_MOUNT_NS=1",
 		"SOCKET_WAIT_TIMEOUT_SECONDS=30s",
 		"E2B_INHERIT_PREFETCH=checkpoints",
 		"E2B_FC_DIRECT_HELPER=yes", // E2B_FC_PREPARE_VM is on by default
-		"E2B_TAP_HOLDD=1",
-		"E2B_API_KEY=secret", // not a switch, not reported
-		"E2B_NBD_SKIP_FLUSHBUF=1",
+		"E2B_PAUSE_DEFER_FC_EXITT=1",
+		"E2B_API_KEY=secret",   // not a switch, not reported
 		"E2B_FW_STICKY_CONN=0", // off, needs nothing
 	})
-	assert.Contains(t, set, "E2B_TAP_HOLD=true")
+	assert.Contains(t, set, "E2B_PAUSE_DEFER_FC_EXIT=true")
 	assert.NotContains(t, strings.Join(set, " "), "secret")
-	assert.Equal(t, []string{"E2B_TAP_HOLDD"}, unknown)
+	assert.Equal(t, []string{"E2B_PAUSE_DEFER_FC_EXITT"}, unknown)
 	assert.ElementsMatch(t, []string{
-		`E2B_TAP_HOLD="true": only 1 turns it on, so it is off`,
-		"E2B_FW_KEEPER_CLOSE is on but has no effect without E2B_TAP_HOLD",
+		`E2B_PAUSE_DEFER_FC_EXIT="true": only 1 turns it on, so it is off`,
+		"E2B_FW_KEEPER_CLOSE is on but has no effect without E2B_PAUSE_DEFER_FC_EXIT",
 		`SOCKET_WAIT_TIMEOUT_SECONDS="30s" is not an integer: the switch keeps its default`,
 		`E2B_INHERIT_PREFETCH="checkpoints" is none of checkpoint, pause, all: the switch keeps its default`,
-		"E2B_NBD_SKIP_FLUSHBUF is on but has no effect without E2B_NBD_ASYNC_TEARDOWN",
 	}, problems)
-	_, problems, _ = checkSwitches([]string{"E2B_FC_DIRECT_HELPER=1", "E2B_FC_PREPARE_VM=off"})
-	assert.Equal(t, []string{"E2B_FC_DIRECT_HELPER is on but has no effect without E2B_FC_PREPARE_VM"}, problems)
+	_, problems, _ = checkSwitches([]string{
+		"E2B_FC_DIRECT_HELPER=1", "E2B_FC_PREPARE_VM=off", "E2B_PAUSE_DEFER_FC_EXIT=1", "E2B_FW_STICKY_CONN=1",
+	})
+	assert.ElementsMatch(t, []string{
+		"E2B_FC_DIRECT_HELPER is on but has no effect without E2B_FC_PREPARE_VM",
+		"E2B_PAUSE_DEFER_FC_EXIT is on but has no effect without E2B_NBD_ASYNC_TEARDOWN",
+		"E2B_FW_STICKY_CONN is on but has no effect without E2B_FC_SLIM_MOUNT_NS",
+	}, problems)
 }
 
 func TestSwitchTableMatchesTheDocs(t *testing.T) {

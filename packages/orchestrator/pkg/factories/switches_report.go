@@ -47,13 +47,11 @@ var switchSpecs = map[string]switchSpec{
 	"SOCKET_WAIT_TIMEOUT_SECONDS": {kind: kindInt},
 	// Network slots and firewall (the pool sizes are checked with the rest of the configuration)
 	"E2B_SLOT_DISABLE_IPV6":         {kind: kindOne},
-	"E2B_TAP_HOLD":                  {kind: kindOne},
-	"E2B_FW_KEEPER_CLOSE":           {kind: kindOne, needs: []string{"E2B_FC_SLIM_MOUNT_NS", "E2B_TAP_HOLD"}},
+	"E2B_FW_KEEPER_CLOSE":           {kind: kindOne, needs: []string{"E2B_FC_SLIM_MOUNT_NS", "E2B_PAUSE_DEFER_FC_EXIT"}},
 	"E2B_FW_STICKY_CONN":            {kind: kindOne, needs: []string{"E2B_FC_SLIM_MOUNT_NS"}},
 	"E2B_THROWAWAY_SLOT_RETURN_NOW": {kind: kindOne},
 	// NBD rootfs
 	"E2B_NBD_ASYNC_TEARDOWN":   {kind: kindOne},
-	"E2B_NBD_SKIP_FLUSHBUF":    {kind: kindOne, needs: []string{"E2B_NBD_ASYNC_TEARDOWN"}},
 	"E2B_NBD_QUIET_DISCONNECT": {kind: kindOne},
 	"E2B_NBD_WRITE_BUF_POOL":   {kind: kindOne},
 	"E2B_NBD_FAIL_FAST":        {kind: kindOne},

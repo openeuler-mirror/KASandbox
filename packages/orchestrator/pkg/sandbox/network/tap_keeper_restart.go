@@ -124,7 +124,7 @@ func (k *tapKeeper) failed(op string, err error) error {
 	return fmt.Errorf("tap keeper %s: %w", op, err)
 }
 
-// The tap keeper's liveness, with E2B_TAP_HOLD on: 1 while it runs.
+// The tap keeper's liveness, with E2B_PAUSE_DEFER_FC_EXIT on: 1 while it runs.
 var _ = utils.Must(otel.Meter("github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/network").
 	Int64ObservableGauge("orchestrator.helper.alive",
 		metric.WithDescription("Helper processes that run: helper, and for the spawners also the places"),

@@ -97,6 +97,8 @@ func (c *Cleanup) deferUntilFCExit(ctx context.Context, f func(ctx context.Conte
 
 // E2B_PAUSE_DEFER_FC_EXIT=1 stops a sandbox without waiting for the Firecracker exit (two RCU expedited grace periods).
 // A CNI slot is still torn down at the stop: the container runtime may delete its namespace once the stop returns.
+// The switch also turns on the tap hold (network/tap_keeper.go) and leaves BLKFLSBUF out of the rootfs close
+// (nbd/path_direct.go).
 var deferFCExit = os.Getenv("E2B_PAUSE_DEFER_FC_EXIT") == "1"
 
 // stopFC stops FC and reports whether it left the wait for the exit to the background. The caller then kills no cgroup:

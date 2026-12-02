@@ -169,7 +169,7 @@ func buildStartCommand(
 	prepArgv []string,
 	fcPath string,
 ) (*exec.Cmd, func()) {
-	// A held tap queue (E2B_TAP_HOLD) goes to a Firecracker that reads FC_TAP_FD; any other opens the released tap by name.
+	// A held tap queue (E2B_PAUSE_DEFER_FC_EXIT) goes to a Firecracker that reads FC_TAP_FD; any other opens the released tap by name.
 	var tapQueue *os.File
 	if slot != nil && slot.HoldsTapQueue() {
 		if firecrackerHas(fcPath, fcTapFDEnv) {

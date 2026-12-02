@@ -865,7 +865,7 @@ func run(config cfg.Config, opts Options) (success bool) {
 		// mount table is minimal and references no netns. A failure only logs,
 		// and sandboxes start with plain unshare -m as before.
 		fc.WarmupPinnedMountNS(ctx, config.BuilderConfig)
-		// The tap keeper (E2B_TAP_HOLD) likewise has to start before the network pool fills.
+		// The tap keeper (E2B_PAUSE_DEFER_FC_EXIT) likewise has to start before the network pool fills.
 		network.StartTapKeeper(ctx, config.BuilderConfig.FirecrackerNetnsExecHelper)
 		startService("network pool", func() error {
 			v1Pool.Populate(ctx)
