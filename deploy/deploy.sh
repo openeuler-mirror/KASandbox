@@ -602,55 +602,130 @@ EOF
     fi
 }
 
-# K8S Pod 模式：通过 kubectl exec + port-forward 初始化
-init_database_k8s() {
-    NAMESPACE="e2b"
-    PG_USER="postgres"
-    PG_DB="mydatabase"
-    SCRIPT_DIR="/root/.e2b"
-    SEED_DB="/opt/e2b-infra/bin/seed-db"
-    POSTGRES_PASSWORD="local"
+# kubelet 重启后，API Server 中的 Ready 状态可能仍是旧值；必须实际探测 exec。
+# 只重试无副作用的探测命令，返回可用 Pod 名；日志走 stderr，避免污染返回值。
+wait_for_pod_exec() {
+    local namespace="$1" selector="$2" container="$3"
+    shift 3
+    local deadline=$((SECONDS + 300)) remaining request_timeout pod_rows pod=""
+    local last_error="No non-terminating Running pod found"
 
-    # 获取 postgres pod
-    PG_POD=$(kubectl get pod -n "$NAMESPACE" -l app=postgres -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)
-    if [ -z "$PG_POD" ]; then
-        echo "ERROR: No postgres pod found in namespace $NAMESPACE"
-        exit 1
-    fi
+    info "waiting for $selector container $container exec readiness (timeout: 5min)..." >&2
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        remaining=$((deadline - SECONDS))
+        [ "$remaining" -gt 0 ] || break
+        request_timeout=$((remaining < 10 ? remaining : 10))
+        if pod_rows=$(timeout --kill-after=1s "${request_timeout}s" kubectl --request-timeout="${request_timeout}s" \
+            get pods -n "$namespace" -l "$selector" --field-selector=status.phase=Running \
+            -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.metadata.deletionTimestamp}{"\n"}{end}' 2>&1); then
+            # 每次重新选择，跳过 Terminating Pod；保留所有行供 awk 消费，避免管道 SIGPIPE。
+            pod=$(printf '%s\n' "$pod_rows" | awk -F '\t' 'NF == 2 && $2 == "" && !found { print $1; found=1 }')
+            if [ -n "$pod" ]; then
+                remaining=$((deadline - SECONDS))
+                [ "$remaining" -gt 0 ] || break
+                request_timeout=$((remaining < 10 ? remaining : 10))
+                if last_error=$(timeout --kill-after=1s "${request_timeout}s" kubectl --request-timeout="${request_timeout}s" \
+                    exec -n "$namespace" "$pod" -c "$container" -- "$@" 2>&1); then
+                    printf '%s\n' "$pod"
+                    return 0
+                fi
+                last_error="${last_error:-Exec probe failed or timed out for pod $pod}"
+            else
+                last_error="No non-terminating Running pod found for $selector"
+            fi
+        else
+            last_error="${pod_rows:-Pod listing failed or timed out}"
+        fi
+
+        # 权限错误不会随 kubelet 恢复而消失，直接保留原因并失败。
+        case "$last_error" in
+            *Forbidden*|*Unauthorized*|*"You must be logged in"*)
+                echo "ERROR: Cannot probe $selector container $container: $last_error" >&2
+                return 1
+                ;;
+        esac
+        remaining=$((deadline - SECONDS))
+        [ "$remaining" -gt 0 ] || break
+        sleep "$((remaining < 2 ? remaining : 2))"
+    done
+
+    echo "ERROR: Timed out waiting for $selector container $container exec readiness in namespace $namespace (last pod: ${pod:-none}): $last_error" >&2
+    return 1
+}
+
+# K8S Pod 模式：通过 kubectl exec 初始化
+init_database_k8s() {
+    local NAMESPACE="e2b"
+    local PG_USER="postgres"
+    local PG_DB="mydatabase"
+    local SCRIPT_DIR="/root/.e2b"
+    local SEED_DB="/opt/e2b-infra/bin/seed-db"
+    local POSTGRES_PASSWORD="local"
+    local PG_POD API_POD query result database_exists teams_table_exists team_id token api_key
+
+    # 实际验证 kubelet exec 通道和 PostgreSQL 服务，不能只依赖 Pod Ready。
+    PG_POD=$(wait_for_pod_exec "$NAMESPACE" app=postgres postgres \
+        pg_isready -U "$PG_USER" -d postgres -t 2) || return 1
     info "Postgres pod: $PG_POD"
 
-    # 1. 创建数据库
-    info "Creating database if not exists..."
-    kubectl exec -n "$NAMESPACE" "$PG_POD" -- psql -U "$PG_USER" -d postgres -c "CREATE DATABASE $PG_DB;" 2>/dev/null || true
-
-    # 2. 检查是否已初始化
-    query="SELECT EXISTS (SELECT 1 FROM teams WHERE name = 'E2B');"
-    result=$(kubectl exec -n "$NAMESPACE" "$PG_POD" -- psql -U "$PG_USER" -d "$PG_DB" -q --tuples-only -c "$query" 2>/dev/null | xargs || true)
-
-    if [ "$result" == "t" ]; then
-        info "E2B team already exists, skipping."
-        exit 0
+    # 1. 先检查数据库是否存在，避免用忽略所有错误的 CREATE 掩盖连接/权限失败。
+    if ! database_exists=$(kubectl exec -n "$NAMESPACE" "$PG_POD" -c postgres -- \
+        psql -X -v ON_ERROR_STOP=1 -U "$PG_USER" -d postgres -qAt \
+        -c "SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = '$PG_DB');"); then
+        echo "ERROR: Failed to check database $PG_DB" >&2
+        return 1
     fi
+    case "$database_exists" in
+        t) ;;
+        f)
+            info "Creating database $PG_DB..."
+            kubectl exec -n "$NAMESPACE" "$PG_POD" -c postgres -- \
+                psql -X -v ON_ERROR_STOP=1 -U "$PG_USER" -d postgres -c "CREATE DATABASE $PG_DB;" || return 1
+            ;;
+        *) echo "ERROR: Unexpected database existence result: $database_exists" >&2; return 1 ;;
+    esac
 
-    # 3. 找一个能运行 seed-db 的 pod（api pod 即可）
-    API_POD=$(kubectl get pod -n "$NAMESPACE" -l app=api -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)
-    if [ -z "$API_POD" ]; then
-        echo "ERROR: No api pod found. Make sure e2b is deployed."
-        exit 1
+    # 2. 表尚未创建也属于未初始化；先检查表，避免空库查询直接失败。
+    if ! teams_table_exists=$(kubectl exec -n "$NAMESPACE" "$PG_POD" -c postgres -- \
+        psql -X -v ON_ERROR_STOP=1 -U "$PG_USER" -d "$PG_DB" -qAt \
+        -c "SELECT to_regclass('public.teams') IS NOT NULL;"); then
+        echo "ERROR: Failed to check E2B database schema" >&2
+        return 1
     fi
+    result=f
+    case "$teams_table_exists" in
+        t)
+            query="SELECT EXISTS (SELECT 1 FROM public.teams WHERE name = 'E2B');"
+            if ! result=$(kubectl exec -n "$NAMESPACE" "$PG_POD" -c postgres -- \
+                psql -X -v ON_ERROR_STOP=1 -U "$PG_USER" -d "$PG_DB" -qAt -c "$query"); then
+                echo "ERROR: Failed to check E2B database initialization" >&2
+                return 1
+            fi
+            ;;
+        f) info "E2B database schema is not initialized; continuing after API migrations." ;;
+        *) echo "ERROR: Unexpected teams table existence result: $teams_table_exists" >&2; return 1 ;;
+    esac
+    case "$result" in
+        t) info "E2B team already exists, skipping."; return 0 ;;
+        f) ;;
+        *) echo "ERROR: Unexpected E2B initialization result: $result" >&2; return 1 ;;
+    esac
+
+    # 3. API 的 db-migrator init 容器先完成迁移；复制前单独验证业务容器的 exec 通道。
+    API_POD=$(wait_for_pod_exec "$NAMESPACE" app=api api /bin/sh -c ':') || return 1
     info "API pod: $API_POD"
 
     # 4. 复制 seed-db 到 pod
     info "Copying seed-db to api pod..."
-    kubectl cp "$SEED_DB" "$NAMESPACE/$API_POD:/tmp/seed-db"
-    kubectl exec -n "$NAMESPACE" "$API_POD" -- chmod +x /tmp/seed-db
+    kubectl cp "$SEED_DB" "$NAMESPACE/$API_POD:/tmp/seed-db" -c api
+    kubectl exec -n "$NAMESPACE" "$API_POD" -c api -- chmod +x /tmp/seed-db
 
     # 5. 在 pod 内运行 seed-db（使用 K8s 内部 DNS，无需 port-forward）
     info "Running seed-db inside api pod..."
     mkdir -p "$SCRIPT_DIR"
 
     # 关键：用 here-string <<< 传递交互输入，避免管道子 shell 污染
-    kubectl exec -i -n "$NAMESPACE" "$API_POD" -- \
+    kubectl exec -i -n "$NAMESPACE" "$API_POD" -c api -- \
         bash -c "POSTGRES_CONNECTION_STRING='postgresql://${PG_USER}:${POSTGRES_PASSWORD}@postgres.${NAMESPACE}.svc.cluster.local:5432/${PG_DB}?sslmode=disable' /tmp/seed-db" \
         > "$SCRIPT_DIR/user.txt" 2>&1 <<< "admin@e2b.dev" || {
             echo "ERROR: seed-db failed, output:"
@@ -670,7 +745,7 @@ init_database_k8s() {
         exit 1
     fi
 
-    cat > /root/.e2b/config.json <<EOF
+    cat > "$SCRIPT_DIR/config.json" <<EOF
 {
     "teamId": "$team_id",
     "accessToken": "$token",
@@ -683,11 +758,11 @@ EOF
 
     # 7. 更新 tiers
     info "Updating tiers..."
-    kubectl exec -n "$NAMESPACE" "$PG_POD" -- \
+    kubectl exec -n "$NAMESPACE" "$PG_POD" -c postgres -- \
         psql -U "$PG_USER" -d "$PG_DB" -c "UPDATE tiers SET max_length_hours = 10000 WHERE id = 'base_v1';"
-    kubectl exec -n "$NAMESPACE" "$PG_POD" -- \
+    kubectl exec -n "$NAMESPACE" "$PG_POD" -c postgres -- \
         psql -U "$PG_USER" -d "$PG_DB" -c "UPDATE tiers SET concurrent_instances = 10000 WHERE id = 'base_v1';"
-    kubectl exec -n "$NAMESPACE" "$PG_POD" -- \
+    kubectl exec -n "$NAMESPACE" "$PG_POD" -c postgres -- \
         psql -U "$PG_USER" -d "$PG_DB" -c "UPDATE tiers SET max_vcpu = 32, max_ram_mb = 32768 WHERE id = 'base_v1';"
 
     info "Initialization complete!"
