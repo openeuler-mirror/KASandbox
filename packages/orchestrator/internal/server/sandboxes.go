@@ -222,12 +222,8 @@ func (s *Server) Create(ctx context.Context, req *orchestrator.SandboxCreateRequ
 			return nil, status.Errorf(codes.FailedPrecondition, "sandbox files for '%s' not found", req.GetSandbox().GetSandboxId())
 		}
 
-		if errors.Is(err, sandbox.ErrSandboxDataServeFailed) {
-			// Template data could not be fetched or served while the VM was starting; report the reason instead
-			// of a bare internal error.
-			telemetry.ReportError(ctx, "sandbox data could not be served", err, telemetry.WithSandboxID(req.GetSandbox().GetSandboxId()))
-
-			return nil, status.Errorf(codes.Unavailable, "failed to serve data for sandbox '%s': %s", req.GetSandbox().GetSandboxId(), err)
+		if st := sandboxDataServeStatus(ctx, req.GetSandbox().GetSandboxId(), err); st != nil {
+			return nil, st
 		}
 
 		// Preserve gRPC status codes produced by pre-flight validation (e.g.
@@ -565,6 +561,10 @@ func (s *Server) Checkpoint(ctx context.Context, in *orchestrator.SandboxCheckpo
 		sbx.APIStoredConfig,
 	)
 	if err != nil {
+		if st := sandboxDataServeStatus(ctx, in.GetSandboxId(), err); st != nil {
+			return nil, st
+		}
+
 		telemetry.ReportCriticalError(ctx, "error resuming sandbox after checkpoint", err, telemetry.WithSandboxID(in.GetSandboxId()))
 
 		return nil, status.Errorf(codes.Internal, "error resuming sandbox after checkpoint: %s", err)
@@ -818,4 +818,15 @@ func (s *Server) uploadPrefetchMappingAsync(ctx context.Context, sbx *sandbox.Sa
 		sbxlogger.I(sbx).Info(ctx, "prefetch mapping uploaded",
 			zap.Int("block_count", prefetchMapping.Count()))
 	}()
+}
+
+// sandboxDataServeStatus reports a start that failed because template data could not be fetched or served while the
+// VM was starting as Unavailable with the reason, instead of a bare internal error. It returns nil for other errors.
+func sandboxDataServeStatus(ctx context.Context, sandboxID string, err error) error {
+	if !errors.Is(err, sandbox.ErrSandboxDataServeFailed) {
+		return nil
+	}
+	telemetry.ReportError(ctx, "sandbox data could not be served", err, telemetry.WithSandboxID(sandboxID))
+
+	return status.Errorf(codes.Unavailable, "failed to serve data for sandbox '%s': %s", sandboxID, err)
 }
