@@ -8,6 +8,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -121,9 +122,25 @@ func unmarkAndClose(f *os.File, marked bool) {
 	f.Close()
 }
 
-// lateSyncDelay outlasts the kernel's own write-back of dirty pages (vm.dirty_expire_centisecs, 30 s), so the
-// fsync finds little left and does not compete with the snapshots that follow. A variable for the tests.
-var lateSyncDelay = 35 * time.Second
+// lateSyncDelay outlasts the kernel's own write-back of dirty pages by 5 s, so the fsync finds little left and does
+// not compete with the snapshots that follow. It follows vm.dirty_expire_centisecs as read at start. A variable for
+// the tests.
+var lateSyncDelay = dirtyExpire("/proc/sys/vm/dirty_expire_centisecs") + 5*time.Second
+
+// dirtyExpire is the age at which the kernel writes dirty pages back, read from path, or the kernel default of 30 s
+// when path cannot be read or holds no positive number.
+func dirtyExpire(path string) time.Duration {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return 30 * time.Second
+	}
+	cs, err := strconv.Atoi(strings.TrimSpace(string(b)))
+	if err != nil || cs <= 0 {
+		return 30 * time.Second
+	}
+
+	return time.Duration(cs) * 10 * time.Millisecond
+}
 
 var lateSyncHurry = struct {
 	sync.Mutex

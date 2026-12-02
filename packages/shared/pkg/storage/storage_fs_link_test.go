@@ -24,6 +24,25 @@ func inode(t *testing.T, path string) uint64 {
 	return info.Sys().(*syscall.Stat_t).Ino
 }
 
+func TestDirtyExpire(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	for _, tc := range []struct {
+		name, content string
+		want          time.Duration
+	}{
+		{"kernel default", "3000\n", 30 * time.Second},
+		{"changed", "1500", 15 * time.Second},
+		{"not a number", "abc", 30 * time.Second},
+		{"zero", "0", 30 * time.Second},
+	} {
+		path := filepath.Join(dir, tc.name)
+		require.NoError(t, os.WriteFile(path, []byte(tc.content), 0o600))
+		require.Equal(t, tc.want, dirtyExpire(path), tc.name)
+	}
+	require.Equal(t, 30*time.Second, dirtyExpire(filepath.Join(dir, "missing")))
+}
+
 func TestStoreFileLink(t *testing.T) {
 	old := fsStoreLink
 	t.Cleanup(func() { fsStoreLink = old })
