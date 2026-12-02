@@ -1,5 +1,3 @@
-//go:build linux
-
 package numaspread
 
 import (
@@ -78,10 +76,10 @@ func TestLoadNeedsTwoNodes(t *testing.T) {
 
 func TestParseList(t *testing.T) {
 	t.Parallel()
-	got, err := parseList("0-2,5,7-8\n")
+	got, err := ParseList("0-2,5,7-8\n")
 	require.NoError(t, err)
 	assert.Equal(t, []int{0, 1, 2, 5, 7, 8}, got)
-	_, err = parseList("1-x")
+	_, err = ParseList("1-x")
 	require.Error(t, err)
 }
 
@@ -101,7 +99,7 @@ func TestHomeZeroValueNamesNoNode(t *testing.T) {
 func TestHomeForTakesNodesInTurnAndKeepsThem(t *testing.T) {
 	usePlacement(t, &placement{nodes: []int{0, 1, 3}, cpus: map[int]*unix.CPUSet{}, homes: map[string]int{}})
 	home := func(id string) int {
-		node, ok := HomeFor(id).Node()
+		node, ok := From(HomeFor(id).With(t.Context()))
 		require.True(t, ok)
 
 		return node
@@ -126,7 +124,7 @@ func TestHomeForForgetsAllWhenFull(t *testing.T) {
 
 func TestHomeForOffNamesNoNode(t *testing.T) {
 	usePlacement(t, nil)
-	_, ok := HomeFor("a").Node()
+	_, ok := From(HomeFor("a").With(t.Context()))
 	assert.False(t, ok)
 	unpin := Pin(Home{node: 0, set: true}.With(context.Background()))
 	unpin()

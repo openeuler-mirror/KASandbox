@@ -6,39 +6,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
-	"strconv"
 
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/block"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage/header"
 )
 
 // minorPrefetchSlots bounds the prefaults writing into shared guest memory across sandboxes; nil means no bound.
-var minorPrefetchSlots = func() chan struct{} {
-	n, err := strconv.Atoi(os.Getenv("E2B_MINOR_PREFETCH_MAX"))
-	if err != nil || n <= 0 {
-		return nil
-	}
+var minorPrefetchSlots = block.EnvSlots("E2B_MINOR_PREFETCH_MAX")
 
-	return make(chan struct{}, n)
-}()
-
-// ErrPrefaultBusy reports a prefault not tried, nothing installed: a writer holds or wants settleRequests while the
-// caller holds a node-wide slot (WithNodeSlot), which waiting would keep from every other sandbox for seconds.
+// ErrPrefaultBusy reports a prefault not tried, nothing installed: a writer holds or wants settleRequests. The caller
+// waits for it without the slots it holds (WaitSettled), which waiting here would keep from every other sandbox.
 var ErrPrefaultBusy = errors.New("prefault deferred: sandbox memory is being settled")
-
-type nodeSlotKey struct{}
-
-// WithNodeSlot marks ctx as holding a node-wide slot: a prefault under it returns ErrPrefaultBusy instead of waiting.
-func WithNodeSlot(ctx context.Context) context.Context {
-	return context.WithValue(ctx, nodeSlotKey{}, true)
-}
-
-func holdsNodeSlot(ctx context.Context) bool {
-	held, _ := ctx.Value(nodeSlotKey{}).(bool)
-
-	return held
-}
 
 // Prefault proactively copies a page to guest memory at the given offset
 // to speed up sandbox starts. EEXIST (already mapped) is handled gracefully;
@@ -174,42 +152,31 @@ func (u *Userfaultfd) Prefault(ctx context.Context, offset int64, data []byte) (
 	return installed, nil
 }
 
-// lockForPrefault takes a minor slot, then settleRequests.RLock, so a waiting prefault does not hold off Close. Holding
-// a node-wide slot it never waits for a writer: it frees its own slot and waits without it, or returns ErrPrefaultBusy.
+// lockForPrefault takes a minor slot, then settleRequests.RLock without waiting for a writer, so a prefault neither
+// holds off Close nor keeps its slots while a writer runs: it gives them back and returns ErrPrefaultBusy.
 func (u *Userfaultfd) lockForPrefault(ctx context.Context) (func(), error) {
 	minor := u.shared != nil && minorPrefetchSlots != nil
-	if !minor && !holdsNodeSlot(ctx) {
-		u.settleRequests.RLock()
-
-		return u.settleRequests.RUnlock, nil
-	}
-	for {
-		if minor {
-			select {
-			case minorPrefetchSlots <- struct{}{}:
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			}
-		}
-		if u.settleRequests.TryRLock() {
-			return func() {
-				u.settleRequests.RUnlock()
-				if minor {
-					<-minorPrefetchSlots
-				}
-			}, nil
-		}
-		if minor {
-			<-minorPrefetchSlots
-		}
-		if holdsNodeSlot(ctx) {
-			return nil, ErrPrefaultBusy
-		}
-		u.WaitSettled()
-		if ctx.Err() != nil {
+	if minor {
+		select {
+		case minorPrefetchSlots <- struct{}{}:
+		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
 	}
+	if !u.settleRequests.TryRLock() {
+		if minor {
+			<-minorPrefetchSlots
+		}
+
+		return nil, ErrPrefaultBusy
+	}
+
+	return func() {
+		u.settleRequests.RUnlock()
+		if minor {
+			<-minorPrefetchSlots
+		}
+	}, nil
 }
 
 // WaitSettled returns once no writer holds or waits for settleRequests, holding nothing afterwards.

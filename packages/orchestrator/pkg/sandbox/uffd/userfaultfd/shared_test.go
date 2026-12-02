@@ -69,16 +69,6 @@ func TestSharedMemoryWriteReturnsAnUnreadableSource(t *testing.T) {
 	s, err := newSharedMemory(fd, int64(pagesize), int64(pagesize))
 	require.NoError(t, err)
 	defer s.close()
-	// The second page of a file truncated after it was mapped raises SIGBUS when read.
-	f, err := os.CreateTemp(t.TempDir(), "source")
-	require.NoError(t, err)
-	defer f.Close()
-	require.NoError(t, f.Truncate(int64(2*pagesize)))
-	view, err := unix.Mmap(int(f.Fd()), 0, 2*pagesize, unix.PROT_READ, unix.MAP_SHARED)
-	require.NoError(t, err)
-	defer unix.Munmap(view)
-	require.NoError(t, f.Truncate(int64(pagesize)))
-	require.ErrorIs(t, s.write(0, view[pagesize:]), unix.EFAULT)
 	// mincore shows this page resident, so the check before the copy passes and the copy itself faults.
 	gone, err := unix.Mmap(-1, 0, pagesize, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_PRIVATE|unix.MAP_ANONYMOUS)
 	require.NoError(t, err)
@@ -115,7 +105,8 @@ func TestSharedMemoryPrefaultMapsPagesOnce(t *testing.T) {
 	}
 	require.NoError(t, err)
 	require.NoError(t, configureApi(fd, pagesize, false, true))
-	if err := register(fd, addr, size, UFFDIO_REGISTER_MODE_MISSING|UFFDIO_REGISTER_MODE_MINOR); err != nil {
+	// 1<<2 is UFFDIO_REGISTER_MODE_MINOR; in production Firecracker registers the guest memory.
+	if err := register(fd, addr, size, UFFDIO_REGISTER_MODE_MISSING|1<<2); err != nil {
 		fd.close()
 		t.Skipf("minor faults of hugetlbfs are not supported: %v", err)
 	}

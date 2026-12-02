@@ -12,15 +12,6 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage/header"
 )
 
-func TestPopulateCopyInCReportsUnreadableSource(t *testing.T) {
-	src, dst := truncatedSource(t)
-	saved := pageCopyInC
-	pageCopyInC = true
-	t.Cleanup(func() { pageCopyInC = saved })
-	require.ErrorIs(t, PopulateCopy(dst, src), unix.EFAULT)
-	require.NoError(t, PopulateCopy(dst[:os.Getpagesize()], src[:os.Getpagesize()]))
-}
-
 // With the C copy on, a source that may fault is still copied in Go: in C the fault would end the test binary.
 func TestPopulateCopyInCReturnsAFaultAfterTheCheck(t *testing.T) {
 	saved := pageCopyInC

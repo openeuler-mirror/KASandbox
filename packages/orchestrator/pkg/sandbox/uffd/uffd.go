@@ -189,16 +189,14 @@ func (u *Uffd) handle(ctx context.Context, fdExit *fdexit.FdExit) error {
 	// Close every descriptor received with the message that the handshake does not take, even when the message is
 	// rejected: a leaked memfd keeps the sandbox's huge pages.
 	var received []int
-	if msgs, err := syscall.ParseSocketControlMessage(fdBuf[:numBytesFd]); err == nil {
-		for i := range msgs {
-			if rights, err := syscall.ParseUnixRights(&msgs[i]); err == nil {
-				received = append(received, rights...)
-			}
-		}
+	msgs, _ := syscall.ParseSocketControlMessage(fdBuf[:numBytesFd])
+	for i := range msgs {
+		rights, _ := syscall.ParseUnixRights(&msgs[i])
+		received = append(received, rights...)
 	}
 	taken := 0
 	defer func() {
-		for _, fd := range received[min(taken, len(received)):] {
+		for _, fd := range received[taken:] {
 			_ = syscall.Close(fd)
 		}
 	}()
@@ -282,7 +280,6 @@ func (u *Uffd) handle(ctx context.Context, fdExit *fdexit.FdExit) error {
 			minorFallbackWarned.Do(func() {
 				u.logger.Warn(ctx, "uffd-minor: Firecracker did not register the guest memory for minor faults, using UFFDIO_COPY")
 			})
-			u.logger.Debug(ctx, "uffd-minor: guest memory not registered for minor faults, using UFFDIO_COPY")
 			fallback.Note(ctx, "uffd.minor", "not_registered")
 		}
 		if u.sharedGuestMemory.Load() && minor && uffd.PageSize() == header.HugepageSize {

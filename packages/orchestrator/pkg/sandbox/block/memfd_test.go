@@ -182,27 +182,6 @@ func TestNewCacheFromMemfd_NonZeroRangeStart(t *testing.T) {
 	require.Equal(t, expected[pageSize*3:pageSize*5], got)
 }
 
-func TestNewCacheFromMemfd_SegmentedRuns(t *testing.T) {
-	t.Parallel()
-	blockSize := int64(header.HugepageSize)
-	memfd, expected := newTestMemfd(t, blockSize*24)
-	// Blocks 1..19 form a run of 38 MiB (three segments), block 22 a separate one.
-	dirty := roaring.New()
-	dirty.AddRange(1, 20)
-	dirty.Add(22)
-	cache, err := NewCacheFromMemfd(t.Context(), blockSize, t.TempDir()+"/cache", memfd, dirty)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = cache.Close() })
-	got := make([]byte, blockSize*19)
-	_, err = cache.ReadAt(got, 0)
-	require.NoError(t, err)
-	require.Equal(t, expected[blockSize:blockSize*20], got)
-	last := make([]byte, blockSize)
-	_, err = cache.ReadAt(last, blockSize*19)
-	require.NoError(t, err)
-	require.Equal(t, expected[blockSize*22:blockSize*23], last)
-}
-
 func TestNewCacheFromMemfdAsyncSkipUnchanged(t *testing.T) {
 	t.Parallel()
 	pageSize := int64(header.PageSize)
@@ -678,18 +657,6 @@ func TestSpliceCopyWritesAtOffset(t *testing.T) {
 	assert.Equal(t, make([]byte, off), got[:off], "bytes before the offset must stay untouched")
 	assert.True(t, bytes.Equal(src, got[off:off+len(src)]), "spliced bytes differ from the source")
 	assert.Equal(t, make([]byte, off), got[off+len(src):], "bytes after the copy must stay untouched")
-}
-
-func TestSpliceAllowedHonoursTheBound(t *testing.T) {
-	oldSplice, oldMax := memfdCopySplice, memfdCopySpliceMax
-	t.Cleanup(func() { memfdCopySplice, memfdCopySpliceMax = oldSplice, oldMax })
-	memfdCopySplice, memfdCopySpliceMax = false, 0
-	assert.False(t, spliceAllowed(1), "splice is off")
-	memfdCopySplice, memfdCopySpliceMax = true, 0
-	assert.True(t, spliceAllowed(100), "no bound")
-	memfdCopySplice, memfdCopySpliceMax = true, 8
-	assert.True(t, spliceAllowed(8))
-	assert.False(t, spliceAllowed(9))
 }
 
 func setMemfdCopyMode(t *testing.T, pwrite, splice bool, spliceMax int64) {

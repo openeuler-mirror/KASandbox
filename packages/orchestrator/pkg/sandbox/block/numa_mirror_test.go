@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/RoaringBitmap/roaring/v2"
-	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
 )
@@ -35,7 +34,6 @@ func (f *fakeDevice) Slice(_ context.Context, off, length int64) ([]byte, error)
 
 func enableMirrorForTest(t *testing.T) {
 	t.Helper()
-	mirrorOnce.Do(func() {})
 	mirrorEnabled = true
 	t.Cleanup(func() {
 		if mir := mirrorState.Swap(nil); mir != nil {
@@ -151,7 +149,6 @@ func (u *unreadableDevice) ReadAt(context.Context, []byte, int64) (int, error) {
 }
 
 func TestSkipUnchangedBlocksComparesAgainstTheMirror(t *testing.T) {
-	mirrorOnce.Do(func() {})
 	mirrorEnabled = true
 	t.Cleanup(func() {
 		mirrorState.Store(nil)
@@ -163,28 +160,12 @@ func TestSkipUnchangedBlocksComparesAgainstTheMirror(t *testing.T) {
 	guest[2*blockSize] ^= 0xff
 	mirrorState.Store(&deviceMirror{buildID: "a", size: int64(len(parent)), bufs: [][]byte{parent}})
 	// The device cannot be read, so only the mirror can show a block as unchanged.
-	base := WithMirrorView(&unreadableDevice{}, "a")
+	base := WrapNodeMirror(&unreadableDevice{}, "a")
 	kept := SkipUnchangedBlocks(context.Background(), sliceView(guest), base, roaring.BitmapOf(0, 1, 2, 3), blockSize)
 	require.Equal(t, []uint32{2}, kept.ToArray())
-	other := WithMirrorView(&unreadableDevice{}, "b")
+	other := WrapNodeMirror(&unreadableDevice{}, "b")
 	kept = SkipUnchangedBlocks(context.Background(), sliceView(guest), other, roaring.BitmapOf(0, 1, 2, 3), blockSize)
 	require.Equal(t, []uint32{0, 1, 2, 3}, kept.ToArray())
-}
-
-func TestParseNodeList(t *testing.T) {
-	t.Parallel()
-	for in, want := range map[string][]int{
-		"0-3\n": {0, 1, 2, 3},
-		"0,2-3": {0, 2, 3},
-		"5":     {5},
-		"\n":    nil,
-	} {
-		got, err := parseNodeList(in)
-		require.NoError(t, err, in)
-		require.Equal(t, want, got, in)
-	}
-	_, err := parseNodeList("a-b")
-	require.Error(t, err)
 }
 
 func TestMirrorSliceUsesAnotherNodesCopy(t *testing.T) {
@@ -194,7 +175,7 @@ func TestMirrorSliceUsesAnotherNodesCopy(t *testing.T) {
 	bufs[63] = data
 	saved := mirrorState.Swap(&deviceMirror{buildID: "n", size: int64(len(data)), bufs: bufs})
 	t.Cleanup(func() { mirrorState.Store(saved) })
-	got, ok := (&mirrorView{buildID: "n"}).mirrorSlice(4, 4)
+	got, ok := (&mirroredDevice{buildID: "n"}).mirrorSlice(4, 4)
 	require.True(t, ok)
 	require.Equal(t, []byte("4567"), got)
 }
@@ -208,10 +189,7 @@ func retiredView(t *testing.T) (view, dst []byte) {
 	buf[0] = 1
 	mir := &deviceMirror{buildID: "old", size: int64(len(buf)), bufs: [][]byte{buf}}
 	mir.retire()
-	t.Cleanup(func() {
-		retiredMirrors.remove(mir.bufs)
-		_ = unix.Munmap(buf)
-	})
+	t.Cleanup(func() { _ = unix.Munmap(buf) })
 	dst, err = unix.Mmap(-1, 0, page, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_PRIVATE|unix.MAP_ANONYMOUS)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = unix.Munmap(dst) })
@@ -220,12 +198,10 @@ func retiredView(t *testing.T) (view, dst []byte) {
 }
 
 func TestPageFillFromARetiredMirrorFails(t *testing.T) {
+	requirePopulate(t)
 	view, dst := retiredView(t)
 	require.ErrorIs(t, populateSourceForRead(view), unix.EFAULT)
-	// Without MADV_POPULATE_WRITE the fill fails on dst before it reaches the source.
-	if probePopulate() == nil {
-		require.ErrorIs(t, populateCopyGo(dst, view), unix.EFAULT)
-	}
+	require.ErrorIs(t, populateCopyGo(dst, view), unix.EFAULT)
 	var got byte
 	err := RunFaultSafe(context.Background(), func() error {
 		got = view[0]
@@ -243,17 +219,6 @@ func TestPageFillFromAnInaccessibleRangeFails(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = unix.Munmap(buf) })
 	require.ErrorIs(t, populateSourceForRead(buf), unix.EFAULT)
-}
-
-func TestMemAvailableIn(t *testing.T) {
-	t.Parallel()
-	got, err := memAvailableIn("MemTotal:       1000 kB\nMemFree:  10 kB\nMemAvailable:     2048 kB\n")
-	require.NoError(t, err)
-	assert.Equal(t, int64(2048<<10), got)
-	_, err = memAvailableIn("MemTotal: 1000 kB\n")
-	require.Error(t, err)
-	_, err = memAvailableIn("MemAvailable: lots kB\n")
-	require.Error(t, err)
 }
 
 //nolint:paralleltest // replaces the process-wide mirror and its hooks

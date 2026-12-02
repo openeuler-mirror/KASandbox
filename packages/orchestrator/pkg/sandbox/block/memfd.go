@@ -176,10 +176,6 @@ var memfdCopySpliceMax = func() int64 {
 	return 0
 }()
 
-func spliceAllowed(n int64) bool {
-	return memfdCopySplice && (memfdCopySpliceMax == 0 || n <= memfdCopySpliceMax)
-}
-
 type spliceUnboundedKey struct{}
 
 // WithSpliceUnbounded lets a memfd export under ctx splice past E2B_MEMFD_COPY_SPLICE_MAX, for an export the guest
@@ -198,7 +194,6 @@ const splicePipeSize = 1 << 20
 
 var (
 	memfdExportsInFlight atomic.Int64
-	copySplicedLogged    sync.Once
 	copySpliceFailLogged sync.Once
 )
 
@@ -212,9 +207,6 @@ func spliceWriteAt(ctx context.Context, f *os.File, src []byte, off int64) bool 
 
 		return false
 	}
-	copySplicedLogged.Do(func() {
-		logger.L().Info(ctx, "memfd copy through splice", zap.Int("bytes", len(src)))
-	})
 
 	return true
 }
@@ -294,7 +286,7 @@ func copyFromMemfd(ctx context.Context, cache *Cache, memfd *Memfd, dirty *roari
 	if memfdCopySplice && memfdCopySpliceMax > 0 && len(segments) > 0 {
 		n := memfdExportsInFlight.Add(1)
 		defer memfdExportsInFlight.Add(-1)
-		splice = spliceAllowed(n) || (memfdCopySplice && spliceUnbounded(ctx))
+		splice = n <= memfdCopySpliceMax || spliceUnbounded(ctx)
 		if !splice {
 			fallback.Note(ctx, "block.memfd_splice", "busy")
 		}
@@ -345,12 +337,13 @@ func copyFromMemfd(ctx context.Context, cache *Cache, memfd *Memfd, dirty *roari
 // closes the memfd (releasing the hugetlb pages — potentially tens of GB)
 // and reads delegate to the embedded Cache.
 type MemfdCache struct {
-	// cache is set before ready resolves: up front, or by the copy goroutine after the comparison.
-	cache     *Cache
-	blockSize int64
-	cancel    context.CancelFunc
+	cache  *Cache
+	cancel context.CancelFunc
+	done   *utils.SetOnce[struct{}]
+
+	// ready resolves once cache is set: up front, or by the copy goroutine after the comparison.
 	ready     *utils.SetOnce[struct{}]
-	done      *utils.SetOnce[struct{}]
+	blockSize int64
 	// urgent is closed by Expedite; nil unless the copy goroutine skips unchanged blocks.
 	urgent     chan struct{}
 	urgentOnce sync.Once
@@ -449,7 +442,7 @@ func (m *MemfdCache) runSkipCopy(
 	)
 	defer span.End()
 	err := func() error {
-		kept := SkipUnchangedBlocksInBackground(ctx, memfd, base, input.Dirty, m.blockSize, m.urgent)
+		kept := skipUnchangedBlocks(ctx, memfd, base, input.Dirty, m.blockSize, newSkipSlots(skipBlockSlots, skipUrgentSlots, m.urgent))
 		cache, err := NewCache(int64(kept.GetCardinality())*m.blockSize, m.blockSize, filePath, false)
 		if err != nil {
 			logSetOnceErr(ctx, "skip-unchanged metaOut", metaOut.SetError(err))
@@ -508,12 +501,11 @@ func (m *MemfdCache) Wait(ctx context.Context) error {
 }
 
 // Ready reports, without waiting, whether the background copy is over, so that Wait and FileSize return at once.
-func (m *MemfdCache) Ready() bool {
-	if m == nil || m.done == nil {
-		return true
-	}
+func (m *MemfdCache) Ready() bool { return m == nil || resolved(m.done) }
+
+func resolved[T any](s *utils.SetOnce[T]) bool {
 	select {
-	case <-m.done.Done:
+	case <-s.Done:
 		return true
 	default:
 		return false
@@ -836,17 +828,7 @@ func (d *DedupedMemfdCache) Wait(ctx context.Context) (*Cache, error) {
 }
 
 // Ready is MemfdCache.Ready for a deduplicated export.
-func (d *DedupedMemfdCache) Ready() bool {
-	if d == nil || d.done == nil {
-		return true
-	}
-	select {
-	case <-d.done.Done:
-		return true
-	default:
-		return false
-	}
-}
+func (d *DedupedMemfdCache) Ready() bool { return d == nil || resolved(d.done) }
 
 // tryInflightRead fills b from the memfd if inflight serving is active and the
 // drain has not yet finished. Returns ok=false to fall back to the drained

@@ -60,14 +60,6 @@ func setCopySlots(t *testing.T, n int) {
 	t.Cleanup(func() { copySlots = old })
 }
 
-func TestNewCopySlots(t *testing.T) {
-	t.Parallel()
-	for _, v := range []string{"", "0", "-3", "x"} {
-		require.Nil(t, newCopySlots(v), "E2B_UFFD_PREFETCH_COPIERS=%q", v)
-	}
-	require.Equal(t, 8, cap(newCopySlots("8")))
-}
-
 //nolint:paralleltest // replaces the package's copySlots
 func TestCopyWorkersHonourCopySlots(t *testing.T) {
 	setCopySlots(t, 2)
@@ -167,7 +159,7 @@ func (b *busyBackend) WaitSettled(context.Context) {
 }
 
 //nolint:paralleltest // replaces the package's copySlots
-func TestCopyBatchWaitsForABusySandboxWithoutItsSlot(t *testing.T) {
+func TestCopyWorkerWaitsForABusySandboxWithoutItsSlot(t *testing.T) {
 	setCopySlots(t, 1)
 	log, err := logger.NewDevelopmentLogger()
 	require.NoError(t, err)
@@ -175,9 +167,11 @@ func TestCopyBatchWaitsForABusySandboxWithoutItsSlot(t *testing.T) {
 	p := &Prefetcher{logger: log, uffd: b}
 	ctx, cancelRun := context.WithCancel(t.Context())
 	defer cancelRun()
+	copyCh := make(chan prefetchData, 1)
+	copyCh <- prefetchData{offset: 7}
+	close(copyCh)
 	var copied, skipped atomic.Uint64
-	stop := p.copyBatch(ctx, cancelRun, prefetchData{offset: 7}, make(chan prefetchData), &copied, &skipped)
-	require.False(t, stop)
+	p.copyWorker(ctx, cancelRun, copyCh, &copied, &skipped)
 	require.EqualValues(t, 2, b.calls.Load(), "the page is tried again")
 	require.EqualValues(t, 1, b.waits.Load())
 	require.Zero(t, b.slotsInWait.Load(), "the wait holds no copy slot")

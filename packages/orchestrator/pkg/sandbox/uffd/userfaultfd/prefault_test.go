@@ -5,68 +5,23 @@ package userfaultfd
 import (
 	"context"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/require"
 )
 
-func setMinorPrefetchSlots(t *testing.T, n int) {
-	t.Helper()
-	old := minorPrefetchSlots
-	minorPrefetchSlots = nil
-	if n > 0 {
-		minorPrefetchSlots = make(chan struct{}, n)
-	}
-	t.Cleanup(func() { minorPrefetchSlots = old })
-}
-
 //nolint:paralleltest // replaces the package's minorPrefetchSlots
 func TestLockForPrefaultReportsABusySandbox(t *testing.T) {
-	setMinorPrefetchSlots(t, 0)
-	u := &Userfaultfd{}
-	u.settleRequests.Lock()
-	_, err := u.lockForPrefault(WithNodeSlot(context.Background()))
-	require.ErrorIs(t, err, ErrPrefaultBusy)
-	got := make(chan func())
-	go func() {
-		unlock, err := u.lockForPrefault(context.Background())
-		if err == nil {
-			got <- unlock
-		}
-	}()
-	select {
-	case <-got:
-		t.Fatal("took the read lock while the writer holds it")
-	case <-time.After(20 * time.Millisecond):
-	}
-	u.settleRequests.Unlock()
-	(<-got)()
-	unlock, err := u.lockForPrefault(WithNodeSlot(context.Background()))
-	require.NoError(t, err)
-	unlock()
-}
-
-//nolint:paralleltest // replaces the package's minorPrefetchSlots
-func TestLockForPrefaultWaitsWithoutTheMinorSlot(t *testing.T) {
-	setMinorPrefetchSlots(t, 1)
+	old := minorPrefetchSlots
+	t.Cleanup(func() { minorPrefetchSlots = old })
+	minorPrefetchSlots = make(chan struct{}, 1)
 	u := &Userfaultfd{shared: &sharedMemory{}}
 	u.settleRequests.Lock()
-	got := make(chan func())
-	go func() {
-		unlock, err := u.lockForPrefault(context.Background())
-		if err == nil {
-			got <- unlock
-		}
-	}()
-	require.Eventually(t, func() bool { return len(minorPrefetchSlots) == 0 }, time.Second, time.Millisecond)
-	select {
-	case <-got:
-		t.Fatal("took the read lock while the writer holds it")
-	case <-time.After(20 * time.Millisecond):
-	}
-	require.Empty(t, minorPrefetchSlots, "the wait holds no minor slot")
+	_, err := u.lockForPrefault(context.Background())
+	require.ErrorIs(t, err, ErrPrefaultBusy)
+	require.Empty(t, minorPrefetchSlots, "the minor slot is given back")
 	u.settleRequests.Unlock()
-	unlock := <-got
+	unlock, err := u.lockForPrefault(context.Background())
+	require.NoError(t, err)
 	require.Len(t, minorPrefetchSlots, 1, "held while installing")
 	unlock()
 	require.Empty(t, minorPrefetchSlots)
@@ -74,7 +29,7 @@ func TestLockForPrefaultWaitsWithoutTheMinorSlot(t *testing.T) {
 	minorPrefetchSlots <- struct{}{}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	_, err := u.lockForPrefault(ctx)
+	_, err = u.lockForPrefault(ctx)
 	require.ErrorIs(t, err, context.Canceled)
 	<-minorPrefetchSlots
 }

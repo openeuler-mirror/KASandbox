@@ -2977,7 +2977,7 @@ func (s *Sandbox) processMemorySnapshot(ctx context.Context, buildID uuid.UUID, 
 	var skipBase block.ReadonlyDevice
 	if memfd != nil && (!keepMemfdOpen || inPlaceSkipUnchanged) && dedupBase == nil &&
 		s.featureFlags.BoolFlag(ctx, featureflags.MemfdExportSkipUnchangedFlag, sandboxLDContext(s.Runtime, s.Config)) {
-		skipBase = block.WithMirrorView(originalMemfile, s.Template.Files().BuildID)
+		skipBase = block.WrapNodeMirror(originalMemfile, s.Template.Files().BuildID)
 	}
 	memfileDiff, memfileDiffHeader, provMemfileHeader, provMemfileDiff, provMemfileSwapDone, expediteExport, err := pauseProcessMemory(
 		ctx,

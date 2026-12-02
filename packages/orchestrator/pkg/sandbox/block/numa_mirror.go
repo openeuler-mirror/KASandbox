@@ -7,13 +7,12 @@ import (
 	"io"
 	"os"
 	"slices"
-	"strconv"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 	"unsafe"
 
+	"github.com/shirou/gopsutil/v4/mem"
 	"go.uber.org/zap"
 	"golang.org/x/sys/unix"
 
@@ -25,8 +24,7 @@ import (
 // The per-node template mirror (E2B_NUMA_TEMPLATE_MIRROR): one copy of the template's memory per NUMA node, so the
 // page fills of concurrent resumes do not all read through one memory controller.
 var (
-	mirrorOnce    sync.Once
-	mirrorEnabled bool
+	mirrorEnabled = os.Getenv("E2B_NUMA_TEMPLATE_MIRROR") == "1"
 	// One template is mirrored at a time, as most sandboxes of a host share one. The mirror belongs to a build ID, not
 	// a device: a build's memory never changes, so a template evicted and loaded again keeps it.
 	mirrorState   atomic.Pointer[deviceMirror]
@@ -79,10 +77,8 @@ func (mir *deviceMirror) unmap() {
 }
 
 // retire frees a replaced mirror's memory but keeps its range reserved for mirrorUnmapDelay, so nothing else, such as
-// another sandbox's memory, is mapped where an old view points; page fills refuse such views (retiredMirrors).
+// another sandbox's memory, is mapped where an old view points; a page fill from such a view fails with EFAULT.
 func (mir *deviceMirror) retire() {
-	// Listed first: page fills check the list before anything else, and the steps below make the pages unreadable.
-	retiredMirrors.add(mir.bufs)
 	for _, b := range mir.bufs {
 		if b == nil {
 			continue
@@ -104,64 +100,7 @@ func (mir *deviceMirror) retire() {
 			logger.L().Warn(context.Background(), "numa template mirror: retiring a copy", zap.String("build_id", mir.buildID), zap.Error(err))
 		}
 	}
-	time.AfterFunc(mirrorUnmapDelay, func() {
-		mir.unmap()
-		retiredMirrors.remove(mir.bufs)
-	})
-}
-
-// retiredMirrors lists the buffers of retired mirrors still mapped. Every page fill reads it without a lock, so the
-// list is replaced, never changed.
-var retiredMirrors retiredBufs
-
-type retiredBufs struct {
-	mu   sync.Mutex
-	bufs atomic.Pointer[[][]byte]
-}
-
-func (r *retiredBufs) add(bufs [][]byte) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	var next [][]byte
-	if cur := r.bufs.Load(); cur != nil {
-		next = slices.Clone(*cur)
-	}
-	for _, b := range bufs {
-		if b != nil {
-			next = append(next, b)
-		}
-	}
-	r.bufs.Store(&next)
-}
-
-func (r *retiredBufs) remove(bufs [][]byte) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	cur := r.bufs.Load()
-	if cur == nil {
-		return
-	}
-	next := slices.DeleteFunc(slices.Clone(*cur), func(b []byte) bool {
-		return slices.ContainsFunc(bufs, func(x []byte) bool { return len(x) > 0 && &x[0] == &b[0] })
-	})
-	r.bufs.Store(&next)
-}
-
-func (r *retiredBufs) holds(p []byte) bool {
-	cur := r.bufs.Load()
-	if cur == nil || len(*cur) == 0 || len(p) == 0 {
-		return false
-	}
-	start := uintptr(unsafe.Pointer(&p[0]))
-	end := start + uintptr(len(p))
-	for _, b := range *cur {
-		base := uintptr(unsafe.Pointer(&b[0]))
-		if start < base+uintptr(len(b)) && end > base {
-			return true
-		}
-	}
-
-	return false
+	time.AfterFunc(mirrorUnmapDelay, mir.unmap)
 }
 
 func (mir *deviceMirror) copies() int {
@@ -175,31 +114,16 @@ func (mir *deviceMirror) copies() int {
 	return n
 }
 
-// WithMirrorView lets SkipUnchangedBlocks compare against the mirror of buildID, d's build, instead of reading d,
-// while that mirror is ready.
-func WithMirrorView(d ReadonlyDevice, buildID string) ReadonlyDevice {
-	if !numaMirrorEnabled() || d == nil || buildID == "" {
-		return d
-	}
-
-	return &mirrorView{ReadonlyDevice: d, buildID: buildID}
-}
-
-type mirrorView struct {
-	ReadonlyDevice
-
-	buildID string
-}
-
 type mirrorViewer interface {
 	mirrorSlice(off, length int64) ([]byte, bool)
 }
 
-// mirrorSlice returns [off, off+length) of the ready mirror of v's build. Unlike a slice of the device's cache, it
-// cannot SIGBUS on a disk error and stays readable for mirrorReleaseDelay after a swap.
-func (v *mirrorView) mirrorSlice(off, length int64) ([]byte, bool) {
+// mirrorSlice returns [off, off+length) of the ready mirror of m's build, without starting one, so SkipUnchangedBlocks
+// can compare against it instead of reading m. Unlike a slice of the device's cache, it cannot SIGBUS on a disk error
+// and stays readable for mirrorReleaseDelay after a swap.
+func (m *mirroredDevice) mirrorSlice(off, length int64) ([]byte, bool) {
 	mir := mirrorState.Load()
-	if mir == nil || mir.buildID != v.buildID || off < 0 || length <= 0 || off+length > mir.size {
+	if mir == nil || mir.buildID != m.buildID || off < 0 || length <= 0 || off+length > mir.size {
 		return nil, false
 	}
 	buf := []byte(nil)
@@ -231,18 +155,10 @@ func mirrorHolds(p []byte) bool {
 	return false
 }
 
-func numaMirrorEnabled() bool {
-	mirrorOnce.Do(func() {
-		mirrorEnabled = os.Getenv("E2B_NUMA_TEMPLATE_MIRROR") == "1"
-	})
-
-	return mirrorEnabled
-}
-
 // WrapNodeMirror serves reads of d, the memory of build buildID, from node-local copies when the mirror is on. Wrap
 // the templates sandboxes are created from, not snapshots, which are resumed once each.
 func WrapNodeMirror(d ReadonlyDevice, buildID string) ReadonlyDevice {
-	if !numaMirrorEnabled() || d == nil || buildID == "" {
+	if !mirrorEnabled || d == nil || buildID == "" {
 		return d
 	}
 
@@ -320,7 +236,7 @@ func buildMirror(src ReadonlyDevice, buildID string) (*deviceMirror, error) {
 	if err := checkMemoryFor(int64(len(nodes)) * size); err != nil {
 		return nil, err
 	}
-	mir := &deviceMirror{buildID: buildID, size: size, bufs: make([][]byte, nodes[len(nodes)-1]+1)}
+	mir := &deviceMirror{buildID: buildID, size: size, bufs: make([][]byte, slices.Max(nodes)+1)}
 	for _, node := range nodes {
 		buf, err := allocOnNode(size, node)
 		if err != nil {
@@ -362,7 +278,14 @@ var (
 	mirrorPressureEvery   = 10 * time.Second
 	mirrorPressureBackoff = 10 * time.Minute
 	// memAvailable and retireMirrorLater are replaced by tests.
-	memAvailable      = readMemAvailable
+	memAvailable = func() (int64, error) {
+		m, err := mem.VirtualMemory()
+		if err != nil {
+			return 0, err
+		}
+
+		return int64(m.Available), nil
+	}
 	retireMirrorLater = func(mir *deviceMirror) { time.AfterFunc(mirrorReleaseDelay, mir.retire) }
 )
 
@@ -394,32 +317,6 @@ func releaseMirrorUnderPressure(mir *deviceMirror) bool {
 		zap.Duration("no_mirror_for", mirrorPressureBackoff))
 
 	return true
-}
-
-func readMemAvailable() (int64, error) {
-	data, err := os.ReadFile("/proc/meminfo")
-	if err != nil {
-		return 0, err
-	}
-
-	return memAvailableIn(string(data))
-}
-
-func memAvailableIn(meminfo string) (int64, error) {
-	for _, line := range strings.Split(meminfo, "\n") {
-		rest, ok := strings.CutPrefix(line, "MemAvailable:")
-		if !ok {
-			continue
-		}
-		kb, err := strconv.ParseInt(strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(rest), "kB")), 10, 64)
-		if err != nil {
-			return 0, err
-		}
-
-		return kb << 10, nil
-	}
-
-	return 0, errors.New("no MemAvailable in /proc/meminfo")
 }
 
 func fillMirror(src ReadonlyDevice, buf []byte) error {
@@ -488,7 +385,7 @@ func readNodeList(path string) ([]int, error) {
 		return nil, err
 	}
 
-	return parseNodeList(string(data))
+	return numaspread.ParseList(string(data))
 }
 
 func memsAllowed() ([]int, error) {
@@ -498,38 +395,11 @@ func memsAllowed() ([]int, error) {
 	}
 	for _, line := range strings.Split(string(data), "\n") {
 		if rest, ok := strings.CutPrefix(line, "Mems_allowed_list:"); ok {
-			return parseNodeList(rest)
+			return numaspread.ParseList(rest)
 		}
 	}
 
 	return nil, errors.New("no Mems_allowed_list in /proc/self/status")
-}
-
-// parseNodeList parses a kernel list such as "0-3,5", in ascending order.
-func parseNodeList(s string) ([]int, error) {
-	var nodes []int
-	for _, part := range strings.Split(strings.TrimSpace(s), ",") {
-		if part == "" {
-			continue
-		}
-		lo, hi, isRange := strings.Cut(part, "-")
-		first, err := strconv.Atoi(lo)
-		if err != nil {
-			return nil, err
-		}
-		last := first
-		if isRange {
-			if last, err = strconv.Atoi(hi); err != nil {
-				return nil, err
-			}
-		}
-		for n := first; n <= last; n++ {
-			nodes = append(nodes, n)
-		}
-	}
-	slices.Sort(nodes)
-
-	return nodes, nil
 }
 
 func onlineNodes() []int {

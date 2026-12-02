@@ -2,7 +2,6 @@ package block
 
 import (
 	"context"
-	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -33,12 +32,13 @@ func (b *countingBase) ReadAt(ctx context.Context, p []byte, off int64) (int, er
 	return b.baseView.ReadAt(ctx, p, off)
 }
 
-func TestNewSkipBlockSlots(t *testing.T) {
-	t.Parallel()
+func TestEnvSlots(t *testing.T) {
 	for _, v := range []string{"", "0", "-3", "x"} {
-		assert.Nil(t, newSkipBlockSlots(v), "%q", v)
+		t.Setenv("E2B_TEST_SLOTS", v)
+		assert.Nil(t, EnvSlots("E2B_TEST_SLOTS"), "%q", v)
 	}
-	assert.Equal(t, 16, cap(newSkipBlockSlots("16")))
+	t.Setenv("E2B_TEST_SLOTS", "16")
+	assert.Equal(t, 16, cap(EnvSlots("E2B_TEST_SLOTS")))
 }
 
 func TestSkipUnchangedBlocksBoundedAcrossExports(t *testing.T) {
@@ -111,7 +111,7 @@ func TestSkipUnchangedBlocksBoundOnlyInBackground(t *testing.T) { //nolint:paral
 	assert.Equal(t, []uint32{1}, kept.ToArray())
 	bctx, bcancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer bcancel()
-	kept = SkipUnchangedBlocksInBackground(bctx, sliceView(guest), baseView{data: base}, roaring.BitmapOf(0, 1, 2), blockSize, nil)
+	kept = skipUnchangedBlocks(bctx, sliceView(guest), baseView{data: base}, roaring.BitmapOf(0, 1, 2), blockSize, newSkipSlots(skipBlockSlots, skipUrgentSlots, nil))
 	assert.Equal(t, []uint32{0, 1, 2}, kept.ToArray())
 	<-skipBlockSlots
 	assert.Empty(t, skipBlockSlots)
@@ -135,7 +135,7 @@ func TestCompareBlockBoundedUrgentSkipsSlots(t *testing.T) {
 	close(urgent)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	assert.True(t, compareBlockBounded(ctx, testSkipSlots(slots, nil, urgent), func() bool { return true }))
+	assert.True(t, compareBlockBounded(ctx, testSkipSlots(slots, make(chan struct{}, 1), urgent), func() bool { return true }))
 	require.NoError(t, ctx.Err(), "an urgent comparison must not wait for a slot")
 	assert.Len(t, slots, 1, "an urgent comparison takes no slot of the shared ones")
 }
@@ -153,7 +153,7 @@ func TestSkipUnchangedBlocksExpeditedWhileWaiting(t *testing.T) {
 	defer cancel()
 	done := make(chan []uint32, 1)
 	go func() {
-		done <- skipUnchangedBlocks(ctx, sliceView(guest), baseView{data: base}, roaring.BitmapOf(0, 1, 2, 3), blockSize, testSkipSlots(slots, nil, urgent)).ToArray()
+		done <- skipUnchangedBlocks(ctx, sliceView(guest), baseView{data: base}, roaring.BitmapOf(0, 1, 2, 3), blockSize, testSkipSlots(slots, make(chan struct{}, 1), urgent)).ToArray()
 	}()
 	select {
 	case <-done:
@@ -198,11 +198,9 @@ func testSkipSlots(global, urgentPool chan struct{}, urgent <-chan struct{}) *sk
 func TestSkipSlotsPerExport(t *testing.T) {
 	t.Parallel()
 	for n, want := range map[int]int{1: 2, 4: 2, 8: 2, 12: 3, 16: 4, 64: 4} {
-		assert.Equal(t, want, skipSlotsPerExport(make(chan struct{}, n)), "%d slots", n)
+		assert.Equal(t, want, cap(newSkipSlots(make(chan struct{}, n), nil, nil).mine), "%d slots", n)
 	}
 	assert.Nil(t, newSkipSlots(nil, nil, nil))
-	assert.Nil(t, newSkipUrgentSlots(nil))
-	assert.Equal(t, 16, cap(newSkipUrgentSlots(make(chan struct{}, 16))))
 }
 
 func TestSkipUnchangedBlocksHoldAtMostTheExportsShare(t *testing.T) {
@@ -302,11 +300,10 @@ func TestExpeditedComparisonsAreBounded(t *testing.T) {
 	assert.False(t, compareBlockBounded(ctx, testSkipSlots(global, pool, urgent), compare))
 }
 
-func TestHugePagesShortIn(t *testing.T) {
+func TestHugePagesShortOf(t *testing.T) {
 	t.Parallel()
-	const meminfo = "MemTotal: 1000 kB\nHugePages_Total:   %d\nHugePages_Free:    %d\nHugePages_Rsvd:    %d\nHugepagesize: 2048 kB\n"
 	for _, tc := range []struct {
-		total, free, rsvd int
+		total, free, rsvd uint64
 		short             bool
 	}{
 		{0, 0, 0, false},
@@ -316,8 +313,6 @@ func TestHugePagesShortIn(t *testing.T) {
 		{1000, 500, 450, true},
 		{1000, 500, 400, false},
 	} {
-		got := hugePagesShortIn(fmt.Sprintf(meminfo, tc.total, tc.free, tc.rsvd))
-		assert.Equal(t, tc.short, got, "%+v", tc)
+		assert.Equal(t, tc.short, hugePagesShortOf(tc.total, tc.free, tc.rsvd), "%+v", tc)
 	}
-	assert.False(t, hugePagesShortIn(""), "no meminfo")
 }

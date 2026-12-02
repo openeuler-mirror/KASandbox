@@ -11,15 +11,10 @@ import (
 	"time"
 
 	"github.com/RoaringBitmap/roaring/v2"
-	"go.opentelemetry.io/otel"
-	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/metric"
-	"go.uber.org/zap"
+	"github.com/shirou/gopsutil/v4/mem"
 
 	"github.com/e2b-dev/infra/packages/shared/pkg/fallback"
-	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	"github.com/e2b-dev/infra/packages/shared/pkg/numaspread"
-	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
 )
 
 const skipUnchangedWorkers = 8
@@ -28,10 +23,12 @@ const skipUnchangedWorkers = 8
 const skipUnchangedChunk = 256 << 10
 
 // skipBlockSlots bounds the blocks compared at once by all background comparisons; nil is no bound.
-var skipBlockSlots = newSkipBlockSlots(os.Getenv("E2B_SKIP_UNCHANGED_MAX_BLOCKS"))
+var skipBlockSlots = EnvSlots("E2B_SKIP_UNCHANGED_MAX_BLOCKS")
 
-func newSkipBlockSlots(v string) chan struct{} {
-	n, err := strconv.Atoi(v)
+// EnvSlots returns a channel with as many slots as the environment variable name sets, or nil, no bound, when it is
+// not a positive number.
+func EnvSlots(name string) chan struct{} {
+	n, err := strconv.Atoi(os.Getenv(name))
 	if err != nil || n <= 0 {
 		return nil
 	}
@@ -43,19 +40,7 @@ func newSkipBlockSlots(v string) chan struct{} {
 var skipSlotMaxWait = 2 * time.Second
 
 // skipUrgentSlots bounds the expedited comparisons (MemfdCache.Expedite) to as many as skipBlockSlots.
-var skipUrgentSlots = newSkipUrgentSlots(skipBlockSlots)
-
-func newSkipUrgentSlots(global chan struct{}) chan struct{} {
-	if global == nil {
-		return nil
-	}
-
-	return make(chan struct{}, cap(global))
-}
-
-func skipSlotsPerExport(global chan struct{}) int {
-	return min(max(2, cap(global)/4), 4)
-}
+var skipUrgentSlots = make(chan struct{}, cap(skipBlockSlots))
 
 // skipSlots are the slots of one background comparison: per block one of its own and one of global, or one of
 // urgentPool once urgent is closed.
@@ -77,7 +62,7 @@ func newSkipSlots(global, urgentPool chan struct{}, urgent <-chan struct{}) *ski
 	return &skipSlots{
 		global:     global,
 		urgentPool: urgentPool,
-		mine:       make(chan struct{}, skipSlotsPerExport(global)),
+		mine:       make(chan struct{}, min(max(2, cap(global)/4), 4)),
 		urgent:     urgent,
 		maxWait:    skipSlotMaxWait,
 		short:      hugePagesShort,
@@ -149,9 +134,6 @@ func compareBlockBounded(ctx context.Context, s *skipSlots, compare func() bool)
 }
 
 func (s *skipSlots) compareUrgent(ctx context.Context, compare func() bool) bool {
-	if s.urgentPool == nil {
-		return compare()
-	}
 	select {
 	case s.urgentPool <- struct{}{}:
 	case <-ctx.Done():
@@ -168,7 +150,8 @@ var hugePagesShort = func() bool {
 	if last := time.Duration(hugePagesCheckedAt.Load()); last != 0 && now-last < hugePagesCheckEvery {
 		return hugePagesWasShort.Load()
 	}
-	short := hugePagesShortIn(readMeminfo())
+	m, err := mem.VirtualMemory()
+	short := err == nil && hugePagesShortOf(m.HugePagesTotal, m.HugePagesFree, m.HugePagesRsvd)
 	hugePagesWasShort.Store(short)
 	hugePagesCheckedAt.Store(int64(now))
 
@@ -183,62 +166,9 @@ var (
 	hugePagesWasShort  atomic.Bool
 )
 
-func readMeminfo() string {
-	data, err := os.ReadFile("/proc/meminfo")
-	if err != nil {
-		return ""
-	}
-
-	return string(data)
+func hugePagesShortOf(total, free, rsvd uint64) bool {
+	return total > 0 && (int64(free)-int64(rsvd))*10 < int64(total)
 }
-
-func hugePagesShortIn(meminfo string) bool {
-	var total, free, rsvd int64
-	for _, line := range strings.Split(meminfo, "\n") {
-		name, value, ok := strings.Cut(line, ":")
-		if !ok {
-			continue
-		}
-		n, err := strconv.ParseInt(strings.TrimSpace(value), 10, 64)
-		if err != nil {
-			continue
-		}
-		switch name {
-		case "HugePages_Total":
-			total = n
-		case "HugePages_Free":
-			free = n
-		case "HugePages_Rsvd":
-			rsvd = n
-		}
-	}
-	if total <= 0 {
-		return false
-	}
-
-	return (free-rsvd)*10 < total
-}
-
-var _ = utils.Must(otel.Meter("github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/block").
-	Int64ObservableGauge("orchestrator.block.limiter",
-		metric.WithDescription("Bounds of the memory export: used and limit, by name"),
-		metric.WithInt64Callback(func(_ context.Context, o metric.Int64Observer) error {
-			observe := func(name string, used, limit int64) {
-				o.Observe(used, metric.WithAttributes(attribute.String("name", name), attribute.String("state", "used")))
-				o.Observe(limit, metric.WithAttributes(attribute.String("name", name), attribute.String("state", "limit")))
-			}
-			if skipBlockSlots != nil {
-				observe("compare", int64(len(skipBlockSlots)), int64(cap(skipBlockSlots)))
-			}
-			if skipUrgentSlots != nil {
-				observe("compare_expedited", int64(len(skipUrgentSlots)), int64(cap(skipUrgentSlots)))
-			}
-			if memfdCopySplice && memfdCopySpliceMax > 0 {
-				observe("splice_exports", memfdExportsInFlight.Load(), memfdCopySpliceMax)
-			}
-
-			return nil
-		})))
 
 var skipUnchangedBufs = sync.Pool{New: func() any {
 	b := make([]byte, skipUnchangedChunk)
@@ -262,14 +192,7 @@ func SkipUnchangedBlocks(ctx context.Context, guest guestView, base baseReader, 
 	return skipUnchangedBlocks(ctx, guest, base, dirty, blockSize, nil)
 }
 
-// SkipUnchangedBlocksInBackground is SkipUnchangedBlocks for a comparison after the pause has returned, bounded by
-// the slots it shares with the others (skipSlots); it gives up, leaving the rest dirty, rather than queue long.
-func SkipUnchangedBlocksInBackground(ctx context.Context, guest guestView, base baseReader, dirty *roaring.Bitmap, blockSize int64, urgent <-chan struct{}) *roaring.Bitmap {
-	return skipUnchangedBlocks(ctx, guest, base, dirty, blockSize, newSkipSlots(skipBlockSlots, skipUrgentSlots, urgent))
-}
-
 func skipUnchangedBlocks(ctx context.Context, guest guestView, base baseReader, dirty *roaring.Bitmap, blockSize int64, slots *skipSlots) *roaring.Bitmap {
-	start := time.Now()
 	blocks := dirty.ToArray()
 	kept := dirty.Clone()
 	if len(blocks) == 0 || blockSize <= 0 {
@@ -294,21 +217,14 @@ func skipUnchangedBlocks(ctx context.Context, guest guestView, base baseReader, 
 		})
 	}
 	wg.Wait()
-	skipped := 0
 	for j, b := range blocks {
 		if unchanged[j] {
 			kept.Remove(b)
-			skipped++
 		}
 	}
 	if reason := slots.gaveUpReason(); reason != "" {
 		fallback.Note(ctx, "block.skip_unchanged", strings.ReplaceAll(reason, " ", "_"))
 	}
-	logger.L().Info(ctx, "memfd export skipped unchanged blocks",
-		zap.Int("dirty_blocks", len(blocks)),
-		zap.Int("skipped_blocks", skipped),
-		zap.String("gave_up", slots.gaveUpReason()),
-		zap.Duration("duration", time.Since(start)))
 
 	return kept
 }

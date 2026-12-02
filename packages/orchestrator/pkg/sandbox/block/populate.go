@@ -56,13 +56,7 @@ func copyFaultSafe(dst, src []byte) error {
 // populateSourceForRead returns EFAULT for a src the copy would fault on: a read error or a poisoned page of a cache
 // file raises SIGBUS in the copy, while MADV_POPULATE_READ reports it, as UFFDIO_COPY reports a bad source.
 func populateSourceForRead(src []byte) error {
-	if len(src) == 0 {
-		return nil
-	}
-	if retiredMirrors.holds(src) {
-		return unix.EFAULT
-	}
-	if sourceCannotFault(src) {
+	if len(src) == 0 || sourceCannotFault(src) {
 		return nil
 	}
 	pageSize := uintptr(os.Getpagesize())

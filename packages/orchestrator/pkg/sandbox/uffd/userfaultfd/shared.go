@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"sync"
-	"syscall"
 
 	"golang.org/x/sys/unix"
 
@@ -26,8 +25,6 @@ type sharedMemory struct {
 }
 
 func newSharedMemory(fd int, size, pagesize int64) (*sharedMemory, error) {
-	// Without close-on-exec, processes the orchestrator starts would keep the guest memory; not every caller sets it.
-	syscall.CloseOnExec(fd)
 	data, err := unix.Mmap(fd, 0, int(size), unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED|unix.MAP_NORESERVE)
 	if err != nil {
 		return nil, fmt.Errorf("failed to map shared guest memory: %w", err)
