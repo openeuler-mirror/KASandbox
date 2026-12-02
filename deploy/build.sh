@@ -204,6 +204,35 @@ install_nomad() {
 }
 
 install_docker() {
+    local docker_version="25.0.5" docker_min_version="20.10.10"
+    local installed_version="" install_reply=""
+    # 检查本机守护进程版本，避免将客户端版本当作 Docker 服务版本。
+    # 不依赖服务运行状态，已安装但未启动时也可跳过重复安装。
+    if [ "$(systemctl show --property=LoadState --value docker.service 2>/dev/null)" = "loaded" ]; then
+        installed_version=$(dockerd --version 2>/dev/null | awk '
+            $1 == "Docker" && $2 == "version" { sub(/,$/, "", $3); print $3 }
+        ')
+        if [[ "$installed_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] &&
+            [ "$(printf '%s\n' "$docker_min_version" "$installed_version" | sort -V | head -n 1)" = "$docker_min_version" ]; then
+            info "Docker 服务已存在，版本 $installed_version 满足最低版本 $docker_min_version，跳过 Docker 和 Docker Compose 安装。"
+            return 0
+        fi
+        info "Docker 服务已存在，当前版本：${installed_version:-无法读取}，最低版本：$docker_min_version。"
+    fi
+
+    warn "安装 Docker $docker_version 和 Docker Compose 将覆盖 /usr/bin 下 Docker、containerd、runc 等同名文件，完成后会重启 Docker 服务。"
+    printf '是否安装 Docker 和 Docker Compose？[y/N] '
+    read -r install_reply || install_reply=""
+    case "$install_reply" in
+        y|Y|[Yy][Ee][Ss]) ;;
+        *)
+            info "已跳过 Docker 和 Docker Compose 安装。"
+            warn "如需升级，请使用系统包管理器或官方安装包手动升级 Docker、Docker Compose 及相关运行时，并确认与现有容器/Kubernetes 兼容。"
+            info "继续部署前，请确认 docker info 和 docker-compose --version 均可正常执行。"
+            return 0
+            ;;
+    esac
+
     info "开始安装 Docker..."
     # 本机可能尚无任何容器运行时（--deploy docker 场景），docker 由本函数自行安装
     DOCKER_CMD="${DOCKER_CMD:-docker}"
@@ -227,7 +256,7 @@ install_docker() {
     esac
 
     # 3. 校验依赖文件齐全
-    if [ ! -f "$DEP_DIR/$compose_file" ] || [ ! -f "$DEP_DIR/docker-25.0.5.tgz" ]; then
+    if [ ! -f "$DEP_DIR/$compose_file" ] || [ ! -f "$DEP_DIR/docker-$docker_version.tgz" ]; then
         error "Docker 依赖文件缺失，请检查 $DEP_DIR 目录"
     fi
 
@@ -236,7 +265,7 @@ install_docker() {
     chmod +x /usr/local/bin/docker-compose || error "添加 docker-compose 执行权限失败"
 
     # 5. 解压并安装 docker 二进制
-    tar -xzf "$DEP_DIR/docker-25.0.5.tgz" -C "$DEP_DIR" || error "解压 docker 包失败"
+    tar -xzf "$DEP_DIR/docker-$docker_version.tgz" -C "$DEP_DIR" || error "解压 docker 包失败"
     cp -f "$DEP_DIR/docker/"* /usr/bin/ || error "复制 docker 二进制文件失败"
     rm -rf "$DEP_DIR/docker" || true  # 清理解压残留
 
@@ -1776,7 +1805,6 @@ deploy_component() {
         docker)
             info "单独部署 Docker & Docker Compose..."
             install_docker
-            success "Docker & Docker Compose 部署完成"
             ;;
         harbor)
             info "单独部署 Harbor..."
