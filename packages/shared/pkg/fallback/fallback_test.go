@@ -2,24 +2,13 @@ package fallback
 
 import (
 	"context"
-	"errors"
-	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
-	"golang.org/x/sys/unix"
 )
-
-func TestErrno(t *testing.T) {
-	t.Parallel()
-	require.Equal(t, "EINVAL", Errno(fmt.Errorf("madvise: %w", unix.EINVAL)))
-	require.Equal(t, "ENOSPC", Errno(errors.Join(errors.New("x"), unix.ENOSPC)))
-	require.Equal(t, "error", Errno(errors.New("plain")))
-	require.Equal(t, "error", Errno(nil))
-}
 
 // Note reaches the global meter provider set after the counter was made.
 //

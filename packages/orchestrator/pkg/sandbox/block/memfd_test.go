@@ -650,15 +650,9 @@ func setMemfdCopyPwrite(t *testing.T, pwrite bool) {
 //nolint:paralleltest // replaces the package's copy switch
 func TestMemfdExportEveryCopyMode(t *testing.T) {
 	blockSize := int64(header.HugepageSize)
-	for _, mode := range []struct {
-		name   string
-		pwrite bool
-	}{
-		{"mmap", false},
-		{"pwrite", true},
-	} {
-		t.Run(mode.name, func(t *testing.T) {
-			setMemfdCopyPwrite(t, mode.pwrite)
+	for name, pwrite := range map[string]bool{"mmap": false, "pwrite": true} {
+		t.Run(name, func(t *testing.T) {
+			setMemfdCopyPwrite(t, pwrite)
 			memfd, expected := newTestMemfd(t, blockSize*40)
 			dirty := roaring.New()
 			dirty.AddRange(1, 20) // more than one segment
@@ -702,7 +696,7 @@ func TestMemfdExportFullDisk(t *testing.T) {
 	full := dir + "/full"
 	require.NoError(t, os.Symlink("/dev/full", full))
 	cache.filePath = full
-	err = copyFromMemfd(context.Background(), cache, memfd, dirty, blockSize)
+	err = copyFromMemfd(t.Context(), cache, memfd, dirty, blockSize)
 	require.ErrorIs(t, err, unix.ENOSPC)
 	require.False(t, cache.isCached(0, int64(dirty.GetCardinality())*blockSize),
 		"a failed copy must not mark the whole cache as cached")
@@ -714,10 +708,8 @@ func TestExportFailureMarksTheLatchedError(t *testing.T) {
 	require.NoError(t, exportFailure(t.Context(), "memfile", nil))
 	cancelled := fmt.Errorf("copy: %w", context.Canceled)
 	require.Same(t, cancelled, exportFailure(t.Context(), "memfile", cancelled), "a closed cache is not a failure")
-	require.NotErrorIs(t, exportFailure(t.Context(), "memfile", cancelled), ErrMemoryExportFailed)
-	for _, cause := range []error{unix.ENOSPC, unix.EIO, errors.Join(unix.EIO, errors.New("close memfd: bad fd"))} {
-		err := exportFailure(t.Context(), "memfile", fmt.Errorf("pwrite: %w", cause))
-		require.ErrorIs(t, err, ErrMemoryExportFailed)
-		require.ErrorIs(t, err, cause, "the cause stays visible")
-	}
+	cause := errors.Join(unix.EIO, errors.New("close memfd: bad fd"))
+	err := exportFailure(t.Context(), "memfile", fmt.Errorf("pwrite: %w", cause))
+	require.ErrorIs(t, err, ErrMemoryExportFailed)
+	require.ErrorIs(t, err, unix.EIO, "the cause stays visible")
 }

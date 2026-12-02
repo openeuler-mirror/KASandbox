@@ -32,6 +32,51 @@ func busyOf(nodes ...int) map[int]*atomic.Int32 {
 	return m
 }
 
+// twoNodes activates nodes 0 and 1, both on CPU 0; node 0 exists on every Linux host.
+func twoNodes(t *testing.T) *placement {
+	t.Helper()
+	var one unix.CPUSet
+	one.Set(0)
+	p := &placement{nodes: []int{0, 1}, cpus: map[int]*unix.CPUSet{0: &one, 1: &one}, busy: busyOf(0, 1)}
+	usePlacement(t, p)
+
+	return p
+}
+
+func home(node int) context.Context {
+	return Home{node: node, set: true}.With(context.Background())
+}
+
+func affinity(t *testing.T) unix.CPUSet {
+	t.Helper()
+	var set unix.CPUSet
+	assert.NoError(t, unix.SchedGetaffinity(0, &set))
+
+	return set
+}
+
+func mempolicy(t *testing.T) (int, uint64) {
+	t.Helper()
+	var mode int32
+	var mask uint64
+	_, _, errno := unix.Syscall6(unix.SYS_GET_MEMPOLICY, uintptr(unsafe.Pointer(&mode)), uintptr(unsafe.Pointer(&mask)), 65, 0, 0, 0)
+	assert.Zero(t, errno)
+
+	return int(mode), mask
+}
+
+// onLockedThread runs f on one thread, so f reads the affinity and policy of the thread Pin or Prefer changed.
+func onLockedThread(f func()) {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		f()
+	}()
+	<-done
+}
+
 func writeNode(t *testing.T, root string, node, cpulist string) {
 	t.Helper()
 	dir := filepath.Join(root, "node"+node)
@@ -60,18 +105,10 @@ func TestLoadKeepsNodesWithAllowedCPUs(t *testing.T) {
 	assert.Equal(t, 1, p.cpus[10].Count())
 	assert.Nil(t, p.cpus[2])
 	assert.Len(t, p.busy, 3)
-	assert.Nil(t, p.busy[2])
-}
-
-func TestLoadNeedsTwoNodes(t *testing.T) {
-	t.Parallel()
-	root := t.TempDir()
-	writeNode(t, root, "0", "0-3")
-	writeNode(t, root, "1", "4-7")
-	var allowed unix.CPUSet
+	allowed.Zero()
 	allowed.Set(2)
-	_, err := load(root, &allowed)
-	require.Error(t, err)
+	_, err = load(root, &allowed)
+	require.Error(t, err, "one node is nothing to spread over")
 }
 
 func TestParseList(t *testing.T) {
@@ -83,30 +120,35 @@ func TestParseList(t *testing.T) {
 	require.Error(t, err)
 }
 
-func TestHomeZeroValueNamesNoNode(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	assert.Equal(t, ctx, Home{}.With(ctx))
+// The tests below swap the package's active placement, so they do not run in parallel.
+
+func TestNoHome(t *testing.T) {
+	ctx := t.Context()
+	assert.Equal(t, ctx, Home{}.With(ctx), "the zero Home names no node")
 	_, ok := From(ctx)
 	assert.False(t, ok)
-	node, ok := From(Home{node: 3, set: true}.With(ctx))
+	node, ok := From(home(3))
 	assert.True(t, ok)
 	assert.Equal(t, 3, node)
+	usePlacement(t, nil)
+	_, ok = From(HomeFor("a").With(ctx))
+	assert.False(t, ok, "spreading is off")
+	Pin(home(0))()
+	onLockedThread(func() {
+		undo := Prefer(home(0))
+		mode, _ := mempolicy(t)
+		assert.Equal(t, mpolDefault, mode)
+		undo()
+	})
 }
-
-// The tests below swap the package's active placement, so they do not run in parallel.
 
 func TestHomeForTakesNodesInTurnAndKeepsThem(t *testing.T) {
 	usePlacement(t, &placement{nodes: []int{0, 1, 3}, cpus: map[int]*unix.CPUSet{}, homes: map[string]int{}})
-	home := func(id string) int {
-		node, ok := From(HomeFor(id).With(t.Context()))
-		require.True(t, ok)
-
-		return node
-	}
 	var got []int
 	for _, id := range []string{"a", "b", "c", "d", "b", "e", "a"} {
-		got = append(got, home(id))
+		node, ok := From(HomeFor(id).With(t.Context()))
+		require.True(t, ok)
+		got = append(got, node)
 	}
 	assert.Equal(t, []int{0, 1, 3, 0, 1, 1, 0}, got)
 }
@@ -120,14 +162,6 @@ func TestHomeForForgetsAllWhenFull(t *testing.T) {
 	require.Len(t, p.homes, maxHomes)
 	HomeFor("new")
 	assert.Len(t, p.homes, 1)
-}
-
-func TestHomeForOffNamesNoNode(t *testing.T) {
-	usePlacement(t, nil)
-	_, ok := From(HomeFor("a").With(t.Context()))
-	assert.False(t, ok)
-	unpin := Pin(Home{node: 0, set: true}.With(context.Background()))
-	unpin()
 }
 
 func TestPinBindsThreadAndRestores(t *testing.T) {
@@ -148,193 +182,86 @@ func TestPinBindsThreadAndRestores(t *testing.T) {
 	usePlacement(t, p)
 	// A copy for a sandbox at home on node 1 is in progress.
 	p.busy[1].Add(1)
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		// Stay on one thread across the unpin, so the mask read afterwards is the one Pin changed.
-		runtime.LockOSThread()
-		defer runtime.UnlockOSThread()
-		var before unix.CPUSet
-		assert.NoError(t, unix.SchedGetaffinity(0, &before))
-		unpin := Pin(Home{node: 0, set: true}.With(context.Background()))
-		var during unix.CPUSet
-		assert.NoError(t, unix.SchedGetaffinity(0, &during))
-		assert.Equal(t, one, during)
+	onLockedThread(func() {
+		before := affinity(t)
+		unpin := Pin(home(0))
+		assert.Equal(t, one, affinity(t))
 		assert.Equal(t, int32(1), p.busy[0].Load())
-		inner := Pin(Home{node: 0, set: true}.With(context.Background()))
-		inner()
-		var afterInner unix.CPUSet
-		assert.NoError(t, unix.SchedGetaffinity(0, &afterInner))
-		assert.Equal(t, one, afterInner)
+		Pin(home(0))()
+		assert.Equal(t, one, affinity(t), "an inner Pin keeps the outer binding")
 		unpin()
-		var after unix.CPUSet
-		assert.NoError(t, unix.SchedGetaffinity(0, &after))
-		assert.Equal(t, before, after)
+		assert.Equal(t, before, affinity(t))
 		assert.Equal(t, int32(0), p.busy[0].Load())
-	}()
-	<-done
+	})
 }
 
-func TestPinAloneCountsButLeavesThreadAlone(t *testing.T) {
-	var one unix.CPUSet
-	one.Set(0)
-	p := &placement{nodes: []int{0, 1}, cpus: map[int]*unix.CPUSet{0: &one, 1: &one}, busy: busyOf(0, 1)}
-	usePlacement(t, p)
-	p.busy[0].Add(1)
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		runtime.LockOSThread()
-		defer runtime.UnlockOSThread()
-		var before, during unix.CPUSet
-		assert.NoError(t, unix.SchedGetaffinity(0, &before))
-		unpin := Pin(Home{node: 0, set: true}.With(context.Background()))
-		assert.NoError(t, unix.SchedGetaffinity(0, &during))
-		assert.Equal(t, before, during)
+func TestPinLeavesThreadAlone(t *testing.T) {
+	p := twoNodes(t)
+	onLockedThread(func() {
+		before := affinity(t)
+		// Only its own node busy: the copy is counted, the thread not bound.
+		p.busy[0].Add(1)
+		unpin := Pin(home(0))
+		assert.Equal(t, before, affinity(t))
 		assert.Equal(t, int32(2), p.busy[0].Load())
 		unpin()
 		assert.Equal(t, int32(1), p.busy[0].Load())
-	}()
-	<-done
+		// Another node busy, but a detached copy, no home, or one the placement does not know.
+		p.busy[1].Add(1)
+		unpin = Pin(Detached(home(0)))
+		assert.Equal(t, before, affinity(t))
+		assert.Equal(t, int32(2), p.busy[0].Load(), "a detached copy still counts")
+		unpin()
+		for _, ctx := range []context.Context{t.Context(), home(7)} {
+			none := Pin(ctx)
+			assert.Equal(t, before, affinity(t))
+			none()
+		}
+	})
 }
 
 func TestSpreadingOnlyWhileOtherNodesBusy(t *testing.T) {
 	p := &placement{nodes: []int{0, 1, 2}, cpus: map[int]*unix.CPUSet{}, busy: busyOf(0, 1, 2)}
 	usePlacement(t, p)
-	ctx := Home{node: 1, set: true}.With(context.Background())
-	_, ok := Spreading(ctx)
+	_, ok := Spreading(home(1))
 	assert.False(t, ok, "nothing busy")
 	p.busy[1].Add(1)
-	_, ok = Spreading(ctx)
+	_, ok = Spreading(home(1))
 	assert.False(t, ok, "only its own node busy")
 	p.busy[2].Add(1)
-	node, ok := Spreading(ctx)
+	node, ok := Spreading(home(1))
 	assert.True(t, ok)
 	assert.Equal(t, 1, node)
-	_, ok = Spreading(context.Background())
+	_, ok = Spreading(Detached(home(1)))
+	assert.False(t, ok, "detached")
+	_, ok = Spreading(t.Context())
 	assert.False(t, ok, "no home")
-	_, ok = Spreading(Home{node: 5, set: true}.With(context.Background()))
+	_, ok = Spreading(home(5))
 	assert.False(t, ok, "a node the placement does not know")
 }
 
-func TestDetachedCountsButNeverBindsOrPrefers(t *testing.T) {
-	var one unix.CPUSet
-	one.Set(0)
-	// Node 0 exists on every Linux host; node 1 busy makes Pin bind to it unless ctx is Detached.
-	p := &placement{nodes: []int{0, 1}, cpus: map[int]*unix.CPUSet{0: &one, 1: &one}, busy: busyOf(0, 1)}
-	usePlacement(t, p)
-	p.busy[1].Add(1)
-	ctx := Detached(Home{node: 0, set: true}.With(context.Background()))
-	_, ok := Spreading(ctx)
-	assert.False(t, ok)
-	onLockedThread(func() {
-		var before, during unix.CPUSet
-		assert.NoError(t, unix.SchedGetaffinity(0, &before))
-		unpin := Pin(ctx)
-		assert.NoError(t, unix.SchedGetaffinity(0, &during))
-		assert.Equal(t, before, during)
-		assert.Equal(t, int32(1), p.busy[0].Load(), "a detached copy still counts")
-		unpin()
-		assert.Equal(t, int32(0), p.busy[0].Load())
-		undo := Prefer(ctx)
-		mode, _ := mempolicy(t)
-		assert.Equal(t, mpolDefault, mode)
-		undo()
-	})
-}
-
-func TestPinWithoutHomeLeavesThreadAlone(t *testing.T) {
-	var one unix.CPUSet
-	one.Set(0)
-	p := &placement{nodes: []int{0, 1}, cpus: map[int]*unix.CPUSet{0: &one, 1: &one}, busy: busyOf(0, 1)}
-	usePlacement(t, p)
-	p.busy[1].Add(1)
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		runtime.LockOSThread()
-		defer runtime.UnlockOSThread()
-		var before, during unix.CPUSet
-		assert.NoError(t, unix.SchedGetaffinity(0, &before))
-		unpin := Pin(context.Background())
-		assert.NoError(t, unix.SchedGetaffinity(0, &during))
-		unpin()
-		assert.Equal(t, before, during)
-		unpin = Pin(Home{node: 7, set: true}.With(context.Background()))
-		assert.NoError(t, unix.SchedGetaffinity(0, &during))
-		unpin()
-		assert.Equal(t, before, during)
-	}()
-	<-done
-}
-
-func mempolicy(t *testing.T) (int, uint64) {
-	t.Helper()
-	var mode int32
-	var mask uint64
-	_, _, errno := unix.Syscall6(unix.SYS_GET_MEMPOLICY, uintptr(unsafe.Pointer(&mode)), uintptr(unsafe.Pointer(&mask)), 65, 0, 0, 0)
-	assert.Zero(t, errno)
-
-	return int(mode), mask
-}
-
-func onLockedThread(f func()) {
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		runtime.LockOSThread()
-		defer runtime.UnlockOSThread()
-		f()
-	}()
-	<-done
-}
-
 func TestPreferSetsHomeNodeAndRestores(t *testing.T) {
-	var one unix.CPUSet
-	one.Set(0)
-	// Node 0 exists on every Linux host; with nothing busy Pin would bind nothing, but Prefer applies.
-	p := &placement{nodes: []int{0, 1}, cpus: map[int]*unix.CPUSet{0: &one, 1: &one}, busy: busyOf(0, 1)}
-	usePlacement(t, p)
+	// With nothing busy Pin would bind nothing, but Prefer applies.
+	p := twoNodes(t)
 	onLockedThread(func() {
 		mode, _ := mempolicy(t)
 		assert.Equal(t, mpolDefault, mode)
-		var before, during unix.CPUSet
-		assert.NoError(t, unix.SchedGetaffinity(0, &before))
-		undo := Prefer(Home{node: 0, set: true}.With(context.Background()))
+		before := affinity(t)
+		undo := Prefer(home(0))
 		mode, mask := mempolicy(t)
 		assert.Equal(t, mpolPreferred, mode)
 		assert.Equal(t, uint64(1), mask)
-		assert.NoError(t, unix.SchedGetaffinity(0, &during))
-		assert.Equal(t, before, during, "Prefer does not move the thread")
+		assert.Equal(t, before, affinity(t), "Prefer does not move the thread")
 		assert.Equal(t, int32(0), p.busy[0].Load(), "Prefer counts no copy")
 		undo()
 		mode, _ = mempolicy(t)
 		assert.Equal(t, mpolDefault, mode)
-	})
-}
-
-func TestPreferWithoutHomeDoesNothing(t *testing.T) {
-	var one unix.CPUSet
-	one.Set(0)
-	usePlacement(t, &placement{nodes: []int{0, 1}, cpus: map[int]*unix.CPUSet{0: &one, 1: &one}, busy: busyOf(0, 1)})
-	onLockedThread(func() {
-		undo := Prefer(context.Background())
-		mode, _ := mempolicy(t)
-		assert.Equal(t, mpolDefault, mode, "no home")
-		undo()
-		undo = Prefer(Home{node: 7, set: true}.With(context.Background()))
-		mode, _ = mempolicy(t)
-		assert.Equal(t, mpolDefault, mode, "a node the placement does not know")
-		undo()
-	})
-}
-
-func TestPreferOffDoesNothing(t *testing.T) {
-	usePlacement(t, nil)
-	onLockedThread(func() {
-		undo := Prefer(Home{node: 0, set: true}.With(context.Background()))
-		mode, _ := mempolicy(t)
-		assert.Equal(t, mpolDefault, mode)
-		undo()
+		// A detached copy, no home, or one the placement does not know.
+		for _, ctx := range []context.Context{Detached(home(0)), t.Context(), home(7)} {
+			none := Prefer(ctx)
+			m, _ := mempolicy(t)
+			assert.Equal(t, mpolDefault, m)
+			none()
+		}
 	})
 }

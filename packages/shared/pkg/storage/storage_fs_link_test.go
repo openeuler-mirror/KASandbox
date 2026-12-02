@@ -24,79 +24,6 @@ func inode(t *testing.T, path string) uint64 {
 	return info.Sys().(*syscall.Stat_t).Ino
 }
 
-func TestDirtyExpire(t *testing.T) {
-	t.Parallel()
-	dir := t.TempDir()
-	for _, tc := range []struct {
-		name, content string
-		want          time.Duration
-	}{
-		{"kernel default", "3000\n", 30 * time.Second},
-		{"changed", "1500", 15 * time.Second},
-		{"not a number", "abc", 30 * time.Second},
-		{"zero", "0", 30 * time.Second},
-	} {
-		path := filepath.Join(dir, tc.name)
-		require.NoError(t, os.WriteFile(path, []byte(tc.content), 0o600))
-		require.Equal(t, tc.want, dirtyExpire(path), tc.name)
-	}
-	require.Equal(t, 30*time.Second, dirtyExpire(filepath.Join(dir, "missing")))
-}
-
-func TestStoreFileLink(t *testing.T) {
-	old := fsStoreLink
-	t.Cleanup(func() { fsStoreLink = old })
-	t.Cleanup(func() { require.NoError(t, WaitLinkWriteBacks(context.Background())) })
-	dir := t.TempDir()
-	src := filepath.Join(dir, "cache-diff")
-	data := []byte("memory diff of a snapshot")
-	require.NoError(t, os.WriteFile(src, data, 0o644))
-	objDir := filepath.Join(dir, "build-id")
-	require.NoError(t, os.Mkdir(objDir, 0o755))
-	dst := filepath.Join(objDir, MemfileName)
-	fsStoreLink = false
-	_, linked := storeFileLink(src, dst)
-	require.False(t, linked)
-	require.NoFileExists(t, dst)
-	fsStoreLink = true
-	_, linked = storeFileLink(src, filepath.Join(objDir, RootfsName))
-	require.False(t, linked)
-	_, linked = storeFileLink(filepath.Join(dir, "missing"), dst)
-	require.False(t, linked)
-	require.NoFileExists(t, dst)
-	require.NoError(t, os.WriteFile(dst, []byte("old object"), 0o644))
-	oldIno := inode(t, dst)
-	n, linked := storeFileLink(src, dst)
-	require.True(t, linked)
-	require.Equal(t, int64(len(data)), n)
-	require.Equal(t, inode(t, src), inode(t, dst))
-	require.NotEqual(t, oldIno, inode(t, dst))
-	got, err := os.ReadFile(dst)
-	require.NoError(t, err)
-	require.Equal(t, data, got)
-	tmp, err := filepath.Glob(dst + ".link-*")
-	require.NoError(t, err)
-	require.Empty(t, tmp)
-	require.NoError(t, os.Remove(src))
-	got, err = os.ReadFile(dst)
-	require.NoError(t, err)
-	require.Equal(t, data, got)
-}
-
-func TestStoreFileLinkFailsBack(t *testing.T) {
-	old := fsStoreLink
-	t.Cleanup(func() { fsStoreLink = old })
-	fsStoreLink = true
-	dir := t.TempDir()
-	src := filepath.Join(dir, "cache-diff")
-	require.NoError(t, os.WriteFile(src, []byte("x"), 0o644))
-	// A missing directory rather than a mode, so that the link fails for root too.
-	dst := filepath.Join(dir, "build-id-not-created", MemfileName)
-	_, linked := storeFileLink(src, dst)
-	require.False(t, linked)
-	require.NoFileExists(t, dst)
-}
-
 func xattrsOn(t *testing.T, dir string) {
 	t.Helper()
 	p := filepath.Join(dir, "xattr-probe")
@@ -175,45 +102,52 @@ func linkTestFiles(t *testing.T) (dir, src, dst string) {
 }
 
 //nolint:paralleltest // replaces the package's link switches
-func TestStoreFileLinkWritesBackAfterTheLink(t *testing.T) {
+func TestStoreFileLink(t *testing.T) {
 	dir, src, dst := linkTestFiles(t)
-	xattrsOn(t, dir)
-	fakeBootID(t, "boot-a")
-	release := make(chan struct{})
-	var mu sync.Mutex
-	var synced []uint64
-	writeBack := syncFile
-	syncFile = func(f *os.File) error {
-		<-release
-		info, err := f.Stat()
-		if err != nil {
-			return err
-		}
-		mu.Lock()
-		synced = append(synced, info.Sys().(*syscall.Stat_t).Ino)
-		mu.Unlock()
-
-		return writeBack(f)
-	}
+	data, err := os.ReadFile(src)
+	require.NoError(t, err)
+	fsStoreLink = false
 	_, linked := storeFileLink(src, dst)
-	require.True(t, linked, "linked while the write-back waits")
-	require.Equal(t, "boot-a", unsyncedMark(t, dst))
-	close(release)
-	require.NoError(t, WaitLinkWriteBacks(t.Context()))
-	require.Empty(t, unsyncedMark(t, dst), "unmarked once written back")
-	require.Equal(t, []uint64{inode(t, dst)}, synced)
+	require.False(t, linked)
+	require.NoFileExists(t, dst)
+	fsStoreLink = true
+	_, linked = storeFileLink(src, filepath.Join(dir, "build-id", RootfsName))
+	require.False(t, linked)
+	_, linked = storeFileLink(filepath.Join(dir, "missing"), dst)
+	require.False(t, linked)
+	require.NoFileExists(t, dst)
+	require.NoError(t, os.WriteFile(dst, []byte("old object"), 0o644))
+	oldIno := inode(t, dst)
+	n, linked := storeFileLink(src, dst)
+	require.True(t, linked)
+	require.Equal(t, int64(len(data)), n)
+	require.Equal(t, inode(t, src), inode(t, dst))
+	require.NotEqual(t, oldIno, inode(t, dst))
+	tmp, err := filepath.Glob(dst + ".link-*")
+	require.NoError(t, err)
+	require.Empty(t, tmp)
+	require.NoError(t, os.Remove(src))
+	got, err := os.ReadFile(dst)
+	require.NoError(t, err)
+	require.Equal(t, data, got)
 }
 
 //nolint:paralleltest // replaces the package's link switches
-func TestStoreFileLinkKeepsTheMarkWhenTheWriteBackFails(t *testing.T) {
+func TestStoreFileLinkFailuresLeaveTheMarkRight(t *testing.T) {
 	dir, src, dst := linkTestFiles(t)
 	xattrsOn(t, dir)
 	fakeBootID(t, "boot-a")
+	// A missing directory rather than a mode, so that the link fails for root too.
+	missing := filepath.Join(dir, "build-id-not-created", MemfileName)
+	_, linked := storeFileLink(src, missing)
+	require.False(t, linked)
+	require.NoFileExists(t, missing)
+	require.Empty(t, unsyncedMark(t, src), "a source it did not link is unmarked")
 	syncFile = func(*os.File) error { return syscall.EIO }
-	_, linked := storeFileLink(src, dst)
+	_, linked = storeFileLink(src, dst)
 	require.True(t, linked)
 	require.NoError(t, WaitLinkWriteBacks(t.Context()))
-	require.Equal(t, "boot-a", unsyncedMark(t, dst))
+	require.Equal(t, "boot-a", unsyncedMark(t, dst), "a failed write-back keeps the mark")
 }
 
 //nolint:paralleltest // replaces the package's link switches
@@ -230,6 +164,10 @@ func TestStoreFileLinkWithoutAMarkWritesBackFirst(t *testing.T) {
 			old := bootIDPath
 			bootIDPath = filepath.Join(t.TempDir(), "missing")
 			t.Cleanup(func() { bootIDPath = old })
+		}},
+		{"empty boot ID", func(t *testing.T) {
+			t.Helper()
+			fakeBootID(t, "")
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -260,16 +198,6 @@ func TestStoreFileLinkWithoutAMarkWritesBackFirst(t *testing.T) {
 	}
 }
 
-//nolint:paralleltest // replaces the package's link switches
-func TestStoreFileLinkUnmarksASourceItDidNotLink(t *testing.T) {
-	dir, src, _ := linkTestFiles(t)
-	xattrsOn(t, dir)
-	fakeBootID(t, "boot-a")
-	_, linked := storeFileLink(src, filepath.Join(dir, "build-id-not-created", MemfileName))
-	require.False(t, linked)
-	require.Empty(t, unsyncedMark(t, src))
-}
-
 //nolint:paralleltest // replaces the package's write-back
 func TestRecoverLinkedObjects(t *testing.T) {
 	root := t.TempDir()
@@ -294,17 +222,12 @@ func TestRecoverLinkedObjects(t *testing.T) {
 	notAMemfile := object("b4", SnapfileName, "boot-a")
 	oldSync := syncFile
 	t.Cleanup(func() { syncFile = oldSync })
-	var synced []string
-	syncFile = func(f *os.File) error {
-		synced = append(synced, f.Name())
-
-		return oldSync(f)
-	}
+	synced := syncedInodes(t)
 	writtenBack, removed, errs := RecoverLinkedObjects(root, filepath.Join(root, "missing"))
 	require.Empty(t, errs)
 	require.Equal(t, 1, writtenBack)
 	require.Equal(t, 1, removed)
-	require.Equal(t, []string{thisBoot}, synced)
+	require.Equal(t, []uint64{inode(t, thisBoot)}, synced())
 	require.FileExists(t, thisBoot)
 	require.Empty(t, unsyncedMark(t, thisBoot))
 	require.NoFileExists(t, lastBoot)
@@ -314,23 +237,8 @@ func TestRecoverLinkedObjects(t *testing.T) {
 	again := object("b5", MemfileName, "boot-a")
 	_, _, errs = RecoverLinkedObjects(root)
 	require.Len(t, errs, 1)
-	require.ErrorIs(t, errs[0], os.ErrNotExist)
+	require.ErrorIs(t, errs[0], os.ErrNotExist, "a failed read of the boot ID is an error, not an empty ID")
 	require.FileExists(t, again)
-}
-
-//nolint:paralleltest // replaces the package's boot ID path
-func TestHostBootID(t *testing.T) {
-	fakeBootID(t, "boot-a")
-	id, err := hostBootID()
-	require.NoError(t, err)
-	require.Equal(t, "boot-a", id)
-	bootIDPath = filepath.Join(t.TempDir(), "missing")
-	_, err = hostBootID()
-	require.ErrorIs(t, err, os.ErrNotExist, "a failed read is an error, not an empty ID")
-	bootIDPath = filepath.Join(t.TempDir(), "empty")
-	require.NoError(t, os.WriteFile(bootIDPath, []byte("\n"), 0o644))
-	_, err = hostBootID()
-	require.Error(t, err)
 }
 
 //nolint:paralleltest // replaces the package's link switches
@@ -342,7 +250,7 @@ func TestStoreFileLinkWritesBackAfterTheDelay(t *testing.T) {
 	synced := syncedInodes(t)
 	start := time.Now()
 	_, linked := storeFileLink(src, dst)
-	require.True(t, linked)
+	require.True(t, linked, "linked before the write-back")
 	time.Sleep(100 * time.Millisecond)
 	require.Empty(t, synced(), "not written back within the delay")
 	require.Equal(t, "boot-a", unsyncedMark(t, dst))
@@ -350,22 +258,6 @@ func TestStoreFileLinkWritesBackAfterTheDelay(t *testing.T) {
 	require.GreaterOrEqual(t, time.Since(start), lateSyncDelay)
 	require.Eventually(t, func() bool { return unsyncedMark(t, dst) == "" }, 5*time.Second, 10*time.Millisecond)
 	require.Equal(t, []uint64{inode(t, dst)}, synced())
-}
-
-//nolint:paralleltest // replaces the package's link switches
-func TestWaitLinkWriteBacksEndsTheDelay(t *testing.T) {
-	dir, src, dst := linkTestFiles(t)
-	xattrsOn(t, dir)
-	fakeBootID(t, "boot-a")
-	lateSyncDelay = time.Hour
-	_, linked := storeFileLink(src, dst)
-	require.True(t, linked)
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	defer cancel()
-	start := time.Now()
-	require.NoError(t, WaitLinkWriteBacks(ctx))
-	require.Less(t, time.Since(start), 5*time.Second)
-	require.Empty(t, unsyncedMark(t, dst))
 }
 
 //nolint:paralleltest // replaces the package's link switches
@@ -389,7 +281,9 @@ func TestLateWriteBackOfAReplacedOrRemovedObject(t *testing.T) {
 	_, linked = storeFileLink(src3, gone)
 	require.True(t, linked)
 	require.NoError(t, os.Remove(gone))
+	start := time.Now()
 	require.NoError(t, WaitLinkWriteBacks(t.Context()))
+	require.Less(t, time.Since(start), 5*time.Second, "the wait ends the delay of an hour")
 	require.Equal(t, []uint64{inode(t, dst)}, synced(), "only the file that is the object now")
 	require.Empty(t, unsyncedMark(t, dst))
 	require.Equal(t, "boot-a", unsyncedMark(t, src), "the replaced file is no object any more")

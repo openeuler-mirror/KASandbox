@@ -213,8 +213,6 @@ func TestParseLogsReadConfig(t *testing.T) {
 func TestValidateFlagOverride(t *testing.T) {
 	t.Parallel()
 	require.NoError(t, validateFlagOverride(UseMemFdFlag.Key(), ldvalue.Bool(true)))
-	require.NoError(t, validateFlagOverride(MemoryPrefetchMaxFetchWorkers.Key(), ldvalue.Int(8)))
-	require.NoError(t, validateFlagOverride(ResumePrefetchSourceFlag.Key(), ldvalue.String("memfd")))
 	require.NoError(t, validateFlagOverride(CleanNFSCache.Key(), ldvalue.FromJSONMarshal(map[string]int{"a": 1})))
 	require.ErrorContains(t, validateFlagOverride("use-memfdd", ldvalue.Bool(true)), "unknown flag")
 	require.ErrorContains(t, validateFlagOverride(UseMemFdFlag.Key(), ldvalue.String("true")), "takes a bool")

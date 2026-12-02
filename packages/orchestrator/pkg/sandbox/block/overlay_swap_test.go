@@ -328,15 +328,11 @@ func TestOverlayReadAt_WritableCacheSwappedAndClosedMidRead(t *testing.T) {
 	o := NewOverlay(base, c0)
 	_, err = o.WriteAt(fill(blockSize, 0xAA), blockSize)
 	require.NoError(t, err)
-	type result struct {
-		buf []byte
-		err error
-	}
-	done := make(chan result, 1)
+	buf := make([]byte, 2*blockSize)
+	done := make(chan error, 1)
 	go func() {
-		buf := make([]byte, 2*blockSize)
-		_, rerr := o.ReadAt(context.Background(), buf, 0)
-		done <- result{buf, rerr}
+		_, rerr := o.ReadAt(t.Context(), buf, 0)
+		done <- rerr
 	}()
 	// The read holds c0 and waits on the base device for block 0.
 	<-base.entered
@@ -349,9 +345,8 @@ func TestOverlayReadAt_WritableCacheSwappedAndClosedMidRead(t *testing.T) {
 	require.Same(t, c0, detached)
 	require.NoError(t, detached.Close())
 	close(base.release)
-	r := <-done
-	require.NoError(t, r.err)
-	require.Equal(t, fill(blockSize, 0xCC), r.buf[:blockSize], "block 0 from the base device")
-	require.Equal(t, fill(blockSize, 0xAA), r.buf[blockSize:], "block 1 from the folded writable cache")
+	require.NoError(t, <-done)
+	require.Equal(t, fill(blockSize, 0xCC), buf[:blockSize], "block 0 from the base device")
+	require.Equal(t, fill(blockSize, 0xAA), buf[blockSize:], "block 1 from the folded writable cache")
 	require.NoError(t, o.Close())
 }

@@ -22,37 +22,21 @@ func (p *stuckLogProvider) Shutdown(ctx context.Context) error {
 	return ctx.Err()
 }
 
-func stuckClient() (*Client, *stuckLogProvider) {
-	p := &stuckLogProvider{}
-
-	return &Client{
-		LogsProvider: p,
-		forceFlush:   func(context.Context) error { return nil },
-	}, p
-}
-
 //nolint:paralleltest // replaces shutdownTimeout
-func TestShutdownWithoutADeadlineIsBounded(t *testing.T) {
+func TestShutdownIsBounded(t *testing.T) {
 	old := shutdownTimeout
-	shutdownTimeout = 50 * time.Millisecond
 	t.Cleanup(func() { shutdownTimeout = old })
-	c, p := stuckClient()
-	start := time.Now()
-	err := c.Shutdown(context.Background())
-	require.ErrorIs(t, err, context.DeadlineExceeded)
-	require.True(t, p.hadDeadline)
-	require.Less(t, time.Since(start), 5*time.Second)
-}
-
-//nolint:paralleltest // replaces shutdownTimeout
-func TestShutdownKeepsTheCallersDeadline(t *testing.T) {
-	old := shutdownTimeout
-	shutdownTimeout = time.Hour
-	t.Cleanup(func() { shutdownTimeout = old })
-	c, _ := stuckClient()
-	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	shutdown := func(name string, timeout time.Duration, ctx context.Context) {
+		shutdownTimeout = timeout
+		p := &stuckLogProvider{}
+		c := &Client{LogsProvider: p, forceFlush: func(context.Context) error { return nil }}
+		start := time.Now()
+		require.ErrorIs(t, c.Shutdown(ctx), context.DeadlineExceeded, name)
+		require.True(t, p.hadDeadline, name)
+		require.Less(t, time.Since(start), 5*time.Second, name)
+	}
+	short, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
 	defer cancel()
-	start := time.Now()
-	require.ErrorIs(t, c.Shutdown(ctx), context.DeadlineExceeded)
-	require.Less(t, time.Since(start), 5*time.Second)
+	shutdown("by the caller's deadline", time.Hour, short)
+	shutdown("without a deadline", 50*time.Millisecond, t.Context())
 }

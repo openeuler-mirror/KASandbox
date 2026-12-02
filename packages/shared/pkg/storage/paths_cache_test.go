@@ -27,15 +27,10 @@ func TestCachePathsCloseRemovesTheBuildWithItsLastEntry(t *testing.T) {
 	assert.NoDirExists(t, filepath.Join(root, "build"))
 	assert.DirExists(t, root)
 	require.NoError(t, second.Close())
-}
-
-// Without a build ID the entry's directory is directly under the cache root.
-func TestCachePathsCloseKeepsTheCacheRoot(t *testing.T) {
-	t.Parallel()
-	root := t.TempDir()
-	p, err := Paths{}.Cache(Config{TemplateCacheDir: root})
+	// Without a build ID the entry's directory is directly under the cache root.
+	noBuild, err := Paths{}.Cache(config)
 	require.NoError(t, err)
-	require.NoError(t, p.Close())
+	require.NoError(t, noBuild.Close())
 	assert.DirExists(t, root)
 }
 
