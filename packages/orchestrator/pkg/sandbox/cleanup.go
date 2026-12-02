@@ -108,7 +108,13 @@ func (s *Sandbox) stopFC(ctx context.Context) (deferred bool, err error) {
 		return false, s.process.Stop(ctx)
 	}
 	s.cleanup.armFCExit(s.Runtime.SandboxID)
-	waitExit, err := s.stopNoWait(ctx)
+	// A VMM other than Firecracker stops fully here, leaving no wait.
+	var waitExit func() error
+	if p := s.fcProcess(); p != nil {
+		waitExit, err = p.StopNoWait(ctx)
+	} else {
+		err = s.process.Stop(ctx)
+	}
 	go s.finishFCExit(context.WithoutCancel(ctx), waitExit)
 
 	return true, err
@@ -137,16 +143,6 @@ func gateRootfsOnFCExit(p rootfs.Provider, cleanup *Cleanup) {
 	}); ok {
 		g.SetExitWait(cleanup.waitFCExit)
 	}
-}
-
-// stopNoWait signals the VMM to stop and returns the wait for its exit; nil
-// when it has already stopped. A VMM other than Firecracker stops fully here.
-func (s *Sandbox) stopNoWait(ctx context.Context) (func() error, error) {
-	if p := s.fcProcess(); p != nil {
-		return p.StopNoWait(ctx)
-	}
-
-	return nil, s.process.Stop(ctx)
 }
 
 func (c *Cleanup) AddNoContext(ctx context.Context, f func() error) {

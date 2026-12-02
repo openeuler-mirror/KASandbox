@@ -922,29 +922,21 @@ const (
 // nbdFamily caches the nbd family ID; 0, which generic netlink never assigns, means not looked up yet.
 var nbdFamily atomic.Uint32
 
-// nbdFamilyID caches only a successful lookup, so disconnects before the nbd module is loaded retry later.
-func nbdFamilyID(c *genetlink.Conn) (uint16, error) {
-	if id := nbdFamily.Load(); id != 0 {
-		return uint16(id), nil
-	}
-	f, err := c.GetFamily(nbdGenlFamily)
-	if err != nil {
-		return 0, err
-	}
-	nbdFamily.Store(uint32(f.ID))
-
-	return f.ID, nil
-}
-
 func disconnectOwnConn(idx uint32) error {
 	c, err := genetlink.Dial(nil)
 	if err != nil {
 		return err
 	}
 	defer c.Close()
-	family, err := nbdFamilyID(c)
-	if err != nil {
-		return err
+	// Only a successful lookup is cached, so disconnects before the nbd module is loaded look it up again.
+	family := uint16(nbdFamily.Load())
+	if family == 0 {
+		f, err := c.GetFamily(nbdGenlFamily)
+		if err != nil {
+			return err
+		}
+		family = f.ID
+		nbdFamily.Store(uint32(family))
 	}
 	e := netlink.NewAttributeEncoder()
 	e.Uint32(nbdGenlAttrIndex, idx)

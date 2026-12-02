@@ -48,14 +48,14 @@ func (u *Userfaultfd) Prefault(ctx context.Context, offset int64, data []byte) (
 		(*h)(0, faultPhaseBeforePrefaultRLock)
 	}
 
-	// settleRequests.RLock without waiting for a writer.
-	unlock, lockErr := u.lockForPrefault()
-	if lockErr != nil {
+	// settleRequests.RLock without waiting for a writer, so a prefault neither holds off Close nor keeps its caller's
+	// slots while a writer runs.
+	if !u.settleRequests.TryRLock() {
 		record = false
 
-		return false, lockErr
+		return false, ErrPrefaultBusy
 	}
-	defer unlock()
+	defer u.settleRequests.RUnlock()
 
 	// Close() sets closed under Lock(). Seeing it here under RLock means the
 	// fd is already closed and its number may have been recycled by the OS —
@@ -147,16 +147,6 @@ func (u *Userfaultfd) Prefault(ctx context.Context, offset int64, data []byte) (
 	}
 
 	return installed, nil
-}
-
-// lockForPrefault takes settleRequests.RLock without waiting for a writer, so a prefault neither holds off Close nor
-// keeps its caller's slots while a writer runs: it returns ErrPrefaultBusy.
-func (u *Userfaultfd) lockForPrefault() (func(), error) {
-	if !u.settleRequests.TryRLock() {
-		return nil, ErrPrefaultBusy
-	}
-
-	return u.settleRequests.RUnlock, nil
 }
 
 // WaitSettled returns once no writer holds or waits for settleRequests, holding nothing afterwards.
