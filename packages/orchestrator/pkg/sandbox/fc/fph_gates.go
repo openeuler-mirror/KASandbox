@@ -28,15 +28,13 @@ func FCSupportsMemfd(fcVersion, fcPath string) bool {
 	return firecrackerHas(fcPath, "use_memfd")
 }
 
-// FCSupportsCheckpoints reports whether the Firecracker binary at fcPath has the checkpoint API (dirty_bitmap_path,
-// save-dirty-bitmap, rollback). That build keeps the upstream version, and a stock one fails only after the pause.
-// The marker is a field name, kept as a string; an endpoint name may compile into compares and leave no string.
+// FCSupportsCheckpoints reports whether the Firecracker binary at fcPath has the checkpoint API; its version does not
+// tell. The marker is a field name: an endpoint name may compile into compares and leave no string.
 func FCSupportsCheckpoints(fcPath string) bool {
 	return firecrackerHas(fcPath, "dirty_bitmap_path")
 }
 
-// FCSupportsSyncWP reports whether the Firecracker binary at fcPath takes use_sync_wp in a snapshot load's memory
-// backend; one without it rejects the unknown field with 400 on every resume.
+// FCSupportsSyncWP reports whether the binary at fcPath takes use_sync_wp; one without it fails every resume with 400.
 func FCSupportsSyncWP(fcPath string) bool {
 	return firecrackerHas(fcPath, "use_sync_wp")
 }

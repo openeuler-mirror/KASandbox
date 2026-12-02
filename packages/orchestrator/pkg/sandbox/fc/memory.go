@@ -67,11 +67,10 @@ func (p *Process) exportMemoryFromFc(
 
 // ExportMemory writes dirty guest memory to cachePath and resolves metaOut
 // with the diff metadata once it is known. metaOut resolves asynchronously
-// only for the memfd-dedup path and the background memfd copy with skipBase;
-// all other paths resolve it before returning. For the FC-dedup path,
-// input.Empty is merged into the page-granular dedup Empty before metaOut is
-// resolved. A non-nil skipBase leaves out the dirty memfd blocks that still
-// match it, except on the dedup path.
+// only for the memfd-dedup path and bgCopy with skipBase; all other paths resolve it before returning.
+// For the FC-dedup path, input.Empty is merged into the page-granular dedup
+// Empty before metaOut is resolved.
+// A non-nil skipBase leaves out the dirty memfd blocks that still match it, except on the dedup path.
 func (p *Process) ExportMemory(
 	ctx context.Context,
 	include *roaring.Bitmap,
@@ -105,8 +104,7 @@ func (p *Process) ExportMemory(
 	// pages without consuming it and skip dedup/async/provisional (which would
 	// close or double-manage the fd the live guest is faulting on).
 	if memfd != nil && keepMemfdOpen {
-		// The VM stays paused for this copy, so the blocks that still match the template (the parent of every
-		// in-place diff) can be left out.
+		// The VM stays paused for this copy, so blocks still matching the template (every in-place diff's parent) can go.
 		if skipBase != nil {
 			include = block.SkipUnchangedBlocks(ctx, memfd, skipBase, include, blockSize)
 			inputMeta.Dirty = include

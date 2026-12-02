@@ -500,7 +500,6 @@ func cleanDir(path string) error {
 	return nil
 }
 
-// templateTTL is how long a template stays cached after its last access for sandboxes of up to maxSandboxLengthHours.
 func templateTTL(maxSandboxLengthHours int64) time.Duration {
 	ttl := templateExpiration
 	if maxSandboxLengthHours > 0 {

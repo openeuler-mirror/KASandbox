@@ -23,7 +23,6 @@ const (
 	defaultWaitTimeoutSeconds = 300
 )
 
-// errNoNotify makes Wait fall back to polling.
 var errNoNotify = errors.New("inotify unavailable")
 
 var badWaitTimeout sync.Once
@@ -90,7 +89,6 @@ func waitInotify(ctx context.Context, socketPath string) (bool, error) {
 	return true, err
 }
 
-// waitCreated watches the directory of path and returns once path exists.
 func waitCreated(ctx context.Context, path string) error {
 	fd, err := unix.InotifyInit1(unix.IN_CLOEXEC | unix.IN_NONBLOCK)
 	if err != nil {

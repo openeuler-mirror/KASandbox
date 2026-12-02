@@ -85,8 +85,7 @@ func (s *Snapshot) WaitMemorySealed(ctx context.Context) error {
 	return s.MemorySnapshot.waitSealed(ctx)
 }
 
-// ExpediteExport tells the memory export that a resume waits for it: its background comparison of unchanged blocks
-// stops queueing for the slots of E2B_SKIP_UNCHANGED_MAX_BLOCKS. Safe to call more than once.
+// ExpediteExport tells the memory export that a resume waits for it, so its comparison stops queueing; idempotent.
 func (m MemorySnapshot) ExpediteExport() {
 	if m.expedite != nil {
 		m.expedite()

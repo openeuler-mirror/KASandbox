@@ -338,8 +338,7 @@ func (s *DiffStore) deleteOldestFromCache(ctx context.Context) (suc bool, e erro
 			return true
 		}
 
-		// Skip a diff a snapshot upload still reads, or whose memory export still writes its cache file:
-		// its size would wait for the export, holding up the only eviction goroutine.
+		// Skip a diff an upload still reads or an export still writes: its size would hold up the only eviction goroutine.
 		if uploadPinned(item.Key()) {
 			return true
 		}
@@ -353,8 +352,7 @@ func (s *DiffStore) deleteOldestFromCache(ctx context.Context) (suc bool, e erro
 			logger.L().Warn(ctx, "failed to get size of deleted item from cache", zap.Error(err))
 			sfSize = fallbackDiffSize
 		}
-		// A diff whose cache file is linked from the storage (size 0) frees no block: evicting it would
-		// keep the usage above the threshold and make the next resume fetch it back as a real copy.
+		// A cache file linked from the storage (size 0) frees nothing: evicting it only makes the next resume fetch a copy.
 		if storeLinkedDiffs && sfSize == 0 {
 			return true
 		}

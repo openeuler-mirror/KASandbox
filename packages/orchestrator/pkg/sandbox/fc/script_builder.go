@@ -149,8 +149,7 @@ var (
 
 const netnsExecHelperProbeTimeout = 5 * time.Second
 
-// netnsExecHelperUsable reports whether the helper is an executable that runs; without one every start would fail
-// (exit 127 or 126), so the script uses ip netns exec instead.
+// netnsExecHelperUsable reports whether the helper runs; if not, every start would fail, so ip netns exec is used.
 func netnsExecHelperUsable(path string) bool {
 	if usable, ok := usableNetnsExecHelpers.Load(path); ok {
 		return usable.(bool)

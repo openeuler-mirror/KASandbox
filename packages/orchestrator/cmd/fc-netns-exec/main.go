@@ -160,8 +160,7 @@ func (p *prepareVMArgs) validate() error {
 // failure names its step, as the bash && chain shows the failing command on
 // stderr.
 func (p *prepareVMArgs) run() error {
-	// mount --make-rprivate /, unless the namespace is a copy of the private pinned one (E2B_FC_MOUNT_PRIVATE=1):
-	// the recursive change walks the mount table under the global namespace_sem.
+	// mount --make-rprivate /, unless the namespace copies the private pinned one: it walks the table under namespace_sem.
 	if os.Getenv("E2B_FC_MOUNT_PRIVATE") != "1" {
 		if err := unix.Mount("", "/", "", unix.MS_REC|unix.MS_PRIVATE, ""); err != nil {
 			return fmt.Errorf("mount --make-rprivate /: %w", err)

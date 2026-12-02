@@ -60,10 +60,10 @@ func hardwareDirtyTracking() bool {
 	return errno == 0 && ret > 0
 }
 
-// TrackDirtyPagesEnabled reports whether a VM started from the Firecracker binary at fcPath gets dirty page tracking
-// armed, which is what makes incremental (Diff) snapshots possible. Left to the hardware, only a binary with the
-// checkpoint API (FCSupportsCheckpoints) gets it: tracking slows VM start and resume even in hardware, and only a
-// local checkpoint takes Diff snapshots.
+// TrackDirtyPagesEnabled reports whether VMs of the Firecracker binary at fcPath are started
+// with dirty page tracking armed, which is what makes incremental (Diff)
+// snapshots possible.
+// Unless forced, only a binary with the checkpoint API gets it: tracking slows resumes, and only checkpoints take Diffs.
 func TrackDirtyPagesEnabled(fcPath string) bool {
 	_, forced := os.LookupEnv("FC_TRACK_DIRTY_PAGES")
 

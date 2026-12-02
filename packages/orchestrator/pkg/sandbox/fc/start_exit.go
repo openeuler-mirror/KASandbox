@@ -11,10 +11,8 @@ import (
 	"syscall"
 )
 
-// StartExitError reports that Firecracker, or the helper that execs it, failed by itself before the VM ran in a way a
-// new start may not repeat: killed by a signal other than the SIGTERM and SIGKILL of a stop, or unable to create a
-// thread. The caller may retry the whole start; any other exit, such as a restore that fails the same way again, is
-// never one.
+// StartExitError reports that Firecracker or its helper failed by itself before the VM ran in a way a new start may not
+// repeat (killed by a signal other than a stop's SIGTERM and SIGKILL, or unable to create a thread): retry the start.
 type StartExitError struct {
 	// State is the wait status of the process, or nil when its exit had not been recorded.
 	State *os.ProcessState
@@ -43,9 +41,8 @@ func (e *StartExitError) Reason() string {
 	return e.State.String()
 }
 
-// exitedByItself reports whether a process that ended with status did so on its own. SIGTERM and SIGKILL never count:
-// a stop, a cgroup kill and the OOM killer cannot be told apart. An exit status counts only with threadFailure, since
-// Firecracker exits with one on any failed API call, most of which fail the same way again.
+// exitedByItself reports whether a process that ended with status did so on its own: SIGTERM and SIGKILL never count
+// (a stop, a cgroup kill or the OOM killer), an exit status only with threadFailure (Firecracker exits on API errors).
 func exitedByItself(status syscall.WaitStatus, threadFailure bool) bool {
 	switch {
 	case status.Signaled():
@@ -57,8 +54,7 @@ func exitedByItself(status syscall.WaitStatus, threadFailure bool) bool {
 	}
 }
 
-// threadCreateFailed reports whether text, process output or a Firecracker API error, says on one line that a thread
-// could not be created (Firecracker's API or vCPU thread, the helper's Go runtime); a new start may then succeed.
+// threadCreateFailed reports whether text says on one line that a thread could not be created; a new start may succeed.
 func threadCreateFailed(text string) bool {
 	for line := range strings.Lines(text) {
 		if strings.Contains(line, "API thread spawn failed") ||
@@ -103,10 +99,9 @@ func (p *Process) recordStartExit(waitErr, cause error) error {
 	return startExit
 }
 
-// finishStart ends the start and returns its error; once the VM runs, an exit is no failed start. A failure before
-// gets the StartExitError of a process that exited by itself, recorded by then since every failure path stops the
-// process first; an API call that met the dead process only reports a connection error. Without one, a failure that
-// err or the output reports as a thread that could not be created is wrapped in a StartExitError.
+// finishStart ends the start and returns its error. Before the VM runs, a failure gets the StartExitError recorded by
+// then (every failure path stops the process first, and an API call that met it dead reports only a connection error),
+// or is wrapped in one when err or the output reports a thread that could not be created.
 func (p *Process) finishStart(err error, vmRunning bool) error {
 	if err == nil || vmRunning {
 		p.startDone.Store(true)
@@ -132,7 +127,6 @@ func (p *Process) finishStart(err error, vmRunning bool) error {
 	return errors.Join(err, startExit)
 }
 
-// exitState returns the wait status of the process once its exit is recorded, else nil.
 func (p *Process) exitState() *os.ProcessState {
 	select {
 	case <-p.exit.Done():
@@ -178,7 +172,6 @@ func (t *outputTail) String() string {
 	return string(t.buf)
 }
 
-// drop frees the output and ignores what is written from then on.
 func (t *outputTail) drop() {
 	t.mu.Lock()
 	defer t.mu.Unlock()

@@ -25,9 +25,7 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/fallback"
 )
 
-// fcSpawners (E2B_FC_SPAWNER) spawner processes, the orchestrator binary run again with only its control socket,
-// start Firecracker with CLONE_PARENT, so the child is still the orchestrator's. A fork of the orchestrator itself
-// copies a reference to each file of its large descriptor table, and the child's exec takes its mmap_lock for reading.
+// fcSpawners (E2B_FC_SPAWNER) spawners fork Firecracker with CLONE_PARENT, as a fork of the orchestrator copies its fd table.
 var fcSpawners = spawnerCount(os.Getenv("E2B_FC_SPAWNER"))
 
 func spawnerCount(v string) int {
@@ -40,17 +38,13 @@ func spawnerCount(v string) int {
 }
 
 const (
-	// spawnerServeEnv makes the binary run as the spawner (see init).
 	spawnerServeEnv = "E2B_FC_SPAWNER_SERVE"
-	// spawnerCtlFD is the control socket of the spawner (its first ExtraFile).
-	spawnerCtlFD = 3
+	spawnerCtlFD    = 3
 	// spawnerMaxRequest bounds one request; the environment is most of it.
 	spawnerMaxRequest = 1 << 20
-	// spawnerMaxFiles bounds the descriptors of one request.
-	spawnerMaxFiles = 16
+	spawnerMaxFiles   = 16
 )
 
-// spawnerReplyTimeout bounds the wait for a reply; a variable for the tests.
 var spawnerReplyTimeout = 30 * time.Second
 
 var errSpawnerGone = errors.New("fc spawner is not running")
@@ -77,7 +71,6 @@ func init() {
 	os.Exit(serveSpawner(os.NewFile(spawnerCtlFD, "fc-spawner-ctl")))
 }
 
-// serveSpawner answers start requests on ctl until the orchestrator closes it.
 func serveSpawner(ctl *os.File) int {
 	// FileConn works on a close-on-exec copy; closing ctl keeps the inheritable fd 3 out of every child.
 	c, err := net.FileConn(ctl)
@@ -105,7 +98,6 @@ func serveSpawner(ctl *os.File) int {
 			return 1
 		}
 		if n == 0 && oobn == 0 {
-			// The orchestrator closed the socket.
 			return 0
 		}
 		// The request, mostly the environment, is parsed in its own goroutine so that concurrent starts do not queue.
@@ -158,13 +150,11 @@ func receivedFiles(oob []byte) ([]int, error) {
 	return files, nil
 }
 
-// spawnChild forks and execs the request with the received descriptors as the child's 0, 1, 2, ... and returns its pid.
 func spawnChild(req spawnRequest, files []int) (int, error) {
 	if len(files) != req.Files || len(files) < 3 {
 		return 0, fmt.Errorf("request for %d descriptors, received %d", req.Files, len(files))
 	}
-	// ForkExec reaps a child whose exec failed, but a CLONE_PARENT child is the orchestrator's and would stay a zombie
-	// nobody reaps, so a path that cannot be executed is refused before forking.
+	// ForkExec reaps a child whose exec failed, but not a CLONE_PARENT one, so a path that cannot run is refused first.
 	if err := unix.Access(req.Path, unix.X_OK); err != nil {
 		return 0, &os.PathError{Op: "exec", Path: req.Path, Err: err}
 	}
@@ -193,36 +183,29 @@ type spawnerClient struct {
 	abandoned map[uint64]struct{}
 	dead      bool
 	deadErr   error
-	// readDone is closed when readReplies returns.
-	readDone chan struct{}
+	readDone  chan struct{}
 
-	nextID atomic.Uint64
-	// proc and started are the spawner process and its start; nil and zero on a bare connection, as in tests.
+	nextID  atomic.Uint64
 	proc    *os.Process
 	started time.Time
 }
 
-// spawner is the set of spawners the starts take in turn.
 var spawner struct {
-	mu sync.Mutex
-	// slots holds one spawner per place.
+	mu       sync.Mutex
 	slots    []spawnerSlot
 	next     atomic.Uint64
 	warnOnce sync.Once
 }
 
-// spawnerSendTimeout bounds the send of a request: a spawner that does not read for that long is stuck and killed,
-// and the start, not sent, goes on from the orchestrator.
+// spawnerSendTimeout: a spawner that takes no request for that long is killed, and the start falls back to a local one.
 const spawnerSendTimeout = 5 * time.Second
 
-// A spawner that is gone or failed to start is started again by the first start after spawnerBackoff(failures), and
-// its failures clear once it has run for spawnerStableAfter. Until then the starts take the others or fall back.
+// A gone or failed spawner starts again after spawnerBackoff(fails); its fails clear once it ran for spawnerStableAfter.
 var (
 	spawnerRestartBase = time.Second
 	spawnerRestartMax  = time.Minute
 	spawnerStableAfter = time.Minute
-	// startSpawnerFunc is startSpawner; tests replace it.
-	startSpawnerFunc = startSpawner
+	startSpawnerFunc   = startSpawner
 )
 
 var errSpawnerRequest = errors.New("fc spawner: request too large")
@@ -347,8 +330,7 @@ func startSpawner() (*spawnerClient, error) {
 	defer theirs.Close()
 	cmd := exec.Command("/proc/self/exe")
 	cmd.Args = []string{"fc-spawner"}
-	// A few Ps are enough, since a fork waits in the kernel without its P; an empty GODEBUG keeps an inherited
-	// gctrace out of the orchestrator's log.
+	// A few Ps suffice, as a fork waits in the kernel without its P; an empty GODEBUG keeps gctrace out of the log.
 	cmd.Env = append(os.Environ(), spawnerServeEnv+"=1", "GOMAXPROCS=8", "GODEBUG=")
 	cmd.ExtraFiles = []*os.File{theirs}
 	cmd.Stdout = os.Stdout
@@ -387,8 +369,7 @@ func newSpawnerClient(conn *net.UnixConn) *spawnerClient {
 
 const spawnerDrainTimeout = 5 * time.Second
 
-// spawnerExited ends the client of a spawner that exited. Its replies still in the socket stand for children that
-// run, so readReplies takes them before the rest fail.
+// spawnerExited fails the client of an exited spawner once readReplies took the replies left, whose children run.
 func (s *spawnerClient) spawnerExited(err error) {
 	zap.L().Warn("fc spawner exited", zap.Error(err))
 	select {
@@ -432,8 +413,7 @@ func (s *spawnerClient) readReplies() {
 	}
 }
 
-// reapLateChild kills the child of a reply that came after its start gave up (spawnerReplyTimeout). Its sandbox is
-// cleaned up, and nothing else would kill or reap a CLONE_PARENT child of the orchestrator.
+// reapLateChild kills the child of a reply that came after its start gave up: nothing else would kill or reap it.
 func reapLateChild(r spawnReply) {
 	if r.Err != "" || r.Pid <= 0 {
 		return
@@ -466,8 +446,7 @@ func (s *spawnerClient) fail(err error) {
 	clear(s.abandoned)
 }
 
-// spawn asks the spawner to start req with files. sent reports whether the request may have reached the spawner,
-// after which a failure must not fall back to a local start, which could start the chain twice.
+// spawn asks the spawner to start req; once sent, a failure must not fall back to a local start, which may start twice.
 func (s *spawnerClient) spawn(req spawnRequest, files []*os.File) (r spawnReply, sent bool, err error) {
 	if len(files) > spawnerMaxFiles {
 		return r, false, fmt.Errorf("%w: %d descriptors, at most %d", errSpawnerRequest, len(files), spawnerMaxFiles)
@@ -517,7 +496,6 @@ func (s *spawnerClient) spawn(req spawnRequest, files []*os.File) (r spawnReply,
 	case <-timeout.C:
 		s.mu.Lock()
 		if _, waiting := s.pending[req.ID]; waiting {
-			// The reply, if it ever comes, is handled by readReplies.
 			delete(s.pending, req.ID)
 			s.abandoned[req.ID] = struct{}{}
 			s.mu.Unlock()
@@ -535,7 +513,6 @@ func (s *spawnerClient) spawn(req spawnRequest, files []*os.File) (r spawnReply,
 	return r, true, nil
 }
 
-// spawnedCmd is what exec.Cmd keeps after Start, for a child started through the spawner.
 type spawnedCmd struct {
 	proc  *os.Process
 	state *os.ProcessState
@@ -547,8 +524,7 @@ type spawnedCmd struct {
 	stopKill func() bool
 }
 
-// startSpawned starts cmd through s as cmd.Start would: stdin is /dev/null, stdout and stderr go through copied pipes,
-// ExtraFiles follow from 3 and execCtx kills the child. With sent false, cmd can still be started with cmd.Start.
+// startSpawned starts cmd through s as cmd.Start would; with sent false, cmd.Start can still start it.
 func startSpawned(s *spawnerClient, cmd *exec.Cmd, execCtx context.Context) (sp *spawnedCmd, sent bool, err error) {
 	if cmd.Err != nil {
 		return nil, false, cmd.Err
@@ -671,7 +647,6 @@ func dedupEnv(env []string) []string {
 	return out
 }
 
-// startCmd starts the Firecracker start chain, through a spawner when one can be reached.
 func (p *Process) startCmd(ctx context.Context) error {
 	if fcSpawners > 0 {
 		s, err := getSpawner()
@@ -705,7 +680,6 @@ func (p *Process) waitCmd() error {
 	return p.cmd.Wait()
 }
 
-// osProcess is the started process, or nil before a successful start.
 func (p *Process) osProcess() *os.Process {
 	if p.spawned != nil {
 		return p.spawned.proc
@@ -714,7 +688,6 @@ func (p *Process) osProcess() *os.Process {
 	return p.cmd.Process
 }
 
-// processState is the wait status once waitCmd has returned, else nil.
 func (p *Process) processState() *os.ProcessState {
 	if p.spawned != nil {
 		return p.spawned.state

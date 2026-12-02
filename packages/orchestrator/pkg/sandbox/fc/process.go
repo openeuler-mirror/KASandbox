@@ -87,9 +87,8 @@ func (f *fcLogFilter) Write(p []byte) (n int, err error) {
 // snapshot diff. It must never include "noload": a filesystem-only snapshot
 // resume cold-boots from the snapshot rootfs and relies on ext4 replaying the
 // journal on mount.
-// noinit_itable: the unused inode tables of the template rootfs (mkfs.ext4 and resize2fs on a sparse file) already
-// read as zeros, but ext4lazyinit would zero them in every sandbox; the drive rejects WRITE_ZEROES, so the guest
-// writes zero pages, which a later pause has to flush.
+// noinit_itable: the template's unused inode tables already read as zeros, but ext4lazyinit would write zero pages over
+// them in every sandbox (the drive rejects WRITE_ZEROES), which a later pause has to flush.
 const ext4RootFlags = "discard,noinit_itable"
 
 type ProcessOptions = vmm.ProcessOptions
@@ -105,8 +104,7 @@ type Process struct {
 	ordinarySnapshotEpoch atomic.Uint64
 	Versions              Config
 
-	cmd *exec.Cmd
-	// execCtx kills the process when it ends, as for the exec.Cmd
+	cmd     *exec.Cmd
 	execCtx context.Context
 	// spawned is set when the fc spawner started cmd (see spawner.go)
 	spawned *spawnedCmd
@@ -128,9 +126,8 @@ type Process struct {
 	exit *utils.ErrorOnce
 
 	// startExit is set before Exit when the process exits by itself during start; startDone once the start has ended.
-	startExit atomic.Pointer[StartExitError]
-	startDone atomic.Bool
-	// startOutput keeps the tail of the process output during start.
+	startExit   atomic.Pointer[StartExitError]
+	startDone   atomic.Bool
 	startOutput outputTail
 
 	client *apiClient
@@ -281,8 +278,7 @@ func (p *Process) configure(
 	}
 	zap.L().Sugar().Debugf("[ResumeSandbox] fc.configure cmd.Start cost: %.3f ms, pid=%d",
 		time.Since(tStart).Seconds()*1000, p.osProcess().Pid)
-	// startCtx has no deadline, since the socket wait has its own bound: it ends on an explicit cancel or when the
-	// process exits, which is then noticed at once, also past the caller's deadline.
+	// startCtx ignores the caller's deadline (the socket wait has its own bound) but ends on a cancel or the exit.
 	startCtx, cancelStart := context.WithCancelCause(context.WithoutCancel(ctx))
 	defer cancelStart(errors.New("fc finished starting"))
 	stopForward := context.AfterFunc(ctx, func() {
@@ -348,14 +344,11 @@ func (p *Process) configure(
 }
 
 const (
-	// acceptTimeout bounds the wait for the API socket to accept connections.
-	acceptTimeout = 10 * time.Second
-	// acceptRetryInterval is the pause after a refused connection.
+	acceptTimeout       = 10 * time.Second
 	acceptRetryInterval = time.Millisecond
 )
 
-// waitSocketAccepting returns once the Unix socket at path accepts connections. Firecracker creates the file when it
-// binds and listens a moment later, refusing connections in between.
+// waitSocketAccepting returns once the socket at path accepts connections, which Firecracker refuses until it listens.
 func waitSocketAccepting(ctx context.Context, path string) error {
 	ctx, cancel := context.WithTimeout(ctx, acceptTimeout)
 	defer cancel()
@@ -379,8 +372,7 @@ func waitSocketAccepting(ctx context.Context, path string) error {
 // exitNetpoll (E2B_FC_EXIT_NETPOLL) parks the exit waiter in the network poller instead of a blocking waitid.
 var exitNetpoll = os.Getenv("E2B_FC_EXIT_NETPOLL") == "1"
 
-// awaitExitNetpoll returns once the unreaped child pid has exited, leaving it unreaped, or at once when its pidfd
-// cannot be opened or polled; the caller's wait then blocks.
+// awaitExitNetpoll returns once the child pid has exited, leaving it unreaped, or at once if its pidfd cannot be polled.
 func awaitExitNetpoll(pid int) {
 	fd, err := unix.PidfdOpen(pid, unix.PIDFD_NONBLOCK)
 	if err != nil {
@@ -790,9 +782,8 @@ func (p *Process) Exit() *utils.ErrorOnce {
 	return p.exit
 }
 
-// RestoreGate is a starting slot held across Process.Resume, which leaves it once the VM runs. After a StartExitError
-// it stays held for the retry of the start, so whoever puts a gate into the context leaves it in the end; Leave is
-// idempotent.
+// RestoreGate is a starting slot held across Process.Resume, which leaves it unless a StartExitError keeps it for the
+// retry of the start; whoever puts a gate into the context leaves it in the end too, so Leave is idempotent.
 type RestoreGate interface {
 	Leave()
 }
@@ -811,8 +802,7 @@ func RestoreGateFrom(ctx context.Context) RestoreGate {
 	return gate
 }
 
-// endResume ends Resume (see finishStart). The restore gate is not left after a StartExitError, so that a retried
-// start finds its slot held; whoever put the gate into ctx leaves it in the end.
+// endResume ends Resume (see finishStart), leaving the restore gate unless a StartExitError keeps it for the retry.
 func (p *Process) endResume(err error, vmRunning bool, leaveGate func()) error {
 	err = p.finishStart(err, vmRunning)
 	var startExit *StartExitError
@@ -835,8 +825,7 @@ func (p *Process) Pid() (int, error) {
 func (p *Process) Stop(ctx context.Context) error {
 	proc := p.osProcess()
 	if proc == nil {
-		// No cmd.Wait will record the exit of a process that never ran; without this, a stop that waits for Exit
-		// with a context that is never canceled waits forever.
+		// No cmd.Wait records the exit of a process that never ran: a stop waiting for Exit would wait forever.
 		err := errors.New("fc process not started")
 		p.exit.SetError(err)
 
@@ -909,8 +898,7 @@ func (p *Process) Stop(ctx context.Context) error {
 	}
 }
 
-// StopNoWait sends SIGTERM and returns the wait for the exit, which is Stop; nil when the process never ran or its exit
-// is recorded, Stop having returned at once.
+// StopNoWait sends SIGTERM and returns Stop as the wait for the exit, or nil after a Stop with nothing to wait for.
 func (p *Process) StopNoWait(ctx context.Context) (func() error, error) {
 	proc := p.osProcess()
 	select {

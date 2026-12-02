@@ -62,8 +62,7 @@ const fcNetnsFDEnv = "E2B_FC_NETNS_FD"
 
 const fcTapFDEnv = "FC_TAP_FD"
 
-// helperGoMaxProcsEnv runs fc-netns-exec with one P: with one per host core, its runtime starts threads that wake
-// each other and spin. Firecracker does not read the variable.
+// helperGoMaxProcsEnv: with a P per host core, fc-netns-exec's threads wake each other and spin. Firecracker ignores it.
 const helperGoMaxProcsEnv = "GOMAXPROCS=1"
 
 // mountPrivateEnv lets fc-netns-exec --prepare-vm skip mount --make-rprivate /; an older helper ignores it.
@@ -78,8 +77,7 @@ var slimMountNS = os.Getenv("E2B_FC_SLIM_MOUNT_NS") == "1"
 // probe also falls back to the script.
 const prepareVMEnv = "E2B_FC_PREPARE_VM"
 
-// directHelper (E2B_FC_DIRECT_HELPER) starts the --prepare-vm helper directly; it enters the pinned mount namespace
-// itself (-mntns).
+// directHelper (E2B_FC_DIRECT_HELPER) starts the --prepare-vm helper directly, which enters the pinned namespace (-mntns).
 var directHelper = slices.Contains([]string{"1", "true", "yes", "on"},
 	strings.ToLower(strings.TrimSpace(os.Getenv("E2B_FC_DIRECT_HELPER"))))
 
@@ -122,12 +120,10 @@ type binaryProbe struct {
 	found bool
 }
 
-// firecrackerHas reports whether the Firecracker binary at path contains marker, reading each path, size and mtime
-// once per marker however many starts ask.
+// firecrackerHas reports whether the Firecracker binary at path contains marker, read once per path, size and mtime.
 func firecrackerHas(path, marker string) bool {
 	info, err := os.Stat(path)
 	if err != nil {
-		// Do not cache: a missing binary fails the start anyway.
 		return false
 	}
 	key := fcBinaryKey{path: path, size: info.Size(), mtime: info.ModTime().UnixNano(), marker: marker}
@@ -172,8 +168,7 @@ func buildStartCommand(
 	prepArgv []string,
 	fcPath string,
 ) (*exec.Cmd, func()) {
-	// A tap queue held for the slot (E2B_TAP_HOLD) goes to a Firecracker that reads FC_TAP_FD. For any other, the
-	// keeper lets go of the single-queue tap so that Firecracker can open it by name.
+	// A held tap queue (E2B_TAP_HOLD) goes to a Firecracker that reads FC_TAP_FD; any other opens the released tap by name.
 	var tapQueue *os.File
 	if slot != nil && slot.HoldsTapQueue() {
 		if firecrackerHas(fcPath, fcTapFDEnv) {
@@ -253,8 +248,7 @@ func buildStartCommand(
 	}
 
 	noteStartChainSteps(ctx, prepArgv)
-	// The slim holder is already private, and so is its copy; unshare's default --propagation private would walk the
-	// whole table again under the global namespace_sem.
+	// The slim holder and its copy are private already; unshare's default would walk the table again under namespace_sem.
 	unshare := []string{"unshare", "-m", "--"}
 	if slimMountNS {
 		unshare = []string{"unshare", "-m", "--propagation", "unchanged", "--"}
@@ -282,8 +276,7 @@ func buildStartCommand(
 	return cmd, extendStartCommand(cmd, netnsFile, tapQueue)
 }
 
-// extendStartCommand adds the helper's environment and a taken tap queue (fd 4; fc-netns-exec closes only fd 3) and
-// returns the close of the parent's copies, run once: after the start or by ReleaseStartFiles.
+// extendStartCommand adds the helper's env and a tap queue at fd 4 (the helper closes only fd 3); its close runs once.
 func extendStartCommand(cmd *exec.Cmd, netnsFile, tapQueue *os.File) func() {
 	cmd.Env = append(cmd.Env, helperGoMaxProcsEnv)
 	if slimMountNS {
@@ -301,15 +294,13 @@ func extendStartCommand(cmd *exec.Cmd, netnsFile, tapQueue *os.File) func() {
 	})
 }
 
-// ReleaseStartFiles closes the descriptors kept for a Firecracker that is never started. A tap queue left open stays
-// attached to the slot's tap, and the kernel would steer part of the next sandbox's traffic to it.
+// ReleaseStartFiles closes the files of a Firecracker never started: a tap queue left open takes the slot's traffic.
 func (p *Process) ReleaseStartFiles() {
 	if p.closeNetnsFD != nil {
 		p.closeNetnsFD()
 	}
 }
 
-// noteStartChain counts a restored sandbox's start that falls back to plain unshare, copying the host mount table.
 func noteStartChain(ctx context.Context, reason string) {
 	fallback.Note(ctx, "fc.start_chain", reason)
 }
@@ -364,9 +355,8 @@ func pinnedMountNSPath(ctx context.Context, helper string) (string, error) {
 	return pinnedMountNS.path, pinnedMountNS.err
 }
 
-// holderScript also unmounts the system mounts Firecracker never uses. Every start copies the table under the global
-// namespace_sem, zeroing per-CPU counters for each mount, and the helper's Go runtime reading mountinfo makes a
-// cgroup path for each mount under the global css_set_lock.
+// holderScript also unmounts the system mounts Firecracker never uses: every start copies the table under the global
+// namespace_sem, and the helper's Go runtime reading mountinfo makes a cgroup path per mount under css_set_lock.
 const holderScript = `umount -l /run/netns 2>/dev/null
 awk '$5 ~ "^/(var/lib/docker|run/docker)/|/overlay2/[^/]+/merged$|/alloc/[^/]+/[^/]+/(secrets|private)$|^/sys/fs/cgroup(/|$)|^/sys/kernel/(debug|tracing|security|config)(/|$)|^/sys/fs/(bpf|selinux|fuse)(/|$)|^/sys/firmware/|^/proc/sys/fs/binfmt_misc$|^/boot(/|$)" {print $5}' /proc/self/mountinfo | sort -r | while read -r m; do umount -l "$m" 2>/dev/null; done
 read _ || true`

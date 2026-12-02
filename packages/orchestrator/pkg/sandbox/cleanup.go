@@ -58,7 +58,6 @@ func (c *Cleanup) fcExited() {
 	c.fcExitOnce.Do(func() { close(c.fcExitDone) })
 }
 
-// waitFCExit waits for the FC exit if the gate is armed, warning after fcExitGateTimeout and at doubling intervals.
 func (c *Cleanup) waitFCExit(ctx context.Context) {
 	if !c.fcExitArmed.Load() {
 		return
@@ -100,9 +99,8 @@ func (c *Cleanup) deferUntilFCExit(ctx context.Context, f func(ctx context.Conte
 // A CNI slot is still torn down at the stop: the container runtime may delete its namespace once the stop returns.
 var deferFCExit = os.Getenv("E2B_PAUSE_DEFER_FC_EXIT") == "1"
 
-// stopFC stops FC and reports whether it left the wait for the exit to the background (E2B_PAUSE_DEFER_FC_EXIT). The
-// caller then kills no cgroup: it would SIGKILL FC right after the SIGTERM, and removing the cgroup after the exit kills
-// what is left. A sandbox without cleanup does not defer.
+// stopFC stops FC and reports whether it left the wait for the exit to the background. The caller then kills no cgroup:
+// that would SIGKILL FC right after the SIGTERM, and removing the cgroup after the exit kills what is left.
 func (s *Sandbox) stopFC(ctx context.Context) (deferred bool, err error) {
 	if !deferFCExit || s.cleanup == nil {
 		return false, s.process.Stop(ctx)
@@ -125,8 +123,7 @@ func (s *Sandbox) finishFCExit(ctx context.Context, waitExit func() error) {
 	defer s.cleanup.fcExited()
 	if waitExit != nil {
 		if err := waitExit(); err != nil {
-			// Usually a thread stuck in D state. Opening the gate now would hand the slot, tap and NBD device to the
-			// next sandbox while this Firecracker still holds them.
+			// Usually a thread in D state; opening the gate would hand the slot, tap and NBD device on while FC holds them.
 			logger.L().Warn(ctx, "background wait for fc exit failed, waiting for the process to exit", zap.Error(err), logger.WithSandboxID(s.Runtime.SandboxID))
 			<-s.process.Exit().Done()
 		}

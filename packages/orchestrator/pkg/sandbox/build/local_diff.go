@@ -11,8 +11,7 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
 )
 
-// E2B_CACHE_SKIP_FSYNC (1, async) skips or backgrounds the fsync of cache diff files; the cache is emptied at every
-// start, so the fsync guarantees nothing.
+// E2B_CACHE_SKIP_FSYNC (1, async) skips or backgrounds the fsync of cache diffs: the cache is emptied at every start.
 var (
 	cacheFsyncMode = os.Getenv("E2B_CACHE_SKIP_FSYNC")
 	skipCacheFsync = cacheFsyncMode == "1" || cacheFsyncMode == "async"

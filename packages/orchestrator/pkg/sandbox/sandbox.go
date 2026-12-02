@@ -423,8 +423,7 @@ type Sandbox struct {
 	// afterwards (see UseSyncWP).
 	useSyncWP bool
 
-	// numaHome is the NUMA node the bulk copies of this sandbox's memory run on, or zero for none. Written once during
-	// resume, before the sandbox is published; read-only afterwards.
+	// numaHome is the NUMA node of the bulk copies of this sandbox's memory, zero for none; set before it is published.
 	numaHome numaspread.Home
 	Template template.Template
 
@@ -1279,7 +1278,6 @@ func (o *resumeOptions) describesCustomerStart() bool {
 	return !o.skipLiveRegistration
 }
 
-// mirror returns the template memory to read: through the per-node mirror for WithNodeMirror.
 func (o *resumeOptions) mirror(memfile block.ReadonlyDevice, t template.Template) block.ReadonlyDevice {
 	if !o.nodeMirror {
 		return memfile
@@ -1292,7 +1290,6 @@ func (o *resumeOptions) mirror(memfile block.ReadonlyDevice, t template.Template
 // handler sees no access to a page the prefetch installed, so the trace would keep every block of the previous one.
 var harvestFaultOnly = os.Getenv("E2B_HARVEST_FAULT_ONLY") == "1"
 
-// copiesPrefetchLists is false only for the harvest's throwaway under E2B_HARVEST_FAULT_ONLY.
 func (o *resumeOptions) copiesPrefetchLists() bool {
 	return !harvestFaultOnly || !o.skipLiveRegistration
 }
@@ -1372,7 +1369,6 @@ func (f *Factory) ResumeSandbox(
 	})
 }
 
-// resumesInFlight counts the sandboxes between the start of ResumeSandbox and its return.
 var resumesInFlight atomic.Int64
 
 // minorMaxStarting (E2B_UFFD_MINOR_MAX_STARTING) is how many resumes may be in flight for one to use uffd-minor:
@@ -1388,7 +1384,6 @@ func minorMaxStartingFromEnv() int64 {
 	return v
 }
 
-// minorAllowed reports whether a resume that saw starting resumes in flight may use uffd-minor.
 func minorAllowed(starting int64) bool {
 	return minorMaxStarting <= 0 || starting <= minorMaxStarting
 }
@@ -1737,8 +1732,7 @@ func (f *Factory) resumeSandbox(
 		telemetry.ReportEvent(ctx, "denied egress for resumed sandbox")
 	}
 
-	// Drop the connections the slot still tracks from the sandbox this one was copied from, before the VM runs: the
-	// deny-egress chain accepts the reply direction of tracked connections.
+	// Before the VM runs, drop the connections the slot tracks from the source sandbox: deny-egress accepts their replies.
 	if ropts.denyEgress {
 		if err := ips.FlushNamespaceConntrack(ctx); err != nil {
 			return nil, fmt.Errorf("failed to flush conntrack for resumed sandbox: %w", err)
@@ -1944,8 +1938,7 @@ func (f *Factory) resumeSandbox(
 		skipStartupMetrics: !ropts.describesCustomerStart(),
 	}
 
-	// uffd-minor needs the memfd: the handler writes the pages into it. A resume started while others are in flight
-	// keeps the memfd but copies the pages (minorAllowed). The binary is read only when the flags ask for the memfd.
+	// uffd-minor needs the memfd, which a resume with others in flight keeps while it copies the pages (minorAllowed).
 	ld := sandboxLDContext(runtime, config)
 	useMinor := f.featureFlags.BoolFlag(ctx, featureflags.UffdMinorFlag, ld)
 	useMemfd := useMinor || f.featureFlags.BoolFlag(ctx, featureflags.UseMemFdFlag, ld)
@@ -1964,8 +1957,7 @@ func (f *Factory) resumeSandbox(
 	// use_sync_wp: FC's MemBackendConfig is deny_unknown_fields, so a mismatch
 	// fails the snapshot load loudly instead of silently downgrading.
 	useSyncWP := f.featureFlags.BoolFlag(ctx, featureflags.UseSyncWPFlag, sandboxLDContext(runtime, config))
-	// Keep the flag only when the Firecracker binary takes use_sync_wp: otherwise every snapshot load that asks for it
-	// fails. Without it the resume uses WP_ASYNC; the binary is read only when the flag is on.
+	// Keep the flag only for a binary that takes use_sync_wp, or every snapshot load fails; the resume then uses WP_ASYNC.
 	if useSyncWP {
 		if fcPath := config.FirecrackerConfig.FirecrackerPath(f.config); !fc.FCSupportsSyncWP(fcPath) {
 			useSyncWP = false
@@ -2147,7 +2139,6 @@ var resumeMemoryModeCounter = utils.Must(otel.Meter("github.com/e2b-dev/infra/pa
 	Int64Counter("orchestrator.resume.memory_mode",
 		metric.WithDescription("Resumes by guest memory backing: mode memfd-minor, memfd-copy or private, and why")))
 
-// resumeMemoryMode names the backing a resume chose and, when it is not memfd-minor, why.
 func resumeMemoryMode(memfd, wantMinor, minor bool, privateBecause string) (mode, reason string) {
 	switch {
 	case minor:
@@ -2893,8 +2884,8 @@ func (s *Sandbox) processMemorySnapshot(ctx context.Context, buildID uuid.UUID, 
 	// free-page-hinting drain is synchronous and its REMOVEs settle before
 	// this point, so hinting needs no pause. The guest is unaffected beyond
 	// a deferred RSS reduction: its driver holds reported pages isolated
-	// until the ACK.) The CoW window needs the synchronous WP faults of use_sync_wp; any other in-place
-	// snapshot copies synchronously, even if the flag reads on here although it read off at Checkpoint.
+	// until the ACK.)
+	// The CoW window needs the synchronous WP faults this VM was resumed with, whatever the flag reads now.
 	deferOK := keepMemfdOpen && s.useSyncWP &&
 		s.featureFlags.BoolFlag(ctx, featureflags.DeferMemoryExportFlag, sandboxLDContext(s.Runtime, s.Config))
 	fprPaused := false
@@ -3046,8 +3037,7 @@ func (s *Sandbox) processMemorySnapshot(ctx context.Context, buildID uuid.UUID, 
 		return MemorySnapshot{}, nil, errors.New("in-place memory export requires the firecracker backend")
 	}
 
-	// skipBase is the device whose matching blocks the memfd export leaves out, or nil. Not with dedup, which
-	// compares the same pages itself.
+	// The memfd export leaves out the blocks that match skipBase; not with dedup, which compares the same pages itself.
 	var skipBase block.ReadonlyDevice
 	if memfd != nil && (!keepMemfdOpen || inPlaceSkipUnchanged) && dedupBase == nil &&
 		s.featureFlags.BoolFlag(ctx, featureflags.MemfdExportSkipUnchangedFlag, sandboxLDContext(s.Runtime, s.Config)) {
@@ -4583,8 +4573,7 @@ func getExternalNetNSSlot(
 	// External netns slots don't go through networkPool.Get, so apply
 	// the user egress config (allow-internet, allow/deny CIDRs) here.
 	if err = slot.ConfigureInternet(ctx, networkConfig); err != nil {
-		// Never handed out, so nobody waits for its release; left in place, the tap would keep the pod from networking
-		// another sandbox.
+		// Never handed out, so nobody releases it; a tap left in place keeps the pod from networking another sandbox.
 		if rerr := slot.RemoveNetwork(); rerr != nil {
 			err = errors.Join(err, fmt.Errorf("remove external netns network: %w", rerr))
 		}

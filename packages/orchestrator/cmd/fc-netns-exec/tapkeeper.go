@@ -15,17 +15,14 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// The tap keeper (`--tap-keeper`) holds the tap queue of every network slot. The last close of a queue, as in a
-// Firecracker exit, runs tun_detach, which waits for an expedited RCU grace period under rtnl; with the queue held
-// here, the exit only drops a reference and the next Firecracker of the slot reuses the queue.
+// The tap keeper (`--tap-keeper`) holds the tap queue of every network slot, so that a Firecracker exit only drops a
+// reference instead of running tun_detach, which waits for an expedited RCU grace period under rtnl.
 //
-// Each request on the SOCK_SEQPACKET connection at fd 3 gets one reply, "ERR <reason>" on error:
+// Each request on the SOCK_SEQPACKET connection at fd 3 (its close ends the keeper) gets one reply, "ERR <reason>" on error:
 //
 //	O <slot> <netns path> <tap name>  open and configure a queue in that netns, reply "OK <fd>" (for pidfd_getfd)
 //	C <slot>                          close the slot's queue, reply "OK"
 //	R                                 with SCM_RIGHTS: close the passed sockets after passedFDCloseDelay, reply "OK"
-//
-// The keeper exits, closing what it holds, when the connection closes.
 const (
 	tapKeeperSockFD = 3
 	tapQueueFlags   = unix.IFF_TAP | unix.IFF_NO_PI | unix.IFF_VNET_HDR

@@ -65,8 +65,7 @@ func newTemplateFromStorage(
 	localSnapfile File,
 	localMetafile File,
 	durableMemfileHeader *utils.SetOnce[*header.Header],
-	// localFiles, when non-nil, is the cache directory of localSnapfile and localMetafile; a template of the same build
-	// takes it over instead of creating its own.
+	// localFiles, if non-nil the cache directory of localSnapfile and localMetafile, is taken over by a template of the build.
 	localFiles *storage.CachePaths,
 ) (*storageTemplate, error) {
 	var paths storage.CachePaths
