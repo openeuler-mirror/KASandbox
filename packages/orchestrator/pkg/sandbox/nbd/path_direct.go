@@ -339,8 +339,7 @@ func (d *DirectPathMount) Open(ctx context.Context) (retDeviceIndex uint32, err 
 
 		telemetry.ReportEvent(ctx, "waiting for NBD connection")
 
-		// The sysfs pid attribute tracks the same state as the netlink status, and reading it leaves the shared netlink
-		// connection, whose lock every Connect and Status queues on, to the connects.
+		// Read the sysfs pid attribute, not the netlink status, which queues on the lock of the shared netlink connection.
 		if connected, err := isDeviceConnectedIn(sysBlockDir, deviceIndex); err == nil && connected {
 			break
 		}
@@ -376,7 +375,6 @@ func (d *DirectPathMount) Open(ctx context.Context) (retDeviceIndex uint32, err 
 	return deviceIndex, nil
 }
 
-// DeviceIndex is the NBD device index of the mount, 0 before it is connected.
 func (d *DirectPathMount) DeviceIndex() uint32 {
 	return d.deviceIndex
 }
@@ -664,7 +662,6 @@ func (d *DirectPathMount) Teardown(ctx context.Context) error {
 		}
 	}
 
-	// The server ends Quiesce kept open close only now that the disconnect has been requested.
 	errs = append(errs, d.keptServer.close()...)
 	d.keptServer = nil
 	// Close all client socket pairs...
@@ -758,8 +755,7 @@ type readDeadliner interface {
 	SetReadDeadline(t time.Time) error
 }
 
-// stopServing closes the server ends; with quiet, an end that takes a read deadline gets one in the past instead,
-// failing every read, and is returned in kept for the caller to close after the disconnect.
+// stopServing closes the server ends; with quiet, those taking a read deadline get one in the past and are kept.
 func stopServing(conns []io.Closer, quiet bool) (kept *keptEnds, errs []error) {
 	var keep []io.Closer
 	for _, c := range conns {
@@ -806,7 +802,6 @@ func (k *keptEnds) close() []error {
 	return k.errs
 }
 
-// guard closes the ends if stop is not called within grace.
 func (k *keptEnds) guard(grace time.Duration) (stop func()) {
 	if k == nil {
 		return func() {}
@@ -894,12 +889,10 @@ var asyncTeardown = os.Getenv("E2B_NBD_ASYNC_TEARDOWN") == "1"
 // reference goes, and no new connection attaches to the device before, so nothing reads the previous sandbox's pages.
 var skipFlushBuf = asyncTeardown && os.Getenv("E2B_NBD_SKIP_FLUSHBUF") == "1"
 
-// SkipFlushBuf reports whether the rootfs close skips BLKFLSBUF.
 func SkipFlushBuf() bool {
 	return skipFlushBuf
 }
 
-// AsyncTeardown reports whether a rootfs close moves the disconnect to the background.
 func AsyncTeardown() bool {
 	return asyncTeardown
 }

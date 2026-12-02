@@ -21,8 +21,7 @@ import (
 )
 
 const (
-	// TapQueueOffload is the offload Firecracker sets when the guest negotiates GUEST_CSUM, GUEST_TSO4, GUEST_TSO6 and
-	// GUEST_UFO; when the negotiation ends differently, Firecracker still sets its own.
+	// TapQueueOffload is what Firecracker sets for a guest that negotiates GUEST_CSUM, TSO4, TSO6 and UFO.
 	TapQueueOffload = unix.TUN_F_CSUM | unix.TUN_F_TSO4 | unix.TUN_F_TSO6 | unix.TUN_F_UFO
 )
 
@@ -40,8 +39,7 @@ type tapKeeper struct {
 
 var keeper atomic.Pointer[tapKeeper]
 
-// StartTapKeeper starts the tap keeper when E2B_TAP_HOLD is set; without one Firecracker opens the TAPs by name, and a
-// failed start is retried later. Call it before the network pool starts filling.
+// StartTapKeeper starts the tap keeper under E2B_TAP_HOLD, before the network pool fills; a failed start is retried.
 func StartTapKeeper(_ context.Context, helper string) {
 	if !tapHold || helper == "" || helper == "disabled" || helper == "ip-netns-exec" {
 		return
@@ -85,8 +83,7 @@ func startTapKeeper(ctx context.Context, helper string) (_ *tapKeeper, permanent
 
 		return nil, true, fmt.Errorf("tap keeper: pidfd_open: %w", err)
 	}
-	// pidfd_getfd needs Linux 5.6 and can be refused by ptrace policy or seccomp: probe it once on the keeper's own
-	// socket, so a node without it never holds a queue.
+	// Probe pidfd_getfd once (Linux 5.6+, ptrace policy or seccomp may refuse it), so a node without it holds no queue.
 	probe, err := unix.PidfdGetfd(pidfd, 3, 0)
 	if err != nil {
 		parent.Close()
@@ -129,8 +126,7 @@ func (k *tapKeeper) request(msg string) (string, error) {
 	return strings.TrimSpace(strings.TrimPrefix(reply, "OK")), nil
 }
 
-// pass sends fds to the keeper with an "R" request; the keeper closes its copies a second later, in order, so on
-// success the caller's close of a fd is no longer the last.
+// pass sends fds to the keeper, which closes its copies a second later in order: the caller's close is not the last.
 func (k *tapKeeper) pass(fds ...int) error {
 	k.mu.Lock()
 	defer k.mu.Unlock()
@@ -163,8 +159,7 @@ func (k *tapKeeper) pass(fds ...int) error {
 	return nil
 }
 
-// handOffToKeeper closes fds after passing copies to the tap keeper in one message, so their release runs in the
-// keeper, which never forks. The keeper closes them in order, each once the close before it has returned.
+// handOffToKeeper closes fds after passing copies to the tap keeper, which never forks, so their release runs there.
 func handOffToKeeper(fds ...int) {
 	defer func() {
 		for _, fd := range fds {
@@ -190,15 +185,13 @@ func activeKeeper() *tapKeeper {
 	return k
 }
 
-// heldTap is the descriptor number, in the keeper owner, of the TAP queue it holds for a slot; 0 means none, as does a
-// queue held by a keeper that is gone.
+// heldTap is owner's descriptor number of the slot's TAP queue; 0, or an owner that is gone, means none.
 type heldTap struct {
 	mu    sync.Mutex
 	fd    int
 	owner *tapKeeper
 }
 
-// heldBy returns the number of the queue k holds for the slot, or 0. The caller holds h.mu.
 func (h *heldTap) heldBy(k *tapKeeper) int {
 	if h.fd <= 0 || h.owner != k {
 		return 0
@@ -234,8 +227,7 @@ func (s *Slot) holdTap(ctx context.Context) {
 	s.tap.fd, s.tap.owner = fd, k
 }
 
-// ReleaseHeldTap has the keeper close the slot's TAP queue. Call it before the slot is destroyed and before a start in
-// which Firecracker opens the TAP by name (template builds).
+// ReleaseHeldTap has the keeper close the slot's TAP queue, before the slot goes or Firecracker opens the TAP by name.
 func (s *Slot) ReleaseHeldTap(ctx context.Context) {
 	s.tap.mu.Lock()
 	defer s.tap.mu.Unlock()
@@ -253,7 +245,6 @@ func (s *Slot) ReleaseHeldTap(ctx context.Context) {
 	}
 }
 
-// HoldsTapQueue reports whether the keeper holds a TAP queue for the slot.
 func (s *Slot) HoldsTapQueue() bool {
 	s.tap.mu.Lock()
 	defer s.tap.mu.Unlock()
@@ -262,8 +253,7 @@ func (s *Slot) HoldsTapQueue() bool {
 	return k != nil && k.alive.Load() && s.tap.heldBy(k) > 0
 }
 
-// siocGSkNS is SIOCGSKNS: on a tun file it opens the network namespace the file was opened in, the slot's for a keeper
-// queue. Unlike TUNGETDEVNETNS, the tun driver answers it without the RTNL lock, which every start would queue on.
+// siocGSkNS is SIOCGSKNS: the namespace a tun file was opened in, answered without RTNL, unlike TUNGETDEVNETNS.
 const siocGSkNS = 0x894c
 
 // checkTapQueueNetns returns an error unless the tap queue fd was opened in the network namespace at nsPath. A tun
@@ -295,9 +285,8 @@ func checkTapQueueNetns(fd int, nsPath string) error {
 	return nil
 }
 
-// TakeTapQueue copies the slot's TAP queue from the keeper for the Firecracker about to start, or returns nil when
-// none is held; the caller closes the file after the start. It first drops the frames left in the queue, so the new
-// sandbox cannot read traffic sent to the previous one.
+// TakeTapQueue copies the slot's held TAP queue (nil if none) for the Firecracker about to start; the caller closes it
+// after the start. Frames left in it are dropped first, so the new sandbox cannot read traffic sent to the previous one.
 func (s *Slot) TakeTapQueue() *os.File {
 	k := activeKeeper()
 	if k == nil {
@@ -309,8 +298,7 @@ func (s *Slot) TakeTapQueue() *os.File {
 	if kfd <= 0 {
 		return nil
 	}
-	// On every failure below the keeper must drop its queue: Firecracker then opens this single-queue tap by name,
-	// which fails with EBUSY while the keeper still has it attached.
+	// On any failure below the keeper drops its queue, or Firecracker's open of the tap by name fails with EBUSY.
 	fail := func(log func(context.Context, string, ...zap.Field), msg, reason string, err error) *os.File {
 		log(context.Background(), msg, zap.Int("slot_index", s.Idx), zap.Error(err))
 		fallback.Note(context.Background(), "network.tap_hold", reason)
@@ -322,15 +310,13 @@ func (s *Slot) TakeTapQueue() *os.File {
 	if err != nil {
 		return fail(logger.L().Warn, "tap keeper: pidfd_getfd failed", "getfd", err)
 	}
-	// Keeper descriptors match slots only by the order of its replies, and every slot's tap is tap0: check the
-	// namespace, since another slot's queue would carry another sandbox's traffic.
+	// Descriptors match slots by reply order only and every tap is tap0: another slot's queue carries another's traffic.
 	if err := checkTapQueueNetns(fd, s.NamespacePath()); err != nil {
 		unix.Close(fd)
 
 		return fail(logger.L().Error, "tap keeper: held queue is not the slot's tap", "netns", err)
 	}
-	// The queue's open file description, non-blocking flag included, is shared with the keeper and Firecracker: set the
-	// flag here to drain the leftover frames; Firecracker sets it again itself.
+	// The non-blocking flag is shared with the keeper and Firecracker (one file description); Firecracker sets it too.
 	flags, err := unix.FcntlInt(uintptr(fd), unix.F_GETFL, 0)
 	if err == nil {
 		_, err = unix.FcntlInt(uintptr(fd), unix.F_SETFL, flags|unix.O_NONBLOCK)

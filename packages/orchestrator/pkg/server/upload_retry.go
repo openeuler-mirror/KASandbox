@@ -67,15 +67,13 @@ const lostExportTTL = 24 * time.Hour
 // lostExportsMax bounds the record, reached only with a broken cache disk; the oldest entries go first.
 const lostExportsMax = 4096
 
-// lostExports holds the builds whose memory export into the local cache failed (block.ErrMemoryExportFailed): their
-// snapshot never reached storage and the local copy cannot be read, so a resume of them here can only fail. The
-// template itself is left alone, as a sandbox resumed from it by a checkpoint may still use it.
+// lostExports holds the builds whose memory export into the local cache failed: no copy of their snapshot can be
+// read, so a resume here can only fail. The template stays, as a sandbox a checkpoint resumed from it may use it.
 var lostExports = ttlcache.New[string, struct{}](
 	ttlcache.WithTTL[string, struct{}](lostExportTTL),
 	ttlcache.WithCapacity[string, struct{}](lostExportsMax),
 )
 
-// markLostExport records buildID when uploadErr is a failed memory export.
 func markLostExport(buildID string, uploadErr error) {
 	if buildID == "" || !errors.Is(uploadErr, block.ErrMemoryExportFailed) {
 		return

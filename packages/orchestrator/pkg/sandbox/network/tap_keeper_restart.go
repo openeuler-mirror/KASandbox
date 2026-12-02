@@ -25,9 +25,8 @@ import (
 // would answer the next request. Opening a tap takes rtnl, which a burst of slot setups can hold for seconds.
 var keeperRequestTimeout = 20 * time.Second
 
-// A keeper that is gone is started again by the first slot operation after keeperBackoff(failures); one that ran for
-// keeperStableAfter clears its failures. Slots hold queues of the new keeper once recycled (heldTap.owner), and an old
-// keeper's pidfd and socket stay open, as a start racing its exit may still use them.
+// A gone keeper is restarted by the first slot operation after keeperBackoff(failures), reset by keeperStableAfter of
+// running. An old keeper's pidfd and socket stay open, as a start racing its exit may still use them.
 var (
 	keeperRestartBase  = time.Second
 	keeperRestartMax   = time.Minute
@@ -50,7 +49,6 @@ func keeperBackoff(fails int) time.Duration {
 	return min(keeperRestartBase<<min(max(fails-1, 0), 10), keeperRestartMax)
 }
 
-// noteKeeperFailureLocked schedules the next start after a failure.
 func noteKeeperFailureLocked(permanent bool) time.Duration {
 	now := time.Now()
 	if !keeperRestart.startedAt.IsZero() && now.Sub(keeperRestart.startedAt) >= keeperStableAfter {

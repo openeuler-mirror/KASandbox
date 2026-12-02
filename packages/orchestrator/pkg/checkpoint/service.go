@@ -172,9 +172,8 @@ func (s *Service) ServeCheckpoint(w http.ResponseWriter, r *http.Request, sandbo
 	record(context.WithoutCancel(r.Context()), operation, start, err, stats)
 }
 
-// readRequestBody reads a request body before the handler takes any lock, and answers the client itself on failure.
-// The proxy sets no read timeouts, so size and pace are bounded here: an endless body would grow the heap, and a
-// trickled one read in the handlers would hold the sandbox's update and checkpoint locks or its store lock.
+// readRequestBody reads the body before any lock is taken and answers the client itself on failure. The proxy sets no
+// read timeouts: an endless body would grow the heap, and a trickled one would hold the sandbox's locks.
 func readRequestBody(w http.ResponseWriter, r *http.Request) error {
 	rc := http.NewResponseController(w)
 	if err := rc.SetReadDeadline(time.Now().Add(requestReadTimeout)); err != nil && !errors.Is(err, http.ErrNotSupported) {
@@ -182,8 +181,7 @@ func readRequestBody(w http.ResponseWriter, r *http.Request) error {
 	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxRequestBody))
 	if err != nil {
-		// The deadline stays: after the handler returns, the server reads the rest of the body before it answers or
-		// closes the connection, and a stalled client must not hold that up.
+		// The deadline stays: after the handler, the server reads the rest of the body before answering or closing.
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
 			return writeError(w, http.StatusRequestEntityTooLarge, "resource_exhausted", fmt.Sprintf("request is larger than %d bytes", maxRequestBody))
@@ -191,8 +189,7 @@ func readRequestBody(w http.ResponseWriter, r *http.Request) error {
 
 		return writeError(w, http.StatusBadRequest, "invalid_argument", fmt.Sprintf("failed to read request: %s", err))
 	}
-	// Disarm the deadline: with the body read, net/http reads the connection to notice the client going away, and the
-	// deadline would fail that read and cancel the request's context.
+	// Disarm it: net/http now reads the connection to notice the client leave, and a deadline there cancels the context.
 	_ = rc.SetReadDeadline(time.Time{})
 	r.Body = io.NopCloser(bytes.NewReader(body))
 
@@ -200,8 +197,7 @@ func readRequestBody(w http.ResponseWriter, r *http.Request) error {
 }
 
 func authorize(r *http.Request, sbx *sandbox.Sandbox) error {
-	// The checkpoint RPCs are control operations like envd's own API, so they take the envd access token the same way;
-	// the health probe stays open, as it is on envd.
+	// Like envd's own API, the checkpoint RPCs need the envd access token; the health probe stays open, as on envd.
 	if token := sbx.Config.Envd.AccessToken; r.URL.Path != healthRoute && token != nil && *token != "" &&
 		subtle.ConstantTimeCompare([]byte(r.Header.Get(envdAccessTokenHeader)), []byte(*token)) != 1 {
 		return fmt.Errorf("invalid or missing access token")
@@ -639,8 +635,7 @@ func (s *Service) withCheckpointGuard(w http.ResponseWriter, sbx *sandbox.Sandbo
 	if !sbx.SupportsLocalCheckpoints() {
 		return writeError(w, http.StatusPreconditionFailed, "failed_precondition", "local checkpoints require a Firecracker sandbox")
 	}
-	// Refuse before anything pauses the VM: a Firecracker without the
-	// checkpoint API only rejects the calls once the VM is paused.
+	// Refuse before the VM pauses: a Firecracker without the checkpoint API rejects the calls only then.
 	if !sbx.FirecrackerSupportsCheckpoints() {
 		return writeError(w, http.StatusNotImplemented, "unimplemented", "this sandbox's Firecracker does not support local checkpoints")
 	}

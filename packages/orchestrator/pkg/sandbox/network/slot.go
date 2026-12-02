@@ -87,7 +87,6 @@ type Slot struct {
 	// which the pool guarantees between Get and the recycle give-back.
 	egressDSCP atomic.Uint32
 
-	// tap is the TAP queue the tap keeper holds for this slot (E2B_TAP_HOLD).
 	tap heldTap
 
 	vPeerIp net.IP

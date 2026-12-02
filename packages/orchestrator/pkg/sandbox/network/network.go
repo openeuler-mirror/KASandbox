@@ -80,8 +80,7 @@ func appendUnlessExpectedAbsentf(errs *[]error, err error, isExpected func(error
 
 var slotDisableIPv6 = os.Getenv("E2B_SLOT_DISABLE_IPV6") == "1"
 
-// disableIPv6 turns IPv6 off on the given interfaces of the calling thread's namespace ("all" and "default" cover the
-// whole namespace) when E2B_SLOT_DISABLE_IPV6 is set.
+// disableIPv6 turns IPv6 off on ifaces of the calling thread's namespace under E2B_SLOT_DISABLE_IPV6.
 func disableIPv6(ifaces ...string) error {
 	if !slotDisableIPv6 {
 		return nil

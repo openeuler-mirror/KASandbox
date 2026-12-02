@@ -570,8 +570,7 @@ func writeBufClass(n int) int {
 	return s - writeBufMinShift
 }
 
-// prefault touches every page in user mode, where a fault takes only the VMA lock; a fault in the kernel's copy from
-// the socket takes the process-wide mmap_lock.
+// prefault touches every page in user mode, which takes only the VMA lock; the kernel's socket copy takes mmap_lock.
 func prefault(b []byte) {
 	for i := 0; i < len(b); i += writeBufPageSize {
 		b[i] = 0
@@ -595,7 +594,6 @@ func getWriteBuf(n int) []byte {
 	return b[:n]
 }
 
-// putWriteBuf takes a buffer back once nothing uses it any more.
 func putWriteBuf(b []byte) {
 	if !writeBufPool || cap(b) < 1<<writeBufMinShift || cap(b) > 1<<writeBufMaxShift {
 		return

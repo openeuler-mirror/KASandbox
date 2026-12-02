@@ -14,7 +14,6 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
 )
 
-// Kinds of background work.
 const (
 	NBDTeardown     = "nbd_teardown"
 	DeferredCleanup = "deferred_cleanup"
@@ -31,8 +30,7 @@ func counter(kind string) *atomic.Int64 {
 	return c.(*atomic.Int64)
 }
 
-// Track counts one piece of background work of kind until the returned
-// function is called; calling it more than once counts once.
+// Track counts one piece of background work until the returned function is called (once, however often).
 func Track(kind string) func() {
 	c := counter(kind)
 	c.Add(1)
@@ -44,7 +42,6 @@ func Track(kind string) func() {
 	})
 }
 
-// Inflight is the background work that has not ended.
 func Inflight() int64 { return total.Load() }
 
 var _ = utils.Must(otel.Meter("github.com/e2b-dev/infra/packages/orchestrator/pkg/bgwork").

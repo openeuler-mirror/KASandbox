@@ -435,8 +435,7 @@ func (p *Pool) Get(ctx context.Context, network *orchestrator.SandboxNetworkConf
 		slot = s
 	default:
 		if p.newSlotsSize == 0 {
-			// Pre-warming is off and Populate closed newSlots without filling it, but template builds and harvest
-			// throwaways still take pool slots on CNI nodes.
+			// Pre-warming is off: Populate closed newSlots empty.
 			s, err := p.createNetworkSlot(ctx)
 			if err != nil {
 				return nil, err

@@ -1299,9 +1299,8 @@ func setupBuildStorage(ctx context.Context, limiter *limit.Limiter, orchConfig c
 	return provider, uploadHandler, nil
 }
 
-// recoverLinkedObjects writes back, before the node serves, the memfile objects E2B_FS_STORE_LINK linked before their
-// data was on disk and a stop left marked, or removes them after a reboot (storage.RecoverLinkedObjects). It checks
-// the local caches whatever the switch says now, as a previous run may have had it on.
+// recoverLinkedObjects writes back or removes, before the node serves, the memfile objects E2B_FS_STORE_LINK left
+// marked (storage.RecoverLinkedObjects), whatever the switch says now, as a previous run may have had it on.
 func recoverLinkedObjects(ctx context.Context, template storage.Spec) {
 	specs := []storage.Spec{template}
 	if build, err := cfg.BuildCacheStorage(); err == nil {
