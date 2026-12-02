@@ -968,7 +968,7 @@ class TemplateBase:
 
     def from_base_image(self) -> TemplateBuilder:
         """
-        Start template from the E2B base image (e2bdev/base:latest).
+        Start template from the E2B base image (e2bdev/base).
 
         :return: `TemplateBuilder` class
 
