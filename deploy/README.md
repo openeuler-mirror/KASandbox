@@ -7,6 +7,8 @@
 完整的安装、部署、升级、验证、故障排查和模板操作说明请参阅：
 
 - [用户指南](../docs/zh/e2b_user_guide.md)
+- [Python SDK 源码安装](../docs/zh/e2b_user_guide.md#445-python-sdk-源码安装checkpoint-必需)
+- [Checkpoint 创建、恢复与故障排查](../docs/zh/e2b_user_guide.md#85-checkpoint-创建与恢复)
 
 开始使用前：
 

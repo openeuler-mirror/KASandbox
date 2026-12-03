@@ -26,6 +26,7 @@
   - [4.2 修改配置文件](#42-修改配置文件)
   - [4.3 关闭 SELinux](#43-关闭-selinux)
   - [4.4 组件下载](#44-组件下载)
+    - [4.4.5 Python SDK 源码安装（checkpoint 必需）](#445-python-sdk-源码安装checkpoint-必需)
   - [4.5 Mooncake 配置（可选）](#45-mooncake-配置可选)
   - [4.6 组件开关（可选）](#46-组件开关可选)
   - [4.7 Orchestrator 承载方式（可选）](#47-orchestrator-承载方式可选)
@@ -54,6 +55,7 @@
   - [8.2 方式二：K8S 沙箱 Pod 创建](#82-方式二k8s-沙箱-pod-创建)
   - [8.3 环境变量说明](#83-环境变量说明)
   - [8.4 认证信息](#84-认证信息)
+  - [8.5 Checkpoint 创建与恢复](#85-checkpoint-创建与恢复)
 - [9. E2B 插件部署](#9-e2b-插件部署)
   - [9.1 部署插件](#91-部署插件)
   - [9.2 插件部署流程](#92-插件部署流程)
@@ -369,6 +371,7 @@ systemctl restart e2b-orchestrator cri-multiplex
 | Harbor | 2900（HTTP）/ 30443（HTTPS） | 镜像仓库，协议由 `HARBOR_PROTOCOL` 控制 |
 | cri-multiplex | `/run/cri-multiplex.sock` | CRI gRPC 多路复用（K8S 模式可选） |
 | envd | 49983（沙箱内） | 沙箱内守护进程，供 SDK 操作沙箱 |
+| Checkpoint API | 49984（逻辑路由端口） | 由宿主 orchestrator 处理，经沙箱域名访问，见 [8.5](#85-checkpoint-创建与恢复) |
 
 ### 3.3 目录结构
 
@@ -533,10 +536,12 @@ K8S 模式包含 Nomad 模式的全部组件（除 Docker / Docker Compose 外�
 
 **Python 依赖**
 
-| 包 | 版本 | 安装命令 |
-|-----|------|----------|
-| e2b | 2.20.0 | `pip install e2b==2.20.0` |
-| e2b_code_interpreter | 2.4.1 | `pip install e2b_code_interpreter==2.4.1` |
+| 包 | 版本 | 安装命令 | 用途 |
+|-----|------|----------|------|
+| e2b | 2.20.0 | `python -m pip install e2b==2.20.0` | 标准沙箱操作；本仓 checkpoint 扩展请使用下节的源码安装 |
+| e2b_code_interpreter | 2.4.1 | `python -m pip install e2b_code_interpreter==2.4.1` | 可选，仅调用 `run_code()` 等代码解释器接口时需要 |
+
+PyPI 发布包与本仓 SDK 的功能、版本号可能不同。使用 `sandbox.checkpoint` 前，请按 [4.4.5](#445-python-sdk-源码安装checkpoint-必需) 安装并检查接口。
 
 **系统依赖**
 
@@ -552,6 +557,62 @@ K8S 模式包含 Nomad 模式的全部组件（除 Docker / Docker Compose 外�
 | python3 / pip | E2B SDK | `yum install -y python3 python3-pip` |
 | socat | 端口转发 | `yum install -y socat` |
 | websocat | WebSocket 代理 | https://github.com/vi/websocat/releases/latest/download/websocat.aarch64-unknown-linux-musl |
+
+#### 4.4.5 Python SDK 源码安装（checkpoint 必需）
+
+本仓的 `py-sdk/` 提供 `Sandbox.checkpoint` 和 `AsyncSandbox.checkpoint`。需要 Python **3.10 及以上、低于 4.0**，并具备 `pip`、`venv`。以下命令在 [1.2 获取源码](#12-获取源码) 得到的 **KASandbox 仓库根目录**执行：
+
+```bash
+python3 --version
+python3 -m venv ~/.venvs/kasandbox-checkpoint
+source ~/.venvs/kasandbox-checkpoint/bin/activate
+python -m pip install --upgrade pip
+
+# 开发安装：后续修改 py-sdk/ 中的 Python 源码会直接生效
+python -m pip install -e ./py-sdk
+python -m pip check
+```
+
+安装时 `pip` 会根据 `py-sdk/pyproject.toml` 安装运行依赖，并在隔离构建环境中安装 `poetry-core`；无需预先安装 Poetry 命令行。服务器无法联网时，需提前准备构建依赖和运行依赖。
+
+验证导入来源和 checkpoint 接口：
+
+```bash
+python - <<'PY'
+from importlib.metadata import version
+import e2b
+from e2b import Sandbox, AsyncSandbox
+
+print("e2b version:", version("e2b"))
+print("e2b source:", e2b.__file__)
+assert hasattr(Sandbox, "checkpoint"), "同步 SDK 缺少 checkpoint 接口"
+assert hasattr(AsyncSandbox, "checkpoint"), "异步 SDK 缺少 checkpoint 接口"
+print("checkpoint SDK ready")
+PY
+```
+
+开发安装后，`e2b source` 应指向当前仓库的 `py-sdk/e2b/__init__.py`。版本号取自 `pyproject.toml`，不能仅凭版本号判断是否包含本仓扩展。
+
+不需要联动源码修改时，可以改用普通安装：
+
+```bash
+python -m pip install ./py-sdk
+```
+
+也可以先构建 wheel，再分发到其他机器安装：
+
+```bash
+# 在仓库根目录构建；产物位于 py-sdk/dist/
+bash py-sdk/scripts/build-wheel.sh
+
+# 在目标虚拟环境中安装 wheel，仍需满足其运行依赖
+python -m pip install py-sdk/dist/e2b-*.whl
+python -m pip check
+```
+
+只分发一个 wheel 不包含全部依赖；离线安装还需准备对应 Python 版本和架构的依赖包。仅设置 `PYTHONPATH=.../py-sdk` 也不能替代安装，因为依赖和 `e2b` 包元数据仍然需要安装。
+
+后续运行示例时使用同一虚拟环境中的 `python`。checkpoint 示例只依赖 `e2b`，建议使用专用环境；安装或升级 `e2b_code_interpreter` 可能根据依赖约束替换 `e2b`，操作后应重新检查导入路径、checkpoint 接口及 `python -m pip check` 结果。
 
 ### 4.5 Mooncake 配置（可选）
 
@@ -1653,7 +1714,7 @@ Template.build(
 #### 8.1.1 前提条件
 
 - API 服务已启动（见 [5. 部署：Nomad 模式（单机）](#5-部署nomad-模式单机) / [6. 部署：K8S 模式（生产）](#6-部署k8s-模式生产)）
-- 已安装 Python SDK：`pip install e2b==2.20.0 e2b_code_interpreter==2.4.1`
+- 已安装 Python SDK：标准操作可使用 `python -m pip install e2b==2.20.0`；需要 checkpoint 时按 [4.4.5 源码安装](#445-python-sdk-源码安装checkpoint-必需) 操作
 - 认证信息已写入 `/root/.e2b/config.json`（部署时自动生成，见 [8.4 认证信息](#84-认证信息)）
 
 #### 8.1.2 一键脚本
@@ -1697,7 +1758,8 @@ os.environ["E2B_DOMAIN"] = "e2b.app"
 # 2. 读取认证信息
 with open("/root/.e2b/config.json") as f:
     data = json.load(f)
-os.environ["E2B_ACCESS_TOKEN"] = data["accessToken"]
+if data.get("accessToken"):
+    os.environ["E2B_ACCESS_TOKEN"] = data["accessToken"]
 os.environ["E2B_API_KEY"] = data["teamApiKey"]
 
 # 3. 创建沙箱（模板名替换为实际已构建的别名，默认镜像构建产出 ubuntu-22-04-custom-1）
@@ -1792,7 +1854,7 @@ kubectl get pod -l batch-sandbox.sandbox.opensandbox.io/pod-index \
 | `E2B_API_URL` | E2B API 地址 | `http://<IP>:3000` |
 | `E2B_HTTP_SSL` | 是否启用 SSL | `false`（本地部署） |
 | `E2B_DOMAIN` | E2B 域名 | `e2b.app` |
-| `E2B_ACCESS_TOKEN` | 访问令牌 | 从 `/root/.e2b/config.json` 获取 |
+| `E2B_ACCESS_TOKEN` | 可选的访问令牌；部署仅提供 API Key 时不设置 | 从 `/root/.e2b/config.json` 获取非空的 `accessToken` |
 | `E2B_API_KEY` | 团队 API Key | 从 `/root/.e2b/config.json` 获取 |
 
 ### 8.4 认证信息
@@ -1805,6 +1867,184 @@ kubectl get pod -l batch-sandbox.sandbox.opensandbox.io/pod-index \
     "teamApiKey": "e2b_xxxxx"
 }
 ```
+
+部分 e2b-infra 版本只提供 `teamApiKey`，`accessToken` 为空或不存在；此时设置 `E2B_API_KEY` 即可，不要把空值或 `None` 写入 `os.environ`。
+
+### 8.5 Checkpoint 创建与恢复
+
+`sandbox.checkpoint` 用于保存运行中沙箱的内存、vCPU、设备和沙箱磁盘状态，并在**同一个沙箱内回滚**。创建期间虚机会短暂暂停，完成后继续运行；恢复会丢弃目标 checkpoint 之后的沙箱内部修改。
+
+#### 8.5.1 前置条件与请求链路
+
+- 按 [4.4.5](#445-python-sdk-源码安装checkpoint-必需) 安装本仓 SDK，并准备已构建的模板、API 地址和团队 API Key。
+- 宿主上的 e2b-infra orchestrator 及 Firecracker 需要支持 checkpoint / 原地恢复；只安装 SDK 不会给旧服务端增加该能力。
+- SDK 所在机器应能访问 API 服务，以及 `*.e2b.app` 对应的沙箱代理入口。K8S 模式见 [6.5 配置域名访问](#65-配置域名访问)；在远程机器运行 SDK 时，也要在该机器配置解析和访问路由。
+
+SDK 默认使用形如 `http://49984-<sandbox_id>.e2b.app` 的地址，实际域名以部署返回值为准。请求经代理到达宿主 orchestrator，由它执行 checkpoint，**沙箱内部不需要启动 checkpointd 进程**；沙箱内的 envd 仍用于命令执行和文件操作，默认端口为 49983。
+
+这里的 49984 是沙箱地址中的逻辑路由端口，不表示服务器对外监听 `SERVER_IP:49984`。SDK 自动携带路由头和沙箱流量令牌。`is_available()` 返回 `True` 只说明宿主 checkpoint 接口应答，完整功能还需通过创建、恢复和状态校验确认。
+
+#### 8.5.2 创建、恢复与清理示例
+
+激活源码 SDK 虚拟环境，将下面代码保存为 `checkpoint_example.py`，替换 `SERVER_IP` 和 `TEMPLATE` 后执行 `python checkpoint_example.py`。认证文件路径也可按实际部署修改。示例会创建沙箱，并在结束或异常时销毁它。
+
+```python
+import json
+import os
+from time import perf_counter
+
+from e2b import Sandbox
+
+SERVER_IP = "<SERVER_IP>"
+TEMPLATE = "ubuntu-22-04-custom-1"
+CONFIG_PATH = "/root/.e2b/config.json"
+
+os.environ["E2B_API_URL"] = f"http://{SERVER_IP}:3000"
+os.environ["E2B_HTTP_SSL"] = "false"
+os.environ["E2B_DOMAIN"] = "e2b.app"
+with open(CONFIG_PATH, encoding="utf-8") as f:
+    config = json.load(f)
+os.environ["E2B_API_KEY"] = config["teamApiKey"]
+if config.get("accessToken"):
+    os.environ["E2B_ACCESS_TOKEN"] = config["accessToken"]
+
+# timeout 是沙箱存活时间；request_timeout 是客户端请求超时，单位均为秒。
+sbx = Sandbox.create(TEMPLATE, timeout=3600, request_timeout=120)
+try:
+    sandbox_id = sbx.sandbox_id
+    print("sandbox_id:", sandbox_id)
+    if not sbx.checkpoint.is_available(request_timeout=10):
+        raise RuntimeError("checkpoint 接口未就绪，请检查服务端及代理")
+
+    # 1. 创建基线，供后续 checkpoint 建立增量链。
+    root = sbx.checkpoint.create(name="root", request_timeout=120)
+    print("root:", root.checkpoint_id, "mem_mode:", root.mem_mode)
+
+    # 2. 在 tmpfs 写入并保留 8 MiB 数据，同时准备文件标记。
+    # /dev/shm 需要有足够空间；此例用于功能校验，不用于精确测量脏页量。
+    payload = b"A" * (8 * 1024 * 1024)
+    sbx.files.write("/dev/shm/checkpoint-payload.bin", payload)
+    sbx.files.write("/tmp/checkpoint-state.txt", "snapshot-1")
+    sbx.commands.run("sync")
+
+    start = perf_counter()
+    target = sbx.checkpoint.create(name="snapshot-1", request_timeout=120)
+    print("create wall ms:", (perf_counter() - start) * 1000)
+    print("target:", target.checkpoint_id, "mem_mode:", target.mem_mode)
+
+    # 3. 修改状态，再回滚到 snapshot-1。restore 接收 ID，而不是名称。
+    sbx.files.write("/dev/shm/checkpoint-payload.bin", b"B" * len(payload))
+    sbx.files.write("/tmp/checkpoint-state.txt", "after-snapshot")
+    sbx.commands.run("sync")
+
+    start = perf_counter()
+    restored = sbx.checkpoint.restore(target.checkpoint_id, request_timeout=120)
+    print("restore wall ms:", (perf_counter() - start) * 1000)
+    if not restored:
+        raise RuntimeError("服务端未确认恢复成功")
+
+    # 4. 校验仍为原沙箱，且内存文件与文件标记均回到目标状态。
+    assert sbx.sandbox_id == sandbox_id
+    assert sbx.files.read("/tmp/checkpoint-state.txt") == "snapshot-1"
+    assert bytes(sbx.files.read("/dev/shm/checkpoint-payload.bin", format="bytes")) == payload
+    print("restore verified")
+
+    for item in sbx.checkpoint.list(request_timeout=30):
+        print(item.checkpoint_id, item.name, item.created_at, item.mem_mode)
+
+    # 5. 用 ID 删除 checkpoint；先删目标，再删基线。
+    if not sbx.checkpoint.delete(target.checkpoint_id, request_timeout=30):
+        raise RuntimeError("目标 checkpoint 删除未成功")
+    if not sbx.checkpoint.delete(root.checkpoint_id, request_timeout=30):
+        raise RuntimeError("基线 checkpoint 删除未成功")
+finally:
+    sbx.kill()
+```
+
+流程为：创建沙箱 → 创建 root → 写入 8 MiB 和文件标记 → 创建 snapshot-1 → 修改状态 → 恢复 snapshot-1 → 校验 → 删除 checkpoint → 销毁沙箱。
+
+`create wall ms` 和 `restore wall ms` 只包围各自的 SDK 调用，不包含前面的写入、`sync`、沙箱创建及后面的校验和删除；它们包含网络往返、代理、服务端处理及恢复接口的就绪等待，不能直接等同于 Firecracker 的底层快照或回滚耗时。写入 8 MiB 也不意味着实际脏页恰好为 8 MiB，guest 的文件服务和后台进程同样会修改内存。
+
+#### 8.5.3 API 与返回信息
+
+同步接口通过 `sbx.checkpoint` 调用：
+
+| 方法 | 返回值 | 说明 |
+|------|--------|------|
+| `create(name=None, request_timeout=None)` | `CheckpointInfo` | 保存当前状态，`name` 为可选标签 |
+| `restore(checkpoint_id, request_timeout=None)` | `bool` | 将当前沙箱回滚到指定 ID；失败也可能抛异常 |
+| `list(request_timeout=None)` | `List[CheckpointInfo]` | 列出当前沙箱可见的 checkpoint |
+| `delete(checkpoint_id, request_timeout=None)` | `bool` | 删除指定 ID；失败也可能抛异常 |
+| `is_available(request_timeout=None)` | `bool` | 检查宿主 checkpoint 接口是否应答 |
+| `is_running(request_timeout=None)` | `bool` | `is_available()` 的兼容名称 |
+
+`CheckpointInfo` 包含 `checkpoint_id`、可选的 `name`、`created_at` 和 `mem_mode`。当前 SDK 的 `create()` 不填充 `created_at`，可通过 `list()` 获取服务端返回的创建时间戳（秒）。`mem_mode` 的含义见 [8.5.5](#855-增量与生命周期)。
+
+健康检查收到 HTTP 502 时返回 `False`；请求超时会抛出 `httpx.TimeoutException`，认证错误或其他服务端错误也会抛异常，不会统一转成 `False`。
+
+#### 8.5.4 异步调用
+
+沿用上例的环境变量和认证配置，将沙箱操作部分改为 `AsyncSandbox`，checkpoint 方法需要 `await`：
+
+```python
+import asyncio
+from e2b import AsyncSandbox
+
+
+async def main():
+    sbx = await AsyncSandbox.create(
+        "ubuntu-22-04-custom-1", timeout=3600, request_timeout=120
+    )
+    try:
+        if not await sbx.checkpoint.is_available(request_timeout=10):
+            raise RuntimeError("checkpoint 接口未就绪")
+        await sbx.files.write("/tmp/checkpoint-async.txt", "before")
+        await sbx.commands.run("sync")
+        target = await sbx.checkpoint.create(name="async-demo", request_timeout=120)
+        await sbx.files.write("/tmp/checkpoint-async.txt", "after")
+        if not await sbx.checkpoint.restore(target.checkpoint_id, request_timeout=120):
+            raise RuntimeError("服务端未确认恢复成功")
+        assert await sbx.files.read("/tmp/checkpoint-async.txt") == "before"
+        for item in await sbx.checkpoint.list(request_timeout=30):
+            print(item.checkpoint_id, item.mem_mode)
+        if not await sbx.checkpoint.delete(target.checkpoint_id, request_timeout=30):
+            raise RuntimeError("checkpoint 删除未成功")
+    finally:
+        await sbx.kill()
+
+
+asyncio.run(main())
+```
+
+#### 8.5.5 增量与生命周期
+
+- `mem_mode="incremental"` 表示内存镜像按脏页保存；`"full"` 表示保存完整 guest 内存；`None` 表示服务端未上报该字段。它描述的是内存保存方式，不能据此推断磁盘保存方式。
+- 首个 checkpoint 通常需要完整基线，具体取决于服务端的根快照策略。后续 checkpoint 若持续为 `full`，应检查 Firecracker 脏页跟踪配置和服务端日志，也可能涉及基线或增量链重建；不能仅凭一个字段断定唯一原因。
+- checkpoint 属于当前沙箱，存储于宿主本地；销毁沙箱会清理其 checkpoint。不要把它用作跨节点迁移、宿主重启后的持久备份，也不要把 `checkpoint_id` 传给 `Sandbox.create()`。
+- 删除可能涉及增量链依赖处理，应以 `list()` 的可见结果为准，不应假设返回成功就立即释放所有关联磁盘空间。
+- 回滚前停止并发写入和并行的 checkpoint / restore，按应用需要刷新缓冲。外部数据库、对象存储、挂载的外部卷和远端服务不会随沙箱一起回滚；网络连接和客户端流可能需要重新建立。
+
+本仓同时提供另一套持久化快照 API，两者的 ID 和恢复方式不同：
+
+| 场景 | 保存接口 | 恢复方式 | 生命周期 |
+|------|----------|----------|----------|
+| 当前沙箱内回滚 | `sbx.checkpoint.create()` | `sbx.checkpoint.restore(checkpoint_id)`，沙箱 ID 保持不变 | 随当前沙箱清理 |
+| 保存为持久化快照，创建新沙箱 | `sbx.create_snapshot()` | `Sandbox.create(snapshot.snapshot_id)` | 成功持久化后可独立于源沙箱保留，需单独删除快照 |
+
+#### 8.5.6 超时与故障排查
+
+SDK 默认请求超时为 60 秒；可通过 `request_timeout=120` 覆盖某次请求，或在 `Sandbox.create(..., request_timeout=120)` 中设置返回对象的默认值。`request_timeout=0` 表示客户端不设超时，但代理和服务端仍可能设置独立超时。`Sandbox.create(timeout=3600)` 设置的是沙箱存活时间，不会把 checkpoint 请求超时改成一小时。
+
+| 现象 | 检查与处理 |
+|------|------------|
+| `Sandbox` 没有 `checkpoint` 属性 | 检查当前解释器和 `e2b.__file__`，按 4.4.5 在同一环境重新安装源码；确认后续安装其他包没有替换它 |
+| 健康检查超时、502 或域名无法解析 | 检查沙箱仍然存活、SDK 所在机器的域名解析、代理入口及 orchestrator；仅 API 端口 3000 可达不足以完成 checkpoint 调用 |
+| 健康检查成功，但 create / restore 失败 | 查看同一 sandbox ID 的宿主 orchestrator 和 Firecracker 日志，确认服务端能力、存储空间和快照链；健康检查不验证这些条件 |
+| restore 长时间不返回，日志出现 `rollback succeeded but the guest's envd never answered` | 说明底层回滚已经成功，后续 envd 就绪检查失败；分别检查 guest 是否运行、envd 状态、网络与代理可达性 |
+| 日志出现 `syncing took too long` | 结合前后的 envd 重试和超时日志判断；此信息可能来自等待 envd 的超时，不代表示例中的 shell `sync` 命令耗时过长 |
+| 已设置较长 `request_timeout`，仍然提前失败 | 检查服务端就绪等待和代理超时；客户端参数不能延长服务端内部截止时间 |
+
+恢复报错或客户端超时后，沙箱可能已经完成回滚，不能据此判断它还停留在调用前的状态。先保存日志并检查沙箱状态，避免自动反复 restore；区分底层回滚耗时与 envd 就绪等待，才能判断性能瓶颈所在。
 
 ---
 
@@ -2435,6 +2675,7 @@ kubectl get svc ingress-nginx-controller -n ingress-nginx
 | cri-multiplex | `/run/cri-multiplex.sock` | K8S 可选 | CRI gRPC 多路复用器 socket |
 | e2b-webhook Service | `443 → 8443` | K8S 可选 | 准入控制器 Service |
 | envd | `49983`（沙箱内） | 通用 | 沙箱内守护进程，供 SDK 操作沙箱 |
+| Checkpoint API | `49984`（逻辑路由端口） | 通用 | 经沙箱域名代理，由宿主 orchestrator 应答；无需在 guest 内监听 |
 | Mooncake Master | `50055` | 可选 | 分布式内存语义层 Master（`MOONCAKE_MASTER_ADDR`） |
 | Mooncake Metadata | `8015` | 可选 | 元数据服务（`MOONCAKE_METADATA_SERVER`） |
 | dnsmasq | `5353` | 通用 | 本地 DNS（`DNS_PORT`） |
