@@ -113,14 +113,14 @@ func NewProcess(
 	restoredSandbox := rootfsPaths.TemplateID != "" && rootfsPaths.BuildID != ""
 
 	// V2 恢复沙箱可走 fc-netns-exec --prepare-vm 合并链（helper 探测与
-	// E2B_FC_PREPARE_VM 开关在 buildStartCommand 内判定）；其余情况传 nil
+	// E2B_FC_PREPARE_VM 开关在 BuildStartCommand 内判定）；其余情况传 nil
 	// 保持原 bash 脚本路径
 	var prepArgv []string
 	if restoredSandbox && rootfsPaths.TemplateVersion >= 2 {
 		prepArgv = startBuilder.PrepareVMArgv(versions, files, rootfsPaths, slot.NamespaceID())
 	}
 
-	cmd, closeNetnsFD := buildStartCommand(ctx, execCtx, config, startScript.Value, slot, restoredSandbox, prepArgv)
+	cmd, closeNetnsFD := vmm.BuildStartCommand(ctx, execCtx, config, startScript.Value, slot, restoredSandbox, prepArgv)
 
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		Setsid: true, // Create a new session

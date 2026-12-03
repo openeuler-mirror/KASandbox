@@ -191,7 +191,7 @@ func (p *Process) Create(
 		Setsid: true,
 	}
 
-	err = p.startProcess(ctx, metadata, options.Stdout, options.Stderr, cmd)
+	err = p.startProcess(ctx, metadata, options.Stdout, options.Stderr, cmd, nil)
 	if err != nil {
 		stopErr := p.Stop(ctx)
 		return errors.Join(fmt.Errorf("error starting stratovirt process: %w", err), stopErr)
@@ -259,7 +259,8 @@ func (p *Process) Resume(
 
 	incomingURI := fmt.Sprintf("file:%s,memory=external,mapped=false,uffd_sock=%s", restoreDir, uffdSocketPath)
 
-	cmdResult := NewCommandBuilder(p.config).Build(
+	builder := NewCommandBuilder(p.config)
+	cmdResult := builder.Build(
 		p.Versions,
 		p.files,
 		p.slot,
@@ -272,7 +273,24 @@ func (p *Process) Resume(
 		p.vsockGuestCID,
 	)
 
-	cmd := exec.CommandContext(p.execCtx, "unshare", "-m", "--", "bash", "-c", cmdResult.Value)
+	linuxRestore := p.Versions.OsType.OrDefault() == vmm.OsLinux
+	var prepArgv []string
+	if linuxRestore {
+		prepArgv = builder.PrepareVMArgv(
+			p.Versions,
+			p.files,
+			p.slot,
+			"",
+			env.IsDebug(),
+			memoryMB,
+			vcpuCount,
+			hugePages,
+			incomingURI,
+			p.vsockGuestCID,
+		)
+	}
+
+	cmd, closeNetnsFD := vmm.BuildStartCommand(ctx, p.execCtx, p.config, cmdResult.Value, p.slot, linuxRestore, prepArgv)
 	sysProcAttr := &syscall.SysProcAttr{Setsid: true}
 	// if cgroupFD >= 0 {
 	// 	sysProcAttr.UseCgroupFD = true
@@ -281,7 +299,7 @@ func (p *Process) Resume(
 	cmd.SysProcAttr = sysProcAttr
 
 	phaseStart = time.Now()
-	if err := p.startProcess(ctx, metadata.LoggerMetadata(), nil, nil, cmd); err != nil {
+	if err := p.startProcess(ctx, metadata.LoggerMetadata(), nil, nil, cmd, closeNetnsFD); err != nil {
 		_ = p.Stop(ctx)
 		return fmt.Errorf("error starting stratovirt: %w", err)
 	}
@@ -322,6 +340,7 @@ func (p *Process) startProcess(
 	stdoutExternal io.Writer,
 	stderrExternal io.Writer,
 	cmd *exec.Cmd,
+	closeNetnsFD func(),
 ) error {
 	ctx, childSpan := tracer.Start(ctx, "start-stratovirt-process")
 	defer childSpan.End()
@@ -343,6 +362,9 @@ func (p *Process) startProcess(
 	p.cmd = cmd
 
 	err := cmd.Start()
+	if closeNetnsFD != nil {
+		closeNetnsFD()
+	}
 	if err != nil {
 		return fmt.Errorf("error starting stratovirt process: %w", err)
 	}

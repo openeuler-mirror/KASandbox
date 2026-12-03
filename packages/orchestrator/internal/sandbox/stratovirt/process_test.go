@@ -33,7 +33,7 @@ func TestPidWhileStarting(t *testing.T) {
 	}()
 
 	cmd := exec.Command("sleep", "60")
-	err := p.startProcess(ctx, sbxlogger.SandboxMetadata{}, nil, nil, cmd)
+	err := p.startProcess(ctx, sbxlogger.SandboxMetadata{}, nil, nil, cmd, nil)
 	<-polled
 	require.Error(t, err, "the QMP socket never appears")
 	t.Cleanup(func() {

@@ -203,17 +203,19 @@ func (sb *StartScriptBuilder) PrepareVMArgv(
 ) []string {
 	args := sb.buildArgs(versions, files, rootfsPaths, namespaceID)
 
-	helper := strings.TrimSpace(sb.builderConfig.FirecrackerNetnsExecHelper)
-
-	return []string{
-		helper, "--prepare-vm",
-		"-sandbox-dir", args.SandboxDir,
-		"-rootfs-src", args.HostRootfsPath,
-		"-rootfs-name", args.SandboxRootfsFile,
-		"-kernel-src", args.HostKernelPath,
-		"-kernel-dir", args.SandboxKernelDir,
-		"-kernel-name", args.SandboxKernelFile,
-		args.NamespaceID,
-		args.FirecrackerPath, "--api-sock", args.FirecrackerSocket,
+	firecrackerArgv := []string{
+		args.FirecrackerPath,
+		"--api-sock", args.FirecrackerSocket,
 	}
+
+	return vmm.PrepareVMArgv(
+		sb.builderConfig,
+		files,
+		args.NamespaceID,
+		args.HostKernelPath,
+		args.SandboxKernelDir,
+		args.SandboxKernelFile,
+		args.SandboxRootfsFile,
+		firecrackerArgv...,
+	)
 }

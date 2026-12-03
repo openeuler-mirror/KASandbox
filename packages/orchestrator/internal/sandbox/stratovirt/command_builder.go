@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 
 	"github.com/e2b-dev/infra/packages/orchestrator/internal/cfg"
@@ -13,6 +14,20 @@ import (
 )
 
 const androidMobileNetdevID = "eth1"
+
+type startScriptArgs struct {
+	SandboxDir string
+
+	HostKernelPath string
+	KernelPath     string
+
+	HostRootfsLinkPath string
+	RootfsPath         string
+
+	NamespaceID    string
+	QmpSocket      string
+	StratoVirtArgv []string
+}
 
 type CommandBuilder struct {
 	config cfg.BuilderConfig
@@ -29,6 +44,97 @@ type CommandResult struct {
 	QmpSocket  string
 }
 
+func (b *CommandBuilder) buildArgs(
+	versions Config,
+	files *storage.SandboxFiles,
+	slot *network.Slot,
+	kernelArgs string,
+	guestConsoleLogs bool,
+	memoryMB int64,
+	vcpuCount int64,
+	incomingURI string,
+	vsockGuestCID int64,
+) startScriptArgs {
+	args := startScriptArgs{
+		SandboxDir: b.config.SandboxDir,
+
+		HostKernelPath: versions.HostKernelPath(b.config),
+		KernelPath:     filepath.Join(b.config.SandboxDir, versions.SandboxKernelDir(), SandboxKernelFile),
+
+		HostRootfsLinkPath: files.SandboxCacheRootfsLinkPath(b.config.StorageConfig),
+		RootfsPath:         filepath.Join(b.config.SandboxDir, SandboxRootfsFile),
+
+		NamespaceID: slot.NamespaceID(),
+		QmpSocket:   files.SandboxFirecrackerSocketPath(),
+	}
+
+	// Android and Windows still build their VMM commands directly in the script.
+	osType := versions.OsType.OrDefault()
+	if osType != vmm.OsAndroid && osType != vmm.OsWindows {
+		args.StratoVirtArgv = b.buildLinuxArgv(
+			versions,
+			slot,
+			args,
+			kernelArgs,
+			guestConsoleLogs,
+			memoryMB,
+			vcpuCount,
+			incomingURI,
+			vsockGuestCID,
+		)
+	}
+	return args
+}
+
+func (b *CommandBuilder) buildLinuxArgv(
+	versions Config,
+	slot *network.Slot,
+	args startScriptArgs,
+	kernelArgs string,
+	guestConsoleLogs bool,
+	memoryMB int64,
+	vcpuCount int64,
+	incomingURI string,
+	vsockGuestCID int64,
+) []string {
+	// The virtio console uses the serial backend too. Keep it in both build and
+	// restore commands, since a silent restore must still instantiate the
+	// devices recorded by the snapshot.
+	serialBackend := "null"
+	if guestConsoleLogs {
+		serialBackend = "redirect-to-log"
+	}
+
+	argv := []string{
+		versions.StratoVirtPath(b.config), "-disable-seccomp",
+		"-machine", "type=microvm",
+		"-kernel", args.KernelPath,
+		"-smp", strconv.FormatInt(vcpuCount, 10),
+		"-m", strconv.FormatInt(memoryMB, 10),
+		"-append", kernelArgs,
+		"-object", "rng-random,id=objrng0,filename=/dev/urandom",
+		"-device", fmt.Sprintf("virtio-rng-device,id=rng0,rng=objrng0,max-bytes=%d,period=%d", entropyBytesSize, entropyRefillTime),
+		"-drive", fmt.Sprintf("file=%s,id=rootfs,readonly=off,aio=off,direct=off", args.RootfsPath),
+		"-device", "virtio-blk-device,drive=rootfs,id=blk",
+		"-netdev", "tap,id=netdev,ifname=" + slot.TapName(),
+		"-device", fmt.Sprintf("virtio-net-device,netdev=netdev,id=%s,mac=%s", slot.VpeerName(), slot.TapMAC()),
+		"-qmp", "unix:" + args.QmpSocket + ",server,nowait",
+		"-serial", serialBackend,
+		"-chardev", serialBackend + ",id=console0",
+		"-device", "virtio-serial-device,id=virtio-serial0",
+		"-device", "virtconsole,id=console0,chardev=console0",
+	}
+	if vsockGuestCID > 0 {
+		argv = append(argv, "-device", fmt.Sprintf("vhost-vsock-device,id=vsock0,guest-cid=%d", vsockGuestCID))
+	}
+
+	if incomingURI != "" {
+		argv = append(argv, "-incoming", incomingURI)
+	}
+
+	return argv
+}
+
 func (b *CommandBuilder) Build(
 	versions Config,
 	files *storage.SandboxFiles,
@@ -41,15 +147,22 @@ func (b *CommandBuilder) Build(
 	incomingURI string,
 	vsockGuestCID int64,
 ) *CommandResult {
-	kernelPath := filepath.Join(b.config.SandboxDir, versions.SandboxKernelDir(), SandboxKernelFile)
-	rootfsPath := filepath.Join(b.config.SandboxDir, SandboxRootfsFile)
-	hostKernelPath := versions.HostKernelPath(b.config)
-	hostRootfsLinkPath := files.SandboxCacheRootfsLinkPath(b.config.StorageConfig)
-	qmpSocket := files.SandboxFirecrackerSocketPath()
+	args := b.buildArgs(
+		versions,
+		files,
+		slot,
+		kernelArgs,
+		guestConsoleLogs,
+		memoryMB,
+		vcpuCount,
+		incomingURI,
+		vsockGuestCID,
+	)
 	memArgs := fmt.Sprintf("-smp %d -m %d", vcpuCount, memoryMB)
 
+	restoredSandbox := incomingURI != ""
 	incomingArg := ""
-	if incomingURI != "" {
+	if restoredSandbox {
 		incomingArg = fmt.Sprintf("-incoming \"%s\" ", incomingURI)
 	}
 
@@ -61,9 +174,9 @@ func (b *CommandBuilder) Build(
 	if versions.OsType.OrDefault() == vmm.OsWindows {
 		return b.buildWindowsCommand(
 			versions,
-			rootfsPath,
-			hostRootfsLinkPath,
-			qmpSocket,
+			args.RootfsPath,
+			args.HostRootfsLinkPath,
+			args.QmpSocket,
 			slot,
 			machineType,
 			memArgs,
@@ -72,80 +185,93 @@ func (b *CommandBuilder) Build(
 		)
 	}
 	if versions.OsType.OrDefault() == vmm.OsAndroid {
-		return b.buildAndroidCommand(versions, files, slot, qmpSocket, guestConsoleLogs, memoryMB, vcpuCount, incomingArg, vsockGuestCID)
+		return b.buildAndroidCommand(versions, files, slot, args.QmpSocket, guestConsoleLogs, memoryMB, vcpuCount, incomingArg, vsockGuestCID)
 	}
 
-	machineType = "microvm"
-
-	// The virtio console uses the serial backend too. Keep it in both build and
-	// restore commands, since a silent restore must still instantiate the
-	// devices recorded by the snapshot.
-	serialBackend := "null"
-	if guestConsoleLogs {
-		serialBackend = "redirect-to-log"
+	return &CommandResult{
+		Value:      b.buildStartScript(args, restoredSandbox),
+		RootfsPath: args.RootfsPath,
+		KernelPath: args.KernelPath,
+		QmpSocket:  args.QmpSocket,
 	}
+}
 
-	vsockArg := ""
-	if vsockGuestCID > 0 {
-		vsockArg = fmt.Sprintf("-device vhost-vsock-device,id=vsock0,guest-cid=%d ", vsockGuestCID)
-	}
+func (b *CommandBuilder) PrepareVMArgv(
+	versions Config,
+	files *storage.SandboxFiles,
+	slot *network.Slot,
+	kernelArgs string,
+	guestConsoleLogs bool,
+	memoryMB int64,
+	vcpuCount int64,
+	_ bool,
+	incomingURI string,
+	vsockGuestCID int64,
+) []string {
+	args := b.buildArgs(
+		versions,
+		files,
+		slot,
+		kernelArgs,
+		guestConsoleLogs,
+		memoryMB,
+		vcpuCount,
+		incomingURI,
+		vsockGuestCID,
+	)
 
-	cmd := fmt.Sprintf(
+	return vmm.PrepareVMArgv(
+		b.config,
+		files,
+		args.NamespaceID,
+		args.HostKernelPath,
+		versions.SandboxKernelDir(),
+		SandboxKernelFile,
+		SandboxRootfsFile,
+		args.StratoVirtArgv...,
+	)
+}
+
+func (b *CommandBuilder) buildStartScript(args startScriptArgs, restoredSandbox bool) string {
+	return fmt.Sprintf(
 		"mount --make-rprivate / &&\n"+
 			"mount -t tmpfs tmpfs %s -o X-mount.mkdir &&\n"+
 			"ln -s %s %s &&\n"+
 			"mkdir -p %s &&\n"+
 			"ln -s %s %s &&\n"+
-			"ip netns exec %s %s "+
-			"-disable-seccomp "+
-			"-machine type=%s "+
-			"-kernel %s "+
-			"%s "+
-			"-append \"%s\" "+
-			"-object rng-random,id=objrng0,filename=/dev/urandom "+
-			"-device virtio-rng-device,id=rng0,rng=objrng0,max-bytes=%d,period=%d "+
-			"-drive file=%s,id=rootfs,readonly=off,aio=off,direct=off "+
-			"-device virtio-blk-device,drive=rootfs,id=blk "+
-			"-netdev tap,id=netdev,ifname=%s "+
-			"-device virtio-net-device,netdev=netdev,id=%s,mac=%s "+
-			"-qmp unix:%s,server,nowait "+
-			"-serial %s "+
-			"-chardev %s,id=console0 "+
-			"-device virtio-serial-device,id=virtio-serial0 "+
-			"-device virtconsole,id=console0,chardev=console0 "+
-			"%s"+
 			"%s",
-		b.config.SandboxDir,
-		hostRootfsLinkPath,
-		rootfsPath,
-		filepath.Dir(kernelPath),
-		hostKernelPath,
-		kernelPath,
-		slot.NamespaceID(),
-		versions.StratoVirtPath(b.config),
-		machineType,
-		kernelPath,
-		memArgs,
-		kernelArgs,
-		entropyBytesSize,
-		entropyRefillTime,
-		rootfsPath,
-		slot.TapName(),
-		slot.VpeerName(),
-		slot.TapMAC(),
-		qmpSocket,
-		serialBackend,
-		serialBackend,
-		vsockArg,
-		incomingArg,
+		args.SandboxDir,
+		args.HostRootfsLinkPath,
+		args.RootfsPath,
+		filepath.Dir(args.KernelPath),
+		args.HostKernelPath,
+		args.KernelPath,
+		b.stratovirtCommand(args, restoredSandbox),
 	)
+}
 
-	return &CommandResult{
-		Value:      cmd,
-		RootfsPath: rootfsPath,
-		KernelPath: kernelPath,
-		QmpSocket:  qmpSocket,
+func (b *CommandBuilder) stratovirtCommand(args startScriptArgs, restoredSandbox bool) string {
+	command := append([]string{args.NamespaceID}, args.StratoVirtArgv...)
+	ipNetnsExec := []string{"ip", "netns", "exec"}
+
+	helper := strings.TrimSpace(b.config.FirecrackerNetnsExecHelper)
+	if helper == "" || helper == "disabled" || helper == "ip-netns-exec" {
+		return quoteCommandArgs(append(ipNetnsExec, command...))
 	}
+
+	if !restoredSandbox {
+		return quoteCommandArgs(append(ipNetnsExec, command...))
+	}
+
+	return quoteCommandArgs(append([]string{helper}, command...))
+}
+
+func quoteCommandArgs(argv []string) string {
+	quoted := make([]string, len(argv))
+	for i, arg := range argv {
+		quoted[i] = "'" + strings.ReplaceAll(arg, "'", "'\"'\"'") + "'"
+	}
+	return strings.Join(quoted, " ")
 }
 
 func (b *CommandBuilder) buildAndroidCommand(versions Config, files *storage.SandboxFiles, slot *network.Slot, qmpSocket string, guestConsoleLogs bool, memoryMB, vcpuCount int64, incomingArg string, vsockGuestCID int64) *CommandResult {

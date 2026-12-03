@@ -1,4 +1,4 @@
-package fc
+package vmm
 
 import (
 	"context"
@@ -15,6 +15,7 @@ import (
 
 	"github.com/e2b-dev/infra/packages/orchestrator/internal/cfg"
 	"github.com/e2b-dev/infra/packages/orchestrator/internal/sandbox/network"
+	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
 )
 
 // 沙箱拉起时 startScript 需要独立的 mount namespace（会在沙箱目录挂载专属
@@ -69,15 +70,15 @@ func prepareVMEnabled() bool {
 	return true
 }
 
-// buildStartCommand 构造 FC 启动命令；返回的 closeFn 在 cmd 启动后调用（关闭
+// BuildStartCommand 构造 VMM 启动命令；返回的 closeFn 在 cmd 启动后调用（关闭
 // 传入的 netns fd 的父进程副本）。
 //
 // helper 可用且为恢复快照的沙箱（非模板构建 VM）时走固定最小 mount ns 链路：
-// prepArgv 非空（V2 布局）且 --prepare-vm 探测通过时，bash 准备链整体并入
-// helper，启动链收敛为 nsenter → unshare → helper → firecracker；否则保持
+// prepArgv 非空、--prepare-vm 探测通过且开关开启时，bash 准备链整体并入
+// helper，启动链收敛为 nsenter → unshare → helper → VMM；否则保持
 // `nsenter → unshare → bash -c <script>`。helper 不可用或非恢复沙箱时回退为
 // `unshare -m -- bash -c <script>`（直接复制宿主挂载表）。
-func buildStartCommand(
+func BuildStartCommand(
 	ctx context.Context,
 	execCtx context.Context,
 	config cfg.BuilderConfig,
@@ -285,4 +286,30 @@ func setupPinnedMountNS(ctx context.Context, helper string) (string, error) {
 	zap.L().Sugar().Infof("pinned minimal mount namespace via holder pid %d (%s)", cmd.Process.Pid, nsPath)
 
 	return nsPath, nil
+}
+
+// PrepareVMArgv builds the helper command that prepares the sandbox and starts the VMM.
+func PrepareVMArgv(
+	config cfg.BuilderConfig,
+	files *storage.SandboxFiles,
+	namespace string,
+	kernelSource string,
+	kernelDir string,
+	kernelName string,
+	rootfsName string,
+	vmmArgv ...string,
+) []string {
+	helperArgv := []string{
+		strings.TrimSpace(config.FirecrackerNetnsExecHelper),
+		"--prepare-vm",
+		"-sandbox-dir", config.SandboxDir,
+		"-rootfs-src", files.SandboxCacheRootfsLinkPath(config.StorageConfig),
+		"-rootfs-name", rootfsName,
+		"-kernel-src", kernelSource,
+		"-kernel-dir", kernelDir,
+		"-kernel-name", kernelName,
+		namespace,
+	}
+
+	return append(helperArgv, vmmArgv...)
 }
