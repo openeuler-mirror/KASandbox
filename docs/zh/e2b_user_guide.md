@@ -39,7 +39,7 @@
   - [5.5 验证](#55-验证)
 - [6. 部署：K8S 模式（生产）](#6-部署k8s-模式生产)
   - [6.1 前置条件](#61-前置条件)
-  - [6.2 集群部署](#62-集群部署)
+  - [6.2 已有集群检查](#62-已有集群检查)
   - [6.3 Master 节点部署](#63-master-节点部署)
   - [6.4 Worker 节点部署](#64-worker-节点部署)
   - [6.5 配置域名访问](#65-配置域名访问)
@@ -252,6 +252,8 @@ python3 create_sandbox.py --server-ip <SERVER_IP>
 
 ### 2.3 K8S 模式快速上手
 
+**前提**：用户需自行安装并配置 Kubernetes 集群、containerd 和集群 CNI，使目标节点处于 `Ready` 状态，并在部署机器上安装 `kubectl`、配置可用的 kubeconfig。本文从已有集群上的 KASandbox 部署开始，集群检查见 [6.2](#62-已有集群检查)。
+
 ```bash
 # 1. 安装 RPM 包（KASandbox 与 e2b-infra 两个包，顺序不能反；或从源码构建，见第 1 章「源码编译」）
 #    KASandbox：部署脚本、.env、helm、nomad、cri-multiplex、e2b-webhook
@@ -264,27 +266,24 @@ cd /opt/e2b-infra
 # 2. 修改 .env：SERVER_IP 为本机 IP，DEPLOY_MODE=k8s
 vi .env
 
-# 3. 生成集群配置并创建集群（自动部署 ingress-nginx、配置域名）
-./k8s-deploy.sh prep && ./k8s-deploy.sh create
-
-# 4. 下载组件、安装并启动 Master 节点
+# 3. 下载组件、安装并启动 KASandbox Master 节点组件
 ./build.sh --download
 ./build.sh --k8s <节点名> --install --start
 
-# 5. 部署 Worker 节点（可多个）
+# 4. 在已加入集群的 Worker 节点上部署 KASandbox 组件（可多个）
 ./deploy-worker.sh worker1 worker2
 
-# 6. 配置 *.e2b.app 域名访问
+# 5. 按 6.5 准备 Ingress Controller 后，配置 *.e2b.app 域名访问
 ./k8s-deploy.sh configure-domain
 
-# 7. 制作并上传沙箱镜像到 Harbor（必须，详见 7.1/7.2；K8S 模式使用 HTTPS 端口 30443）
+# 6. 制作并上传沙箱镜像到 Harbor（必须，详见 7.1/7.2；K8S 模式使用 HTTPS 端口 30443）
 ./build.sh --make ubuntu:22.04
 
-# 8. 构建模板（--server-ip / --harbor-ip 与 .env 中 SERVER_IP 保持一致，
+# 7. 构建模板（--server-ip / --harbor-ip 与 .env 中 SERVER_IP 保持一致，
 #    默认基于镜像 ubuntu:22.04-custom 构建，产出模板别名 ubuntu-22-04-custom-1）
 python3 create_template.py --server-ip <SERVER_IP> --harbor-ip <SERVER_IP>
 
-# 9. 创建沙箱（默认模板即上一步产出的 ubuntu-22-04-custom-1，可用 --template 指定其他别名）
+# 8. 创建沙箱（默认模板即上一步产出的 ubuntu-22-04-custom-1，可用 --template 指定其他别名）
 python3 create_sandbox.py --server-ip <SERVER_IP>
 ```
 
@@ -496,13 +495,13 @@ K8S 模式包含 Nomad 模式的全部组件（除 Docker / Docker Compose 外�
 
 | 组件 | 说明 | 安装方式 |
 |------|------|----------|
-| Kubernetes | K8S 集群（kubelet, kubectl, kubeadm） | 需预先安装，脚本不负责部署 |
-| Nginx Ingress Controller | Ingress 路由控制器 | 内置清单 `dep/ingress-nginx.yaml`，未安装时手动 apply（见 [6.1 前置条件](#61-前置条件)） |
-| containerd | 容器运行时 | K8S 节点自带 |
+| Kubernetes | 已就绪的集群、节点 kubelet 与部署机器上的 kubectl | 用户自行安装并配置，本文不提供集群安装步骤 |
+| Nginx Ingress Controller | Ingress 路由控制器 | 内置清单 `dep/ingress-nginx.yaml`，未安装时手动 apply（见 [6.5 配置域名访问](#65-配置域名访问)） |
+| containerd | 容器运行时 | 用户在安装 Kubernetes 时自行准备并配置 |
 | nerdctl | containerd CLI | 替代 Docker 命令 |
 | helm | K8S 包管理器 | 用于卸载 e2b-api |
 
-> **注意**：K8S 集群、kubectl 需在运行脚本前自行安装配置。Ingress Controller 可使用内置清单部署。
+> **注意**：Kubernetes、containerd、集群 CNI 和 kubectl 需由用户在运行 KASandbox 部署脚本前自行安装配置。Ingress Controller 可使用内置清单部署，见 [6.5 配置域名访问](#65-配置域名访问)。
 
 #### 4.4.3 容器镜像
 
@@ -919,98 +918,33 @@ curl -sk http://<SERVER_IP>:2900/api/v2.0/health | jq .
 
 ## 6. 部署：K8S 模式（生产）
 
-适用于多节点/生产环境，使用 Kubernetes + containerd + nerdctl。
+适用于多节点/生产环境，在已有 Kubernetes 集群上部署 KASandbox，使用 containerd + nerdctl。**Kubernetes 集群由用户自行安装、扩容和维护，本文不包含集群安装步骤。**
 
 > **可选组件**：ingress-nginx（`*.e2b.app` 域名访问，通过 E2B SDK 执行沙箱命令时需要，见 [6.5 配置域名访问](#65-配置域名访问)）、cri-multiplex 与 e2b-webhook 均为 K8S 模式下的可选组件，分别见 [6.7 可选组件：cri-multiplex](#67-可选组件cri-multiplex) 与 [6.8 可选组件：e2b-webhook](#68-可选组件e2b-webhook)。如不需要 K8S 原生调度沙箱 Pod，可直接跳过。
 
 ### 6.1 前置条件
 
-- K8S 集群已就绪
-- kubectl 可正常访问集群
+- 用户已自行安装 Kubernetes 集群，目标节点已加入集群且处于 `Ready` 状态
+- 节点的 containerd、集群 CNI 与 DNS 已配置并正常运行
+- 部署机器已安装 kubectl、配置 kubeconfig，当前上下文指向目标集群，并具有部署所需权限
 - 启用 Mooncake（`STORAGE_PROVIDER=MooncakeBucket`）时：构建 orchestrator 镜像前需将 Mooncake / spdiag 的 RPM 包复制到 `/opt/e2b-infra/bin/`，见 [4.5.1 K8S 模式：orchestrator 镜像构建前置（复制 RPM 包）](#451-k8s-模式orchestrator-镜像构建前置复制-rpm-包)
 
-### 6.2 集群部署
+### 6.2 已有集群检查
 
-> **说明**：本节仅给出一种参考方案（通过 `k8s-deploy.sh` + KubeKey）用于 K8S 集群安装，并非强制要求。建议根据实际环境自行安装开源版本的 Kubernetes 集群。集群已就绪时可直接从 [6.3 Master 节点部署](#63-master-节点部署) 开始。
-
-以下参考方案通过 `k8s-deploy.sh` 使用 KubeKey 部署 K8S 集群（支持 x86_64 / arm64）。
-
-**前置条件**：
-
-- 系统：openEuler2403sp3（或兼容发行版）
-- 已安装 RPM 包（`k8s-deploy.sh` 位于 `/opt/e2b-infra/`）
-- 可访问外网（下载 KubeKey、CNI 插件）
-- 多节点时需在配置文件中配置节点 SSH 密码
-
-**步骤一：生成集群配置**（`prep`：安装依赖、下载 kk/CNI、生成配置）
+在运行 KASandbox 部署脚本前，确认当前 kubectl 上下文和集群状态：
 
 ```bash
-./k8s-deploy.sh prep
+kubectl config current-context
+kubectl cluster-info
+kubectl get nodes -o wide
+kubectl get pods -n kube-system -o wide
 ```
 
-`prep` 会自动：
-
-- 安装系统依赖（conntrack, socat, ipvsadm, ipset, curl, tar）
-- 下载 KubeKey（默认 v3.1.10，可用 `KUBEKEY_VERSION` 指定）
-- 下载 CNI 插件（默认 v1.6.2，可用 `CNI_PLUGINS_VERSION` 指定）
-- 生成集群配置文件 `config-k8s-arm64.yaml`（自动填充本机 IP）
-
-多节点时可通过环境变量指定 IP 和 SSH 密码：
-
-```bash
-HOST_IP=10.0.0.5 NODE_PASSWORD=secret ./k8s-deploy.sh prep
-```
-
-**步骤二：编辑配置文件**
-
-编辑生成的 `config-k8s-arm64.yaml`，按需修改节点列表、SSH 密码、K8S 版本等。
-
-**步骤三：创建集群**（`create`：创建集群、验证状态、部署 ingress-nginx、配置域名）
-
-```bash
-./k8s-deploy.sh create
-```
-
-或使用 `all` 一步完成（需通过 `CONFIG_FILE` 指定已编辑的配置）：
-
-```bash
-CONFIG_FILE=config-k8s-arm64.yaml ./k8s-deploy.sh all
-```
-
-**可用的子命令**：
-
-| 命令 | 说明 |
-|------|------|
-| `prep` | 安装依赖、下载 kk/CNI、生成集群配置 |
-| `create` | 根据配置创建集群、验证状态、部署 ingress-nginx、配置域名 |
-| `all` | prep + create（需通过 `CONFIG_FILE` 指定已编辑配置） |
-| `configure-domain` | 单独配置 `*.e2b.app` 域名访问（见 [6.5 配置域名访问](#65-配置域名访问)） |
-| `cri-multiplex` | 部署 cri-multiplex（见 [6.7 可选组件：cri-multiplex](#67-可选组件cri-multiplex)） |
-| `buildkit` | 安装并启用 buildkit |
-| `download-cni` | 单独下载并安装 CNI 插件到 `/opt/cni/bin` |
-
-**常用环境变量**：
-
-| 变量 | 说明 | 默认值 |
-|------|------|--------|
-| `KUBEKEY_VERSION` | KubeKey 版本 | v3.1.10 |
-| `K8S_VERSION` | K8S 版本 | v1.32.5 |
-| `CNI_PLUGINS_VERSION` | CNI 插件版本 | v1.6.2 |
-| `CLUSTER_NAME` | 集群名 | k8s |
-| `CONFIG_FILE` | 配置文件路径（create/all 使用） | - |
-| `HOST_IP` | 本机 IP | 自动探测 |
-| `NODE_PASSWORD` | 节点 SSH 密码（必须提供） | - |
-
-**验证集群**：
-
-```bash
-kubectl get nodes
-kubectl get pods -A
-```
+确认目标节点为 `Ready`，集群网络与 DNS 组件正常运行。若未满足上述条件，请先按所用 Kubernetes 发行版的文档自行完成安装或修复，再继续 [6.3 Master 节点部署](#63-master-节点部署)。
 
 ### 6.3 Master 节点部署
 
-依次执行组件下载、安装与启动三步。
+在已有集群上依次执行 KASandbox 组件下载、安装与启动三步。
 
 **步骤一：组件下载**
 
@@ -1048,6 +982,8 @@ kubectl get pods -A
 ### 6.4 Worker 节点部署
 
 **前置条件确认**
+
+目标 Worker 节点需由用户预先加入 Kubernetes 集群并处于 `Ready` 状态。以下脚本在已有节点上配置 KASandbox 组件。
 
 Worker 部署依赖 Master 节点生成的安装包与证书，执行前请确认以下产物已就绪。脚本启动时会自动执行预检（`preflight_check`），任一缺失即报错退出：
 
@@ -1171,7 +1107,7 @@ kubectl rollout restart deployment coredns -n kube-system
 
 ### 6.6 验证
 
-验证 K8S 是否部署成功，检查以下组件是否正常运行。
+验证 KASandbox 在已有 K8S 集群中是否部署成功，检查以下组件是否正常运行。
 
 **核心组件（必须正常运行，位于 `e2b` 命名空间）**
 
@@ -1285,7 +1221,7 @@ cri-multiplex 的 systemd 单元已内置 `-cni-enabled`，沙箱 Pod 网络由 
 | `isGateway` | 网桥配置子网网关 IP，作为沙箱默认网关 |
 | `ipMasq` | 沙箱出网流量 SNAT 为节点 IP（访问节点外网络必需） |
 | `hairpinMode` | 允许沙箱经网桥回环访问映射到自身的端口/服务 |
-| `ipam.ranges` | 沙箱 IP 池。**须与集群 Pod CIDR（KubeKey 默认 10.233.64.0/18）及主机网段错开**；host-local 为节点本地分配，多节点时各节点划分不重叠子段（见下文多节点配置） |
+| `ipam.ranges` | 沙箱 IP 池。**须与已有集群实际使用的 Pod CIDR 及主机网段错开**；host-local 为节点本地分配，多节点时各节点划分不重叠子段（见下文多节点配置） |
 | `ipam.routes` | 注入沙箱网络命名空间的路由，默认路由指向网桥网关 |
 | `ipam.dataDir` | host-local 分配记录目录（按网络名分目录）；示例显式设为 e2b 专有路径，与集群 CNI 的默认 `/var/lib/cni/networks` 隔离 |
 
@@ -2621,17 +2557,11 @@ kubectl get svc ingress-nginx-controller -n ingress-nginx
 | `MOONCAKE_UPLOAD_SIGNING_SECRET` | 上传 URL 的 HMAC 密钥（多副本共用同一入口时必填） | 空（进程内随机生成） |
 | `MOONCAKE_UPLOAD_MAX_BYTES` | 单次上传体积上限（字节） | `10737418240`（10GiB） |
 
-**K8S 集群（k8s-deploy.sh）**
+**已有 K8S 集群上的 KASandbox 组件配置**
 
 | 变量 | 说明 | 默认值 |
 |------|------|--------|
-| `KUBEKEY_VERSION` | KubeKey 版本 | `v3.1.10` |
-| `K8S_VERSION` | K8S 版本 | `v1.32.5` |
-| `CNI_PLUGINS_VERSION` | CNI 插件版本 | `v1.6.2` |
-| `CLUSTER_NAME` | 集群名 | `k8s` |
-| `CONFIG_FILE` | 集群配置文件路径（create/all） | - |
-| `HOST_IP` | 本机 IP | 自动探测 |
-| `NODE_PASSWORD` | 节点 SSH 密码（必须提供） | - |
+| `CNI_PLUGINS_VERSION` | cri-multiplex 沙箱使用的 CNI 插件版本（`k8s-deploy.sh download-cni`） | `v1.6.2` |
 | `KUBELET_FLAGS_FILE` | kubelet 配置文件路径（cri-multiplex 用） | `/var/lib/kubelet/kubeadm-flags.env` |
 | `ENABLE_WEBHOOK` | 是否启用 e2b-webhook | `false` |
 | `WEBHOOK_REQUIRE_API_POOL` | webhook Deployment 是否强制 `node-role.kubernetes.io/<API_NODE_POOL>` | `false` |
@@ -2690,7 +2620,7 @@ kubectl get svc ingress-nginx-controller -n ingress-nginx
 deploy/
 ├── .env                      # 环境变量配置（必须修改 SERVER_IP）
 ├── build.sh                  # 主部署脚本（安装/启动/停止/卸载/部署）
-├── k8s-deploy.sh             # K8S 集群部署脚本（KubeKey / cri-multiplex / 域名）
+├── k8s-deploy.sh             # 已有集群上的辅助配置（cri-multiplex / 域名等）
 ├── deploy-worker.sh          # K8S Worker 节点部署脚本
 ├── remote-worker-setup.sh    # Worker 远程初始化脚本（deploy-worker.sh 调用）
 ├── check-env.sh              # 部署前环境检查脚本
@@ -2724,7 +2654,7 @@ deploy/
 /opt/e2b-infra/
 ├── .env                      # 环境变量配置（必须修改 SERVER_IP）
 ├── build.sh                  # 主部署脚本
-├── k8s-deploy.sh             # K8S 集群部署脚本
+├── k8s-deploy.sh             # 已有集群上的辅助配置（cri-multiplex / 域名等）
 ├── deploy.sh                 # K8S 部署执行脚本
 ├── deploy-worker.sh          # Worker 节点部署脚本
 ├── deploy-e2b-plugin.sh      # E2B 插件部署脚本
