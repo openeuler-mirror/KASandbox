@@ -756,6 +756,10 @@ kubectl -n e2b rollout status deployment/e2b-webhook
 
 最后一条命令用于部署了统一 Webhook 的集群。
 
+计划停止或重启 `aenv.service` 前，先停止向目标节点提交新的 AgentENV Pod，再按第 10.2 节回收该节点的 AgentENV Sandbox。单纯维护 Runtime 时，排空后即可操作服务。停服期间要同时检查 Pod 的 Ready 条件、Service 对应的 EndpointSlice 和实际业务请求，避免只根据此前的 Ready 状态判断服务可用。
+
+Runtime 恢复后，`restartPolicy: Always` 的 Pod 可以由 kubelet 创建新的 Sandbox，使用原生 Sandbox ID 建立连接的客户端要重新查询 ID。`restartPolicy: Never` 的 Pod 若已终止，需要重新创建 Pod。供 Service 访问的应用应配置业务 `readinessProbe`。
+
 ### 10.2 下线 AgentENV CRI 接入
 
 先停止新建 AgentENV Pod，删除已有 AgentENV Pod 并确认对应 Sandbox 已清理。在维护窗口恢复第 8.2 节记录的 mux 参数并重启，只移除本次部署加入的 AgentENV 配置。确认 CubeSandbox、E2B 等后端的参数仍在。`systemctl cat cri-multiplex` 可用于核对配置来自哪个文件。仅为 AgentENV 新建的 RuntimeClass 可在停用后移除。共享 mux 继续承载其他后端时，保留 kubelet 到 mux 的 endpoint。若此次部署独占 mux 并切换过 endpoint，按节点原配置恢复。
