@@ -14,6 +14,9 @@ import (
 	"syscall"
 
 	"github.com/coreos/go-iptables/iptables"
+	"github.com/google/nftables"
+	"github.com/google/nftables/expr"
+	"github.com/ngrok/firewall_toolkit/pkg/expressions"
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netns"
 	"go.uber.org/zap"
@@ -649,24 +652,156 @@ func (s *Slot) CreateExternalNetNSNetwork(ctx context.Context) error {
 		return fmt.Errorf("error enabling ip_forward in external netns: %w", err)
 	}
 
-	tables, err := iptables.New(iptables.Timeout(5))
-	if err != nil {
-		return fmt.Errorf("error initializing iptables in external netns: %w", err)
-	}
-
-	// Install all per-slot iptables rules in a single iptables-restore
-	// transaction. Sequential `iptables` execs serialize on the global
-	// xtables.lock across all concurrent sandbox creations on the host,
-	// which dominates slot setup time under bulk load.
-	if err = s.applyExternalNetNSRules(tables); err != nil {
-		return err
-	}
-
 	if err = s.InitializeFirewall(); err != nil {
 		return fmt.Errorf("error initializing external netns slot firewall: %w", err)
 	}
 
+	// Install the per-slot NAT and forward rules on the firewall's lasting
+	// nftables connection; fall back to one iptables-restore call if that
+	// fails.
+	if err = s.applyExternalNetNSRulesNft(); err != nil {
+		logger.L().Warn(ctx, "external netns nftables rules failed, falling back to iptables-restore",
+			zap.String("netns", s.NetNSPath), zap.Error(err))
+
+		tables, tErr := iptables.New(iptables.Timeout(5))
+		if tErr != nil {
+			return errors.Join(fmt.Errorf("error initializing iptables in external netns: %w", tErr), s.CloseFirewall())
+		}
+
+		if err = s.applyExternalNetNSRules(tables); err != nil {
+			return errors.Join(err, s.CloseFirewall())
+		}
+	}
+
 	return nil
+}
+
+// externalNetNSNftTable is the nftables table (family ip) in the sandbox
+// netns that holds the rules of applyExternalNetNSRulesNft.
+const externalNetNSNftTable = "slot-nat"
+
+// applyExternalNetNSRulesNft installs the rules of applyExternalNetNSRules
+// (DNAT of HostIP to the guest, SNAT of guest and cvd-mtap traffic to
+// HostIP, forward accepts between the pod interface and both taps) in a
+// table of its own, as one batch on the slot firewall's lasting netlink
+// connection.
+//
+// No process is started. An iptables-nft process closes its netfilter
+// netlink sockets when it exits, and on kernels without upstream commit
+// fb8286562ecf ("netfilter: nf_tables: make destruction work queue pernet")
+// every such close waits for the host-global nf_tables destroy work, i.e.
+// for an RCU grace period whenever any netns has pending deletions, so
+// concurrent sandbox creations queued behind each other. The lasting
+// connection is only closed in RemoveExternalNetNSNetwork.
+func (s *Slot) applyExternalNetNSRulesNft() error {
+	if s.Firewall == nil {
+		return errors.New("slot firewall is not initialized")
+	}
+
+	hostIP := s.HostIP.To4()
+	nsIP := net.ParseIP(s.NamespaceIP()).To4()
+	if hostIP == nil || nsIP == nil {
+		return fmt.Errorf("external netns nftables rules need IPv4 addresses, got host %q and namespace %q", s.HostIPString(), s.NamespaceIP())
+	}
+
+	_, cvdNet, err := net.ParseCIDR(cvdTapNetwork)
+	if err != nil {
+		return fmt.Errorf("error parsing cvd tap network: %w", err)
+	}
+
+	conn := s.Firewall.conn
+	table := conn.AddTable(&nftables.Table{Name: externalNetNSNftTable, Family: nftables.TableFamilyIPv4})
+	prerouting := conn.AddChain(&nftables.Chain{
+		Name:     "prerouting",
+		Table:    table,
+		Type:     nftables.ChainTypeNAT,
+		Hooknum:  nftables.ChainHookPrerouting,
+		Priority: nftables.ChainPriorityNATDest,
+	})
+	postrouting := conn.AddChain(&nftables.Chain{
+		Name:     "postrouting",
+		Table:    table,
+		Type:     nftables.ChainTypeNAT,
+		Hooknum:  nftables.ChainHookPostrouting,
+		Priority: nftables.ChainPriorityNATSource,
+	})
+	policy := nftables.ChainPolicyAccept
+	forward := conn.AddChain(&nftables.Chain{
+		Name:     "forward",
+		Table:    table,
+		Type:     nftables.ChainTypeFilter,
+		Hooknum:  nftables.ChainHookForward,
+		Priority: nftables.ChainPriorityFilter,
+		Policy:   &policy,
+	})
+
+	// ip daddr <HostIP> dnat to <NamespaceIP>
+	conn.AddRule(&nftables.Rule{Table: table, Chain: prerouting, Exprs: []expr.Any{
+		expressions.IPv4DestinationAddress(1),
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: hostIP},
+		&expr.Immediate{Register: 1, Data: nsIP},
+		&expr.NAT{Type: expr.NATTypeDestNAT, Family: unix.NFPROTO_IPV4, RegAddrMin: 1},
+	}})
+	// ip saddr <NamespaceIP> snat to <HostIP>
+	conn.AddRule(&nftables.Rule{Table: table, Chain: postrouting, Exprs: []expr.Any{
+		expressions.IPv4SourceAddress(1),
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: nsIP},
+		&expr.Immediate{Register: 1, Data: hostIP},
+		&expr.NAT{Type: expr.NATTypeSourceNAT, Family: unix.NFPROTO_IPV4, RegAddrMin: 1},
+	}})
+	// oifname <pod if> ip saddr <cvdTapNetwork> snat to <HostIP>
+	conn.AddRule(&nftables.Rule{Table: table, Chain: postrouting, Exprs: append(ifnameMatch(expr.MetaKeyOIFNAME, s.VpeerName()),
+		expressions.IPv4SourceAddress(1),
+		&expr.Bitwise{SourceRegister: 1, DestRegister: 1, Len: 4, Mask: cvdNet.Mask, Xor: make([]byte, 4)},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: cvdNet.IP.To4()},
+		&expr.Immediate{Register: 1, Data: hostIP},
+		&expr.NAT{Type: expr.NATTypeSourceNAT, Family: unix.NFPROTO_IPV4, RegAddrMin: 1},
+	)})
+	// iifname <in> oifname <out> accept
+	for _, p := range [][2]string{
+		{s.VpeerName(), s.TapName()},
+		{s.TapName(), s.VpeerName()},
+		{s.VpeerName(), s.ExtraTapName()},
+		{s.ExtraTapName(), s.VpeerName()},
+	} {
+		exprs := append(ifnameMatch(expr.MetaKeyIIFNAME, p[0]), ifnameMatch(expr.MetaKeyOIFNAME, p[1])...)
+		conn.AddRule(&nftables.Rule{Table: table, Chain: forward, Exprs: append(exprs, &expr.Verdict{Kind: expr.VerdictAccept})})
+	}
+
+	if err = conn.Flush(); err != nil {
+		return fmt.Errorf("error flushing external netns nftables rules: %w", err)
+	}
+	s.extNetNSRulesNft = true
+
+	return nil
+}
+
+// removeExternalNetNSRulesNft deletes the table of applyExternalNetNSRulesNft
+// on the same lasting connection, before that connection is closed.
+func (s *Slot) removeExternalNetNSRulesNft() error {
+	if s.Firewall == nil {
+		return errors.New("slot firewall is already closed")
+	}
+
+	s.Firewall.conn.DelTable(&nftables.Table{Name: externalNetNSNftTable, Family: nftables.TableFamilyIPv4})
+	if err := s.Firewall.conn.Flush(); err != nil {
+		return fmt.Errorf("error flushing external netns nftables table delete: %w", err)
+	}
+	s.extNetNSRulesNft = false
+
+	return nil
+}
+
+// ifnameMatch matches the input or output interface name exactly
+// (IFNAMSIZ bytes, zero padded, as nft encodes it).
+func ifnameMatch(key expr.MetaKey, name string) []expr.Any {
+	data := make([]byte, unix.IFNAMSIZ)
+	copy(data, name)
+
+	return []expr.Any{
+		&expr.Meta{Key: key, Register: 1},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: data},
+	}
 }
 
 // applyExternalNetNSRules installs the 7 per-slot iptables rules of the
@@ -732,6 +867,13 @@ func (s *Slot) appendExternalNetNSRules(tables *iptables.IPTables) error {
 func (s *Slot) RemoveExternalNetNSNetwork() error {
 	var errs []error
 
+	nftRules := s.extNetNSRulesNft
+	if nftRules {
+		if err := s.removeExternalNetNSRulesNft(); err != nil {
+			errs = append(errs, fmt.Errorf("error deleting external netns nftables rules: %w", err))
+		}
+	}
+
 	err := s.CloseFirewall()
 	if err != nil {
 		errs = append(errs, fmt.Errorf("error closing external netns firewall: %w", err))
@@ -761,10 +903,15 @@ func (s *Slot) RemoveExternalNetNSNetwork() error {
 		return errors.Join(errs...)
 	}
 
-	tables, err := iptables.New(iptables.Timeout(5))
+	// With nftables rules the table was removed above; only the
+	// iptables-restore fallback leaves iptables rules to delete.
+	var tables *iptables.IPTables
+	if !nftRules {
+		tables, err = iptables.New(iptables.Timeout(5))
+	}
 	if err != nil {
 		errs = append(errs, fmt.Errorf("error initializing iptables in external netns: %w", err))
-	} else {
+	} else if tables != nil {
 		if err = tables.Delete("nat", "PREROUTING", "-d", s.HostIPString(), "-j", "DNAT", "--to-destination", s.NamespaceIP()); err != nil {
 			errs = append(errs, fmt.Errorf("error deleting external netns dnat rule: %w", err))
 		}

@@ -2,10 +2,18 @@ package network
 
 import (
 	"os"
+	"runtime"
 	"strings"
 	"testing"
 
 	"github.com/coreos/go-iptables/iptables"
+	"github.com/google/nftables"
+	"github.com/google/nftables/expr"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"github.com/vishvananda/netns"
+
+	"github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator"
 )
 
 // TestDropTokenRulesFromTable 是批量删除的回归测试：iptables-save -c 的规则行
@@ -75,5 +83,106 @@ func TestDropTokenRulesFromTable(t *testing.T) {
 
 	if plainLeft != 1 {
 		t.Fatalf("plain rule should be kept exactly once, got %d in %v", plainLeft, rules)
+	}
+}
+
+func TestApplyExternalNetNSRulesNftPreconditions(t *testing.T) {
+	t.Parallel()
+
+	slot, err := NewExternalNetNSSlot("v4", &orchestrator.SandboxRuntimeNetworkConfig{
+		Mode:      orchestrator.SandboxRuntimeNetworkConfig_CNI_EXTERNAL_NETNS,
+		NetnsPath: "/var/run/netns/e2b-v4",
+		PodIp:     "10.233.71.159",
+	}, Config{})
+	require.NoError(t, err)
+	require.ErrorContains(t, slot.applyExternalNetNSRulesNft(), "not initialized")
+	assert.False(t, slot.extNetNSRulesNft)
+
+	v6, err := NewExternalNetNSSlot("v6", &orchestrator.SandboxRuntimeNetworkConfig{
+		Mode:      orchestrator.SandboxRuntimeNetworkConfig_CNI_EXTERNAL_NETNS,
+		NetnsPath: "/var/run/netns/e2b-v6",
+		PodIp:     "fd00::5",
+	}, Config{})
+	require.NoError(t, err)
+	v6.Firewall = &Firewall{}
+	require.ErrorContains(t, v6.applyExternalNetNSRulesNft(), "IPv4")
+	assert.False(t, v6.extNetNSRulesNft)
+
+	m := ifnameMatch(expr.MetaKeyOIFNAME, "eth0")
+	require.Len(t, m, 2)
+	cmp, ok := m[1].(*expr.Cmp)
+	require.True(t, ok)
+	assert.Equal(t, append([]byte("eth0"), make([]byte, 12)...), cmp.Data)
+}
+
+// TestExternalNetNSRulesNft installs and removes the external netns rules in a
+// throwaway network namespace and reads them back from the kernel.
+func TestExternalNetNSRulesNft(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("needs root")
+	}
+
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	origin, err := netns.Get()
+	require.NoError(t, err)
+	defer origin.Close()
+
+	testNS, err := netns.New()
+	require.NoError(t, err)
+	defer func() {
+		require.NoError(t, netns.Set(origin))
+		testNS.Close()
+	}()
+
+	slot, err := NewExternalNetNSSlot("nft", &orchestrator.SandboxRuntimeNetworkConfig{
+		Mode:      orchestrator.SandboxRuntimeNetworkConfig_CNI_EXTERNAL_NETNS,
+		NetnsPath: "/var/run/netns/e2b-nft",
+		IfName:    "eth0",
+		PodIp:     "10.233.71.159",
+	}, Config{OrchestratorInSandboxIPAddress: "192.0.2.1"})
+	require.NoError(t, err)
+	require.NoError(t, slot.InitializeFirewall())
+	defer func() { require.NoError(t, slot.CloseFirewall()) }()
+
+	require.NoError(t, slot.applyExternalNetNSRulesNft())
+	assert.True(t, slot.extNetNSRulesNft)
+
+	conn, err := nftables.New()
+	require.NoError(t, err)
+	table := &nftables.Table{Name: externalNetNSNftTable, Family: nftables.TableFamilyIPv4}
+	rules := func(chain string) []*nftables.Rule {
+		r, err := conn.GetRules(table, &nftables.Chain{Name: chain, Table: table})
+		require.NoError(t, err)
+
+		return r
+	}
+
+	pre := rules("prerouting")
+	require.Len(t, pre, 1)
+	assert.Len(t, rules("postrouting"), 2)
+	assert.Len(t, rules("forward"), 4)
+
+	var dnat *expr.NAT
+	var to []byte
+	for _, e := range pre[0].Exprs {
+		switch v := e.(type) {
+		case *expr.NAT:
+			dnat = v
+		case *expr.Immediate:
+			to = v.Data
+		}
+	}
+	require.NotNil(t, dnat)
+	assert.Equal(t, expr.NATTypeDestNAT, dnat.Type)
+	assert.Equal(t, []byte{169, 254, 0, 21}, to)
+
+	require.NoError(t, slot.removeExternalNetNSRulesNft())
+	assert.False(t, slot.extNetNSRulesNft)
+	tables, err := conn.ListTablesOfFamily(nftables.TableFamilyIPv4)
+	require.NoError(t, err)
+	for _, tb := range tables {
+		assert.NotEqual(t, externalNetNSNftTable, tb.Name)
 	}
 }
