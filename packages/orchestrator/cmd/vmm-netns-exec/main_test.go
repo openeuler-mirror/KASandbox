@@ -12,7 +12,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const prepareVMChildEnv = "FC_NETNS_EXEC_TEST_PREPARE_VM_CHILD"
+const prepareVMChildEnv = "VMM_NETNS_EXEC_TEST_PREPARE_VM_CHILD"
 
 func TestPrepareVMValidate(t *testing.T) {
 	t.Run("missing flags", func(t *testing.T) {

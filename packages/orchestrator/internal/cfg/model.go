@@ -16,7 +16,7 @@ type BuilderConfig struct {
 	AllowSandboxInternet       bool          `env:"ALLOW_SANDBOX_INTERNET"   envDefault:"true"`
 	DomainName                 string        `env:"DOMAIN_NAME"              envDefault:""`
 	EnvdTimeout                time.Duration `env:"ENVD_TIMEOUT"             envDefault:"10s"`
-	FirecrackerNetnsExecHelper string        `env:"E2B_FC_NETNS_EXEC_HELPER" envDefault:"/opt/e2b-infra/bin/fc-netns-exec"`
+	VMMNetnsExecHelper         string        `env:"E2B_VMM_NETNS_EXEC_HELPER" envDefault:"/opt/e2b-infra/bin/vmm-netns-exec"`
 	FirecrackerVersionsDir     string        `env:"FIRECRACKER_VERSIONS_DIR" envDefault:"/fc-versions"`
 	StratoVirtVersionsDir      string        `env:"STRATOVIRT_VERSIONS_DIR"  envDefault:"/stratovirt-versions"`
 	HostEnvdPath               string        `env:"HOST_ENVD_PATH"           envDefault:"/fc-envd/envd"`
@@ -55,7 +55,7 @@ func (c BuilderConfig) FirmwareDirForVersion(version string) string {
 func makePathsAbsolute(c *BuilderConfig) error {
 	for _, item := range []*string{
 		&c.DefaultCacheDir,
-		&c.FirecrackerNetnsExecHelper,
+		&c.VMMNetnsExecHelper,
 		&c.FirecrackerVersionsDir,
 		&c.StratoVirtVersionsDir,
 		&c.HostEnvdPath,
@@ -72,7 +72,7 @@ func makePathsAbsolute(c *BuilderConfig) error {
 	} {
 		dir := *item
 
-		if dir == "" {
+		if dir == "" || (item == &c.VMMNetnsExecHelper && (dir == "disabled" || dir == "ip-netns-exec")) {
 			continue
 		}
 

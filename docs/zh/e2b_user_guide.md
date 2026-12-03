@@ -128,7 +128,7 @@ cd KASandbox
 | `orchestrator` | packages/orchestrator | 编排服务，部署安装时同时复制为 `template-manager` |
 | `e2b-webhook` | e2b-webhook | K8S 准入控制器（K8S 模式可选） |
 | `migrator` / `seed-db` | packages/db | 数据库迁移 / 初始化工具 |
-| `fc-netns-exec` | packages/orchestrator | Firecracker 网络命名空间工具 |
+| `vmm-netns-exec` | packages/orchestrator | Firecracker 和 StratoVirt 共用的网络命名空间工具 |
 
 `build.sh` 编译相关选项一览：
 
@@ -2409,7 +2409,7 @@ deploy/
 │   ├── e2b-webhook           # Webhook 二进制
 │   ├── migrator              # 数据库迁移工具
 │   ├── seed-db               # 数据库种子工具
-│   ├── fc-netns-exec         # 网络命名空间工具
+│   ├── vmm-netns-exec        # 网络命名空间工具
 │   └── cri-multiplex         # CRI 多路复用器二进制
 ├── dep/                      # 部署依赖脚本（原始副本，build.sh 引用）
 │   ├── deploy.sh / main.py / nginx.conf / init-client.sh
