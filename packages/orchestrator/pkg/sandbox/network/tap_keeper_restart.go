@@ -63,7 +63,55 @@ func noteKeeperFailureLocked(permanent bool) time.Duration {
 	return backoff
 }
 
+// keeperStopTimeout bounds how long StopTapKeeper waits for the keeper to exit before it kills it.
+var keeperStopTimeout = 2 * time.Second
+
+// keeperStopping is set by StopTapKeeper, so the keeper's exit at shutdown is not reported as a failure.
+var keeperStopping atomic.Bool
+
+// StopTapKeeper ends the tap keeper at shutdown, once the network pool released its slots: no keeper is started
+// again, its socket is closed, which ends it, and it is waited for at most keeperStopTimeout, then killed. Closing
+// its TAP queues takes the keeper a while; it must not outlive the orchestrator.
+func StopTapKeeper(ctx context.Context) error {
+	keeperStopping.Store(true)
+	keeperRestart.helper.Store(nil)
+	k := keeper.Load()
+	if k == nil || k.exited == nil {
+		return nil
+	}
+	k.alive.Store(false)
+	_ = k.conn.Close()
+	t := time.NewTimer(keeperStopTimeout)
+	defer t.Stop()
+	select {
+	case <-k.exited:
+		return nil
+	case <-t.C:
+	case <-ctx.Done():
+	}
+	select {
+	case <-k.exited:
+		return nil
+	default:
+	}
+	if k.proc != nil {
+		_ = k.proc.Kill()
+	}
+	select {
+	case <-k.exited:
+	case <-time.After(time.Second):
+	}
+	logger.L().Warn(ctx, "tap keeper still ran at shutdown, killed it", zap.Duration("timeout", keeperStopTimeout))
+
+	return fmt.Errorf("tap keeper did not exit within %s", keeperStopTimeout)
+}
+
 func keeperExited(k *tapKeeper, err error) {
+	if keeperStopping.Load() {
+		logger.L().Info(context.Background(), "tap keeper exited at shutdown", zap.Error(err))
+
+		return
+	}
 	keeperRestart.mu.Lock()
 	backoff := time.Duration(0)
 	if keeper.Load() == k {

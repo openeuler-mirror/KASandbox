@@ -12,10 +12,12 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"go.uber.org/zap"
 	"golang.org/x/sys/unix"
 
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/childlog"
 	"github.com/e2b-dev/infra/packages/shared/pkg/fallback"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 )
@@ -36,6 +38,8 @@ type tapKeeper struct {
 	pidfd int
 	alive atomic.Bool
 	proc  *os.Process // nil for a keeper made by a test
+	// exited is closed once the keeper process has been waited for; nil for a keeper made by a test.
+	exited chan struct{}
 }
 
 var keeper atomic.Pointer[tapKeeper]
@@ -67,8 +71,11 @@ func startTapKeeper(ctx context.Context, helper string) (_ *tapKeeper, permanent
 	cmd := exec.Command(helper, "--tap-keeper", "-offload", strconv.Itoa(TapQueueOffload))
 	cmd.ExtraFiles = []*os.File{child}
 	cmd.Env = append(os.Environ(), "GOMAXPROCS=1")
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
+	// Its output goes to our log through a pipe, not to our stdout and stderr (see childlog). The keeper never forks;
+	// WaitDelay bounds Wait regardless.
+	out := childlog.New("tap-keeper")
+	cmd.Stdout, cmd.Stderr = out, out
+	cmd.WaitDelay = time.Second
 	err = cmd.Start()
 	child.Close()
 	if err != nil {
@@ -95,11 +102,13 @@ func startTapKeeper(ctx context.Context, helper string) (_ *tapKeeper, permanent
 		return nil, true, fmt.Errorf("tap keeper: pidfd_getfd unavailable, keeping taps opened by name: %w", err)
 	}
 	unix.Close(probe)
-	k := &tapKeeper{conn: parent, pidfd: pidfd, proc: cmd.Process}
+	k := &tapKeeper{conn: parent, pidfd: pidfd, proc: cmd.Process, exited: make(chan struct{})}
 	k.alive.Store(true)
 	go func() {
 		err := cmd.Wait()
+		_ = out.Close()
 		k.alive.Store(false)
+		close(k.exited)
 		keeperExited(k, err)
 	}()
 	logger.L().Info(ctx, "tap keeper started", zap.Int("pid", cmd.Process.Pid))

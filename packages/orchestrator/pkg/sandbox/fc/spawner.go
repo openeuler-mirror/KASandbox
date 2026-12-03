@@ -22,7 +22,9 @@ import (
 	"go.uber.org/zap"
 	"golang.org/x/sys/unix"
 
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/childlog"
 	"github.com/e2b-dev/infra/packages/shared/pkg/fallback"
+	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 )
 
 // fcSpawners (E2B_FC_SPAWNER) spawners fork Firecracker with CLONE_PARENT, as a fork of the orchestrator copies its fd table.
@@ -188,6 +190,8 @@ type spawnerClient struct {
 	nextID  atomic.Uint64
 	proc    *os.Process
 	started time.Time
+	// exited is closed once the spawner process has been waited for; nil for a client made by a test.
+	exited chan struct{}
 }
 
 var spawner struct {
@@ -195,6 +199,8 @@ var spawner struct {
 	slots    []spawnerSlot
 	next     atomic.Uint64
 	warnOnce sync.Once
+	// closed is set by CloseSpawners: no spawner is started after it, starts go through the orchestrator.
+	closed bool
 }
 
 // spawnerSendTimeout: a spawner that takes no request for that long is killed, and the start falls back to a local one.
@@ -226,6 +232,9 @@ func getSpawner() (*spawnerClient, error) {
 	n := max(fcSpawners, 1)
 	spawner.mu.Lock()
 	defer spawner.mu.Unlock()
+	if spawner.closed {
+		return nil, errSpawnerGone
+	}
 	if len(spawner.slots) != n {
 		spawner.slots = make([]spawnerSlot, n)
 	}
@@ -333,8 +342,11 @@ func startSpawner() (*spawnerClient, error) {
 	// A few Ps suffice, as a fork waits in the kernel without its P; an empty GODEBUG keeps gctrace out of the log.
 	cmd.Env = append(os.Environ(), spawnerServeEnv+"=1", "GOMAXPROCS=8", "GODEBUG=")
 	cmd.ExtraFiles = []*os.File{theirs}
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
+	// Its output goes to our log through a pipe, not to our stdout and stderr (see childlog); a Firecracker it forks
+	// gets its own descriptors 0-2, so the pipe closes when the spawner exits. WaitDelay bounds Wait regardless.
+	out := childlog.New("fc-spawner")
+	cmd.Stdout, cmd.Stderr = out, out
+	cmd.WaitDelay = time.Second
 	if err := cmd.Start(); err != nil {
 		ours.Close()
 
@@ -345,17 +357,91 @@ func startSpawner() (*spawnerClient, error) {
 	if err != nil {
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
+		_ = out.Close()
 
 		return nil, fmt.Errorf("fc spawner control socket: %w", err)
 	}
 	s := newSpawnerClient(c.(*net.UnixConn))
-	s.proc, s.started = cmd.Process, time.Now()
+	s.proc, s.started, s.exited = cmd.Process, time.Now(), make(chan struct{})
 	go s.readReplies()
 	go func() {
-		s.spawnerExited(cmd.Wait())
+		err := cmd.Wait()
+		_ = out.Close()
+		close(s.exited)
+		s.spawnerExited(err)
 	}()
 
 	return s, nil
+}
+
+// spawnerCloseTimeout bounds how long CloseSpawners waits for the spawners to exit before it kills them.
+var spawnerCloseTimeout = 2 * time.Second
+
+// CloseSpawners stops the spawners at shutdown: their control sockets are closed, which ends them, and they are
+// waited for, at most spawnerCloseTimeout, then killed. No helper is left to outlive the orchestrator; starts made
+// later go through the orchestrator itself.
+func CloseSpawners(ctx context.Context) error {
+	spawner.mu.Lock()
+	spawner.closed = true
+	var clients []*spawnerClient
+	for i := range spawner.slots {
+		if c := spawner.slots[i].client; c != nil {
+			clients = append(clients, c)
+		}
+		spawner.slots[i].client = nil
+	}
+	spawner.mu.Unlock()
+	for _, c := range clients {
+		c.fail(errSpawnerGone)
+		c.conn.Close()
+	}
+
+	return waitSpawnersExit(ctx, clients)
+}
+
+// waitSpawnersExit waits for the clients' spawner processes until spawnerCloseTimeout, then kills those left and
+// waits for them a little longer.
+func waitSpawnersExit(ctx context.Context, clients []*spawnerClient) error {
+	deadline := time.NewTimer(spawnerCloseTimeout)
+	defer deadline.Stop()
+	var killed int
+	expired := false
+	for _, c := range clients {
+		if c.exited == nil {
+			continue
+		}
+		if !expired {
+			select {
+			case <-c.exited:
+				continue
+			case <-deadline.C:
+				expired = true
+			case <-ctx.Done():
+				expired = true
+			}
+		}
+		// Past the deadline (or cancelled): kill each one still running.
+		select {
+		case <-c.exited:
+			continue
+		default:
+		}
+		killed++
+		if c.proc != nil {
+			_ = c.proc.Kill()
+		}
+		select {
+		case <-c.exited:
+		case <-time.After(time.Second):
+		}
+	}
+	if killed > 0 {
+		logger.L().Warn(ctx, "fc spawners still ran at shutdown, killed them", zap.Int("killed", killed))
+
+		return fmt.Errorf("%d fc spawners did not exit within %s", killed, spawnerCloseTimeout)
+	}
+
+	return nil
 }
 
 func newSpawnerClient(conn *net.UnixConn) *spawnerClient {
@@ -371,7 +457,12 @@ const spawnerDrainTimeout = 5 * time.Second
 
 // spawnerExited fails the client of an exited spawner once readReplies took the replies left, whose children run.
 func (s *spawnerClient) spawnerExited(err error) {
-	zap.L().Warn("fc spawner exited", zap.Error(err))
+	spawner.mu.Lock()
+	closing := spawner.closed
+	spawner.mu.Unlock()
+	if !closing {
+		zap.L().Warn("fc spawner exited", zap.Error(err))
+	}
 	select {
 	case <-s.readDone:
 	case <-time.After(spawnerDrainTimeout):
