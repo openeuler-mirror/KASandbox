@@ -74,6 +74,10 @@ elif [ "${DEPLOY_MODE:-nomad}" = "k8s" ]; then
             redis_host=$(kubectl get endpoints redis -n e2b -o jsonpath='{.subsets[0].addresses[0].ip}' 2>/dev/null || true)
             export REDIS_URL="${redis_host:-redis.e2b.svc.cluster.local}:${REDIS_PORT:-6379}" ;;
     esac
+# Nomad mode: .env keeps REDIS_URL as a bare host and REDIS_ENDPOINT carries host:port for the Nomad jobs, but the
+# orchestrator dials REDIS_URL as host:port, so add REDIS_PORT when the address has no port
+elif [ -n "${REDIS_URL:-}" ] && ! [[ "$REDIS_URL" =~ :[0-9]+$ ]]; then
+    export REDIS_URL="${REDIS_URL}:${REDIS_PORT:-6379}"
 fi
 export MOONCAKE_LOCAL_HOSTNAME="${MOONCAKE_LOCAL_HOSTNAME:-$LOCAL_IP}"
 export MC_TCP_BIND_ADDRESS="${MC_TCP_BIND_ADDRESS:-$LOCAL_IP}"
