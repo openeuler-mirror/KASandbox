@@ -21,6 +21,20 @@ type Reconciler interface {
 	Reconcile(ctx context.Context, opts ReconcileOptions) error
 }
 
+// CNILeaseHolder is an optional backend capability for backends that take addresses from the CNI network of
+// cri-multiplex (host-local IPAM). The backends share that network's lease directory, so CleanupManager reconciles
+// the leases of all holders together, before the backends' own Reconcile removes orphan netns without a CNI DEL.
+type CNILeaseHolder interface {
+	// CNILeasePending reports whether containerID belongs to a sandbox being created: its lease can exist before
+	// the sandbox is tracked or persisted.
+	CNILeasePending(containerID string) bool
+	// CNILeaseOwners returns the container IDs whose leases the backend uses, from its tracked and persisted sandboxes.
+	CNILeaseOwners() (map[string]bool, error)
+	// ReleaseStaleCNILeases runs a CNI DEL for every lease of the backend's network whose owner is neither pending
+	// nor in use, and returns how many leases it released. It does nothing when the backend's CNI is disabled.
+	ReleaseStaleCNILeases(ctx context.Context, pending func(string) bool, inUse func() (map[string]bool, error), dryRun bool) (int, error)
+}
+
 // StateRestorer 是后端可选能力：从持久化状态恢复内存态（含路由派生）。
 type StateRestorer interface {
 	RestoreState(ctx context.Context) error

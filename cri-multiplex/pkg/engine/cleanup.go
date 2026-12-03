@@ -82,6 +82,9 @@ func NewCleanupManagerLegacy(store StateStore, e2b, android RuntimeEngine, cfg C
 		if restorer, ok := eng.(StateRestorer); ok {
 			mod.Restorer = restorer
 		}
+		if holder, ok := eng.(CNILeaseHolder); ok {
+			mod.CNILeases = holder
+		}
 		if err := reg.Register(mod); err != nil {
 			log.Printf("[Cleanup] WARNING: register legacy backend %s: %v", eng.Type(), err)
 		}
@@ -167,6 +170,9 @@ func (m *CleanupManager) Reconcile(ctx context.Context) error {
 	if err := m.RetryPending(ctx); err != nil {
 		errs = append(errs, err)
 	}
+	if err := m.reconcileCNILeases(ctx); err != nil {
+		errs = append(errs, fmt.Errorf("cni lease reconcile: %w", err))
+	}
 	opts := ReconcileOptions{GracePeriod: m.cfg.GracePeriod, DryRun: m.cfg.DryRun}
 	for _, mod := range m.reg.Modules() {
 		if mod.Reconciler == nil {
@@ -174,6 +180,56 @@ func (m *CleanupManager) Reconcile(ctx context.Context) error {
 		}
 		if err := mod.Reconciler.Reconcile(ctx, opts); err != nil {
 			errs = append(errs, fmt.Errorf("%s reconcile: %w", mod.Descriptor.Type, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// reconcileCNILeases releases host-local leases whose sandbox is gone. Several paths remove a netns without a CNI
+// DEL (a crash during create, a DEL that failed, the backends' orphan netns scans), and host-local keeps such an
+// address allocated for good until the range runs out. The backends share the CNI network, so a lease is kept when
+// any backend is creating or using its sandbox. It runs before the backends' Reconcile so that a leaked lease whose
+// netns still exists is released with a full DEL.
+func (m *CleanupManager) reconcileCNILeases(ctx context.Context) error {
+	var holders []CNILeaseHolder
+	for _, mod := range m.reg.Modules() {
+		if mod.CNILeases != nil {
+			holders = append(holders, mod.CNILeases)
+		}
+	}
+	if len(holders) == 0 {
+		return nil
+	}
+	pending := func(containerID string) bool {
+		for _, h := range holders {
+			if h.CNILeasePending(containerID) {
+				return true
+			}
+		}
+		return false
+	}
+	inUse := func() (map[string]bool, error) {
+		owners := map[string]bool{}
+		for _, h := range holders {
+			ids, err := h.CNILeaseOwners()
+			if err != nil {
+				return nil, err
+			}
+			for id := range ids {
+				owners[id] = true
+			}
+		}
+		return owners, nil
+	}
+
+	var errs []error
+	for _, h := range holders {
+		released, err := h.ReleaseStaleCNILeases(ctx, pending, inUse, m.cfg.DryRun)
+		if released > 0 {
+			log.Printf("[Cleanup] released %d stale cni leases", released)
+		}
+		if err != nil {
+			errs = append(errs, err)
 		}
 	}
 	return errors.Join(errs...)

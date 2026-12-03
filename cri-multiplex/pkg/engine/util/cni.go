@@ -5,7 +5,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -52,6 +55,13 @@ type CNINetworkManager interface {
 	// 供调用方在 Add 之前提前标记 pending。
 	NetNSName(sandboxID string) string
 }
+
+// CNILeaseReleaser is implemented by *CNIManager.
+type CNILeaseReleaser interface {
+	ReleaseStaleLeases(ctx context.Context, pending func(string) bool, inUse func() (map[string]bool, error), dryRun bool) (int, error)
+}
+
+var _ CNILeaseReleaser = (*CNIManager)(nil)
 
 type CNIRecord struct {
 	SandboxID  string
@@ -181,22 +191,20 @@ func (m *CNIManager) Add(ctx context.Context, sandboxID string, podCfg *runtime.
 	pluginMs := time.Since(pluginStart).Milliseconds()
 	if err != nil {
 		_ = netNS.Close()
-		_ = netns.DeleteNamed(netnsName)
+		m.rollbackAdd(ctx, rt, netnsName)
 		return nil, fmt.Errorf("cni add %s: %w", sandboxID, err)
 	}
 
 	parseStart := time.Now()
 	result, err := current.GetResult(res)
 	if err != nil {
-		_ = m.cniConfig.DelNetworkList(ctx, m.netConfig, rt)
-		_ = netns.DeleteNamed(netnsName)
+		m.rollbackAdd(ctx, rt, netnsName)
 		return nil, fmt.Errorf("convert cni result %s: %w", sandboxID, err)
 	}
 
 	podIP, gateway := firstIPv4(result)
 	if podIP == "" {
-		_ = m.cniConfig.DelNetworkList(ctx, m.netConfig, rt)
-		_ = netns.DeleteNamed(netnsName)
+		m.rollbackAdd(ctx, rt, netnsName)
 		return nil, fmt.Errorf("cni add %s did not return an IPv4 address", sandboxID)
 	}
 
@@ -217,6 +225,21 @@ func (m *CNIManager) Add(ctx context.Context, sandboxID string, podCfg *runtime.
 		PluginMs:   pluginMs,
 		ParseMs:    parseMs,
 	}, nil
+}
+
+// cniRollbackTimeout bounds the DEL that undoes a failed ADD; it runs detached from the request so that a cancelled
+// request (for example a kubelet timeout that killed the plugin mid-way) still releases what was allocated.
+const cniRollbackTimeout = 30 * time.Second
+
+// rollbackAdd undoes a failed or unusable ADD. The CNI spec requires a DEL after a failed ADD: without it the
+// host-local lease written before the failure stays on disk and its address can never be allocated again.
+func (m *CNIManager) rollbackAdd(ctx context.Context, rt *libcni.RuntimeConf, netnsName string) {
+	delCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cniRollbackTimeout)
+	defer cancel()
+	if err := m.cniConfig.DelNetworkList(delCtx, m.netConfig, rt); err != nil && !isCleanupNotFound(err) {
+		log.Printf("[CNIManager] WARNING: cni del after failed add %s: %v", rt.ContainerID, err)
+	}
+	_ = netns.DeleteNamed(netnsName)
 }
 
 func (m *CNIManager) Del(ctx context.Context, rec *CNIRecord, podCfg *runtime.PodSandboxConfig) error {
@@ -250,6 +273,119 @@ func (m *CNIManager) Del(ctx context.Context, rec *CNIRecord, podCfg *runtime.Po
 		return fmt.Errorf("cni del %s: %w", rec.SandboxID, err)
 	}
 	return nil
+}
+
+// defaultHostLocalDataDir is where the host-local IPAM plugin keeps its leases when dataDir is not configured.
+const defaultHostLocalDataDir = "/var/lib/cni/networks"
+
+// leaseDir returns the host-local IPAM directory of this network, which holds one file per allocated address whose
+// first line is the owning container ID.
+func (m *CNIManager) leaseDir() (string, bool) {
+	for _, plugin := range m.netConfig.Plugins {
+		var conf struct {
+			IPAM struct {
+				Type    string `json:"type"`
+				DataDir string `json:"dataDir"`
+			} `json:"ipam"`
+		}
+		if err := json.Unmarshal(plugin.Bytes, &conf); err != nil || conf.IPAM.Type != "host-local" {
+			continue
+		}
+		dataDir := conf.IPAM.DataDir
+		if dataDir == "" {
+			dataDir = defaultHostLocalDataDir
+		}
+		return filepath.Join(dataDir, m.netConfig.Name), true
+	}
+	return "", false
+}
+
+// ReleaseStaleLeases runs a CNI DEL for every host-local lease of this network whose container is neither being
+// created nor in use, and returns how many leases it released. host-local frees an address only on a DEL with the
+// same container ID, so a lease left behind by any path that removed the netns without a DEL would otherwise hold
+// its address for good and eventually exhaust the pool.
+//
+// pending is checked before inUse is called: a sandbox counts as pending from before its ADD until after its state
+// is recorded, so every live owner is found by one of the two checks. The network is assumed to be used only by
+// this process (the deployed configuration gives it its own name and dataDir).
+func (m *CNIManager) ReleaseStaleLeases(
+	ctx context.Context,
+	pending func(containerID string) bool,
+	inUse func() (map[string]bool, error),
+	dryRun bool,
+) (int, error) {
+	dir, ok := m.leaseDir()
+	if !ok {
+		return 0, nil
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0, nil
+		}
+		return 0, fmt.Errorf("read cni lease dir %s: %w", dir, err)
+	}
+
+	type lease struct{ ip, containerID string }
+	var stale []lease
+	for _, entry := range entries {
+		ip := entry.Name()
+		if entry.IsDir() || net.ParseIP(ip) == nil {
+			continue
+		}
+		content, err := os.ReadFile(filepath.Join(dir, ip))
+		if err != nil {
+			continue
+		}
+		lines := strings.Split(strings.ReplaceAll(string(content), "\r", ""), "\n")
+		containerID := strings.TrimSpace(lines[0])
+		if containerID == "" {
+			continue
+		}
+		if len(lines) > 1 {
+			if ifName := strings.TrimSpace(lines[1]); ifName != "" && ifName != m.ifName {
+				continue
+			}
+		}
+		if pending(containerID) {
+			continue
+		}
+		stale = append(stale, lease{ip: ip, containerID: containerID})
+	}
+	if len(stale) == 0 {
+		return 0, nil
+	}
+
+	live, err := inUse()
+	if err != nil {
+		return 0, fmt.Errorf("load cni owners in use: %w", err)
+	}
+
+	released := 0
+	var errs []error
+	for _, l := range stale {
+		if live[l.containerID] {
+			continue
+		}
+		if dryRun {
+			log.Printf("[CNIManager] dry-run stale lease ip=%s container=%s", l.ip, l.containerID)
+			continue
+		}
+		rec := &CNIRecord{SandboxID: l.containerID}
+		if name := m.NetNSName(l.containerID); name != "" {
+			if _, err := os.Stat(filepath.Join(m.netNSDir, name)); err == nil {
+				rec.NetNSName = name
+				rec.NetNSPath = filepath.Join(m.netNSDir, name)
+			}
+		}
+		if err := m.Del(ctx, rec, nil); err != nil {
+			errs = append(errs, fmt.Errorf("release cni lease %s of %s: %w", l.ip, l.containerID, err))
+			continue
+		}
+		log.Printf("[CNIManager] released stale cni lease ip=%s container=%s", l.ip, l.containerID)
+		released++
+	}
+	return released, errors.Join(errs...)
 }
 
 func (m *CNIManager) runtimeConf(sandboxID string, netnsPath string, podCfg *runtime.PodSandboxConfig) *libcni.RuntimeConf {

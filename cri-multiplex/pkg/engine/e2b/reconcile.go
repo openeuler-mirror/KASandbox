@@ -196,6 +196,51 @@ func (e *Engine) reconcileOrphanNetNS(opts engine.ReconcileOptions) error {
 	return errors.Join(errs...)
 }
 
+// CNILeasePending implements engine.CNILeaseHolder. A sandbox is pending from before its CNI ADD until it is tracked
+// and persisted, and a warm pool entry stays pending until the sandbox that took it has been created.
+func (e *Engine) CNILeasePending(containerID string) bool {
+	return e.cniManager != nil && e.isPendingNetNS(e.cniManager.NetNSName(containerID))
+}
+
+// CNILeaseOwners implements engine.CNILeaseHolder: the CNI container IDs of the tracked and the persisted sandboxes.
+// Tracked sandboxes count as well because a sandbox keeps running when persisting its state fails.
+func (e *Engine) CNILeaseOwners() (map[string]bool, error) {
+	if e.stateStore == nil {
+		return nil, errors.New("e2b: no state store")
+	}
+	owners := map[string]bool{}
+	if e.tracker != nil {
+		for _, pod := range e.tracker.List() {
+			if pod.cniRecord != nil {
+				owners[pod.cniRecord.SandboxID] = true
+			}
+		}
+	}
+	pods, err := e.loadPods()
+	if err != nil {
+		return nil, err
+	}
+	for _, pod := range pods {
+		if pod.CNIRecord != nil {
+			owners[pod.CNIRecord.SandboxID] = true
+		}
+	}
+	return owners, nil
+}
+
+// ReleaseStaleCNILeases implements engine.CNILeaseHolder.
+func (e *Engine) ReleaseStaleCNILeases(ctx context.Context, pending func(string) bool, inUse func() (map[string]bool, error), dryRun bool) (int, error) {
+	if !e.cniConfig.Enabled || e.cniManager == nil {
+		return 0, nil
+	}
+	r, ok := e.cniManager.(util.CNILeaseReleaser)
+	if !ok {
+		log.Printf("[GrpcE2BEngine] WARNING: cni manager %T cannot release stale leases", e.cniManager)
+		return 0, nil
+	}
+	return r.ReleaseStaleLeases(ctx, pending, inUse, dryRun)
+}
+
 // reconcileHostPortRules 只删除带 cri-multiplex:hostport: 归属注释、且不再对应任何存活 sandbox 的规则。
 func (e *Engine) reconcileHostPortRules(ctx context.Context, opts engine.ReconcileOptions) error {
 	active := map[string]bool{}

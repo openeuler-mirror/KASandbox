@@ -317,6 +317,51 @@ func (e *Engine) reconcileOrphanNetNS(opts engine.ReconcileOptions) error {
 	return errors.Join(errs...)
 }
 
+// CNILeasePending implements engine.CNILeaseHolder. A sandbox is pending from before its CNI ADD until it is
+// recorded and persisted.
+func (e *Engine) CNILeasePending(containerID string) bool {
+	return e.cniManager != nil && e.isPendingNetNS(e.cniManager.NetNSName(containerID))
+}
+
+// CNILeaseOwners implements engine.CNILeaseHolder: the CNI container IDs of the recorded and the persisted sandboxes.
+// Recorded sandboxes count as well because a sandbox keeps running when persisting its state fails.
+func (e *Engine) CNILeaseOwners() (map[string]bool, error) {
+	if e.stateStore == nil {
+		return nil, errors.New("android: no state store")
+	}
+	owners := map[string]bool{}
+	e.mu.Lock()
+	for _, rec := range e.pods {
+		if rec.CNIRecord != nil {
+			owners[rec.CNIRecord.SandboxID] = true
+		}
+	}
+	e.mu.Unlock()
+	pods, err := e.loadPods()
+	if err != nil {
+		return nil, err
+	}
+	for _, pod := range pods {
+		if pod.CNIRecord != nil {
+			owners[pod.CNIRecord.SandboxID] = true
+		}
+	}
+	return owners, nil
+}
+
+// ReleaseStaleCNILeases implements engine.CNILeaseHolder.
+func (e *Engine) ReleaseStaleCNILeases(ctx context.Context, pending func(string) bool, inUse func() (map[string]bool, error), dryRun bool) (int, error) {
+	if !e.cfg.CNI.Enabled || e.cniManager == nil {
+		return 0, nil
+	}
+	r, ok := e.cniManager.(util.CNILeaseReleaser)
+	if !ok {
+		log.Printf("[Engine] WARNING: android cni manager %T cannot release stale leases", e.cniManager)
+		return 0, nil
+	}
+	return r.ReleaseStaleLeases(ctx, pending, inUse, dryRun)
+}
+
 func pastGrace(updatedAt time.Time, grace time.Duration, now time.Time) bool {
 	return updatedAt.IsZero() || !updatedAt.Add(grace).After(now)
 }
