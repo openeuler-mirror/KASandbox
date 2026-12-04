@@ -11,10 +11,13 @@ import (
 
 const (
 	waitInterval              = 10 * time.Millisecond
+	fastWaitInterval          = 2 * time.Millisecond
+	fastWaitWindow            = 100 * time.Millisecond
 	defaultWaitTimeoutSeconds = 300
 )
 
-// Wait waits for the given file to exist.
+// Wait waits for the given file to exist. It checks right away, then every fastWaitInterval during the
+// first fastWaitWindow (sockets usually show up within a few milliseconds), then every waitInterval.
 func Wait(ctx context.Context, socketPath string) error {
 	// 从环境变量获取超时时间（秒）
 	timeoutSeconds, err := env.GetEnvAsInt("SOCKET_WAIT_TIMEOUT_SECONDS", defaultWaitTimeoutSeconds)
@@ -26,19 +29,24 @@ func Wait(ctx context.Context, socketPath string) error {
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSeconds)*time.Second)
 	defer cancel()
 
-	ticker := time.NewTicker(waitInterval)
-	defer ticker.Stop()
+	start := time.Now()
+	timer := time.NewTimer(0)
+	defer timer.Stop()
 
 	for {
 		select {
 		case <-ctx.Done():
 			return fmt.Errorf("cancelled wait for socket '%s': %w, cause: %w", socketPath, ctx.Err(), context.Cause(ctx))
-		case <-ticker.C:
-			if _, err := os.Stat(socketPath); err != nil {
-				continue
+		case <-timer.C:
+			if _, err := os.Stat(socketPath); err == nil {
+				return nil
 			}
 
-			return nil
+			next := waitInterval
+			if time.Since(start) < fastWaitWindow {
+				next = fastWaitInterval
+			}
+			timer.Reset(next)
 		}
 	}
 }
