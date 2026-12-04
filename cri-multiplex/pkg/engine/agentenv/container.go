@@ -150,7 +150,11 @@ func (e *Engine) RemoveContainer(ctx context.Context, req *runtime.RemoveContain
 	unlock := e.lockContainer(req.GetContainerId())
 	defer unlock()
 	record, ok := e.getContainer(req.GetContainerId())
-	if !ok || record.State == containerStateRemoved {
+	if !ok {
+		return &runtime.RemoveContainerResponse{}, nil
+	}
+	if record.State == containerStateRemoved {
+		e.removeContainerLog(record)
 		return &runtime.RemoveContainerResponse{}, nil
 	}
 	if record.State == containerStateRunning {
@@ -170,6 +174,7 @@ func (e *Engine) RemoveContainer(ctx context.Context, req *runtime.RemoveContain
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "remove container projection: %v", err)
 	}
+	e.removeContainerLog(record)
 	return &runtime.RemoveContainerResponse{}, nil
 }
 
@@ -205,16 +210,21 @@ func (e *Engine) ContainerStatus(_ context.Context, req *runtime.ContainerStatus
 	if req == nil || req.GetContainerId() == "" {
 		return nil, status.Error(codes.InvalidArgument, "container id is required")
 	}
-	record, ok := e.getContainer(req.GetContainerId())
+	unlock := e.lockContainer(req.GetContainerId())
+	defer unlock()
+	// 与整个 Pod 的回收互斥，避免状态查询在回收后重新创建说明文件。
+	e.podMu.RLock()
+	defer e.podMu.RUnlock()
+	record, ok := e.containers[req.GetContainerId()]
 	if !ok || record.State == containerStateRemoved {
 		return nil, status.Errorf(codes.NotFound, "container %s not found", req.GetContainerId())
 	}
-	return &runtime.ContainerStatusResponse{Status: containerStatusFromRecord(record)}, nil
+	logPath := e.containerLogPath(*record)
+	e.ensureContainerLog(logPath, record.CreatedAt)
+	return &runtime.ContainerStatusResponse{Status: containerStatusFromRecord(*record, logPath)}, nil
 }
 
-func containerStatusFromRecord(record containerRecord) *runtime.ContainerStatus {
-	// kubelet 按日志路径前缀清理文件。存量记录也要返回受控的绝对路径。
-	logID := agentenvContainerID(record.CRISandboxID, record.Name, record.Attempt)
+func containerStatusFromRecord(record containerRecord, logPath string) *runtime.ContainerStatus {
 	return &runtime.ContainerStatus{
 		Id: record.ContainerID,
 		Metadata: &runtime.ContainerMetadata{
@@ -228,7 +238,7 @@ func containerStatusFromRecord(record containerRecord) *runtime.ContainerStatus 
 		ExitCode:    record.ExitCode,
 		Image:       &runtime.ImageSpec{Image: record.ImageName},
 		ImageRef:    record.ImageRef,
-		LogPath:     "/var/log/agentenv/containers/" + logID + ".log",
+		LogPath:     logPath,
 		Labels:      cloneStringMap(record.Labels),
 		Annotations: cloneStringMap(record.Annotations),
 	}

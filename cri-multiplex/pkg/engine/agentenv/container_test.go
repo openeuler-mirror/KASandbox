@@ -2,6 +2,7 @@ package agentenv
 
 import (
 	"context"
+	"os"
 	"testing"
 
 	"google.golang.org/grpc/codes"
@@ -22,6 +23,7 @@ func newReadyContainerTestEngine(t *testing.T) (*Engine, *memoryStateStore) {
 		}}, nil
 	}}
 	instance, store := newCRITestEngine(t, lifecycle)
+	instance.containerLogDir = t.TempDir()
 	if _, err := instance.RunPodSandbox(context.Background(), criRunRequest(map[string]string{
 		annTemplate: "template-1",
 	})); err != nil {
@@ -122,6 +124,10 @@ func TestContainerLifecycleProjectionAndPodCleanup(t *testing.T) {
 	if _, err := instance.RemoveContainer(context.Background(), &runtime.RemoveContainerRequest{ContainerId: first.GetContainerId()}); err != nil {
 		t.Fatalf("RemoveContainer: %v", err)
 	}
+	firstLog := containerStatus.GetStatus().GetLogPath()
+	if _, err := os.Stat(firstLog); !os.IsNotExist(err) {
+		t.Fatalf("RemoveContainer 后日志说明仍存在: %v", err)
+	}
 	if _, err := instance.ContainerStatus(context.Background(), &runtime.ContainerStatusRequest{ContainerId: first.GetContainerId()}); status.Code(err) != codes.NotFound {
 		t.Fatalf("removed container code = %v, want NotFound", status.Code(err))
 	}
@@ -135,6 +141,9 @@ func TestContainerLifecycleProjectionAndPodCleanup(t *testing.T) {
 	}
 	if _, err := instance.RemovePodSandbox(context.Background(), &runtime.RemovePodSandboxRequest{PodSandboxId: "cri-1"}); err != nil {
 		t.Fatalf("RemovePodSandbox: %v", err)
+	}
+	if _, err := os.Stat(containerStatus.GetStatus().GetLogPath()); !os.IsNotExist(err) {
+		t.Fatalf("RemovePodSandbox 后日志说明仍存在: %v", err)
 	}
 	if _, err := instance.ContainerStatus(context.Background(), &runtime.ContainerStatusRequest{ContainerId: second.GetContainerId()}); status.Code(err) != codes.NotFound {
 		t.Fatalf("container survived pod removal: %+v", err)
@@ -161,6 +170,7 @@ func TestContainerProjectionRestoreAndValidation(t *testing.T) {
 		&fakeLifecycle{},
 		&fakeAdmin{},
 	)
+	restored.containerLogDir = instance.containerLogDir
 	if err := restored.RestoreState(context.Background()); err != nil {
 		t.Fatalf("RestoreState: %v", err)
 	}

@@ -32,6 +32,7 @@ type podRecord struct {
 	NativeSandboxID    string                `json:"native_sandbox_id,omitempty"`
 	RuntimeDeleted     bool                  `json:"runtime_deleted,omitempty"`
 	PodUID             string                `json:"pod_uid"`
+	Attempt            uint32                `json:"attempt,omitempty"`
 	Name               string                `json:"name"`
 	Namespace          string                `json:"namespace"`
 	LogDirectory       string                `json:"log_directory,omitempty"`
@@ -288,12 +289,18 @@ func (e *Engine) deletePod(criSandboxID string) error {
 		}
 	}
 	delete(e.pods, criSandboxID)
-	return e.persistPodStateLocked(func() {
+	if err := e.persistPodStateLocked(func() {
 		e.pods[criSandboxID] = previousPod
 		for id, container := range previousContainers {
 			e.containers[id] = container
 		}
-	})
+	}); err != nil {
+		return err
+	}
+	for _, container := range previousContainers {
+		e.removeContainerLog(*container)
+	}
+	return nil
 }
 
 // persistPodStateLocked 由调用方持有 podMu，失败时恢复内存投影。

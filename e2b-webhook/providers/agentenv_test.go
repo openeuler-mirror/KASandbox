@@ -19,10 +19,10 @@ type fakeAgentENVResolver struct {
 	calls       int
 }
 
-func (f *fakeAgentENVResolver) ResolveTemplate(_ context.Context, templateRef string) (string, error) {
+func (f *fakeAgentENVResolver) ResolveTemplate(_ context.Context, templateRef string) (ResolvedAgentENVTemplate, error) {
 	f.calls++
 	f.templateRef = templateRef
-	return f.resolution, f.err
+	return ResolvedAgentENVTemplate{ID: f.resolution}, f.err
 }
 
 func TestAgentENVProviderResolveKeepsTemplateAlias(t *testing.T) {
@@ -114,7 +114,7 @@ func TestAgentENVTemplateResolverResolvesAlias(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ResolveTemplate: %v", err)
 	}
-	if resolved != "tpl-canonical" {
+	if resolved.ID != "tpl-canonical" {
 		t.Fatalf("resolved = %+v", resolved)
 	}
 }
@@ -140,7 +140,7 @@ func TestAgentENVTemplateResolverFallsBackToDirectTemplateID(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ResolveTemplate: %v", err)
 	}
-	if resolved != "tpl-direct" {
+	if resolved.ID != "tpl-direct" {
 		t.Fatalf("resolved = %+v", resolved)
 	}
 }

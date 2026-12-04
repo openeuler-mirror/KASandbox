@@ -2,10 +2,13 @@ package agentenv
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"log"
 	"net"
+	"path"
 	"path/filepath"
 	"strings"
 	"time"
@@ -21,11 +24,14 @@ import (
 
 const (
 	annTemplate                       = "sandbox.cri/template"
+	annAdmittedTemplate               = "aenv.dev/admitted-template"
 	templateRefMaxLength              = 512
 	defaultCRIOperationTimeoutSeconds = 300
 	defaultCRIDeleteTimeoutSeconds    = 60
-	// CRI sandbox 生命周期由 kubelet 管理，不能继承 Runtime 原生 API 的 15 秒默认 TTL。
+	// 直连 CRI 保留原有超时。kubelet 管理的 Sandbox 由 Kubernetes 负责终止。
 	defaultCRISandboxMaxLengthHours = 24
+	kubeletLifecycleKey             = "agentenv.internal/lifecycle"
+	kubeletLifecycleValue           = "kubelet"
 )
 
 // validateDeleteOperationStatus 防止 Runtime Delete RPC 无 error 但 operation
@@ -61,6 +67,9 @@ func validateDeleteOperationStatus(expectedOperationID string, operation *runtim
 
 type createPlan struct {
 	criID       string
+	podUID      string
+	attempt     uint32
+	managed     bool
 	name        string
 	namespace   string
 	templateID  string
@@ -95,10 +104,11 @@ func (e *Engine) RunPodSandbox(ctx context.Context, req *runtime.RunPodSandboxRe
 		return nil, status.Errorf(codes.Internal, "fingerprint AgentENV create request: %v", err)
 	}
 	if existing, ok := e.getPod(plan.criID); ok {
-		if existing.PodUID != plan.criID {
+		if existing.PodUID != plan.podUID {
 			return nil, status.Error(codes.AlreadyExists, "sandbox id belongs to another Pod")
 		}
-		if existing.RequestFingerprint != "" && existing.RequestFingerprint != string(fingerprint) {
+		if existing.RequestFingerprint != "" && existing.RequestFingerprint != string(fingerprint) &&
+			!(plan.managed && existing.NativeSandboxID != "" && existing.CreateOperationID == "cri-create:"+plan.criID) {
 			return nil, status.Errorf(codes.AlreadyExists,
 				"AgentENV sandbox %s already has a different create request", plan.criID)
 		}
@@ -132,16 +142,22 @@ func (e *Engine) RunPodSandbox(ctx context.Context, req *runtime.RunPodSandboxRe
 		}
 	}
 	now := time.Now()
+	operationID := "cri-create:" + plan.criID
+	if plan.managed {
+		// 持久化后重试沿用同一个 ID。旧 VM 消失后的新建使用新的 ID。
+		operationID += ":" + rand.Text()
+	}
 	record := podRecord{
 		CRISandboxID:       plan.criID,
-		PodUID:             plan.criID,
+		PodUID:             plan.podUID,
+		Attempt:            plan.attempt,
 		Name:               plan.name,
 		Namespace:          plan.namespace,
 		LogDirectory:       plan.podConfig.GetLogDirectory(),
 		TemplateID:         plan.templateID,
 		Labels:             cloneStringMap(plan.labels),
 		Annotations:        cloneStringMap(plan.annotations),
-		CreateOperationID:  "cri-create:" + plan.criID,
+		CreateOperationID:  operationID,
 		RequestFingerprint: string(fingerprint),
 		CreateStartedAt:    now,
 		State:              criStateCreating,
@@ -235,7 +251,7 @@ func (e *Engine) rollbackFailedCreate(ctx context.Context, record podRecord, cau
 func (e *Engine) rollbackPodCreate(ctx context.Context, record podRecord) error {
 	rollbackCtx := context.WithoutCancel(ctx)
 	var errs []error
-	if record.NativeSandboxID != "" {
+	if record.NativeSandboxID != "" && !record.RuntimeDeleted {
 		if err := e.deleteRuntimeSandbox(rollbackCtx, record.CRISandboxID, record.NativeSandboxID); err != nil {
 			errs = append(errs, fmt.Errorf("delete Runtime sandbox: %w", err))
 		}
@@ -428,7 +444,8 @@ func (e *Engine) stopPodSandboxLocked(ctx context.Context, req *runtime.StopPodS
 	if err := e.ensureClients(); err != nil {
 		return nil, e.mapRuntimeError(err)
 	}
-	operationID := "cri-stop:" + criID
+	// CRI ID 可复用。新版键绑定原生实例，并满足 Runtime 的操作键长度限制。
+	operationID := fmt.Sprintf("cri-stop-v2:%x", sha256.Sum256([]byte(criID+"\x00"+record.NativeSandboxID)))
 	deleteStarted := time.Now()
 	operation, err := e.lifecycle.Delete(ctx, &runtimeapi.SandboxDeleteRequest{
 		OperationId:     operationID,
@@ -499,8 +516,22 @@ func buildCreatePlan(req *runtime.RunPodSandboxRequest) (*createPlan, error) {
 	}
 
 	autoPause := false
-	return &createPlan{
-		criID:       meta.GetUid(),
+	criID := meta.GetUid()
+	managed := kubeletPodLogDirectory(config.GetLogDirectory(), meta.GetNamespace(), meta.GetName(), meta.GetUid())
+	if pinned := config.GetAnnotations()[annAdmittedTemplate]; managed && pinned != "" {
+		if len(pinned) > templateRefMaxLength {
+			return nil, status.Errorf(codes.InvalidArgument, "%s exceeds %d bytes", annAdmittedTemplate, templateRefMaxLength)
+		}
+		templateID = pinned
+	}
+	if managed && meta.GetAttempt() > 0 {
+		criID = fmt.Sprintf("%s.%d", criID, meta.GetAttempt())
+	}
+	plan := &createPlan{
+		criID:       criID,
+		podUID:      meta.GetUid(),
+		attempt:     meta.GetAttempt(),
+		managed:     managed,
 		name:        meta.GetName(),
 		namespace:   meta.GetNamespace(),
 		templateID:  templateID,
@@ -508,7 +539,7 @@ func buildCreatePlan(req *runtime.RunPodSandboxRequest) (*createPlan, error) {
 		annotations: cloneStringMap(config.GetAnnotations()),
 		podConfig:   config,
 		spec: &runtimeapi.SandboxSpec{
-			ProductSandboxId: meta.GetUid(),
+			ProductSandboxId: criID,
 			Alias:            meta.GetName(),
 			Source: &runtimeapi.SandboxSource{Kind: &runtimeapi.SandboxSource_Template{Template: &runtimeapi.TemplateSource{
 				TemplateId: templateID,
@@ -518,7 +549,22 @@ func buildCreatePlan(req *runtime.RunPodSandboxRequest) (*createPlan, error) {
 			AutoPause:             &autoPause,
 			AutoResume:            &runtimeapi.AutoResumeConfig{},
 		},
-	}, nil
+	}
+	if managed {
+		plan.spec.MaxSandboxLengthHours = 0
+		plan.spec.Metadata = map[string]string{kubeletLifecycleKey: kubeletLifecycleValue}
+	}
+	return plan, nil
+}
+
+// kubelet 按 namespace_name_uid 生成 CRI Pod 日志目录，根目录可由集群配置。
+func kubeletPodLogDirectory(directory, namespace, name, uid string) bool {
+	return namespace != "" && name != "" && uid != "" && path.IsAbs(directory) &&
+		path.Base(directory) == namespace+"_"+name+"_"+uid
+}
+
+func (record podRecord) kubeletManaged() bool {
+	return kubeletPodLogDirectory(record.LogDirectory, record.Namespace, record.Name, record.PodUID)
 }
 
 func (e *Engine) runtimeSandboxExists(ctx context.Context, nativeID string) (bool, error) {
@@ -541,7 +587,7 @@ func (e *Engine) deleteRuntimeSandbox(ctx context.Context, criID, nativeID strin
 		return nil
 	}
 	_, err := e.lifecycle.Delete(ctx, &runtimeapi.SandboxDeleteRequest{
-		OperationId:     "cri-rollback:" + criID,
+		OperationId:     "cri-rollback:" + criID + ":" + nativeID,
 		NativeSandboxId: nativeID,
 		TimeoutSeconds:  defaultCRIDeleteTimeoutSeconds,
 	})
@@ -555,7 +601,7 @@ func podMetadata(record podRecord) *runtime.PodSandboxMetadata {
 		Name:      record.Name,
 		Uid:       record.PodUID,
 		Namespace: record.Namespace,
-		Attempt:   0,
+		Attempt:   record.Attempt,
 	}
 }
 
@@ -681,5 +727,5 @@ func (e *Engine) Attach(context.Context, *runtime.AttachRequest) (*runtime.Attac
 
 // PortForward 不代理业务流量，直接使用 AgentENV SDK/proxy。
 func (e *Engine) PortForward(context.Context, *runtime.PortForwardRequest) (*runtime.PortForwardResponse, error) {
-	return nil, status.Error(codes.Unimplemented, "use AgentENV SDK/proxy")
+	return nil, unimplemented("PortForward; use the AgentENV SDK or proxy")
 }

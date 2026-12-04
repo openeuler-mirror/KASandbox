@@ -32,7 +32,7 @@ const (
 )
 
 const (
-	// resolveTimeout 是调用 Provider 的上限；超时按"只补 runtimeClass"降级。
+	// resolveTimeout 是调用 Provider 的上限；超时按各 Provider 的策略处理。
 	resolveTimeout = 2 * time.Second
 	// annotationLimitBytes 是合并后注解总量的上限（k8s 对象大小约束）。
 	annotationLimitBytes = 200 * 1024
@@ -53,6 +53,7 @@ func requestFromPod(pod *corev1.Pod) provider.Request {
 		Labels:      pod.Labels,
 		Annotations: pod.Annotations,
 		Env:         podEnv(pod),
+		PodSpec:     &pod.Spec,
 	}
 	if pod.Spec.RuntimeClassName != nil {
 		req.RuntimeClass = *pod.Spec.RuntimeClassName
@@ -196,6 +197,25 @@ func admitObject(ar *admissionv1.AdmissionReview, matcher *provider.Matcher, req
 	ctx, cancel := context.WithTimeout(context.Background(), resolveTimeout)
 	defer cancel()
 	result, err := selection.Provider.Resolve(ctx, req)
+	if handler == "agentenv" {
+		template := strings.TrimSpace(req.Annotations[provider.AnnTemplate])
+		if err != nil {
+			klog.Warningf("AgentENV admission provider=%s kind=%s namespace=%s name=%s runtimeClass=%q template=%q resolve=denied: %v",
+				handler, req.Kind, req.Namespace, req.Name, req.RuntimeClass, template, err)
+			return errorResponse(ar.Request.UID, "agentenv template resolution failed: "+err.Error())
+		}
+		if result != nil && len(result.Annotations) > 0 {
+			merged := copyMap(existing)
+			for key, value := range result.Annotations {
+				merged[key] = value
+			}
+			if annotationBytes(merged) > annotationLimitBytes {
+				return errorResponse(ar.Request.UID, "agentenv template pin would exceed the annotation size limit")
+			}
+		}
+		klog.Infof("AgentENV admission provider=%s kind=%s namespace=%s name=%s runtimeClass=%q template=%q resolve=allowed",
+			handler, req.Kind, req.Namespace, req.Name, req.RuntimeClass, template)
+	}
 	if err != nil {
 		// Cube：Resolve 只在「需要补规格」时出错；静默降级会导致看起来准入成功却无 cube.dev/*（#74）。
 		// E2B / 其它 Provider 仍保持旧行为（只补 runtimeClass），避免改动存量 BatchSandbox 路径。
@@ -244,6 +264,11 @@ func buildMergedPatch(kind, namespace, name string, existing map[string]string, 
 	if result != nil {
 		runtimeClass = result.RuntimeClass
 		providerAnnotations = result.Annotations
+		if kind == "Pod" && result.PodResources != nil {
+			patches = append(patches, patchOperation{
+				Op: "add", Path: "/spec/containers/0/resources", Value: result.PodResources,
+			})
+		}
 	}
 	if runtimeClass == "" {
 		runtimeClass = handler

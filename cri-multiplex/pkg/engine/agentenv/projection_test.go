@@ -4,8 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	runtime "k8s.io/cri-api/pkg/apis/runtime/v1"
 )
@@ -39,7 +43,7 @@ func TestProjectionPersistenceRollback(t *testing.T) {
 		t.Fatal(err)
 	}
 	id := created.GetContainerId()
-	wantLogPath := "/var/log/agentenv/containers/" + id + ".log"
+	wantLogPath := filepath.Join(e.containerLogDir, id+".log")
 	info, err := e.ContainerStatus(context.Background(), &runtime.ContainerStatusRequest{ContainerId: id})
 	if err != nil || info.GetStatus().GetLogPath() != wantLogPath {
 		t.Fatalf("CRI 日志路径 = %q，期望 %q，错误: %v", info.GetStatus().GetLogPath(), wantLogPath, err)
@@ -77,6 +81,7 @@ func TestProjectionPersistenceRollback(t *testing.T) {
 		t.Fatal(err)
 	}
 	restored := newWithClients(Config{}, store, nil, nil)
+	restored.containerLogDir = t.TempDir()
 	if err := restored.restorePods(); err != nil {
 		t.Fatal(err)
 	}
@@ -84,10 +89,19 @@ func TestProjectionPersistenceRollback(t *testing.T) {
 	if !ok || record.State != containerStateExited {
 		t.Fatal("停止状态未持久化")
 	}
-	// 旧版持久化格式没有日志路径，恢复后的容器也必须可安全回收。
+	// 旧版持久化格式没有日志路径。恢复后应补齐实际可读的说明文件。
+	wantLogPath = filepath.Join(restored.containerLogDir, id+".log")
 	info, err = restored.ContainerStatus(context.Background(), &runtime.ContainerStatusRequest{ContainerId: id})
 	if err != nil || info.GetStatus().GetLogPath() != wantLogPath {
 		t.Fatalf("恢复后的 CRI 日志路径 = %q，期望 %q，错误: %v", info.GetStatus().GetLogPath(), wantLogPath, err)
+	}
+	log, err := os.ReadFile(wantLogPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	timestamp, line, _ := strings.Cut(string(log), " ")
+	if _, err := time.Parse(time.RFC3339Nano, timestamp); err != nil || line != "stderr F "+containerLogNotice+"\n" {
+		t.Fatalf("CRI 日志说明格式错误: %q, %v", log, err)
 	}
 }
 

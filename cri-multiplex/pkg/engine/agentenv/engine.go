@@ -45,6 +45,8 @@ type Engine struct {
 	config Config
 	store  engine.StateStore
 
+	containerLogDir string
+
 	// sandboxOps 按 sandbox ID 加锁，不同 sandbox 的创建/清理可以并行。
 	sandboxOps keyedLockSet
 
@@ -67,10 +69,11 @@ func New(config Config, deps engine.Deps) (*Engine, error) {
 		return nil, fmt.Errorf("agentenv: runtime address is required")
 	}
 	instance := &Engine{
-		config:     config,
-		store:      deps.Store,
-		pods:       make(map[string]*podRecord),
-		containers: make(map[string]*containerRecord),
+		config:          config,
+		store:           deps.Store,
+		containerLogDir: defaultContainerLogDir,
+		pods:            make(map[string]*podRecord),
+		containers:      make(map[string]*containerRecord),
 	}
 	return instance, nil
 }
