@@ -1,6 +1,7 @@
 package network
 
 import (
+	"net"
 	"os"
 	"runtime"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	"github.com/google/nftables/expr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netns"
 
 	"github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator"
@@ -185,4 +187,45 @@ func TestExternalNetNSRulesNft(t *testing.T) {
 	for _, tb := range tables {
 		assert.NotEqual(t, externalNetNSNftTable, tb.Name)
 	}
+}
+
+// TestExternalNetNSPrepared checks the detection of a netns prepared by the
+// CRI netns pool in a throwaway network namespace.
+func TestExternalNetNSPrepared(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("needs root")
+	}
+
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	origin, err := netns.Get()
+	require.NoError(t, err)
+	defer origin.Close()
+
+	testNS, err := netns.New()
+	require.NoError(t, err)
+	defer func() {
+		require.NoError(t, netns.Set(origin))
+		testNS.Close()
+	}()
+
+	slot, err := NewExternalNetNSSlot("prep", &orchestrator.SandboxRuntimeNetworkConfig{
+		Mode:      orchestrator.SandboxRuntimeNetworkConfig_CNI_EXTERNAL_NETNS,
+		NetnsPath: "/var/run/netns/e2b-prep",
+		PodIp:     "10.233.71.160",
+	}, Config{})
+	require.NoError(t, err)
+	assert.False(t, slot.externalNetNSPrepared(), "empty netns")
+
+	require.NoError(t, createTap(tapOpts{Name: slot.TapName(), Address: &net.IPNet{IP: slot.TapIP(), Mask: slot.TapCIDR()}}))
+	assert.False(t, slot.externalNetNSPrepared(), "only tap0")
+
+	require.NoError(t, createTap(tapOpts{Name: slot.ExtraTapName(), Address: &net.IPNet{IP: slot.ExtraTapIP(), Mask: slot.ExtraTapCIDR()}, VnetHdr: true}))
+	assert.True(t, slot.externalNetNSPrepared(), "both taps up")
+
+	extra, err := netlink.LinkByName(slot.ExtraTapName())
+	require.NoError(t, err)
+	require.NoError(t, netlink.LinkSetDown(extra))
+	assert.False(t, slot.externalNetNSPrepared(), "extra tap down")
 }

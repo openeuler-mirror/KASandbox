@@ -86,6 +86,10 @@ type Slot struct {
 	// (applyExternalNetNSRulesNft) rather than iptables-restore.
 	extNetNSRulesNft bool
 
+	// extNetNSPrepared records that the external netns came prepared by the
+	// CRI netns pool (taps, routes, ip_forward), so the taps are left to it.
+	extNetNSPrepared bool
+
 	// firewallCustomRules is used to track if custom firewall rules are set for the slot and need a cleanup.
 	firewallCustomRules atomic.Bool
 
