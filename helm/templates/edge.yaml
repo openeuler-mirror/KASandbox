@@ -6,6 +6,10 @@ metadata:
   namespace: e2b
 spec:
   replicas: 1
+  # Single replica on hostNetwork: a rolling update deadlocks because the new pod needs the host ports the old pod
+  # still holds, so Recreate stops the old pod before starting the new one (same as api.yaml)
+  strategy:
+    type: Recreate
   selector:
     matchLabels: { app: edge }
   template:
