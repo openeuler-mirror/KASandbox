@@ -61,6 +61,7 @@ import (
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/service/machineinfo"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/startupreclaim"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/constants"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/metadata"
 	tmplserver "github.com/e2b-dev/infra/packages/orchestrator/pkg/template/server"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/volumes"
 	"github.com/e2b-dev/infra/packages/shared/pkg/env"
@@ -495,6 +496,8 @@ func run(config cfg.Config, opts Options) (success bool) {
 		}
 	}(globalLogger)
 	logger.ReplaceGlobals(ctx, globalLogger)
+	ReportSwitches(ctx)
+	metadata.PassSkipFsyncToFirecracker()
 
 	sbxLoggerInternal := sbxlogger.NewLogger(
 		ctx,
@@ -600,6 +603,8 @@ func run(config cfg.Config, opts Options) (success bool) {
 	if err != nil {
 		logger.L().Fatal(ctx, "failed to create template storage provider", zap.Error(err))
 	}
+	recoverLinkedObjects(ctx, templateSpec) // before anything links a new object
+	closers = append(closers, closer{"linked memfile write-backs", storage.WaitLinkWriteBacks})
 
 	blockMetrics, err := blockmetrics.NewMetrics(tel.MeterProvider)
 	if err != nil {
@@ -724,7 +729,6 @@ func run(config cfg.Config, opts Options) (success bool) {
 	checkpointService := checkpoint.NewService(checkpointStore, sandboxes)
 	sandboxes.Subscribe(checkpointService)
 	logger.L().Info(ctx, "checkpoint capabilities", zap.String("store", checkpointDir),
-		zap.Bool("track_dirty_pages", fc.TrackDirtyPagesEnabled()),
 		zap.String("track_dirty_pages_reason", fc.TrackDirtyPagesReason()))
 
 	// sandbox proxy
@@ -795,6 +799,8 @@ func run(config cfg.Config, opts Options) (success bool) {
 	}
 
 	fc.KillOrphanedProcesses(ctx, config.FirecrackerVersionsDir)
+	// The fc spawners (E2B_FC_SPAWNER) start with the first sandbox; they are stopped near the end of the shutdown.
+	closers = append(closers, closer{"fc spawners", fc.CloseSpawners})
 	devicePool.ReclaimOrphanedDevices(ctx)
 	startService("nbd device pool", func() error {
 		devicePool.Populate(ctx)
@@ -863,6 +869,10 @@ func run(config cfg.Config, opts Options) (success bool) {
 		// mount table is minimal and references no netns. A failure only logs,
 		// and sandboxes start with plain unshare -m as before.
 		fc.WarmupPinnedMountNS(ctx, config.BuilderConfig)
+		// The tap keeper (E2B_PAUSE_DEFER_FC_EXIT) likewise has to start before the network pool fills. Closers run in
+		// reverse, so it stops after the network pool released its slots.
+		network.StartTapKeeper(ctx, config.BuilderConfig.FirecrackerNetnsExecHelper)
+		closers = append(closers, closer{"tap keeper", network.StopTapKeeper})
 		startService("network pool", func() error {
 			v1Pool.Populate(ctx)
 
@@ -1291,4 +1301,37 @@ func setupBuildStorage(ctx context.Context, limiter *limit.Limiter, orchConfig c
 	}
 
 	return provider, uploadHandler, nil
+}
+
+// recoverLinkedObjects writes back or removes, before the node serves, the memfile objects E2B_FS_STORE_LINK left
+// marked (storage.RecoverLinkedObjects), whatever the switch says now, as a previous run may have had it on.
+func recoverLinkedObjects(ctx context.Context, template storage.Spec) {
+	specs := []storage.Spec{template}
+	if build, err := cfg.BuildCacheStorage(); err == nil {
+		specs = append(specs, build)
+	}
+	var roots []string
+	for _, s := range specs {
+		if s.Provider == storage.LocalStorageProvider && s.BasePath != "" && !slices.Contains(roots, s.BasePath) {
+			roots = append(roots, s.BasePath)
+		}
+	}
+	if len(roots) == 0 {
+		return
+	}
+	start := time.Now()
+	writtenBack, removed, errs := storage.RecoverLinkedObjects(roots...)
+	fields := []zap.Field{
+		zap.Strings("roots", roots),
+		zap.Int("written_back", writtenBack),
+		zap.Int("removed", removed),
+		zap.Errors("errors", errs),
+		zap.Duration("took", time.Since(start)),
+	}
+	switch {
+	case removed > 0 || len(errs) > 0:
+		logger.L().Warn(ctx, "linked memfile objects checked after a stop", fields...)
+	case writtenBack > 0:
+		logger.L().Info(ctx, "linked memfile objects checked after a stop", fields...)
+	}
 }

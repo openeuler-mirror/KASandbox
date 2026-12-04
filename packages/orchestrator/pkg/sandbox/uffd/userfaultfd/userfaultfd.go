@@ -86,6 +86,10 @@ type PageReader interface {
 	ReadAt(ctx context.Context, p []byte, off int64) (int, error)
 }
 
+type pageSlicer interface {
+	Slice(ctx context.Context, off, length int64) ([]byte, error)
+}
+
 // pagePool returns HugepageSize-sized scratch buffers shared across all UFFD
 // instances. 4 KiB-page UFFDs allocate per fault instead.
 var pagePool = sync.Pool{
@@ -104,6 +108,8 @@ type Userfaultfd struct {
 	pageSize    uintptr
 	pageTracker *block.Tracker
 
+	// shared is the memfd guest memory, set when it is registered for minor faults; see install.
+	shared *sharedMemory
 	// settleRequests guards the pageTracker / prefetchTracker. Workers take
 	// RLock for the lookup→install→SetRange sequence; the REMOVE batch takes
 	// Lock so a concurrent worker can't overwrite a removed state. The lock
@@ -493,6 +499,9 @@ func (u *Userfaultfd) Serve(
 					startIdx := uint32(header.BlockIdx(startOff, int64(u.pageSize)))
 					endIdx := startIdx + uint32(uint64(rm.end-rm.start)/uint64(u.pageSize))
 					u.pageTracker.SetRange(startIdx, endIdx, block.Removed)
+					if u.shared != nil {
+						u.shared.forget(startIdx, endIdx)
+					}
 
 					// Corruption tripwire: a REMOVE zapping a window page
 					// whose pre-image is not captured yet destroys content
@@ -534,8 +543,15 @@ func (u *Userfaultfd) Serve(
 		noDataCounter.Log(ctx)
 
 		for _, pf := range pagefaults {
-			if pf.flags&UFFD_PAGEFAULT_FLAG_MINOR != 0 {
-				return errors.New("unexpected MINOR pagefault event, closing UFFD")
+			// Firecracker registers memfd memory for minor faults whenever it can, also when the handler copies pages.
+			// Map the page in place instead of closing the uffd: only UFFDIO_COPY and the guest fill the memfd then.
+			if pf.flags&UFFD_PAGEFAULT_FLAG_MINOR != 0 && u.shared == nil {
+				unexpectedMinorWarned.Do(func() {
+					u.logger.Warn(ctx, "uffd: minor fault without shared guest memory, mapping the page that is in the memfd")
+				})
+				u.mapWrittenPage(true, getPagefaultAddress(pf))
+
+				continue
 			}
 
 			addr := getPagefaultAddress(pf)
@@ -641,6 +657,8 @@ func (u *Userfaultfd) Serve(
 					// Dirty/Clean, and it records Removed.
 					pclass = pageClassResident
 					result = faultResultPresent
+
+					u.mapWrittenPage(pf.flags&UFFD_PAGEFAULT_FLAG_MINOR != 0, addr)
 
 					return nil
 				case block.Zero, block.Removed:
@@ -1012,8 +1030,17 @@ func (u *Userfaultfd) faultPage(
 		// install and arm raises no UFFD event (the page is present and
 		// unprotected), and an EAGAIN'd arm after a successful install was
 		// never retried because the deferred re-serve hits EEXIST.
-		writeErr = u.fd.copy(addr, copySize, header.EmptyHugePage[:copySize], mode)
+		writeErr = u.install(addr, offset, nil, copySize, mode)
 	default:
+		// Install straight from the source's view; a short view, or EFAULT from a mapping gone, falls back to ReadAt.
+		if slicer, ok := source.(pageSlicer); ok {
+			if view, sErr := slicer.Slice(ctx, offset, int64(copySize)); sErr == nil && len(view) == int(copySize) {
+				writeErr = u.install(addr, offset, view, copySize, mode)
+				if !errors.Is(writeErr, unix.EFAULT) {
+					break
+				}
+			}
+		}
 		var b []byte
 		if u.pageSize == header.HugepageSize {
 			bufPtr := pagePool.Get().(*[]byte)
@@ -1043,7 +1070,9 @@ func (u *Userfaultfd) faultPage(
 				break
 			}
 
-			if attempt >= sliceMaxRetries || ctx.Err() != nil {
+			// A memory fault would read the same broken mapping again; a retry only holds the slot and lock longer.
+			var fault *block.MemoryFaultError
+			if attempt >= sliceMaxRetries || ctx.Err() != nil || errors.As(dataErr, &fault) {
 				break
 			}
 
@@ -1085,7 +1114,7 @@ func (u *Userfaultfd) faultPage(
 
 			return faultDiscarded, fmt.Errorf("failed to read from source after %d attempts: %w", attempt+1, joinedErr)
 		}
-		writeErr = u.fd.copy(addr, copySize, b, mode)
+		writeErr = u.install(addr, offset, b, copySize, mode)
 	}
 
 	// EEXIST: page already mapped. Wake in case the install used DONTWAKE.
@@ -1177,5 +1206,53 @@ func (u *Userfaultfd) Close() error {
 	syscall.Close(u.wakeupPipe[0])
 	syscall.Close(u.wakeupPipe[1])
 
-	return u.fd.close()
+	err := u.fd.close()
+	if u.shared != nil {
+		err = errors.Join(err, u.shared.close())
+	}
+
+	return err
+}
+
+// UseSharedMemory takes ownership of fd, the guest memory memfd registered for minor faults; call it before Serve.
+func (u *Userfaultfd) UseSharedMemory(fd int) error {
+	var size int64
+	for _, r := range u.ma.Regions {
+		size = max(size, int64(r.Offset+r.Size))
+	}
+	shared, err := newSharedMemory(fd, size, int64(u.pageSize))
+	if err != nil {
+		return err
+	}
+	u.shared = shared
+
+	return nil
+}
+
+// install puts data, or a zero page for nil data, at addr; UFFDIO_CONTINUE reports EEXIST as UFFDIO_COPY does.
+func (u *Userfaultfd) install(addr uintptr, offset int64, data []byte, size uintptr, mode CULong) error {
+	if u.shared == nil || mode&UFFDIO_COPY_MODE_WP != 0 {
+		if data == nil {
+			data = header.EmptyHugePage[:size]
+		}
+
+		return u.fd.copy(addr, size, data, mode)
+	}
+	if err := u.shared.write(offset, data); err != nil {
+		return err
+	}
+
+	return u.fd.cont(addr, size, mode)
+}
+
+var unexpectedMinorWarned sync.Once
+
+// mapWrittenPage maps the memfd page of a minor fault, and wakes the thread itself if UFFDIO_CONTINUE fails (EEXIST).
+func (u *Userfaultfd) mapWrittenPage(minor bool, addr uintptr) {
+	if !minor {
+		return
+	}
+	if err := u.fd.cont(addr, u.pageSize, 0); err != nil {
+		u.fd.wake(addr, u.pageSize) //nolint:errcheck // best-effort; a retried fault is served again
+	}
 }

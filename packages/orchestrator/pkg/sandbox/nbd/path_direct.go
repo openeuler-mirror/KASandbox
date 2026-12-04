@@ -17,14 +17,18 @@ import (
 	"time"
 
 	"github.com/Merovius/nbd/nbdnl"
+	"github.com/mdlayher/genetlink"
+	"github.com/mdlayher/netlink"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/metric"
+	"go.opentelemetry.io/otel/trace"
 	"go.uber.org/zap"
 	"golang.org/x/sys/unix"
 
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/block"
+	"github.com/e2b-dev/infra/packages/shared/pkg/fallback"
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	"github.com/e2b-dev/infra/packages/shared/pkg/hostkernel"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
@@ -133,6 +137,12 @@ type DirectPathMount struct {
 	dispatchers []*Dispatch
 	socksClient []*os.File
 	socksServer []io.Closer
+	// keptServer holds the server ends Quiesce left open; Teardown closes them after the disconnect.
+	keptServer *keptEnds
+	// disconnectSent is set by SendDisconnect; Teardown then only waits for the device to be released.
+	disconnectSent bool
+	// watch is nil unless failFastDeadConn is set and Open has succeeded.
+	watch *connWatch
 
 	handlersWg sync.WaitGroup
 }
@@ -200,6 +210,7 @@ func (d *DirectPathMount) Open(ctx context.Context) (retDeviceIndex uint32, err 
 
 	var deviceIndex uint32
 
+	var watch *connWatch
 	for {
 		deviceIndex, err = d.devicePool.GetDevice(ctx)
 		if err != nil {
@@ -218,9 +229,12 @@ func (d *DirectPathMount) Open(ctx context.Context) (retDeviceIndex uint32, err 
 		)
 		asyncWriteZeroes := d.featureFlags.BoolFlag(ctx, featureflags.NBDAsyncWriteZeroesFlag)
 
+		// One watch per attempt: the handlers of a failed attempt never arm it.
+		watch = &connWatch{}
+		attemptWatch := watch
 		for i := range connections {
-			// Create the socket pairs
-			sockPair, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_STREAM, 0)
+			// Close-on-exec: a Firecracker started later would otherwise hold the client end of every device in use.
+			sockPair, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, 0)
 			if err != nil {
 				closeErr := closeSocketPairs(d.socksClient, d.socksServer)
 				releaseErr := d.devicePool.ReleaseDevice(ctx, deviceIndex)
@@ -248,6 +262,7 @@ func (d *DirectPathMount) Open(ctx context.Context) (retDeviceIndex uint32, err 
 			// Go 1.22+ loop variable fix doesn't apply).
 			devIdx := deviceIndex
 			// Start reading commands on the socket and dispatching them to our provider
+			attemptWatch.add()
 			d.handlersWg.Go(func() {
 				handleErr := dispatch.Handle(ctx)
 				// The error is expected to happen if the nbd (socket connection) is closed
@@ -256,6 +271,7 @@ func (d *DirectPathMount) Open(ctx context.Context) (retDeviceIndex uint32, err 
 					zap.Uint32("device_index", devIdx),
 					zap.Int("socket_index", i),
 				)
+				attemptWatch.done(handleErr == nil || ctx.Err() != nil)
 			})
 
 			d.socksServer = append(d.socksServer, serverc)
@@ -323,8 +339,8 @@ func (d *DirectPathMount) Open(ctx context.Context) (retDeviceIndex uint32, err 
 
 		telemetry.ReportEvent(ctx, "waiting for NBD connection")
 
-		s, err := nbdnl.Status(deviceIndex)
-		if err == nil && s.Connected {
+		// Read the sysfs pid attribute, not the netlink status, which queues on the lock of the shared netlink connection.
+		if connected, err := isDeviceConnectedIn(sysBlockDir, deviceIndex); err == nil && connected {
 			break
 		}
 
@@ -351,7 +367,16 @@ func (d *DirectPathMount) Open(ctx context.Context) (retDeviceIndex uint32, err 
 
 	d.deviceFile = deviceFile
 
+	if failFastDeadConn {
+		d.watch = watch
+		watch.arm(deviceIndex, func(idx uint32) { d.disconnectDead(ctx, idx) })
+	}
+
 	return deviceIndex, nil
+}
+
+func (d *DirectPathMount) DeviceIndex() uint32 {
+	return d.deviceIndex
 }
 
 // closeConnected tears down a device that is connected but that Open cannot
@@ -442,6 +467,18 @@ func (d *DirectPathMount) Flush(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
+// SyncDevice writes the device back without dropping its cache, for the rootfs close under E2B_PAUSE_DEFER_FC_EXIT.
+func (d *DirectPathMount) SyncDevice(_ context.Context) error {
+	if d.deviceFile == nil {
+		return errors.New("no NBD device open to flush")
+	}
+	if err := d.deviceFile.Sync(); err != nil {
+		return fmt.Errorf("sync NBD device: %w", err)
+	}
+
+	return nil
+}
+
 // invalidateDevice drops the kernel's block-device cache for the device
 // behind file. Callers run it even when the preceding sync failed: the device
 // index goes back to the pool either way, and leaving pages of a dead sandbox
@@ -454,6 +491,20 @@ func (d *DirectPathMount) Close(ctx context.Context) error {
 	ctx, span := tracer.Start(ctx, "direct-path-mount-close")
 	defer span.End()
 
+	return errors.Join(d.quiesce(ctx), d.Teardown(ctx))
+}
+
+// Quiesce closes the device descriptor and stops the server; once it returns, the backend cache content is final.
+func (d *DirectPathMount) Quiesce(ctx context.Context) error {
+	ctx, span := tracer.Start(ctx, "direct-path-mount-quiesce")
+	defer span.End()
+
+	return d.quiesce(ctx)
+}
+
+// quiesce is Quiesce recording on the span of ctx, so that a full Close leaves one span with every step.
+func (d *DirectPathMount) quiesce(ctx context.Context) error {
+	span := trace.SpanFromContext(ctx)
 	var errs []error
 
 	idx := d.deviceIndex
@@ -505,9 +556,11 @@ func (d *DirectPathMount) Close(ctx context.Context) error {
 			errs = append(errs, fmt.Errorf("sync NBD device: %w", syncErr))
 		}
 
-		stage.Store("invalidate")
-		if invalidateErr := invalidateDevice(d.deviceFile); invalidateErr != nil {
-			errs = append(errs, fmt.Errorf("flush NBD device buffers: %w", invalidateErr))
+		if !skipFlushBuf {
+			stage.Store("invalidate")
+			if invalidateErr := invalidateDevice(d.deviceFile); invalidateErr != nil {
+				errs = append(errs, fmt.Errorf("flush NBD device buffers: %w", invalidateErr))
+			}
 		}
 
 		stage.Store("descriptor_close")
@@ -528,6 +581,8 @@ func (d *DirectPathMount) Close(ctx context.Context) error {
 		d.deviceFile = nil
 	}
 
+	// The handlers are stopped below on purpose: no early disconnect from here on.
+	d.watch.disarm()
 	// Cancel the context, which will stop waiting on pending readAt/writeAt...
 	telemetry.ReportEvent(ctx, "canceling context")
 	if d.cancelfn != nil {
@@ -538,11 +593,10 @@ func (d *DirectPathMount) Close(ctx context.Context) error {
 	// from reporting every socket as already closed, which the Open error path
 	// would otherwise trigger for every caller that also closes on failure.
 	telemetry.ReportEvent(ctx, "closing socket pairs server")
-	for _, v := range d.socksServer {
-		err := v.Close()
-		if err != nil {
-			errs = append(errs, fmt.Errorf("error closing server pair: %w", err))
-		}
+	kept, closeErrs := stopServing(d.socksServer, quietDisconnect)
+	errs = append(errs, closeErrs...)
+	if kept != nil {
+		d.keptServer = kept
 	}
 
 	d.socksServer = nil
@@ -557,9 +611,45 @@ func (d *DirectPathMount) Close(ctx context.Context) error {
 		d.Drain()
 	}
 
+	return errors.Join(errs...)
+}
+
+// SendDisconnect asks the kernel to disconnect the device after Quiesce without waiting for its release, so requests
+// no server answers fail at once instead of after the I/O timeout; the device stays out of the pool until Teardown.
+func (d *DirectPathMount) SendDisconnect(ctx context.Context) {
+	if d.deviceIndex == math.MaxUint32 || d.disconnectSent {
+		return
+	}
+	stopGuard := d.keptServer.guard(quietDisconnectGrace)
+	err := disconnectNetlink(d.deviceIndex)
+	stopGuard()
+	if err != nil {
+		logger.L().Warn(ctx, "early NBD disconnect failed, disconnecting in teardown",
+			zap.Uint32("device_index", d.deviceIndex), zap.Error(err))
+		// Otherwise requests sent to a kept server end wait for Teardown's disconnect, after Firecracker exits.
+		d.keptServer.close()
+
+		return
+	}
+	d.disconnectSent = true
+}
+
+// Teardown disconnects the device, closes the client sockets and returns the device to the pool; call it after Quiesce.
+func (d *DirectPathMount) Teardown(ctx context.Context) error {
+	var errs []error
+	idx := d.deviceIndex
+	// The device goes back to the pool below; nothing may disconnect it after.
+	d.watch.disarm()
 	// Disconnect NBD
 	if idx != math.MaxUint32 {
-		err := disconnectNBDWithTimeout(ctx, idx, disconnectTimeout)
+		var err error
+		stopGuard := d.keptServer.guard(quietDisconnectGrace)
+		if d.disconnectSent {
+			err = waitDisconnected(ctx, idx, disconnectTimeout)
+		} else {
+			err = disconnectNBDWithTimeout(ctx, idx, disconnectTimeout)
+		}
+		stopGuard()
 		if err != nil {
 			if ferr := ForceDisconnect(ctx, idx); ferr != nil {
 				errs = append(errs, fmt.Errorf("error disconnecting NBD: %w", errors.Join(err, ferr)))
@@ -572,6 +662,8 @@ func (d *DirectPathMount) Close(ctx context.Context) error {
 		}
 	}
 
+	errs = append(errs, d.keptServer.close()...)
+	d.keptServer = nil
 	// Close all client socket pairs...
 	telemetry.ReportEvent(ctx, "closing socket pairs client")
 	for _, v := range d.socksClient {
@@ -602,11 +694,15 @@ func (d *DirectPathMount) Close(ctx context.Context) error {
 func disconnectNBDWithTimeout(ctx context.Context, deviceIndex uint32, timeout time.Duration) error {
 	// Now ask to disconnect
 	telemetry.ReportEvent(ctx, "disconnecting NBD")
-	err := nbdnl.Disconnect(deviceIndex)
+	err := disconnectNetlink(deviceIndex)
 	if err != nil {
 		return err
 	}
 
+	return waitDisconnected(ctx, deviceIndex, timeout)
+}
+
+func waitDisconnected(ctx context.Context, deviceIndex uint32, timeout time.Duration) error {
 	// Wait until it's completely disconnected...
 	telemetry.ReportEvent(ctx, "waiting for complete disconnection")
 	ctxTimeout, cancel := context.WithTimeout(ctx, timeout)
@@ -618,8 +714,8 @@ func disconnectNBDWithTimeout(ctx context.Context, deviceIndex uint32, timeout t
 		default:
 		}
 
-		s, err := nbdnl.Status(deviceIndex)
-		if err == nil && !s.Connected {
+		// See the connect wait in Open for why this does not ask over netlink.
+		if connected, err := isDeviceConnectedIn(sysBlockDir, deviceIndex); err == nil && !connected {
 			break
 		}
 		time.Sleep(nbdStatusPollInterval)
@@ -646,4 +742,207 @@ func closeSocketPairs(socksClient []*os.File, socksServer []io.Closer) error {
 	}
 
 	return errors.Join(errs...)
+}
+
+// quietDisconnect keeps the server ends open until the disconnect is requested, so the kernel logs no error for it.
+var quietDisconnect = os.Getenv("E2B_NBD_QUIET_DISCONNECT") == "1"
+
+// quietDisconnectGrace bounds a disconnect with kept server ends: unread requests may fill the socket, and the kernel
+// would then block sending NBD_CMD_DISC under genl_mutex. Closing the ends fails those sends at once.
+const quietDisconnectGrace = 2 * time.Second
+
+type readDeadliner interface {
+	SetReadDeadline(t time.Time) error
+}
+
+// stopServing closes the server ends; with quiet, those taking a read deadline get one in the past and are kept.
+func stopServing(conns []io.Closer, quiet bool) (kept *keptEnds, errs []error) {
+	var keep []io.Closer
+	for _, c := range conns {
+		if quiet {
+			if rd, ok := c.(readDeadliner); ok && rd.SetReadDeadline(time.Unix(1, 0)) == nil {
+				keep = append(keep, c)
+
+				continue
+			}
+			// Closed now: the kernel logs the disconnect of this socket.
+			fallback.Note(nil, "nbd.quiet_disconnect", "deadline") //nolint:staticcheck // no ctx here
+		}
+		if err := c.Close(); err != nil {
+			errs = append(errs, fmt.Errorf("error closing server pair: %w", err))
+		}
+	}
+	if len(keep) == 0 {
+		return nil, errs
+	}
+
+	return &keptEnds{conns: keep}, errs
+}
+
+// keptEnds are the server ends Quiesce left open. A nil *keptEnds holds none.
+type keptEnds struct {
+	once  sync.Once
+	conns []io.Closer
+	errs  []error
+}
+
+// close closes the ends once; later calls wait for the first and return its errors.
+func (k *keptEnds) close() []error {
+	if k == nil {
+		return nil
+	}
+	k.once.Do(func() {
+		for _, c := range k.conns {
+			if err := c.Close(); err != nil {
+				k.errs = append(k.errs, fmt.Errorf("error closing server pair: %w", err))
+			}
+		}
+	})
+
+	return k.errs
+}
+
+func (k *keptEnds) guard(grace time.Duration) (stop func()) {
+	if k == nil {
+		return func() {}
+	}
+	t := time.AfterFunc(grace, func() { k.close() })
+
+	return func() { t.Stop() }
+}
+
+// failFastDeadConn disconnects a device as soon as no handler serves its connections, failing its commands at once.
+var failFastDeadConn = os.Getenv("E2B_NBD_FAIL_FAST") == "1"
+
+// connWatch, once armed, calls onDead at most once, when the last handler of a connect attempt stops on its own.
+// onDead runs under mu, so after disarm returns it is neither running nor going to run.
+type connWatch struct {
+	mu      sync.Mutex
+	live    int
+	armed   bool
+	stopped bool
+	idx     uint32
+	onDead  func(idx uint32)
+}
+
+func (w *connWatch) add() {
+	w.mu.Lock()
+	w.live++
+	w.mu.Unlock()
+}
+
+// done records that a handler returned; deliberate means the stop was asked for.
+func (w *connWatch) done(deliberate bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.live--
+	if deliberate {
+		w.stopped = true
+	}
+	w.fireLocked()
+}
+
+func (w *connWatch) arm(idx uint32, onDead func(idx uint32)) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.armed, w.idx, w.onDead = true, idx, onDead
+	w.fireLocked()
+}
+
+// disarm ends the watch; the mount calls it before it stops the handlers or gives the device back.
+func (w *connWatch) disarm() {
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	w.stopped = true
+	w.mu.Unlock()
+}
+
+func (w *connWatch) fireLocked() {
+	if !w.armed || w.stopped || w.live > 0 {
+		return
+	}
+	w.stopped = true
+	w.onDead(w.idx)
+}
+
+// disconnectDead runs under the watch's lock; Teardown then only waits for the device to be released.
+func (d *DirectPathMount) disconnectDead(ctx context.Context, idx uint32) {
+	if err := disconnectNetlink(idx); err != nil {
+		logger.L().Warn(ctx, "no NBD connection of the device is served, disconnect failed",
+			zap.Uint32("device_index", idx), zap.Error(err))
+		fallback.Note(ctx, "nbd.fail_fast", "disconnect_failed")
+
+		return
+	}
+	fallback.Note(ctx, "nbd.fail_fast", "disconnected")
+	d.disconnectSent = true
+	logger.L().Warn(ctx, "no NBD connection of the device is served, disconnected it",
+		zap.Uint32("device_index", idx))
+}
+
+// asyncTeardown leaves the NBD disconnect and the device return of a rootfs close to the background.
+var asyncTeardown = os.Getenv("E2B_NBD_ASYNC_TEARDOWN") == "1"
+
+// skipFlushBuf leaves BLKFLSBUF out of the rootfs close; on with E2B_PAUSE_DEFER_FC_EXIT. Safe: nbd_config_put drops
+// the device cache when the last reference goes, and no new connection attaches to the device before, so nothing reads
+// the previous sandbox's pages.
+var skipFlushBuf = asyncTeardown && os.Getenv("E2B_PAUSE_DEFER_FC_EXIT") == "1"
+
+func SkipFlushBuf() bool {
+	return skipFlushBuf
+}
+
+func AsyncTeardown() bool {
+	return asyncTeardown
+}
+
+func disconnectNetlink(idx uint32) error {
+	if !asyncTeardown {
+		return nbdnl.Disconnect(idx)
+	}
+
+	return disconnectOwnConn(idx)
+}
+
+// nbd genetlink numbers of include/uapi/linux/nbd-netlink.h, as in nbdnl.
+const (
+	nbdGenlFamily        = "nbd"
+	nbdGenlCmdDisconnect = 2
+	nbdGenlAttrIndex     = 1
+)
+
+// nbdFamily caches the nbd family ID; 0, which generic netlink never assigns, means not looked up yet.
+var nbdFamily atomic.Uint32
+
+func disconnectOwnConn(idx uint32) error {
+	c, err := genetlink.Dial(nil)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	// Only a successful lookup is cached, so disconnects before the nbd module is loaded look it up again.
+	family := uint16(nbdFamily.Load())
+	if family == 0 {
+		f, err := c.GetFamily(nbdGenlFamily)
+		if err != nil {
+			return err
+		}
+		family = f.ID
+		nbdFamily.Store(uint32(family))
+	}
+	e := netlink.NewAttributeEncoder()
+	e.Uint32(nbdGenlAttrIndex, idx)
+	body, err := e.Encode()
+	if err != nil {
+		return err
+	}
+	// nbd_genl_disconnect sends no reply, so request a netlink acknowledgement.
+	_, err = c.Execute(genetlink.Message{
+		Header: genetlink.Header{Command: nbdGenlCmdDisconnect},
+		Data:   body,
+	}, family, netlink.Request|netlink.Acknowledge)
+
+	return err
 }

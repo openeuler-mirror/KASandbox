@@ -1,7 +1,10 @@
 package featureflags
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"fmt"
 	"net"
 	"net/url"
 	"os"
@@ -9,6 +12,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/launchdarkly/go-sdk-common/v3/ldcontext"
@@ -47,6 +51,69 @@ const (
 
 // All flags must be defined here: https://app.launchdarkly.com/projects/default/flags/
 
+type flagKind int
+
+const (
+	boolFlagKind flagKind = iota
+	intFlagKind
+	stringFlagKind
+	jsonFlagKind
+)
+
+// flagKinds holds each flag's value kind by key: the SDK quietly returns the fallback for an unknown key or a wrong type.
+var flagKinds sync.Map
+
+func validateFlagOverride(key string, value ldvalue.Value) error {
+	kind, ok := flagKinds.Load(key)
+	if !ok {
+		return fmt.Errorf("unknown flag %q", key)
+	}
+	var want string
+	switch kind.(flagKind) {
+	case boolFlagKind:
+		if !value.IsBool() {
+			want = "a bool"
+		}
+	case intFlagKind:
+		if !value.IsInt() {
+			want = "an integer"
+		}
+	case stringFlagKind:
+		if !value.IsString() {
+			want = "a string"
+		}
+	case jsonFlagKind:
+	}
+	if want != "" {
+		return fmt.Errorf("flag %q takes %s, got %s", key, want, value.JSONString())
+	}
+
+	return nil
+}
+
+// OverridesApply reports whether Override* calls take effect (only without LAUNCH_DARKLY_API_KEY).
+func OverridesApply() bool {
+	return launchDarklyApiKey == ""
+}
+
+// ParseOverrides parses a JSON object of flag key to value, each checked against its flag; blank is none.
+func ParseOverrides(raw []byte) (map[string]ldvalue.Value, error) {
+	want := map[string]ldvalue.Value{}
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return want, nil
+	}
+	if err := json.Unmarshal(raw, &want); err != nil {
+		return nil, fmt.Errorf("parse: %w", err)
+	}
+	for key, value := range want {
+		if err := validateFlagOverride(key, value); err != nil {
+			return nil, err
+		}
+	}
+
+	return want, nil
+}
+
 type JSONFlag struct {
 	name     string
 	fallback ldvalue.Value
@@ -66,6 +133,7 @@ func (f JSONFlag) Fallback() ldvalue.Value {
 
 func NewJSONFlag(name string, fallback ldvalue.Value) JSONFlag {
 	flag := JSONFlag{name: name, fallback: fallback}
+	flagKinds.Store(name, jsonFlagKind)
 	builder := launchDarklyOfflineStore.Flag(flag.name).ValueForAll(fallback)
 	launchDarklyOfflineStore.Update(builder)
 
@@ -122,6 +190,7 @@ func envBoolOr(key string, fallback bool) bool {
 
 func NewBoolFlag(name string, fallback bool) BoolFlag {
 	flag := BoolFlag{name: name, fallback: fallback}
+	flagKinds.Store(name, boolFlagKind)
 	builder := launchDarklyOfflineStore.Flag(flag.name).VariationForAll(fallback)
 	launchDarklyOfflineStore.Update(builder)
 
@@ -146,6 +215,12 @@ func OverrideStringFlag(flag StringFlag, value string) {
 // Only takes effect when LAUNCH_DARKLY_API_KEY is not set (i.e. dev/CLI tools).
 func OverrideJSONFlag(flag JSONFlag, value ldvalue.Value) {
 	builder := launchDarklyOfflineStore.Flag(flag.name).ValueForAll(value)
+	launchDarklyOfflineStore.Update(builder)
+}
+
+// OverrideFlagByKey sets the flag with key in the offline store; it takes effect only without LAUNCH_DARKLY_API_KEY.
+func OverrideFlagByKey(key string, value ldvalue.Value) {
+	builder := launchDarklyOfflineStore.Flag(key).ValueForAll(value)
 	launchDarklyOfflineStore.Update(builder)
 }
 
@@ -187,6 +262,12 @@ var (
 	// pass the fd over the UFFD socket; the orchestrator then mmaps it
 	// directly instead of using process_vm_readv on pause.
 	UseMemFdFlag = NewBoolFlag("use-memfd", false)
+
+	// UffdMinorFlag fills huge page guest memory through a memfd and UFFDIO_CONTINUE instead of UFFDIO_COPY.
+	UffdMinorFlag = NewBoolFlag("uffd-minor", false)
+
+	// MemfdExportSkipUnchangedFlag leaves out of the memfd export the dirty blocks equal to the memory resumed from.
+	MemfdExportSkipUnchangedFlag = NewBoolFlag("memfd-export-skip-unchanged", false)
 
 	// UseSyncWPFlag asks Firecracker (via use_sync_wp on snapshot load) to
 	// register guest memory for SYNCHRONOUS userfault write-protect events,
@@ -439,6 +520,7 @@ func (f IntFlag) Fallback() int {
 
 func NewIntFlag(name string, fallback int) IntFlag {
 	flag := IntFlag{name: name, fallback: fallback}
+	flagKinds.Store(name, intFlagKind)
 	builder := launchDarklyOfflineStore.Flag(flag.name).ValueForAll(ldvalue.Int(fallback))
 	launchDarklyOfflineStore.Update(builder)
 
@@ -722,6 +804,7 @@ func (f StringFlag) Fallback() string {
 
 func NewStringFlag(name string, fallback string) StringFlag {
 	flag := StringFlag{name: name, fallback: fallback}
+	flagKinds.Store(name, stringFlagKind)
 	builder := launchDarklyOfflineStore.Flag(flag.name).ValueForAll(ldvalue.String(fallback))
 	launchDarklyOfflineStore.Update(builder)
 

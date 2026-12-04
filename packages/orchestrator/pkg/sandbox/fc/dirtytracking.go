@@ -38,7 +38,7 @@ func resolveTrackDirtyPages() (bool, string) {
 	}
 
 	if hardwareDirtyTracking() {
-		return true, "hardware dirty state tracking present (KVM capability 502)"
+		return true, "hardware dirty state tracking present (KVM capability 502); armed for a Firecracker binary with the checkpoint API"
 	}
 
 	return false, "no hardware dirty state tracking; software tracking costs a VM exit per clean page"
@@ -60,10 +60,15 @@ func hardwareDirtyTracking() bool {
 	return errno == 0 && ret > 0
 }
 
-// TrackDirtyPagesEnabled reports whether VMs on this orchestrator are started
+// TrackDirtyPagesEnabled reports whether VMs of the Firecracker binary at fcPath are started
 // with dirty page tracking armed, which is what makes incremental (Diff)
 // snapshots possible.
-func TrackDirtyPagesEnabled() bool { return trackDirtyPagesEnabled }
+// Unless forced, only a binary with the checkpoint API gets it: tracking slows resumes, and only checkpoints take Diffs.
+func TrackDirtyPagesEnabled(fcPath string) bool {
+	_, forced := os.LookupEnv("FC_TRACK_DIRTY_PAGES")
+
+	return trackDirtyPagesEnabled && (forced || FCSupportsCheckpoints(fcPath))
+}
 
 // TrackDirtyPagesReason explains how TrackDirtyPagesEnabled got its value. A
 // deployment that quietly lost incremental checkpoints should be able to say

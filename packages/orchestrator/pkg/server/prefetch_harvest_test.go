@@ -41,6 +41,7 @@ type fakeHarvestInstance struct {
 	closeErr error
 	stopped  bool
 	closed   bool
+	onStop   func()
 }
 
 func (f *fakeHarvestInstance) MemoryPrefetchData(context.Context) (block.PrefetchData, error) {
@@ -49,6 +50,9 @@ func (f *fakeHarvestInstance) MemoryPrefetchData(context.Context) (block.Prefetc
 
 func (f *fakeHarvestInstance) Stop(context.Context) error {
 	f.stopped = true
+	if f.onStop != nil {
+		f.onStop()
+	}
 
 	return f.stopErr
 }
@@ -208,6 +212,21 @@ func TestHarvestRun_ConsumePersistsAndReaps(t *testing.T) {
 	require.NotNil(t, p.tmpls.updatedMeta.Prefetch, "persisted metadata must carry the mapping")
 	require.Equal(t, 2, p.tmpls.updatedMeta.Prefetch.Memory.Count(), "the persisted mapping must hold the harvested blocks")
 	require.True(t, p.uploadCalled, "remote metadata must be re-uploaded")
+}
+
+// TestHarvestRun_ReleasesAfterTheReap: the start slot is held until the throwaway has been stopped.
+func TestHarvestRun_ReleasesAfterTheReap(t *testing.T) {
+	t.Parallel()
+
+	p := newHarvestProbe()
+	var releasedAtStop bool
+	p.inst.onStop = func() { releasedAtStop = p.released }
+	_, outcome, err := p.run(t.Context(), true)
+	require.NoError(t, err)
+	require.Equal(t, harvestSuccess, outcome)
+	require.True(t, p.inst.stopped && p.inst.closed, "throwaway must be reaped")
+	require.True(t, p.released, "start slot must be released")
+	require.False(t, releasedAtStop, "start slot released before the throwaway was stopped")
 }
 
 // TestHarvestRun_ThrowawayIdentity checks the throwaway resume runtime: it is

@@ -67,9 +67,10 @@ func (p *Process) exportMemoryFromFc(
 
 // ExportMemory writes dirty guest memory to cachePath and resolves metaOut
 // with the diff metadata once it is known. metaOut resolves asynchronously
-// only for the memfd-dedup path; all other paths resolve it before returning.
+// only for the memfd-dedup path and bgCopy with skipBase; all other paths resolve it before returning.
 // For the FC-dedup path, input.Empty is merged into the page-granular dedup
 // Empty before metaOut is resolved.
+// A non-nil skipBase leaves out the dirty memfd blocks that still match it, except on the dedup path.
 func (p *Process) ExportMemory(
 	ctx context.Context,
 	include *roaring.Bitmap,
@@ -85,6 +86,7 @@ func (p *Process) ExportMemory(
 	metaOut *utils.SetOnce[*header.DiffMetadata],
 	dedupInflightServe bool,
 	keepMemfdOpen bool,
+	skipBase block.ReadonlyDevice,
 ) (_ block.DiffSource, e error) {
 	// Resolve metaOut on every sync error so Wait-ers don't hang. Success paths
 	// resolve it inline; the memfd-dedup goroutine owns metaOut after this returns.
@@ -102,6 +104,11 @@ func (p *Process) ExportMemory(
 	// pages without consuming it and skip dedup/async/provisional (which would
 	// close or double-manage the fd the live guest is faulting on).
 	if memfd != nil && keepMemfdOpen {
+		// The VM stays paused for this copy, so blocks still matching the template (every in-place diff's parent) can go.
+		if skipBase != nil {
+			include = block.SkipUnchangedBlocks(ctx, memfd, skipBase, include, blockSize)
+			inputMeta.Dirty = include
+		}
 		src, err := block.NewCacheFromMemfdKeepOpen(ctx, blockSize, cachePath, memfd, include)
 		if err != nil {
 			return nil, err
@@ -116,6 +123,14 @@ func (p *Process) ExportMemory(
 		if originalMemfile != nil {
 			return block.NewCacheFromMemfdDeduped(ctx, originalMemfile, blockSize, cachePath, memfd, include,
 				dedupBestEffort, dedupDirectIO, dedupBudget, inputEmpty, metaOut, dedupInflightServe)
+		}
+		if bgCopy && skipBase != nil {
+			// The comparison runs on the copy goroutine, which resolves metaOut.
+			return block.NewCacheFromMemfdAsyncSkipUnchanged(ctx, skipBase, blockSize, cachePath, memfd, inputMeta, metaOut), nil
+		}
+		if skipBase != nil {
+			include = block.SkipUnchangedBlocks(ctx, memfd, skipBase, include, blockSize)
+			inputMeta.Dirty = include
 		}
 		var (
 			src block.DiffSource

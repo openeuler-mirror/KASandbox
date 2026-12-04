@@ -188,6 +188,14 @@ func (c *Cache) GetTemplate(
 		persistence = peerclient.NewRoutingProvider(persistence, c.peers)
 	}
 
+	var maxLen int64
+	if len(opts) > 0 {
+		maxLen = opts[0].MaxSandboxLengthHours
+	}
+	// On a cache hit return the cached template before creating a new one with a cache directory that would be dropped.
+	if t := c.getCachedTemplate(ctx, storage.Paths{BuildID: buildID}.CacheKey(), templateTTL(maxLen)); t != nil {
+		return t, nil
+	}
 	storageTemplate, err := newTemplateFromStorage(
 		c.config.BuilderConfig,
 		buildID,
@@ -198,17 +206,21 @@ func (c *Cache) GetTemplate(
 		nil,
 		nil,
 		nil,
+		nil,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create template cache from storage: %w", err)
 	}
 
-	var maxLen int64
-	if len(opts) > 0 {
-		maxLen = opts[0].MaxSandboxLengthHours
+	t := c.getTemplateWithFetch(ctx, storageTemplate, maxLen)
+	if t != Template(storageTemplate) {
+		// A concurrent request cached the build first; the dropped template's cache directory is empty and unused.
+		if err := storageTemplate.Files().Close(); err != nil {
+			logger.L().Warn(ctx, "failed to remove the cache directory of an unused template", logger.WithBuildID(storageTemplate.Files().BuildID), zap.Error(err))
+		}
 	}
 
-	return c.getTemplateWithFetch(ctx, storageTemplate, maxLen), nil
+	return t, nil
 }
 
 func resolvedHeader(h *header.Header) *utils.SetOnce[*header.Header] {
@@ -225,6 +237,8 @@ func (c *Cache) AddSnapshot(
 	rootfsHeader *utils.SetOnce[*header.Header],
 	localSnapfile File,
 	localMetafile File,
+	// localFiles, when non-nil, is the cache directory of the snapshot files; the cached template takes it over.
+	localFiles *storage.CachePaths,
 	memfileDiff build.Diff,
 	rootfsDiff build.Diff,
 	// provisionalMemfileHeader/Diff: when non-nil the local memfile
@@ -244,30 +258,6 @@ func (c *Cache) AddSnapshot(
 	// provisional source was serving from.
 	provisionalSwapDone func(),
 ) error {
-	switch memfileDiff.(type) {
-	case *build.NoDiff:
-	default:
-		c.buildStore.Add(memfileDiff)
-	}
-	if provisionalMemfileDiff != nil {
-		if _, ok := provisionalMemfileDiff.(*build.NoDiff); !ok {
-			// This provisional entry must stay resident until the SwapHeader below
-			// (the provisional window). It is keyed by a synthetic build id with no
-			// GCS object, so if it were evicted mid-window a resume read routed to
-			// it would miss and couldn't be rebuilt (createDiff has nothing to
-			// fetch), failing the read. It is pinned below (with the main memfile
-			// diff) so disk-pressure eviction skips it for the window; TTL eviction
-			// (hours) can't fire within the window (seconds).
-			c.buildStore.Add(provisionalMemfileDiff)
-		}
-	}
-
-	switch rootfsDiff.(type) {
-	case *build.NoDiff:
-	default:
-		c.buildStore.Add(rootfsDiff)
-	}
-
 	// Build the local template from the provisional header (resolved now) so
 	// Memfile() doesn't block on dedup; fall back to the deduped header future.
 	// When serving a provisional header, pass the deduped header future as the
@@ -292,6 +282,7 @@ func (c *Cache) AddSnapshot(
 		localSnapfile,
 		localMetafile,
 		durableMemfileHeader,
+		localFiles,
 	)
 	if err != nil {
 		// The swap goroutine below (which signals the release) is never spawned on
@@ -304,6 +295,24 @@ func (c *Cache) AddSnapshot(
 		return fmt.Errorf("failed to create template cache from storage: %w", err)
 	}
 
+	// Take the diffs only now that nothing below fails: on an error the caller still owns and closes them.
+	switch memfileDiff.(type) {
+	case *build.NoDiff:
+	default:
+		c.buildStore.Add(memfileDiff)
+	}
+	if provisionalMemfileDiff != nil {
+		if _, ok := provisionalMemfileDiff.(*build.NoDiff); !ok {
+			// This entry must stay resident until the SwapHeader below: keyed by a synthetic build id with no object,
+			// it cannot be fetched back. It is pinned below, and the TTL (hours) outlasts the window (seconds).
+			c.buildStore.Add(provisionalMemfileDiff)
+		}
+	}
+	switch rootfsDiff.(type) {
+	case *build.NoDiff:
+	default:
+		c.buildStore.Add(rootfsDiff)
+	}
 	// Use the template that is actually resident in the cache, not the local
 	// storageTemplate: on a cache hit getTemplateWithFetch discards the local one
 	// (never fetching it, so its memfile future never resolves) and returns the
@@ -491,12 +500,34 @@ func cleanDir(path string) error {
 	return nil
 }
 
-func (c *Cache) getTemplateWithFetch(ctx context.Context, tmpl *storageTemplate, maxSandboxLengthHours int64) Template {
+func templateTTL(maxSandboxLengthHours int64) time.Duration {
 	ttl := templateExpiration
 	if maxSandboxLengthHours > 0 {
 		ttl = max(ttl, time.Duration(maxSandboxLengthHours)*time.Hour+templateExpirationBuffer)
 	}
 
+	return ttl
+}
+
+// getCachedTemplate returns the template cached under key, or nil, extending its TTL as getTemplateWithFetch does.
+func (c *Cache) getCachedTemplate(ctx context.Context, key string, ttl time.Duration) Template {
+	c.extendMu.Lock()
+	item := c.cache.Get(key)
+	if item != nil && item.TTL() < ttl {
+		// Another team with a shorter max length cached this entry; extend it.
+		c.cache.Set(key, item.Value(), ttl)
+	}
+	c.extendMu.Unlock()
+	if item == nil {
+		return nil
+	}
+	hitsMetric.Add(ctx, 1)
+
+	return item.Value()
+}
+
+func (c *Cache) getTemplateWithFetch(ctx context.Context, tmpl *storageTemplate, maxSandboxLengthHours int64) Template {
+	ttl := templateTTL(maxSandboxLengthHours)
 	key := tmpl.Files().CacheKey()
 
 	c.extendMu.Lock()

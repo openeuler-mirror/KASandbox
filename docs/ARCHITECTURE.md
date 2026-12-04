@@ -117,7 +117,12 @@ The control-plane entry point (Gin, OpenAPI-generated from `spec/openapi.yml`, p
 - **Placement**: keeps a live map of orchestrator nodes (discovered via Nomad, Kubernetes, or a
   static list). Chooses a node per sandbox with a **best-of-K** algorithm
   (`internal/orchestrator/placement/`): sample K ready nodes, score by CPU
-  commitment/usage, pick the lowest; retry on exhausted nodes. Tunable live via feature flags.
+  commitment/usage, pick the lowest. A node that refuses with ResourceExhausted is skipped for
+  the rest of that request's round; once every node left has refused, the request backs off
+  (100 ms doubling up to 2 s) and tries them again until its deadline. Tunable live via feature flags.
+  The API keeps four gRPC connections to each node and sends its creates over them in turn, so a
+  burst does not queue on one HTTP/2 connection; a turn that falls on a failing extra connection
+  goes over the main one, whose state the node's health follows.
 - **State**: writes sandbox records to Redis (source of truth for *running* sandboxes) and the
   sandbox→node **routing catalog** (`sandbox:catalog:{id}`) in Redis that client-proxy reads. This
   API-written record is the default routing source; the orchestrator-written
@@ -158,7 +163,8 @@ The control-plane entry point (Gin, OpenAPI-generated from `spec/openapi.yml`, p
 
 A single Go binary running on every sandbox node (as root). `ORCHESTRATOR_SERVICES` selects its
 roles: `orchestrator` (run sandboxes) and/or `template-manager` (build templates). Code lives
-under `pkg/`, almost all Linux-only.
+under `pkg/`, almost all Linux-only. The environment switches this tree adds to the orchestrator,
+its `fc-netns-exec` helper and Firecracker are listed in [SWITCHES.md](SWITCHES.md).
 
 gRPC services on :5008 (`pkg/server/`, `pkg/service/`, `pkg/template/server/`, `pkg/volumes/`):
 
@@ -172,13 +178,24 @@ the node to `ShuttingDown` before draining builds and sandboxes. Like `Draining`
 placement while existing work stays reachable, and `/health` returns HTTP 200 with status
 `draining`. Unlike reversible `Draining`, `ShuttingDown` is terminal for the process;
 status overrides cannot enter or leave it. `FORCE_STOP` skips waiting for sandboxes to exit.
+While a node is `Draining` or `ShuttingDown`, a Pause returns only once its snapshot is uploaded
+(as with the `pause-wait-upload` flag) and fails if the upload did not land, and no prefetch
+harvest starts: until uploaded, the snapshot is only in the node-local cache, which the next
+start empties. A shutdown that stops waiting for uploads logs the builds left behind. The packaged
+Nomad job sets `kill_timeout = "3m"` for this drain; the client's `max_kill_timeout` must allow it.
 
 `InfoService.ServiceInfo` reports optional `outstanding_work` for sandbox, template-builder, and
 mixed-role nodes. It counts overlapping work holds, not distinct sandboxes or builds, and includes
 tracked background persistence and cleanup. Reporting nodes send an explicit zero when idle;
 an absent field means unknown. The API caches this report and exposes it as optional top-level
 `outstandingWork` in admin node list and detail responses, preserving explicit zero and omitting
-unknown counts. This observational count does not authorize node deletion.
+unknown counts. This observational count does not authorize node deletion. It also counts the
+teardown that keeps running after a sandbox's cleanup has returned (`pkg/bgwork`, reported as
+`orchestrator.background.inflight{kind}`): the NBD disconnect and device release with
+`E2B_NBD_ASYNC_TEARDOWN=1`, and with `E2B_PAUSE_DEFER_FC_EXIT=1` the wait for the Firecracker
+exit, the uffd stop and the release of the cgroup and the network slot. The shutdown drain does
+not wait for that teardown; a node stopped meanwhile leaves its NBD devices and network
+namespaces to the reclaim of its next start.
 
 Key mechanisms (all under `pkg/sandbox/`):
 
@@ -187,7 +204,11 @@ Key mechanisms (all under `pkg/sandbox/`):
   Guest metadata (sandbox ID, envd access token hash) is passed via MMDS.
 - **Lazy memory / UFFD** (`uffd/`): on resume, Firecracker restores the VM without loading
   memory; a userfaultfd handler serves page faults directly from the template's memfile, so only
-  touched pages are read. An optional prefetcher warms known-hot pages.
+  touched pages are read. An optional prefetcher warms known-hot pages. With the `uffd-minor`
+  flag (off by default), huge page guest memory is backed by a memfd, as with `use-memfd`, and
+  the handler maps each page into it with UFFDIO_CONTINUE instead of copying it with
+  UFFDIO_COPY. The Firecracker build and the kernel these flags need, and the switches that
+  tune them, are in [SWITCHES.md](SWITCHES.md).
 - **Copy-on-write rootfs** (`rootfs/`, `nbd/`, `block/`): the template rootfs stays read-only;
   writes go to a per-sandbox COW cache exposed to Firecracker as an NBD block device served by
   an in-process userspace NBD server. On pause, the dirty blocks are exported as a diff.
@@ -198,17 +219,31 @@ Key mechanisms (all under `pkg/sandbox/`):
   and a tap device, unique host-side IP (from a /16), NAT, and per-slot nftables egress firewall
   (with SNI/Host-inspecting TCP firewall for domain allow/deny lists). Slots are pooled and
   reused; slot indexes are allocated locally against the node's netns state (leftover
-  namespaces from a previous run are torn down by startup reclaim).
+  namespaces from a previous run are torn down by startup reclaim). With
+  `E2B_PAUSE_DEFER_FC_EXIT=1` a tap keeper process holds the tap queues of the pooled slots (see
+  [SWITCHES.md](SWITCHES.md)).
 - **Sandbox proxy** (:5007, `pkg/proxy/`): reverse-proxies incoming traffic from client-proxy to
   the sandbox's slot IP and requested port over HTTP or configured HTTPS, enforcing per-sandbox
   traffic access tokens. HTTPS backends may use self-signed certificates.
 - **Sandbox-local checkpoints** (`pkg/checkpoint/`): sandbox port 49984 is handled on the
-  host through the sandbox proxy and supports create, restore, list and delete. Memory and
-  sealed rootfs layers stay under the node cache, isolated by sandbox lifecycle. Incremental
-  capture and in-place rollback require the separate checkpoint-enabled Firecracker build;
-  the bundled Firecracker is unchanged. The checkpoint index lives in process memory, so
-  recovery across orchestrator restarts or nodes is outside this API's contract. This API
-  shares the sandbox snapshot lock with the existing pause/checkpoint operations.
+  host through the sandbox proxy and supports create, restore, list and delete. As on any
+  sandbox port, a sandbox with a traffic access token requires it; when the sandbox has an envd
+  access token, every endpoint except `/health` also requires that in `X-Access-Token`. A
+  missing or wrong token gets 401 (`unauthenticated`). Memory and sealed rootfs layers stay
+  under the node cache, isolated by sandbox lifecycle. Incremental capture and in-place rollback
+  require the separate checkpoint-enabled Firecracker build; the bundled Firecracker is
+  unchanged. Create and restore answer 501 (`unimplemented`) before pausing the VM when the
+  sandbox's Firecracker binary lacks the checkpoint API, which the orchestrator detects by
+  looking for the `dirty_bitmap_path` field name in the binary. The checkpoint index lives in
+  process memory, so recovery across orchestrator restarts or nodes is outside this API's
+  contract. This API shares the sandbox snapshot lock with the existing pause/checkpoint
+  operations. Create, restore and delete read their request body before taking that or any
+  other lock, at most 64 KiB within 30 seconds; a larger body gets 413 (`resource_exhausted`),
+  and a read that fails or times out gets 400 (`invalid_argument`). Firecracker dirty page
+  tracking, which incremental capture needs and nothing else uses, is armed only for VMs whose
+  binary has the checkpoint API, and only when KVM reports hardware dirty state tracking
+  (capability 502); `FC_TRACK_DIRTY_PAGES` overrides this for every VM (`true` arms it, any
+  other value does not).
 - Writes sandbox lifecycle **events** and cgroup **host stats** to ClickHouse; exports metrics via
   OTel. Sandbox and template-build log writes go through a flag-resolved HTTP route: the legacy
   collector remains the fallback primary destination, and configured shadow destinations can mirror
@@ -361,6 +396,9 @@ The API blocks on the gRPC `Create`, which itself blocks on envd's `/init` — w
 gets a response, the sandbox is fully usable. Fresh creates are internally a *resume* of the
 template's base snapshot (cold boots happen for filesystem-only templates and builds, or when
 an explicit resume requests one — see pause and resume below; template creates never do).
+A resume whose Firecracker fails by itself before the VM runs is torn down and run again as a
+whole, once, after a random wait of 10-20 ms; each such exit logs `firecracker exited by itself
+during sandbox start`.
 
 ### Sandbox traffic
 
@@ -474,9 +512,15 @@ sequenceDiagram
     async upload — and any origin-node resume/prefetch that reads the rootfs diff — waits on the
     seal. A seal failure is permanent (it never re-runs), so the upload fails fast rather than
     retrying.
+  - A failed background export of the memory into the local cache (ENOSPC, EIO) is permanent
+    in the same way: the upload fails at once instead of retrying for its budget, the failure is
+    logged and counted (`orchestrator.memfd.export_failed`) when it happens, and the node refuses
+    later resumes of that build with FailedPrecondition, as a snapshot whose files are missing.
 - **Resume**: same path as creation, but placement prefers the **origin node** — if the snapshot
   is still in its local cache, resume avoids any object-storage reads. `Checkpoint` is a
   pause+resume in place used to persist state while keeping the sandbox running.
+  `E2B_INPLACE_CHECKPOINT=1` takes that in-place path also without `use_sync_wp` (see
+  [SWITCHES.md](SWITCHES.md)).
 - **Explicit filesystem-only resume**: `memory: false` on resume/connect demands a cold boot
   (`RebootSandbox`) even when the snapshot includes memory, as a self-serve rescue when the
   restored memory state is unusable. Gated per team by the `fs-only-resume-api` flag; when off

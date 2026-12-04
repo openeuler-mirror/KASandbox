@@ -9,5 +9,5 @@ import (
 func (n *Node) SandboxCreate(ctx context.Context, sbxRequest *orchestrator.SandboxCreateRequest) (*orchestrator.SandboxCreateResponse, error) {
 	client, ctx := n.GetSandboxCreateCtx(ctx, sbxRequest)
 
-	return client.Sandbox.Create(ctx, sbxRequest)
+	return client.SandboxForCreate().Create(ctx, sbxRequest)
 }

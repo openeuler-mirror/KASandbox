@@ -1,6 +1,7 @@
 package utils
 
 import (
+	"container/list"
 	"context"
 	"fmt"
 	"sync"
@@ -18,6 +19,12 @@ type AdjustableSemaphore struct {
 
 	used  int64
 	limit int64
+	fifo  *list.List // of *fifoWaiter, set by NewFIFOAdjustableSemaphore
+}
+
+type fifoWaiter struct {
+	n     int64
+	ready chan struct{}
 }
 
 func NewAdjustableSemaphore(limit int64) (*AdjustableSemaphore, error) {
@@ -31,7 +38,56 @@ func NewAdjustableSemaphore(limit int64) (*AdjustableSemaphore, error) {
 	return as, nil
 }
 
+// NewFIFOAdjustableSemaphore is NewAdjustableSemaphore serving waiters in order (TryAcquire fails while one waits):
+// the other wakes every waiter on each release to race, so under a steady queue one could lose until its timeout.
+func NewFIFOAdjustableSemaphore(limit int64) (*AdjustableSemaphore, error) {
+	s, err := NewAdjustableSemaphore(limit)
+	if err != nil {
+		return nil, err
+	}
+	s.fifo = list.New()
+
+	return s, nil
+}
+
 func (s *AdjustableSemaphore) Acquire(ctx context.Context, n int64) error {
+	if s.fifo != nil {
+		if n <= 0 {
+			return fmt.Errorf("acquiring less than or equal to 0 elements is not supported, got: %d", n)
+		}
+		s.mu.Lock()
+		if s.fifo.Len() == 0 && s.used+n <= s.limit {
+			s.used += n
+			s.mu.Unlock()
+
+			return nil
+		}
+		if err := ctx.Err(); err != nil {
+			s.mu.Unlock()
+
+			return err
+		}
+		w := &fifoWaiter{n: n, ready: make(chan struct{})}
+		e := s.fifo.PushBack(w)
+		s.mu.Unlock()
+		select {
+		case <-w.ready:
+			return nil
+		case <-ctx.Done():
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			select {
+			case <-w.ready:
+				// Granted just as ctx ended: give the units back.
+				s.used -= n
+			default:
+				s.fifo.Remove(e)
+			}
+			s.grantLocked()
+
+			return ctx.Err()
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -69,7 +125,7 @@ func (s *AdjustableSemaphore) TryAcquire(n int64) bool {
 		return false
 	}
 
-	if s.used+n > s.limit {
+	if s.used+n > s.limit || (s.fifo != nil && s.fifo.Len() > 0) { // no overtaking a FIFO queue
 		return false
 	}
 
@@ -92,6 +148,9 @@ func (s *AdjustableSemaphore) SetLimit(limit int64) error {
 
 	s.limit = limit
 	s.cond.Broadcast()
+	if s.fifo != nil {
+		s.grantLocked()
+	}
 
 	return nil
 }
@@ -109,5 +168,21 @@ func (s *AdjustableSemaphore) Release(n int64) {
 	}
 
 	s.used -= n
+	if s.fifo != nil {
+		s.grantLocked()
+	}
 	s.cond.Broadcast()
+}
+
+// grantLocked serves the queue from its head while the head fits, holding back those behind it; s.mu is held.
+func (s *AdjustableSemaphore) grantLocked() {
+	for e := s.fifo.Front(); e != nil; e = s.fifo.Front() {
+		w := e.Value.(*fifoWaiter)
+		if s.used+w.n > s.limit {
+			return
+		}
+		s.used += w.n
+		s.fifo.Remove(e)
+		close(w.ready)
+	}
 }

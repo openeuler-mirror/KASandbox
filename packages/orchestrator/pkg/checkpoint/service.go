@@ -1,6 +1,7 @@
 package checkpoint
 
 import (
+	"bytes"
 	"context"
 	"crypto/subtle"
 	"encoding/json"
@@ -18,7 +19,6 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox"
-	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/fc"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 )
 
@@ -42,6 +42,7 @@ const (
 	// are intercepted, so this service enforces it itself.
 	trafficAccessTokenHeader = "e2b-traffic-access-token"
 
+	envdAccessTokenHeader = "X-Access-Token"
 	// envdRestoreTimeout bounds waiting for the guest's envd to answer after
 	// a restore, same role as the resume path's envd timeout.
 	//
@@ -55,7 +56,12 @@ const (
 	// A healthy restore answers in ~2ms, so 45s is not a real constraint on
 	// the guest; it only decides who reports the failure.
 	envdRestoreTimeout = 45 * time.Second
+	// maxRequestBody bounds a request body; create, restore and delete carry only a checkpoint name or ID.
+	maxRequestBody = 64 << 10
 )
+
+// requestReadTimeout bounds reading a request's body; a variable so tests can shorten it.
+var requestReadTimeout = 30 * time.Second
 
 type Service struct {
 	epochs    sync.Map // lifecycle ID -> most recent ordinary snapshot epoch
@@ -116,7 +122,7 @@ func (s *Service) ServeCheckpoint(w http.ResponseWriter, r *http.Request, sandbo
 	}
 
 	// The proxy validates the traffic access token below the point where this
-	// service intercepts, so the same check happens here.
+	// service intercepts, so the same check happens here, along with the envd access token.
 	if err := authorize(r, sbx); err != nil {
 		writeError(w, http.StatusUnauthorized, "unauthenticated", err.Error())
 
@@ -139,16 +145,22 @@ func (s *Service) ServeCheckpoint(w http.ResponseWriter, r *http.Request, sandbo
 	switch operation {
 	case createMethod:
 		operation = "create"
-		err = s.withCheckpointGuard(w, sbx, func() error { return s.create(w, r, sbx, stats) })
+		if err = readRequestBody(w, r); err == nil {
+			err = s.withCheckpointGuard(w, sbx, func() error { return s.create(w, r, sbx, stats) })
+		}
 	case restoreMethod:
 		operation = "restore"
-		err = s.withCheckpointGuard(w, sbx, func() error { return s.restore(w, r, sbx, stats) })
+		if err = readRequestBody(w, r); err == nil {
+			err = s.withCheckpointGuard(w, sbx, func() error { return s.restore(w, r, sbx, stats) })
+		}
 	case listMethod:
 		operation = "list"
 		err = s.list(w, sbx)
 	case deleteMethod:
 		operation = "delete"
-		err = s.delete(w, r, sbx)
+		if err = readRequestBody(w, r); err == nil {
+			err = s.delete(w, r, sbx)
+		}
 	default:
 		writeError(w, http.StatusNotFound, "unimplemented", fmt.Sprintf("unknown method %s", r.URL.Path))
 
@@ -160,7 +172,36 @@ func (s *Service) ServeCheckpoint(w http.ResponseWriter, r *http.Request, sandbo
 	record(context.WithoutCancel(r.Context()), operation, start, err, stats)
 }
 
+// readRequestBody reads the body before any lock is taken and answers the client itself on failure. The proxy sets no
+// read timeouts: an endless body would grow the heap, and a trickled one would hold the sandbox's locks.
+func readRequestBody(w http.ResponseWriter, r *http.Request) error {
+	rc := http.NewResponseController(w)
+	if err := rc.SetReadDeadline(time.Now().Add(requestReadTimeout)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		return writeError(w, http.StatusBadRequest, "invalid_argument", fmt.Sprintf("failed to read request: %s", err))
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxRequestBody))
+	if err != nil {
+		// The deadline stays: after the handler, the server reads the rest of the body before answering or closing.
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			return writeError(w, http.StatusRequestEntityTooLarge, "resource_exhausted", fmt.Sprintf("request is larger than %d bytes", maxRequestBody))
+		}
+
+		return writeError(w, http.StatusBadRequest, "invalid_argument", fmt.Sprintf("failed to read request: %s", err))
+	}
+	// Disarm it: net/http now reads the connection to notice the client leave, and a deadline there cancels the context.
+	_ = rc.SetReadDeadline(time.Time{})
+	r.Body = io.NopCloser(bytes.NewReader(body))
+
+	return nil
+}
+
 func authorize(r *http.Request, sbx *sandbox.Sandbox) error {
+	// Like envd's own API, the checkpoint RPCs need the envd access token; the health probe stays open, as on envd.
+	if token := sbx.Config.Envd.AccessToken; r.URL.Path != healthRoute && token != nil && *token != "" &&
+		subtle.ConstantTimeCompare([]byte(r.Header.Get(envdAccessTokenHeader)), []byte(*token)) != 1 {
+		return fmt.Errorf("invalid or missing access token")
+	}
 	token := sbx.Config.GetNetworkIngress().GetTrafficAccessToken()
 	if token == "" {
 		return nil
@@ -234,9 +275,10 @@ func (s *Service) create(w http.ResponseWriter, r *http.Request, sbx *sandbox.Sa
 	// subtree because nothing links it to what came before.
 	parentID, broken := s.store.BaseState(sandboxID)
 	rooting := parentID == "" && fullRootEnabled()
-	diff := fc.TrackDirtyPagesEnabled() && !broken && !rooting
+	tracking := sbx.TrackDirtyPages()
+	diff := tracking && !broken && !rooting
 
-	if !fc.TrackDirtyPagesEnabled() {
+	if !tracking {
 		logger.L().Warn(ctx, "dirty page tracking is off; every checkpoint captures full memory",
 			logger.WithSandboxID(sandboxID))
 	} else if broken {
@@ -592,6 +634,10 @@ func writeTimings(path string, t sandbox.PhaseTimings) {
 func (s *Service) withCheckpointGuard(w http.ResponseWriter, sbx *sandbox.Sandbox, operation func() error) error {
 	if !sbx.SupportsLocalCheckpoints() {
 		return writeError(w, http.StatusPreconditionFailed, "failed_precondition", "local checkpoints require a Firecracker sandbox")
+	}
+	// Refuse before the VM pauses: a Firecracker without the checkpoint API rejects the calls only then.
+	if !sbx.FirecrackerSupportsCheckpoints() {
+		return writeError(w, http.StatusNotImplemented, "unimplemented", "this sandbox's Firecracker does not support local checkpoints")
 	}
 	if !sbx.BeginInPlaceCheckpoint() {
 		return writeError(w, http.StatusConflict, "failed_precondition", "a checkpoint is already in progress")

@@ -19,6 +19,7 @@ import (
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/metadata"
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
+	"github.com/e2b-dev/infra/packages/shared/pkg/numaspread"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage/header"
 	"github.com/e2b-dev/infra/packages/shared/pkg/units"
@@ -26,9 +27,35 @@ import (
 
 var tracer = otel.Tracer("github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/uffd/prefetch")
 
+// copySlots bounds the prefetch copy batches running at once in the process; nil means no bound.
+var copySlots = block.EnvSlots("E2B_UFFD_PREFETCH_COPIERS")
+
+// slotBatchPages bounds a batch under copySlots, so the slots pass between resumes, not stay with the longest queue.
+const slotBatchPages = 16
+
+func acquireCopySlot(ctx context.Context) bool {
+	if copySlots == nil {
+		return true
+	}
+	select {
+	case copySlots <- struct{}{}:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func releaseCopySlot() {
+	if copySlots != nil {
+		<-copySlots
+	}
+}
+
 type prefetchData struct {
 	offset int64
 	data   []byte
+	// fetchedAt is when data was taken from the source; see stale.
+	fetchedAt time.Time
 }
 
 // extent is a run of contiguous block indices fetched from the source in a
@@ -324,6 +351,7 @@ func (p *Prefetcher) fetchWorker(
 
 			// Fetch from source - this populates the cache. A multi-block
 			// extent is one larger sequential read spanning e.blocks pages.
+			fetchedAt := time.Now()
 			data, err := p.source.Slice(ctx, baseOffset, blockSize*int64(e.blocks))
 			if err != nil {
 				p.logger.Debug(ctx, "prefetch: failed to fetch extent",
@@ -363,7 +391,7 @@ func (p *Prefetcher) fetchWorker(
 				off := baseOffset + int64(b)*blockSize
 				sub := data[int64(b)*blockSize : int64(b+1)*blockSize]
 				select {
-				case copyCh <- prefetchData{offset: off, data: sub}:
+				case copyCh <- prefetchData{offset: off, data: sub, fetchedAt: fetchedAt}:
 				case <-ctx.Done():
 					return
 				}
@@ -389,36 +417,99 @@ func (p *Prefetcher) copyWorker(
 				return
 			}
 
-			installed, err := p.uffd.Prefault(ctx, d.offset, d.data)
-			if errors.Is(err, userfaultfd.ErrClosed) {
-				// The uffd is gone (sandbox teardown): every remaining queued
-				// page would hit the same path. Cancel the run so the fetch
-				// workers stop pulling pages nobody will copy, and count
-				// nothing, keeping stage="copied" consistent with the
-				// per-page prefault metric, which skips this path too.
-				cancelRun()
-
-				return
+			// Slot before pin; a batch meeting a settle gives both back, waits and resumes at that page.
+			for busy := &d; busy != nil; {
+				if !acquireCopySlot(ctx) {
+					return
+				}
+				var done bool
+				done, busy = p.copyQueued(ctx, cancelRun, *busy, copyCh, copiedCount, skippedCount)
+				releaseCopySlot()
+				if done {
+					return
+				}
+				if busy != nil {
+					if w, ok := p.uffd.(settleWaiter); ok {
+						w.WaitSettled(ctx)
+					}
+					if ctx.Err() != nil {
+						return
+					}
+				}
 			}
-			if err != nil {
-				p.logger.Debug(ctx, "prefetch: failed to copy page",
-					zap.Int64("offset", d.offset),
-					zap.Error(err),
-				)
-				skippedCount.Add(1)
+		}
+	}
+}
 
-				continue
-			}
+// settleWaiter lets a copy worker wait, without its slot, for a sandbox whose memory is being settled.
+type settleWaiter interface {
+	WaitSettled(ctx context.Context)
+}
 
+// copyQueued copies d, then the already queued pages (at most slotBatchPages under copySlots), on the home node. It
+// returns whether the worker is done, and the page left untried because its sandbox is being settled.
+func (p *Prefetcher) copyQueued(
+	ctx context.Context,
+	cancelRun context.CancelFunc,
+	d prefetchData,
+	copyCh <-chan prefetchData,
+	copiedCount *atomic.Uint64,
+	skippedCount *atomic.Uint64,
+) (bool, *prefetchData) {
+	defer numaspread.Prefer(ctx)()
+	defer numaspread.Pin(ctx)()
+	for n := 1; ; n++ {
+		var installed bool
+		var err error
+		if !d.stale() {
+			installed, err = p.uffd.Prefault(ctx, d.offset, d.data)
+		}
+		switch {
+		case errors.Is(err, userfaultfd.ErrPrefaultBusy):
+			return false, &d
+		case errors.Is(err, userfaultfd.ErrClosed):
+			// The uffd is gone (sandbox teardown): every remaining queued
+			// page would hit the same path. Cancel the run so the fetch
+			// workers stop pulling pages nobody will copy, and count
+			// nothing, keeping stage="copied" consistent with the
+			// per-page prefault metric, which skips this path too.
+			cancelRun()
+
+			return true, nil
+		case err != nil:
+			p.logger.Debug(ctx, "prefetch: failed to copy page",
+				zap.Int64("offset", d.offset),
+				zap.Error(err),
+			)
+			skippedCount.Add(1)
+		case installed:
+			copiedCount.Add(1)
+		default:
 			// A nil error doesn't mean this prefault copied the page: it may
 			// have been skipped (already resident), lost the install race to
 			// a demand fault, or deferred on EAGAIN. Count those as skipped so
 			// stage="copied" matches prefault{result="installed"} exactly.
-			if installed {
-				copiedCount.Add(1)
-			} else {
-				skippedCount.Add(1)
+			skippedCount.Add(1)
+		}
+		if ctx.Err() != nil {
+			return true, nil
+		}
+		if copySlots != nil && n >= slotBatchPages {
+			return false, nil
+		}
+		select {
+		case next, ok := <-copyCh:
+			if !ok {
+				return true, nil
 			}
+			d = next
+		default:
+			return false, nil
 		}
 	}
+}
+
+// stale reports a page queued longer than ViewMaxAge, after which its cache view's addresses may hold another mapping.
+func (d prefetchData) stale() bool {
+	return !d.fetchedAt.IsZero() && time.Since(d.fetchedAt) > block.ViewMaxAge()
 }

@@ -33,6 +33,9 @@ var (
 		metric.WithUnit("s")))
 )
 
+// storeLinkedDiffs is E2B_FS_STORE_LINK: a stored memfile diff shares its inode with its cache file.
+var storeLinkedDiffs = os.Getenv("E2B_FS_STORE_LINK") == "1"
+
 type deleteDiff struct {
 	size      int64
 	cancel    chan struct{}
@@ -335,10 +338,23 @@ func (s *DiffStore) deleteOldestFromCache(ctx context.Context) (suc bool, e erro
 			return true
 		}
 
+		// Skip a diff an upload still reads or an export still writes: its size would hold up the only eviction goroutine.
+		if uploadPinned(item.Key()) {
+			return true
+		}
+		if ld, ok := item.Value().(*localDiff); ok {
+			if r, ok := ld.cache.(interface{ Ready() bool }); ok && !r.Ready() {
+				return true
+			}
+		}
 		sfSize, err := item.Value().FileSize(ctx)
 		if err != nil {
 			logger.L().Warn(ctx, "failed to get size of deleted item from cache", zap.Error(err))
 			sfSize = fallbackDiffSize
+		}
+		// A cache file linked from the storage (size 0) frees nothing: evicting it only makes the next resume fetch a copy.
+		if storeLinkedDiffs && sfSize == 0 {
+			return true
 		}
 
 		s.scheduleDelete(ctx, item.Key(), sfSize)
@@ -388,6 +404,42 @@ func (s *DiffStore) isPinned(key DiffStoreKey) bool {
 	return ok
 }
 
+// uploadPins counts, per diff, the snapshot uploads still reading its cache file; unlike Pin they nest.
+// An evicted cache file fails the upload for good, losing a snapshot the api already counts as paused.
+var uploadPins struct {
+	mu sync.Mutex
+	n  map[DiffStoreKey]int
+}
+
+// PinUploads keeps the diffs under keys from the disk-pressure eviction until the returned function is called.
+func PinUploads(keys ...DiffStoreKey) func() {
+	uploadPins.mu.Lock()
+	if uploadPins.n == nil {
+		uploadPins.n = make(map[DiffStoreKey]int)
+	}
+	for _, k := range keys {
+		uploadPins.n[k]++
+	}
+	uploadPins.mu.Unlock()
+
+	return sync.OnceFunc(func() {
+		uploadPins.mu.Lock()
+		defer uploadPins.mu.Unlock()
+		for _, k := range keys {
+			if uploadPins.n[k]--; uploadPins.n[k] <= 0 {
+				delete(uploadPins.n, k)
+			}
+		}
+	})
+}
+
+func uploadPinned(key DiffStoreKey) bool {
+	uploadPins.mu.Lock()
+	defer uploadPins.mu.Unlock()
+
+	return uploadPins.n[key] > 0
+}
+
 func (s *DiffStore) scheduleDelete(ctx context.Context, key DiffStoreKey, dSize int64) {
 	s.pdMu.Lock()
 	defer s.pdMu.Unlock()
@@ -413,7 +465,7 @@ func (s *DiffStore) scheduleDelete(ctx context.Context, key DiffStoreKey, dSize 
 			// pinned diff would tear down state an in-flight provisional resume
 			// still needs. Clear the pending-delete record so the entry becomes
 			// eligible for eviction again once it is unpinned.
-			if s.isPinned(key) {
+			if s.isPinned(key) || uploadPinned(key) {
 				s.resetDelete(key)
 
 				return

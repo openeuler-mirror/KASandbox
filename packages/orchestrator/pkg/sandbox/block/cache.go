@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unsafe"
 
 	"github.com/RoaringBitmap/roaring/v2"
 	"github.com/edsrzf/mmap-go"
@@ -460,7 +461,7 @@ func (c *Cache) Close() (e error) {
 		return NewErrCacheClosed(c.filePath)
 	}
 
-	err := c.mmap.Unmap()
+	err := unmapAfterViews(c.mmap)
 	if err != nil {
 		e = errors.Join(e, fmt.Errorf("error unmapping mmap: %w", err))
 	}
@@ -469,6 +470,40 @@ func (c *Cache) Close() (e error) {
 	e = errors.Join(e, os.RemoveAll(c.filePath))
 
 	return e
+}
+
+// viewGrace keeps a closed cache's range reserved: Slice views are read unlocked and must not reach a new mapping.
+var viewGrace = 30 * time.Second
+
+// ViewMaxAge is how long a Slice view may be read, as a Close may start viewGrace at once; drop older queued views.
+func ViewMaxAge() time.Duration {
+	return viewGrace / 2
+}
+
+// unmapAfterViews replaces m with a PROT_NONE reservation for viewGrace, so a late read through a view faults.
+func unmapAfterViews(m *mmap.MMap) error {
+	b := []byte(*m)
+	*m = nil
+	if len(b) == 0 {
+		return nil
+	}
+	if viewGrace > 0 {
+		_, err := unix.MmapPtr(-1, 0, unsafe.Pointer(&b[0]), uintptr(len(b)), unix.PROT_NONE,
+			unix.MAP_PRIVATE|unix.MAP_ANONYMOUS|unix.MAP_FIXED|unix.MAP_NORESERVE)
+		if err == nil {
+			// unix.Munmap finds the mapping by its slice, as mmap-go does, and unmaps the reservation in its place.
+			time.AfterFunc(viewGrace, func() {
+				if err := unix.Munmap(b); err != nil {
+					logger.L().Warn(context.Background(), "unmap the reserved range of a closed cache", zap.Error(err))
+				}
+			})
+
+			return nil
+		}
+		logger.L().Warn(context.Background(), "reserve the range of a closed cache, unmapping it now", zap.Error(err))
+	}
+
+	return unix.Munmap(b)
 }
 
 func (c *Cache) Size() (int64, error) {
@@ -716,6 +751,10 @@ func (c *Cache) FileSize(_ context.Context) (int64, error) {
 		return 0, fmt.Errorf("failed to get file stats: %w", err)
 	}
 
+	// Eviction reads this as what deleting frees: nothing while another name links the inode (E2B_FS_STORE_LINK).
+	if stat.Nlink > 1 {
+		return 0, nil
+	}
 	// Per POSIX (and Linux man 2 stat), stat.Blocks is always reported in
 	// 512-byte units, regardless of the underlying filesystem's block size.
 	const stBlockSize = 512
@@ -912,7 +951,7 @@ func (c *Cache) CloseKeepFile() error {
 		return NewErrCacheClosed(c.filePath)
 	}
 
-	return c.mmap.Unmap()
+	return unmapAfterViews(c.mmap)
 }
 
 // MoveFile moves the cache's backing file to newPath. Within one filesystem

@@ -3,6 +3,7 @@
 package block
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/rand"
@@ -11,6 +12,8 @@ import (
 	"io"
 	"math"
 	"os"
+	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -1304,4 +1307,47 @@ func TestCacheWriteAtShared(t *testing.T) {
 	_, err = cache.WriteAtShared(content[:blockSize], 0)
 	var closedErr *CacheClosedError
 	require.ErrorAs(t, err, &closedErr, "a straggler write after Close must fail closed")
+}
+
+func mapsLine(t *testing.T, addr uintptr) string {
+	t.Helper()
+	f, err := os.Open("/proc/self/maps")
+	require.NoError(t, err)
+	defer f.Close()
+	prefix := fmt.Sprintf("%x-", addr)
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		if strings.HasPrefix(sc.Text(), prefix) {
+			return sc.Text()
+		}
+	}
+	require.NoError(t, sc.Err())
+
+	return ""
+}
+
+//nolint:paralleltest // replaces the package's viewGrace
+func TestCacheCloseReservesTheRangeOfItsViews(t *testing.T) {
+	saved := viewGrace
+	viewGrace = 100 * time.Millisecond
+	t.Cleanup(func() { viewGrace = saved })
+	const bs = 4096
+	path := filepath.Join(t.TempDir(), "cache")
+	c, err := NewCache(4*bs, bs, path, true)
+	require.NoError(t, err)
+	_, err = c.WriteAt(make([]byte, bs), 0)
+	require.NoError(t, err)
+	view, err := c.Slice(0, bs)
+	require.NoError(t, err)
+	addr := uintptr(unsafe.Pointer(&view[0]))
+	require.Contains(t, mapsLine(t, addr), path, "the file is mapped")
+	require.NoError(t, c.Close())
+	_, err = c.Slice(0, bs)
+	require.Error(t, err, "a closed cache hands out no view")
+	line := mapsLine(t, addr)
+	require.NotEmpty(t, line, "the range is still reserved")
+	require.NotContains(t, line, path, "the file mapping is gone")
+	require.Contains(t, line, " ---p ", "the reservation cannot be accessed")
+	require.Eventually(t, func() bool { return mapsLine(t, addr) == "" || !strings.Contains(mapsLine(t, addr), " ---p ") },
+		5*time.Second, 10*time.Millisecond, "the reservation is unmapped after viewGrace")
 }

@@ -76,6 +76,8 @@ type Server struct {
 	featureFlags             *featureflags.Client
 	sbxEventsService         *events.EventsService
 	startingSandboxes        *utils.AdjustableSemaphore
+	startingScope            string                     // MAX_STARTING_INSTANCES_SCOPE: see restoreSlot
+	inflightCreates          *utils.AdjustableSemaphore // maxInflightCreates in the vm scope, nil: no cap
 	peerRegistry             peerclient.Registry
 	uploadedBuilds           *ttlcache.Cache[string, struct{}]
 	uploads                  *sandbox.Uploads
@@ -132,9 +134,14 @@ func New(ctx context.Context, cfg ServiceConfig) (*Server, error) {
 	} else {
 		startingLimit = envLimit
 	}
-	startingSandboxes, err := utils.NewAdjustableSemaphore(int64(startingLimit))
+	startingSandboxes, err := utils.NewFIFOAdjustableSemaphore(int64(startingLimit))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create starting sandboxes semaphore: %w", err)
+	}
+	startingScope := env.GetEnv("MAX_STARTING_INSTANCES_SCOPE", startingScopeCreate)
+	inflightCreates, err := newInflightCreates(startingScope)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create in-flight creates semaphore: %w", err)
 	}
 
 	server := &Server{
@@ -149,6 +156,8 @@ func New(ctx context.Context, cfg ServiceConfig) (*Server, error) {
 		featureFlags:      cfg.FeatureFlags,
 		sbxEventsService:  cfg.SbxEventsService,
 		startingSandboxes: startingSandboxes,
+		startingScope:     startingScope,
+		inflightCreates:   inflightCreates,
 		peerRegistry:      cfg.PeerRegistry,
 		uploadedBuilds:    uploadedBuilds,
 		uploads:           cfg.Uploads,
@@ -350,6 +359,7 @@ func (s *Server) drainUploads(ctx context.Context, uploadsDone <-chan struct{}) 
 		case <-ctx.Done():
 			logger.L().Warn(ctx, "shutting down with snapshot uploads still in flight",
 				zap.Int64("uploads", s.uploadsInFlight.Load()),
+				zap.Strings("builds", pendingUploads()), // snapshots lost with the cache
 				zap.Error(context.Cause(ctx)),
 			)
 
@@ -411,6 +421,10 @@ func (s *Server) waitSandboxLifecycles(ctx context.Context) error {
 }
 
 func (s *Server) refreshStartingSandboxesLimit(ctx context.Context) {
+	// An explicit MAX_STARTING_INSTANCES_PER_NODE takes precedence over the feature flag.
+	if envLimit, err := env.GetEnvAsInt("MAX_STARTING_INSTANCES_PER_NODE", 0); err == nil && envLimit > 0 {
+		return
+	}
 	ticker := time.NewTicker(startingSandboxesLimitRefreshInterval)
 	defer ticker.Stop()
 

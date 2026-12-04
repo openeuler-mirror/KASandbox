@@ -9,12 +9,14 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
 	"unsafe"
 
 	"github.com/google/uuid"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
 
@@ -283,4 +285,45 @@ func setupNBDDevice(t *testing.T, featureFlags *featureflags.Client, size int64,
 	})
 
 	return deviceFile, cowCachePath
+}
+
+func TestConnWatch(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name     string
+		handlers int
+		// aN arms the watch for device N, d and D stop a handler on its own and deliberately, x disarms.
+		steps string
+		want  []uint32
+	}{
+		{"fires when the last handler stops", 2, "a7 d d", []uint32{7}},
+		{"one connection is still served", 2, "a7 d", nil},
+		{"fires on arm when all stopped", 1, "d a3", []uint32{3}},
+		{"not armed", 1, "d", nil},
+		{"disarmed", 1, "a5 x d", nil},
+		{"a deliberate stop ends the watch", 2, "a5 D d", nil},
+		{"fires once", 1, "a9 d a9", []uint32{9}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			w := &connWatch{}
+			for range tc.handlers {
+				w.add()
+			}
+			var fired []uint32
+			for step := range strings.FieldsSeq(tc.steps) {
+				switch step[0] {
+				case 'a':
+					w.arm(uint32(step[1]-'0'), func(idx uint32) { fired = append(fired, idx) })
+				case 'd', 'D':
+					w.done(step[0] == 'D')
+				case 'x':
+					w.disarm()
+				}
+			}
+			assert.Equal(t, tc.want, fired)
+		})
+	}
+	var nilWatch *connWatch
+	assert.NotPanics(t, nilWatch.disarm)
 }

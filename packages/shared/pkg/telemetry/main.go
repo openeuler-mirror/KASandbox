@@ -121,7 +121,15 @@ func NewAnonymous(ctx context.Context, serviceName string) (*Client, error) {
 	return New(ctx, nodeID, serviceName, "unknown", "dev", uuid.NewString())
 }
 
+// shutdownTimeout bounds a Shutdown without deadline: the batch processors retry an unreachable collector until killed.
+var shutdownTimeout = 10 * time.Second
+
 func (t *Client) Shutdown(ctx context.Context) error {
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, shutdownTimeout)
+		defer cancel()
+	}
 	var errs []error
 
 	// Flush before the exporter is torn down: shutting it down first would

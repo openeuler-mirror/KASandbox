@@ -24,8 +24,11 @@ var OrchestratorToApiNodeStateMapper = map[orchestratorinfo.ServiceInfoStatus]ap
 	orchestratorinfo.ServiceInfoStatus_ShuttingDown: api.NodeStatusShuttingDown,
 }
 
+// createConnections counts the connections carrying creates to a node, the main one included.
+const createConnections = 4
+
 func NewClient(tracerProvider trace.TracerProvider, meterProvider metric.MeterProvider, host string) (*clusters.GRPCClient, error) {
-	conn, err := grpc.NewClient(host,
+	opts := []grpc.DialOption{
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithStatsHandler(
 			otelgrpc.NewClientHandler(
@@ -40,10 +43,24 @@ func NewClient(tracerProvider trace.TracerProvider, meterProvider metric.MeterPr
 				PermitWithoutStream: true,             // Allow pings even without active streams
 			},
 		),
-	)
+	}
+	conn, err := grpc.NewClient(host, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to establish GRPC connection: %w", err)
 	}
 
-	return clusters.NewGRPCClient(conn, "orchestrator"), nil
+	var createConns []*grpc.ClientConn
+	for range createConnections - 1 {
+		c, err := grpc.NewClient(host, opts...)
+		if err != nil {
+			for _, open := range append(createConns, conn) {
+				_ = open.Close()
+			}
+
+			return nil, fmt.Errorf("failed to establish GRPC connection: %w", err)
+		}
+		createConns = append(createConns, c)
+	}
+
+	return clusters.NewGRPCClient(conn, "orchestrator").WithCreateConnections(createConns...), nil
 }

@@ -16,9 +16,11 @@ import (
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/trace"
 	"go.uber.org/zap"
+	"golang.org/x/sync/errgroup"
 	"golang.org/x/sys/unix"
 
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
+	"github.com/e2b-dev/infra/packages/shared/pkg/numaspread"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage/header"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
 	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
@@ -38,7 +40,8 @@ func NewFromFd(fd int) (*Memfd, error) {
 
 		return nil, fmt.Errorf("fstat memfd: %w", err)
 	}
-	b, err := unix.Mmap(fd, 0, int(st.Size), unix.PROT_READ, unix.MAP_SHARED)
+	// MAP_NORESERVE: a huge page memfd would otherwise reserve the whole guest memory up front.
+	b, err := unix.Mmap(fd, 0, int(st.Size), unix.PROT_READ, unix.MAP_SHARED|unix.MAP_NORESERVE)
 	if err != nil {
 		_ = unix.Close(fd)
 
@@ -149,24 +152,70 @@ func newCacheFromMemfd(
 	return cache, nil
 }
 
+// The pages of the cache file fault in one by one, so a few copies at once finish sooner than one.
+const (
+	copyMemfdWorkers = 4
+	copyMemfdSegment = 16 << 20
+)
+
+// memfdCopyPwrite writes with pwrite: through the mapping each 4K page faults and takes XFS's ilock in page_mkwrite.
+// Its switch also skips the fsync of cache diffs (build/local_diff.go).
+var memfdCopyPwrite = os.Getenv("E2B_MEMFD_COPY_PWRITE") == "1"
+
+// copyMemfdChunk bounds one memmove so a GC stop-the-world does not wait for a whole segment.
+const copyMemfdChunk = 4 << 20
+
 func copyFromMemfd(ctx context.Context, cache *Cache, memfd *Memfd, dirty *roaring.Bitmap, blockSize int64) error {
+	maxSize := max(1, copyMemfdSegment/blockSize) * blockSize
+
+	type segment struct{ from, to, size int64 }
+	var segments []segment
 	var cacheOff int64
 	for r := range BitsetRanges(dirty, blockSize) {
-		if err := ctx.Err(); err != nil {
-			return err
+		for start := r.Start; start < r.Start+r.Size; start += maxSize {
+			size := min(maxSize, r.Start+r.Size-start)
+			segments = append(segments, segment{from: start, to: cacheOff, size: size})
+			cacheOff += size
 		}
-
-		src, err := memfd.Slice(r.Start, r.Size)
-		if err != nil {
-			return fmt.Errorf("memfd slice [%d,%d): %w", r.Start, r.Start+r.Size, err)
-		}
-
-		copy((*cache.mmap)[cacheOff:cacheOff+r.Size], src)
-		cache.setIsCached(cacheOff, r.Size)
-		cacheOff += r.Size
 	}
 
-	return nil
+	var out *os.File
+	if memfdCopyPwrite && len(segments) > 0 {
+		f, err := os.OpenFile(cache.filePath, os.O_WRONLY, 0)
+		if err != nil {
+			return fmt.Errorf("open cache file for pwrite: %w", err)
+		}
+		defer f.Close()
+
+		out = f
+	}
+
+	eg, ctx := errgroup.WithContext(ctx)
+	eg.SetLimit(copyMemfdWorkers)
+	for _, seg := range segments {
+		eg.Go(func() error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			defer numaspread.Pin(ctx)()
+			src, err := memfd.Slice(seg.from, seg.size)
+			if err != nil {
+				return fmt.Errorf("memfd slice [%d,%d): %w", seg.from, seg.from+seg.size, err)
+			}
+			if out != nil {
+				if _, err := out.WriteAt(src, seg.to); err != nil {
+					return fmt.Errorf("pwrite cache [%d,%d): %w", seg.to, seg.to+seg.size, err)
+				}
+			} else {
+				copy((*cache.mmap)[seg.to:seg.to+seg.size], src)
+			}
+			cache.setIsCached(seg.to, seg.size)
+
+			return nil
+		})
+	}
+
+	return eg.Wait()
 }
 
 // MemfdCache wraps a Cache populated from a memfd on a background
@@ -177,6 +226,21 @@ type MemfdCache struct {
 	cache  *Cache
 	cancel context.CancelFunc
 	done   *utils.SetOnce[struct{}]
+
+	// ready resolves once cache is set: up front, or by the copy goroutine after the comparison.
+	ready     *utils.SetOnce[struct{}]
+	blockSize int64
+	// urgent is closed by Expedite; nil unless the copy goroutine skips unchanged blocks.
+	urgent     chan struct{}
+	urgentOnce sync.Once
+}
+
+// Expedite moves the rest of the background comparison to skipUrgentSlots, as a resume waits for it. Idempotent.
+func (m *MemfdCache) Expedite() {
+	if m == nil || m.urgent == nil {
+		return
+	}
+	m.urgentOnce.Do(func() { close(m.urgent) })
 }
 
 // NewCacheFromMemfdAsync starts the memfd→cache copy on a goroutine so
@@ -201,6 +265,8 @@ func NewCacheFromMemfdAsync(
 	if err != nil {
 		return nil, errors.Join(err, memfd.Close())
 	}
+	ready := utils.NewSetOnce[struct{}]()
+	_ = ready.SetValue(struct{}{})
 	done := utils.NewSetOnce[struct{}]()
 	if dirty.IsEmpty() {
 		if closeErr := memfd.Close(); closeErr != nil {
@@ -208,16 +274,80 @@ func NewCacheFromMemfdAsync(
 		}
 		_ = done.SetValue(struct{}{})
 
-		return &MemfdCache{cache: cache, done: done}, nil
+		return &MemfdCache{cache: cache, blockSize: blockSize, ready: ready, done: done}, nil
 	}
 
 	// Detach from the request context so the copy outlives Pause.
 	copyCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
-	m := &MemfdCache{cache: cache, cancel: cancel, done: done}
+	m := &MemfdCache{cache: cache, blockSize: blockSize, cancel: cancel, ready: ready, done: done}
 
 	go m.runCopy(copyCtx, memfd, dirty, blockSize)
 
 	return m, nil
+}
+
+// NewCacheFromMemfdAsyncSkipUnchanged is NewCacheFromMemfdAsync that first leaves out the dirty blocks still matching
+// base, off the Pause; metaOut resolves with the kept blocks after the comparison, before the copy.
+func NewCacheFromMemfdAsyncSkipUnchanged(
+	ctx context.Context,
+	base baseReader,
+	blockSize int64,
+	filePath string,
+	memfd *Memfd,
+	input *header.DiffMetadata,
+	metaOut *utils.SetOnce[*header.DiffMetadata],
+) *MemfdCache {
+	copyCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	m := &MemfdCache{
+		blockSize: blockSize,
+		cancel:    cancel,
+		ready:     utils.NewSetOnce[struct{}](),
+		done:      utils.NewSetOnce[struct{}](),
+		urgent:    make(chan struct{}),
+	}
+	go m.runSkipCopy(copyCtx, base, filePath, memfd, input, metaOut)
+
+	return m
+}
+
+func (m *MemfdCache) runSkipCopy(
+	ctx context.Context,
+	base baseReader,
+	filePath string,
+	memfd *Memfd,
+	input *header.DiffMetadata,
+	metaOut *utils.SetOnce[*header.DiffMetadata],
+) {
+	ctx, span := tracer.Start(ctx, "export-memory-from-memfd",
+		trace.WithAttributes(
+			attribute.Bool("async", true),
+			attribute.Bool("skip_unchanged", true),
+		),
+	)
+	defer span.End()
+	err := func() error {
+		kept := skipUnchangedBlocks(ctx, memfd, base, input.Dirty, m.blockSize, newSkipSlots(skipBlockSlots, skipUrgentSlots, m.urgent))
+		cache, err := NewCache(int64(kept.GetCardinality())*m.blockSize, m.blockSize, filePath, false)
+		if err != nil {
+			logSetOnceErr(ctx, "skip-unchanged metaOut", metaOut.SetError(err))
+			logSetOnceErr(ctx, "skip-unchanged ready", m.ready.SetError(err))
+
+			return err
+		}
+		m.cache = cache
+		logSetOnceErr(ctx, "skip-unchanged ready", m.ready.SetValue(struct{}{}))
+		logSetOnceErr(ctx, "skip-unchanged metaOut", metaOut.SetValue(&header.DiffMetadata{
+			Dirty:     kept,
+			Empty:     input.Empty,
+			BlockSize: m.blockSize,
+		}))
+
+		return copyFromMemfd(ctx, cache, memfd, kept, m.blockSize)
+	}()
+	if closeErr := memfd.Close(); closeErr != nil {
+		err = errors.Join(err, fmt.Errorf("close memfd: %w", closeErr))
+	}
+	_ = m.done.SetResult(struct{}{}, exportFailure(ctx, filePath, err))
 }
 
 func (m *MemfdCache) runCopy(ctx context.Context, memfd *Memfd, dirty *roaring.Bitmap, blockSize int64) {
@@ -225,7 +355,25 @@ func (m *MemfdCache) runCopy(ctx context.Context, memfd *Memfd, dirty *roaring.B
 	if closeErr := memfd.Close(); closeErr != nil {
 		err = errors.Join(err, fmt.Errorf("close memfd: %w", closeErr))
 	}
-	_ = m.done.SetResult(struct{}{}, err)
+	_ = m.done.SetResult(struct{}{}, exportFailure(ctx, m.cache.filePath, err))
+}
+
+// ErrMemoryExportFailed marks a failed background export of guest memory into the local cache file; it is latched.
+var ErrMemoryExportFailed = errors.New("memory export to the local cache failed")
+
+var exportFailedCounter = utils.Must(otel.Meter("github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/block").
+	Int64Counter("orchestrator.memfd.export_failed",
+		metric.WithDescription("Background memory exports from the memfd into the local cache that failed")))
+
+// exportFailure wraps err in ErrMemoryExportFailed; a cancelled export (the cache was closed) is no failure.
+func exportFailure(ctx context.Context, path string, err error) error {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return err
+	}
+	exportFailedCounter.Add(ctx, 1)
+	logger.L().Error(ctx, "memory export to the local cache failed", zap.String("path", path), zap.Error(err))
+
+	return fmt.Errorf("%w: %w", ErrMemoryExportFailed, err)
 }
 
 // Wait blocks until the background copy completes (or ctx is cancelled).
@@ -233,6 +381,17 @@ func (m *MemfdCache) Wait(ctx context.Context) error {
 	_, err := m.done.WaitWithContext(ctx)
 
 	return err
+}
+
+func (m *MemfdCache) Ready() bool { return m == nil || resolved(m.done) }
+
+func resolved[T any](s *utils.SetOnce[T]) bool {
+	select {
+	case <-s.Done:
+		return true
+	default:
+		return false
+	}
 }
 
 func (m *MemfdCache) ReadAt(b []byte, off int64) (int, error) {
@@ -256,6 +415,10 @@ func (m *MemfdCache) Close() error {
 		m.cancel()
 		<-m.done.Done
 	}
+	if m.cache == nil {
+		// The skip-unchanged copy stopped before it created the cache.
+		return nil
+	}
 
 	return m.cache.Close()
 }
@@ -276,8 +439,15 @@ func (m *MemfdCache) FileSize(ctx context.Context) (int64, error) {
 	return m.cache.FileSize(ctx)
 }
 
-func (m *MemfdCache) BlockSize() int64     { return m.cache.BlockSize() }
-func (m *MemfdCache) Size() (int64, error) { return m.cache.Size() }
+func (m *MemfdCache) BlockSize() int64 { return m.blockSize }
+
+func (m *MemfdCache) Size() (int64, error) {
+	if _, err := m.ready.WaitWithContext(context.Background()); err != nil {
+		return 0, err
+	}
+
+	return m.cache.Size()
+}
 
 // DedupedMemfdCache runs compare+drain on a goroutine; metaOut resolves
 // after compare, reads against the cache block on done until drain finishes.
@@ -456,7 +626,7 @@ func (d *DedupedMemfdCache) runDedup(
 	compareDur := time.Since(compareStart)
 	if err != nil {
 		logSetOnceErr(ctx, "dedup metaOut", metaOut.SetError(err))
-		logSetOnceErr(ctx, "dedup done", d.done.SetError(errors.Join(err, d.releaseMemfd())))
+		logSetOnceErr(ctx, "dedup done", d.done.SetError(exportFailure(ctx, d.outPath, errors.Join(err, d.releaseMemfd()))))
 
 		return
 	}
@@ -504,7 +674,7 @@ func (d *DedupedMemfdCache) runDedup(
 	// wait so a failed or absent swap can't leak the mapping. When no provisional
 	// source is built, buildProvisionalMemfile calls MarkSwapped up front, so this
 	// returns immediately and releases at drain-time like the non-inflight path.
-	logSetOnceErr(ctx, "dedup done", d.done.SetResult(cache, err))
+	logSetOnceErr(ctx, "dedup done", d.done.SetResult(cache, exportFailure(ctx, d.outPath, err)))
 	if d.inflight {
 		select {
 		case <-d.swapped.Done:
@@ -538,6 +708,8 @@ func logSetOnceErr(ctx context.Context, what string, err error) {
 func (d *DedupedMemfdCache) Wait(ctx context.Context) (*Cache, error) {
 	return d.done.WaitWithContext(ctx)
 }
+
+func (d *DedupedMemfdCache) Ready() bool { return d == nil || resolved(d.done) }
 
 // tryInflightRead fills b from the memfd if inflight serving is active and the
 // drain has not yet finished. Returns ok=false to fall back to the drained

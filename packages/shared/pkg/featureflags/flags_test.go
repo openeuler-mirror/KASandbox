@@ -209,3 +209,23 @@ func TestParseLogsReadConfig(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateFlagOverride(t *testing.T) {
+	t.Parallel()
+	require.NoError(t, validateFlagOverride(UseMemFdFlag.Key(), ldvalue.Bool(true)))
+	require.NoError(t, validateFlagOverride(CleanNFSCache.Key(), ldvalue.FromJSONMarshal(map[string]int{"a": 1})))
+	require.ErrorContains(t, validateFlagOverride("use-memfdd", ldvalue.Bool(true)), "unknown flag")
+	require.ErrorContains(t, validateFlagOverride(UseMemFdFlag.Key(), ldvalue.String("true")), "takes a bool")
+	require.ErrorContains(t, validateFlagOverride(MemoryPrefetchMaxFetchWorkers.Key(), ldvalue.Float64(1.5)), "takes an integer")
+	require.ErrorContains(t, validateFlagOverride(ResumePrefetchSourceFlag.Key(), ldvalue.Int(1)), "takes a string")
+}
+
+func TestParseOverrides(t *testing.T) {
+	t.Parallel()
+	want, err := ParseOverrides([]byte(`{"uffd-minor":false}`))
+	require.NoError(t, err)
+	require.Equal(t, ldvalue.Bool(false), want["uffd-minor"])
+	empty, err := ParseOverrides([]byte(" \n"))
+	require.NoError(t, err)
+	require.Empty(t, empty)
+}

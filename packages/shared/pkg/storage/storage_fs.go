@@ -19,6 +19,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
+	"github.com/e2b-dev/infra/packages/shared/pkg/numaspread"
 )
 
 type fsStorage struct {
@@ -149,6 +150,9 @@ func (o *fsObject) StoreFile(ctx context.Context, path string, opts ...PutOption
 		return ft, checksum, err
 	}
 
+	if _, linked := storeFileLink(path, o.path); linked { //nolint:contextcheck // its write-back and warnings outlive the request
+		return nil, [32]byte{}, nil
+	}
 	r, err := os.Open(path)
 	if err != nil {
 		return nil, [32]byte{}, fmt.Errorf("failed to open file %s: %w", path, err)
@@ -161,7 +165,9 @@ func (o *fsObject) StoreFile(ctx context.Context, path string, opts ...PutOption
 	}
 	defer handle.Close()
 
+	unpin := numaspread.Pin(ctx) // on the home node of the sandbox, if ctx names one
 	n, err := io.Copy(handle, r)
+	unpin()
 	if err == nil {
 		logger.L().Debug(ctx, "Stored file to filesystem",
 			zap.String("object", o.path),

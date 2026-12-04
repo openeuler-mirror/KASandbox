@@ -6,7 +6,13 @@ import (
 	"context"
 	"errors"
 	"io/fs"
+	"time"
 
+	"github.com/jellydator/ttlcache/v3"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/block"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/build"
 	"github.com/e2b-dev/infra/packages/shared/pkg/retry"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
@@ -46,9 +52,41 @@ func isRetryableUploadErr(err error) bool {
 		return false // parent cancelled (shutdown)
 	case errors.Is(err, build.ErrDeferredSealFailed):
 		return false // deferred rootfs seal ran once and failed; it never re-runs
+	case errors.Is(err, block.ErrMemoryExportFailed):
+		return false // the memory export ran once and failed; its result is latched
 	default:
 		// Includes per-attempt context.DeadlineExceeded, GCS 401/503, rate
 		// limiting, and unknown errors — all worth retrying within the budget.
 		return true
 	}
+}
+
+// lostExportTTL is how long a build whose memory export failed stays refused, longer than the template cache keeps it.
+const lostExportTTL = 24 * time.Hour
+
+// lostExportsMax bounds the record, reached only with a broken cache disk; the oldest entries go first.
+const lostExportsMax = 4096
+
+// lostExports holds the builds whose memory export into the local cache failed: no copy of their snapshot can be
+// read, so a resume here can only fail. The template stays, as a sandbox a checkpoint resumed from it may use it.
+var lostExports = ttlcache.New[string, struct{}](
+	ttlcache.WithTTL[string, struct{}](lostExportTTL),
+	ttlcache.WithCapacity[string, struct{}](lostExportsMax),
+)
+
+func markLostExport(buildID string, uploadErr error) {
+	if buildID == "" || !errors.Is(uploadErr, block.ErrMemoryExportFailed) {
+		return
+	}
+	lostExports.Set(buildID, struct{}{}, ttlcache.DefaultTTL)
+}
+
+// lostExportRefusal refuses, before any slot is taken, a resume of a build whose memory export failed on this node.
+func lostExportRefusal(sandboxID, buildID string) error {
+	if !lostExports.Has(buildID) { // unlike Get, Has does not extend the entry's TTL
+		return nil
+	}
+
+	return status.Errorf(codes.FailedPrecondition,
+		"sandbox files for '%s' were lost on this node: the memory export of build %s failed", sandboxID, buildID)
 }

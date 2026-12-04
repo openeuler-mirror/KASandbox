@@ -17,6 +17,7 @@ package build
 import (
 	"context"
 	"fmt"
+	"os"
 	"sync"
 	"testing"
 	"time"
@@ -29,6 +30,7 @@ import (
 	"go.opentelemetry.io/otel/metric/noop"
 
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/cfg"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/block"
 	blockmetrics "github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/block/metrics"
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage/header"
@@ -757,4 +759,87 @@ func TestDiffStoreEvictionSkipsUnsealedDeferredDiff(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, ok)
 	assert.True(t, store.isBeingDeleted(deferred.CacheKey()), "sealed deferred diff must be evictable")
+}
+
+//nolint:paralleltest // replaces the package's storeLinkedDiffs
+func TestDiskEvictionSkipsALinkedDiff(t *testing.T) {
+	saved := storeLinkedDiffs
+	storeLinkedDiffs = true
+	t.Cleanup(func() { storeLinkedDiffs = saved })
+	cachePath := t.TempDir()
+	store, err := NewDiffStore(mustParseCfg(t), flagsWithMaxBuildCachePercentage(t, 100), cachePath, time.Hour, time.Hour)
+	require.NoError(t, err)
+	linked := newRootFSDiff(t, cachePath, "build-linked")
+	store.Add(linked)
+	plain := newRootFSDiff(t, cachePath, "build-plain")
+	store.Add(plain)
+	path, err := linked.CachePath(t.Context())
+	require.NoError(t, err)
+	stored := path + ".stored"
+	require.NoError(t, os.Link(path, stored))
+	size, err := linked.FileSize(t.Context())
+	require.NoError(t, err)
+	require.Zero(t, size, "deleting a linked cache file frees nothing")
+	ok, err := store.deleteOldestFromCache(t.Context())
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.False(t, store.isBeingDeleted(linked.CacheKey()), "the oldest frees nothing and is passed over")
+	require.True(t, store.isBeingDeleted(plain.CacheKey()))
+	require.NoError(t, os.Remove(stored))
+	ok, err = store.deleteOldestFromCache(t.Context())
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.True(t, store.isBeingDeleted(linked.CacheKey()), "without the link it is evictable again")
+}
+
+// exportingSource is the cache of a diff whose memory export still runs: FileSize waits for it, here forever.
+type exportingSource struct {
+	block.DiffSource
+}
+
+func (*exportingSource) Ready() bool { return false }
+
+func (*exportingSource) FileSize(ctx context.Context) (int64, error) {
+	<-ctx.Done()
+
+	return 0, ctx.Err()
+}
+
+func TestDiskEvictionSkipsRunningExportsAndUploads(t *testing.T) {
+	cachePath := t.TempDir()
+	store, err := NewDiffStore(mustParseCfg(t), flagsWithMaxBuildCachePercentage(t, 100), cachePath, time.Hour, time.Hour)
+	require.NoError(t, err)
+	exporting := &localDiff{cacheKey: GetDiffStoreKey("build-exporting", Memfile), cache: &exportingSource{}}
+	store.Add(exporting)
+	uploading := newRootFSDiff(t, cachePath, "build-uploading")
+	store.Add(uploading)
+	plain := newRootFSDiff(t, cachePath, "build-plain")
+	store.Add(plain)
+	unpin := PinUploads(uploading.CacheKey())
+	// An eviction that waited for the export would get its size only at the deadline, and then delete it.
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	ok, err := store.deleteOldestFromCache(ctx)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.False(t, store.isBeingDeleted(exporting.CacheKey()), "the eviction waited for a running export")
+	require.False(t, store.isBeingDeleted(uploading.CacheKey()), "an upload still reads it")
+	require.True(t, store.isBeingDeleted(plain.CacheKey()))
+	unpin()
+	unpin()
+	require.False(t, uploadPinned(uploading.CacheKey()), "unpinned once")
+}
+
+func TestScheduledDeleteSparesAnUploadPinnedDiff(t *testing.T) {
+	cachePath := t.TempDir()
+	store, err := NewDiffStore(mustParseCfg(t), flagsWithMaxBuildCachePercentage(t, 100), cachePath, time.Hour, 50*time.Millisecond)
+	require.NoError(t, err)
+	diff := newRootFSDiff(t, cachePath, "build-late-pin")
+	store.Add(diff)
+	store.scheduleDelete(t.Context(), diff.CacheKey(), 1024)
+	unpin := PinUploads(diff.CacheKey(), diff.CacheKey())
+	defer unpin()
+	time.Sleep(300 * time.Millisecond)
+	require.True(t, store.Has(diff), "kept while the upload reads it")
+	require.False(t, store.isBeingDeleted(diff.CacheKey()), "eligible again once unpinned")
 }

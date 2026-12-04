@@ -3,6 +3,8 @@
 package block
 
 import (
+	"context"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -291,5 +293,60 @@ func TestOverlaySwapCache_ClosedSealingPrefersFoldedCache(t *testing.T) {
 	require.Equal(t, fill(blockSize, 0xAA), buf,
 		"pre-swap dirty block must resolve from the folded writable cache, not the base")
 
+	require.NoError(t, o.Close())
+}
+
+type gatedDevice struct {
+	*fakeOriginalDevice
+
+	once    sync.Once
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (g *gatedDevice) ReadAt(ctx context.Context, p []byte, off int64) (int, error) {
+	first := false
+	g.once.Do(func() { first = true })
+	if first {
+		close(g.entered)
+		<-g.release
+	}
+
+	return g.fakeOriginalDevice.ReadAt(ctx, p, off)
+}
+
+func TestOverlayReadAt_WritableCacheSwappedAndClosedMidRead(t *testing.T) {
+	t.Parallel()
+	blockSize := int64(header.PageSize)
+	base := &gatedDevice{
+		fakeOriginalDevice: &fakeOriginalDevice{data: fill(2*blockSize, 0xCC)},
+		entered:            make(chan struct{}),
+		release:            make(chan struct{}),
+	}
+	c0, err := NewCache(2*blockSize, blockSize, t.TempDir()+"/c0", false)
+	require.NoError(t, err)
+	o := NewOverlay(base, c0)
+	_, err = o.WriteAt(fill(blockSize, 0xAA), blockSize)
+	require.NoError(t, err)
+	buf := make([]byte, 2*blockSize)
+	done := make(chan error, 1)
+	go func() {
+		_, rerr := o.ReadAt(t.Context(), buf, 0)
+		done <- rerr
+	}()
+	// The read holds c0 and waits on the base device for block 0.
+	<-base.entered
+	c1, err := NewCache(2*blockSize, blockSize, t.TempDir()+"/c1", false)
+	require.NoError(t, err)
+	_, err = o.SwapCache(c1)
+	require.NoError(t, err)
+	detached, err := o.FoldSealing()
+	require.NoError(t, err)
+	require.Same(t, c0, detached)
+	require.NoError(t, detached.Close())
+	close(base.release)
+	require.NoError(t, <-done)
+	require.Equal(t, fill(blockSize, 0xCC), buf[:blockSize], "block 0 from the base device")
+	require.Equal(t, fill(blockSize, 0xAA), buf[blockSize:], "block 1 from the folded writable cache")
 	require.NoError(t, o.Close())
 }

@@ -14,6 +14,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 	"go.uber.org/zap"
 
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/bgwork"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/block"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/nbd"
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
@@ -36,8 +37,22 @@ type NBDProvider struct {
 	cachePath string
 	sealGen   atomic.Int64
 
-	finishedOperations chan struct{}
+	// finishedOperations carries the error of flushing the device to the cache once it is released.
+	finishedOperations chan error
 	devicePool         *nbd.DevicePool
+	// exitWait waits for FC to exit, so the device is not returned and reused while the old FC still has it open.
+	exitWait func(context.Context)
+}
+
+// SetExitWait sets the FC exit gate to wait for before the device is disconnected and returned.
+func (o *NBDProvider) SetExitWait(wait func(context.Context)) {
+	o.exitWait = wait
+}
+
+func (o *NBDProvider) waitFCExit(ctx context.Context) {
+	if o.exitWait != nil {
+		o.exitWait(ctx)
+	}
 }
 
 func NewNBDProvider(ctx context.Context, rootfs block.ReadonlyDevice, cachePath string, devicePool *nbd.DevicePool, featureFlags *featureflags.Client) (Provider, error) {
@@ -62,7 +77,7 @@ func NewNBDProvider(ctx context.Context, rootfs block.ReadonlyDevice, cachePath 
 		overlay:            overlay,
 		featureFlags:       featureFlags,
 		ready:              utils.NewSetOnce[string](),
-		finishedOperations: make(chan struct{}, 1),
+		finishedOperations: make(chan error, 1),
 		blockSize:          blockSize,
 		cachePath:          cachePath,
 		devicePool:         devicePool,
@@ -101,7 +116,15 @@ func (o *NBDProvider) ejectAndStopSandbox(
 	}()
 
 	select {
-	case <-o.finishedOperations:
+	case flushErr := <-o.finishedOperations:
+		if flushErr != nil {
+			// The cache lacks writes the guest was told had completed: a diff of it would silently lose them.
+			if closeErr := cache.Close(); closeErr != nil {
+				logger.L().Warn(ctx, "error closing cache", zap.Error(closeErr))
+			}
+
+			return nil, fmt.Errorf("rootfs not flushed, not exporting it: %w", flushErr)
+		}
 	case <-ctx.Done():
 		// Close the cache to avoid leaking the mmaped memory. Log an error
 		// if that failed
@@ -242,17 +265,46 @@ func (o *NBDProvider) Close(ctx context.Context) error {
 
 	var errs []error
 
-	err := o.sync(ctx)
+	async := nbd.AsyncTeardown()
+	var err error
+	if async && nbd.SkipFlushBuf() {
+		// Wait for Open first, as o.sync does through Path: the teardown reads the device fields Open writes, so a
+		// close alongside Open could tear the device down twice, or leave the one Open connects in use.
+		if _, err = o.Path(); err == nil {
+			err = o.mnt.SyncDevice(ctx)
+		}
+	} else {
+		err = o.sync(ctx)
+	}
+	flushErr := err
 	if err != nil {
 		errs = append(errs, fmt.Errorf("error flushing cow device: %w", err))
 	}
 
-	err = o.mnt.Close(ctx)
+	if async {
+		// The export depends only on the detached cache: go on once the device is quiesced and tear it down below.
+		err = o.mnt.Quiesce(ctx)
+	} else {
+		o.waitFCExit(ctx)
+		err = o.mnt.Close(ctx)
+	}
 	if err != nil {
 		errs = append(errs, fmt.Errorf("error closing overlay mount: %w", err))
 	}
 
-	o.finishedOperations <- struct{}{}
+	o.finishedOperations <- flushErr
+	if async {
+		done := bgwork.Track(bgwork.NBDTeardown)
+		go func() {
+			defer done()
+			ctx := context.WithoutCancel(ctx)
+			o.mnt.SendDisconnect(ctx)
+			o.waitFCExit(ctx)
+			if err := o.mnt.Teardown(ctx); err != nil {
+				logger.L().Warn(ctx, "background nbd teardown failed", zap.Uint32("device_index", o.mnt.DeviceIndex()), zap.Error(err))
+			}
+		}()
+	}
 
 	err = o.overlay.Close()
 	if err != nil {

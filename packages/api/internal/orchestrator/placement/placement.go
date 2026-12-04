@@ -2,6 +2,8 @@ package placement
 
 import (
 	"context"
+	"math/rand/v2"
+	"time"
 
 	"go.opentelemetry.io/otel"
 	"go.uber.org/zap"
@@ -70,6 +72,7 @@ func placeSandbox(
 	defer span.End()
 
 	nodesExcluded := make(map[string]struct{})
+	var refused refusalRound
 	var err error
 
 	var node *nodemanager.Node
@@ -141,8 +144,16 @@ func placeSandbox(
 				return failed(NoNodesAvailableError{})
 			}
 
-			node, err = algorithm.chooseNode(ctx, clusterNodes, nodesExcluded, nodemanager.SandboxResources{CPUs: sbxRequest.GetSandbox().GetVcpu(), MiBMemory: sbxRequest.GetSandbox().GetRamMb()}, cpu, features, labelFilteringEnabled, requiredLabels)
+			node, err = algorithm.chooseNode(ctx, clusterNodes, refused.excluded(nodesExcluded), nodemanager.SandboxResources{CPUs: sbxRequest.GetSandbox().GetVcpu(), MiBMemory: sbxRequest.GetSandbox().GetRamMb()}, cpu, features, labelFilteringEnabled, requiredLabels)
 			if err != nil {
+				// The nodes left cannot take it, but some that refused might.
+				if refused.pending() {
+					if !refused.backoff(ctx) {
+						return deadline()
+					}
+
+					continue
+				}
 				// A create was already attempted: its error explains the failure
 				// better than the empty candidate set it caused.
 				if lastCreateErr != nil {
@@ -199,6 +210,7 @@ func placeSandbox(
 		switch statusCode {
 		case codes.ResourceExhausted:
 			refusals++
+			refused.add(failedNode.ID)
 			failedNode.PlacementMetrics.Skip(sbxRequest.GetSandbox().GetSandboxId())
 			logger.L().Warn(ctx, "Node exhausted, trying another node", logger.WithSandboxID(sbxRequest.GetSandbox().GetSandboxId()), logger.WithNodeID(failedNode.ID), zap.Error(utils.UnwrapGRPCError(err)))
 		default:
@@ -216,6 +228,61 @@ func placeSandbox(
 	}
 
 	return failed(SandboxCreateError{Attempts: attempt, LastErr: lastCreateErr})
+}
+
+var (
+	refusalBackoffBase = 100 * time.Millisecond
+	refusalBackoffMax  = 2 * time.Second
+)
+
+// refusalRound keeps the nodes that refused a create with ResourceExhausted out of the request's next choices
+// until every node left has refused, then backs off: a node that refuses fast would otherwise be chosen again and again.
+type refusalRound struct {
+	refused map[string]struct{}
+	rounds  int
+}
+
+func (r *refusalRound) add(nodeID string) {
+	if r.refused == nil {
+		r.refused = make(map[string]struct{})
+	}
+	r.refused[nodeID] = struct{}{}
+}
+
+func (r *refusalRound) excluded(hard map[string]struct{}) map[string]struct{} {
+	if len(r.refused) == 0 {
+		return hard
+	}
+	all := make(map[string]struct{}, len(hard)+len(r.refused))
+	for id := range hard {
+		all[id] = struct{}{}
+	}
+	for id := range r.refused {
+		all[id] = struct{}{}
+	}
+
+	return all
+}
+
+func (r *refusalRound) pending() bool { return len(r.refused) > 0 }
+
+// backoff ends the round after a jittered wait; it returns false when ctx ends first.
+func (r *refusalRound) backoff(ctx context.Context) bool {
+	d := refusalBackoffMax
+	if r.rounds < 16 {
+		d = min(refusalBackoffBase<<r.rounds, refusalBackoffMax)
+	}
+	r.rounds++
+	r.refused = nil
+	d = d/2 + rand.N(d/2+1)
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
 }
 
 // logSandboxCreateRequest 分层打印 SandboxCreateRequest 的所有字段

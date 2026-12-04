@@ -4,11 +4,16 @@ package userfaultfd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/block"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage/header"
 )
+
+// ErrPrefaultBusy reports a prefault not tried, nothing installed: a writer holds or wants settleRequests. The caller
+// waits for it without the slots it holds (WaitSettled), which waiting here would keep from every other sandbox.
+var ErrPrefaultBusy = errors.New("prefault deferred: sandbox memory is being settled")
 
 // Prefault proactively copies a page to guest memory at the given offset
 // to speed up sandbox starts. EEXIST (already mapped) is handled gracefully;
@@ -43,7 +48,12 @@ func (u *Userfaultfd) Prefault(ctx context.Context, offset int64, data []byte) (
 		(*h)(0, faultPhaseBeforePrefaultRLock)
 	}
 
-	u.settleRequests.RLock()
+	// Not RLock: a prefault must neither hold off Close nor keep its caller's slots while a writer runs.
+	if !u.settleRequests.TryRLock() {
+		record = false
+
+		return false, ErrPrefaultBusy
+	}
 	defer u.settleRequests.RUnlock()
 
 	// Close() sets closed under Lock(). Seeing it here under RLock means the
@@ -138,12 +148,34 @@ func (u *Userfaultfd) Prefault(ctx context.Context, offset int64, data []byte) (
 	return installed, nil
 }
 
+// WaitSettled returns once no writer holds or waits for settleRequests, holding nothing afterwards.
+func (u *Userfaultfd) WaitSettled() {
+	u.settleRequests.RLock()
+	u.settleRequests.RUnlock()
+}
+
 // directDataSource wraps a single page's bytes; off is ignored because the
 // caller hands us exactly the page contents.
 type directDataSource struct {
 	data []byte
 }
 
-func (d directDataSource) ReadAt(_ context.Context, p []byte, _ int64) (int, error) {
-	return copy(p, d.data), nil
+// ReadAt recovers a memory fault: d.data is often a view of a cache file mapping.
+func (d directDataSource) ReadAt(ctx context.Context, p []byte, _ int64) (n int, err error) {
+	err = block.RunFaultSafe(ctx, func() error {
+		n = copy(p, d.data)
+
+		return nil
+	})
+
+	return n, err
+}
+
+// Slice hands the page bytes over as-is, so prefaults skip the scratch copy.
+func (d directDataSource) Slice(_ context.Context, _, length int64) ([]byte, error) {
+	if int64(len(d.data)) < length {
+		return nil, fmt.Errorf("short page data: got %d, want %d", len(d.data), length)
+	}
+
+	return d.data[:length], nil
 }

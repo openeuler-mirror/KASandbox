@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"log"
 	"os"
 	"strings"
 
@@ -61,6 +62,22 @@ func applyTestFlagOverrides() {
 	overrideBool("E2B_FF_PAUSE_WAIT_PREFETCH_READY", featureflags.PauseWaitPrefetchReadyFlag)
 	if src := os.Getenv("E2B_FF_RESUME_PREFETCH_SOURCE"); src != "" {
 		featureflags.OverrideStringFlag(featureflags.ResumePrefetchSourceFlag, src)
+	}
+	// E2B_FF_OVERRIDES, a JSON object of flag key to value, is applied last.
+	if raw := os.Getenv("E2B_FF_OVERRIDES"); raw != "" {
+		overrides, err := featureflags.ParseOverrides([]byte(raw))
+		if err != nil {
+			log.Fatalf("invalid E2B_FF_OVERRIDES: %v", err)
+		}
+		if !featureflags.OverridesApply() {
+			log.Printf("E2B_FF_OVERRIDES ignored: LAUNCH_DARKLY_API_KEY is set")
+
+			return
+		}
+		for key, value := range overrides {
+			featureflags.OverrideFlagByKey(key, value)
+			log.Printf("feature flag override: %s=%s", key, value.JSONString())
+		}
 	}
 }
 

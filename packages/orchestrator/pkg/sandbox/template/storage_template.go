@@ -65,12 +65,20 @@ func newTemplateFromStorage(
 	localSnapfile File,
 	localMetafile File,
 	durableMemfileHeader *utils.SetOnce[*header.Header],
+	// localFiles, if non-nil the cache directory of localSnapfile and localMetafile, is taken over by a template of the build.
+	localFiles *storage.CachePaths,
 ) (*storageTemplate, error) {
-	paths, err := storage.Paths{
-		BuildID: buildId,
-	}.Cache(config.StorageConfig)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create cache paths: %w", err)
+	var paths storage.CachePaths
+	if localFiles != nil && localFiles.BuildID == buildId {
+		paths = *localFiles
+	} else {
+		var err error
+		paths, err = storage.Paths{
+			BuildID: buildId,
+		}.Cache(config.StorageConfig)
+		if err != nil {
+			return nil, fmt.Errorf("failed to create cache paths: %w", err)
+		}
 	}
 
 	return &storageTemplate{
@@ -392,7 +400,7 @@ func (t *storageTemplate) UpdateMetadata(meta metadata.Template) error {
 		return fmt.Errorf("failed to get metafile: %w", err)
 	}
 
-	if err := meta.ReplaceFile(metafile.Path()); err != nil {
+	if err := meta.ReplaceCacheFile(metafile.Path()); err != nil {
 		return err
 	}
 	// Durable metafile now carries Prefetch (or intentionally lacks it); drop

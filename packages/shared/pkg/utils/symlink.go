@@ -2,11 +2,13 @@ package utils
 
 import (
 	"os"
+	"syscall"
 )
 
 func SymlinkForce(oldname, newname string) error {
-	// Ignore error if the symlink does not exist
-	_ = os.Remove(newname)
+	// Ignore error if the symlink does not exist. Not os.Remove: it follows a failed unlink (ENOENT included) with
+	// an rmdir, taking the parent directory lock a second time.
+	_ = syscall.Unlink(newname)
 
 	return os.Symlink(oldname, newname)
 }

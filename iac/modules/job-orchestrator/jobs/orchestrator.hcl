@@ -56,6 +56,13 @@ job "orchestrator-${latest_orchestrator_job_id}" {
     task "start" {
       driver = "raw_exec"
 
+      # The graceful stop sleeps 15 s, drains the sandboxes, then waits for the
+      # snapshot uploads still in flight: a paused sandbox's snapshot may only
+      # be in the node's cache, which the next start empties. Nomad's default
+      # 5 s kills the process in the middle of that. The client's
+      # max_kill_timeout (default 30 s) must allow this value too.
+      kill_timeout = "3m"
+
       restart {
         attempts = 0
       }

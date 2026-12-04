@@ -218,8 +218,8 @@ func (pb *OptimizeBuilder) collectMemoryPrefetchMapping(
 		allPrefetchData = append(allPrefetchData, prefetchData)
 	}
 
-	// Compute intersection with average order across all runs
-	commonEntries := computeCommonPrefetchEntries(allPrefetchData)
+	// Compute the union with average order across all runs
+	commonEntries := mergePrefetchEntries(allPrefetchData)
 
 	if len(commonEntries) == 0 {
 		pb.logger.Debug(ctx, "no common blocks found for prefetch mapping")

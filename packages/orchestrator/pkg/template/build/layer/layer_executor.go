@@ -304,6 +304,7 @@ func (lb *LayerExecutor) UploadSnapshot(
 		snapshot.RootfsDiffHeader,
 		snapshot.Snapfile,
 		snapshot.Metafile,
+		snapshot.Files,
 		snapshot.MemorySnapshot.Diff,
 		snapshot.RootfsDiff,
 		snapshot.MemorySnapshot.ProvisionalDiffHeader,

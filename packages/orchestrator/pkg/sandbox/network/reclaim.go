@@ -3,7 +3,13 @@
 package network
 
 import (
+	"context"
 	"fmt"
+	"sync"
+
+	"go.uber.org/zap"
+
+	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 )
 
 // ReclaimLeakedSlots tears down network namespaces and slots left over from a
@@ -20,7 +26,7 @@ func ReclaimLeakedSlots(netnsDir string, config Config, egressProxy EgressProxy)
 		failures = append(failures, err)
 	}
 
-	reclaimed := 0
+	leaked := make([]*Slot, 0, len(slots))
 	for _, idx := range slots {
 		slot, err := NewSlot(fmt.Sprintf("startup-reclaim-%d", idx), idx, config, egressProxy)
 		if err != nil {
@@ -29,14 +35,56 @@ func ReclaimLeakedSlots(netnsDir string, config Config, egressProxy EgressProxy)
 			continue
 		}
 
-		if err := slot.RemoveNetwork(); err != nil {
-			failures = append(failures, fmt.Errorf("failed to remove network slot %d: %w", idx, err))
-
-			continue
-		}
-
-		reclaimed++
+		leaked = append(leaked, slot)
 	}
+	reclaimed, removeFailures := removeLeakedSlots(leaked, DeleteSlotsHostRules, (*Slot).removeNetwork)
+
+	return reclaimed, append(failures, removeFailures...)
+}
+
+// removeLeakedSlots tears down leaked slots as Pool.Close does: all their host rules with one iptables-restore per
+// table, since each iptables -D rewrites the whole table under the xtables lock, then the rest in parallel.
+func removeLeakedSlots(
+	slots []*Slot,
+	deleteRules func([]*Slot) error,
+	remove func(slot *Slot, deleteHostRules bool) error,
+) (int, []error) {
+	if len(slots) == 0 {
+		return 0, nil
+	}
+	deleteHostRules := false
+	if err := deleteRules(slots); err != nil {
+		deleteHostRules = true
+		logger.L().Warn(context.Background(), "startup reclaim: batch delete of host iptables rules failed, deleting them per slot",
+			zap.Int("slots", len(slots)), zap.Error(err))
+	}
+	var (
+		mu        sync.Mutex
+		wg        sync.WaitGroup
+		reclaimed int
+		failures  []error
+	)
+	queue := make(chan *Slot)
+	for range closeCleanupWorkers {
+		wg.Go(func() {
+			for slot := range queue {
+				err := remove(slot, deleteHostRules)
+				mu.Lock()
+				if err != nil {
+					failures = append(failures, fmt.Errorf("failed to remove network slot %d: %w", slot.Idx, err))
+				} else {
+					reclaimed++
+				}
+				mu.Unlock()
+			}
+		})
+	}
+
+	for _, slot := range slots {
+		queue <- slot
+	}
+	close(queue)
+	wg.Wait()
 
 	return reclaimed, failures
 }

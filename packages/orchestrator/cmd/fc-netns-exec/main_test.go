@@ -6,6 +6,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"syscall"
 	"testing"
 
@@ -120,5 +122,66 @@ func runPrepareVMChild(t *testing.T) {
 	kernelDst := filepath.Join(sandboxDir, "kernel", "vmlinux.bin")
 	if target, err := os.Readlink(kernelDst); err != nil || target != kernelSrc {
 		t.Fatalf("kernel link: target=%q err=%v", target, err)
+	}
+}
+
+const enterMountNSChildEnv = "FC_NETNS_EXEC_TEST_ENTER_MNTNS_CHILD"
+
+// TestEnterMountNS runs in a child with its own mount namespace, which enters the parent's and copies it.
+func TestEnterMountNS(t *testing.T) {
+	if target := os.Getenv(enterMountNSChildEnv); target != "" {
+		if target != "probe" {
+			runEnterMountNSChild(t, target)
+		}
+
+		return
+	}
+	probe := exec.Command("/proc/self/exe", "-test.run=^TestEnterMountNS$")
+	probe.Env = append(os.Environ(), enterMountNSChildEnv+"=probe")
+	probe.SysProcAttr = &syscall.SysProcAttr{Unshareflags: unix.CLONE_NEWNS}
+	if err := probe.Run(); err != nil {
+		t.Skipf("cannot create mount namespace: %v", err)
+	}
+	cmd := exec.Command("/proc/self/exe", "-test.run=^TestEnterMountNS$", "-test.v")
+	cmd.Env = append(os.Environ(), enterMountNSChildEnv+"=/proc/"+strconv.Itoa(os.Getpid())+"/ns/mnt")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Unshareflags: unix.CLONE_NEWNS}
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("child failed: %v", err)
+	}
+}
+
+func runEnterMountNSChild(t *testing.T, target string) {
+	// Never unlocked, so the runtime destroys the thread with its changed namespaces.
+	runtime.LockOSThread()
+	ino := func(path string) uint64 {
+		var st unix.Stat_t
+		if err := unix.Stat(path, &st); err != nil {
+			t.Fatalf("stat %s: %v", path, err)
+		}
+
+		return st.Ino
+	}
+	before, want := ino("/proc/thread-self/ns/mnt"), ino(target)
+	if before == want {
+		t.Fatalf("child already shares the target mount namespace %d", want)
+	}
+	if err := enterMountNS(target); err != nil {
+		t.Fatalf("enterMountNS: %v", err)
+	}
+	if got := ino("/proc/thread-self/ns/mnt"); got == before || got == want {
+		t.Fatalf("thread mount namespace %d, want a new copy (child %d, target %d)", got, before, want)
+	}
+	if _, err := os.Getwd(); err != nil {
+		t.Fatalf("getwd after entering the mount namespace: %v", err)
+	}
+}
+
+func TestEnterMountNSMissingPath(t *testing.T) {
+	// enterMountNS unshares this thread's fs_struct; locked, the thread ends with the test.
+	runtime.LockOSThread()
+	if err := enterMountNS("/nonexistent/ns/mnt"); err == nil {
+		t.Fatal("expected an error for a missing mount namespace path")
 	}
 }

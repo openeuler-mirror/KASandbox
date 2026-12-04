@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"path/filepath"
 
 	"github.com/containernetworking/plugins/pkg/ns"
 	"github.com/vishvananda/netlink"
@@ -33,19 +32,35 @@ func (s *Slot) FlushConntrack(ctx context.Context) error {
 	))
 	defer span.End()
 
-	return errors.Join(s.flushNamespaceConntrack(), s.deleteHostConntrack())
+	return errors.Join(s.flushNamespaceConntrack(ctx, false), s.deleteHostConntrack())
+}
+
+// FlushNamespaceConntrack empties the slot namespace's conntrack table before a deny-egress throwaway runs: the deny
+// chain accepts replies of tracked connections, and the slot may still track those of the sandbox it was copied from.
+func (s *Slot) FlushNamespaceConntrack(ctx context.Context) error {
+	_, span := tracer.Start(ctx, "slot-namespace-conntrack-flush", trace.WithAttributes(
+		attribute.String("namespace_id", s.NamespaceID()),
+	))
+	defer span.End()
+
+	return s.flushNamespaceConntrack(ctx, true)
 }
 
 // flushNamespaceConntrack empties the table inside the sandbox's namespace,
-// which tracks nothing but this sandbox's flows.
-func (s *Slot) flushNamespaceConntrack() error {
-	n, err := ns.GetNS(filepath.Join(NetNamespacesDir, s.NamespaceID()))
+// which tracks nothing but this sandbox's flows. viaFirewall sends the request over the slot firewall's sticky
+// connection when E2B_FW_STICKY_CONN allows it.
+func (s *Slot) flushNamespaceConntrack(ctx context.Context, viaFirewall bool) error {
+	n, err := ns.GetNS(s.NamespacePath())
 	if err != nil {
 		return fmt.Errorf("failed to get slot network namespace '%s': %w", s.NamespaceID(), err)
 	}
 	defer n.Close()
 
 	err = n.Do(func(_ ns.NetNS) error {
+		if viaFirewall && s.Firewall != nil && s.Firewall.flushConntrack(ctx) {
+			return nil
+		}
+
 		// netlink opens a socket per request as long as the package handle
 		// owns none, so this lands in the namespace this callback runs in
 		// rather than in the host's.

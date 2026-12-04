@@ -15,6 +15,56 @@ import (
 )
 
 func (u *Upload) runV3(ctx context.Context) error {
+	eg, egCtx := errgroup.WithContext(ctx)
+	eg.Go(func() error {
+		return u.runV3Bodies(egCtx)
+	})
+	eg.Go(func() error {
+		return uploadBlobWithMetrics(egCtx, u.store, u.paths.Metadata(), u.snap.Metafile.Path(), uploadFileMeta, storage.WithMetadata(u.objectMetadata))
+	})
+	if err := eg.Wait(); err != nil {
+		return err
+	}
+
+	// Body uploads done; headers must be ready by now (the per-file Goroutines
+	// above already Wait-ed). Wait() is a fast lookup here.
+	memfileDiffHeader, err := u.snap.MemorySnapshot.DiffHeader.WaitWithContext(ctx)
+	if err != nil {
+		return fmt.Errorf("wait memfile diff header: %w", err)
+	}
+	rootfsDiffHeader, err := u.snap.RootfsDiffHeader.WaitWithContext(ctx)
+	if err != nil {
+		return fmt.Errorf("wait rootfs diff header: %w", err)
+	}
+
+	if memfileDiffHeader != nil {
+		if err := u.appendAncestorBuilds(ctx, nil, memfileDiffHeader.Mapping, build.Memfile); err != nil {
+			return err
+		}
+	}
+	if h := finalizeV3(memfileDiffHeader); h != nil {
+		if err := u.publish(ctx, build.Memfile, h); err != nil {
+			return err
+		}
+	}
+
+	if rootfsDiffHeader != nil {
+		if err := u.appendAncestorBuilds(ctx, nil, rootfsDiffHeader.Mapping, build.Rootfs); err != nil {
+			return err
+		}
+	}
+	if h := finalizeV3(rootfsDiffHeader); h != nil {
+		if err := u.publish(ctx, build.Rootfs, h); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// runV3Bodies uploads everything of the V3 layout except the metadata object.
+func (u *Upload) runV3Bodies(ctx context.Context) error {
+	ctx = u.snap.numaHome.With(ctx)
 	memfilePath, err := u.snap.MemorySnapshot.Diff.CachePath(ctx)
 	if err != nil {
 		return fmt.Errorf("error getting memfile diff path: %w", err)
@@ -123,48 +173,7 @@ func (u *Upload) runV3(ctx context.Context) error {
 		return uploadBlobWithMetrics(egCtx, u.store, u.paths.Snapfile(), u.snap.Snapfile.Path(), uploadFileSnap, meta)
 	})
 
-	eg.Go(func() error {
-		return uploadBlobWithMetrics(egCtx, u.store, u.paths.Metadata(), u.snap.Metafile.Path(), uploadFileMeta, meta)
-	})
-
-	if err := eg.Wait(); err != nil {
-		return err
-	}
-
-	// Body uploads done; headers must be ready by now (the per-file Goroutines
-	// above already Wait-ed). Wait() is a fast lookup here.
-	memfileDiffHeader, err := u.snap.MemorySnapshot.DiffHeader.WaitWithContext(ctx)
-	if err != nil {
-		return fmt.Errorf("wait memfile diff header: %w", err)
-	}
-	rootfsDiffHeader, err := u.snap.RootfsDiffHeader.WaitWithContext(ctx)
-	if err != nil {
-		return fmt.Errorf("wait rootfs diff header: %w", err)
-	}
-
-	if memfileDiffHeader != nil {
-		if err := u.appendAncestorBuilds(ctx, nil, memfileDiffHeader.Mapping, build.Memfile); err != nil {
-			return err
-		}
-	}
-	if h := finalizeV3(memfileDiffHeader); h != nil {
-		if err := u.publish(ctx, build.Memfile, h); err != nil {
-			return err
-		}
-	}
-
-	if rootfsDiffHeader != nil {
-		if err := u.appendAncestorBuilds(ctx, nil, rootfsDiffHeader.Mapping, build.Rootfs); err != nil {
-			return err
-		}
-	}
-	if h := finalizeV3(rootfsDiffHeader); h != nil {
-		if err := u.publish(ctx, build.Rootfs, h); err != nil {
-			return err
-		}
-	}
-
-	return nil
+	return eg.Wait()
 }
 
 // finalizeV3 returns a shallow copy of src with IncompletePendingUpload cleared,

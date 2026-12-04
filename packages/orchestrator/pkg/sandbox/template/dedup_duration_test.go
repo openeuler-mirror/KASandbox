@@ -96,7 +96,7 @@ func (dedupTestDevice) Close() error                        { return nil }
 func residentTemplate(t *testing.T, c *Cache, buildID string, memfile dedupTestDevice) {
 	t.Helper()
 
-	tmpl, err := newTemplateFromStorage(c.config.BuilderConfig, buildID, nil, nil, nil, blockmetrics.Metrics{}, nil, nil, nil)
+	tmpl, err := newTemplateFromStorage(c.config.BuilderConfig, buildID, nil, nil, nil, blockmetrics.Metrics{}, nil, nil, nil, nil)
 	require.NoError(t, err)
 	require.NoError(t, tmpl.memfile.SetValue(memfile))
 	c.cache.Set(tmpl.Files().CacheKey(), tmpl, ttlcache.DefaultTTL)
@@ -123,7 +123,7 @@ func TestAddSnapshot_RecordsDedupDurationAtSwap(t *testing.T) {
 	createdAt := time.Now().Add(-50 * time.Millisecond)
 	err := c.AddSnapshot(t.Context(), buildID,
 		dedupedFuture, resolvedHeader(mustHeader(t, uuid.New())),
-		nil, nil,
+		nil, nil, nil,
 		&build.NoDiff{}, &build.NoDiff{},
 		provisionalHdr, &build.NoDiff{},
 		createdAt,
@@ -165,7 +165,7 @@ func TestAddSnapshot_NoDedupDurationWithoutProvisional(t *testing.T) {
 
 	err := c.AddSnapshot(t.Context(), buildID,
 		resolvedHeader(mustHeader(t, uuid.New())), resolvedHeader(mustHeader(t, uuid.New())),
-		nil, nil,
+		nil, nil, nil,
 		&build.NoDiff{}, &build.NoDiff{},
 		nil, nil,
 		time.Time{},

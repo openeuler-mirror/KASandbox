@@ -3,8 +3,11 @@
 package server
 
 import (
+	"context"
+	"math/rand/v2"
 	"net"
 	"reflect"
+	"sync"
 	"testing"
 	"time"
 
@@ -17,11 +20,13 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/fc"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/network"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/service"
 	"github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator"
 	"github.com/e2b-dev/infra/packages/shared/pkg/id"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
+	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
 )
 
 var (
@@ -274,4 +279,105 @@ func TestRecordExecutionDuration(t *testing.T) {
 		string(sandbox.StopReasonCrashed):       1,
 	}, got)
 	assert.Equal(t, time.Minute.Milliseconds(), sum[string(sandbox.StopReasonKilled)])
+}
+
+//nolint:paralleltest // replaces package switches
+func TestSlotsAreConserved(t *testing.T) {
+	savedScope := snapshotSlotScopeVM
+	savedAdmission, savedResumeWait := checkpointAdmissionWait, checkpointResumeSlotWait
+	t.Cleanup(func() {
+		snapshotSlotScopeVM = savedScope
+		checkpointAdmissionWait, checkpointResumeSlotWait = savedAdmission, savedResumeWait
+	})
+	checkpointAdmissionWait, checkpointResumeSlotWait = 20*time.Millisecond, 20*time.Millisecond
+	for _, scope := range []string{startingScopeCreate, startingScopeVM} {
+		for _, scopeVM := range []bool{false, true} {
+			snapshotSlotScopeVM = scopeVM
+			starting := utils.Must(utils.NewFIFOAdjustableSemaphore(3))
+			inflight := utils.Must(utils.NewFIFOAdjustableSemaphore(4))
+			s := &Server{info: &service.ServiceInfo{}, startingSandboxes: starting, inflightCreates: inflight, startingScope: scope}
+			var wg sync.WaitGroup
+			for g := range 16 {
+				wg.Go(func() {
+					r := rand.New(rand.NewPCG(uint64(g), 7))
+					for range 40 {
+						runRandomStart(s, r)
+					}
+				})
+			}
+			wg.Wait()
+			require.True(t, starting.TryAcquire(3), "starting slots, scope %s, snapshot scope vm %v", scope, scopeVM)
+			require.True(t, inflight.TryAcquire(4), "in-flight slots, scope %s, snapshot scope vm %v", scope, scopeVM)
+		}
+	}
+}
+
+func runRandomStart(s *Server, r *rand.Rand) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(r.IntN(40))*time.Millisecond)
+	defer cancel()
+	work := func() { time.Sleep(time.Duration(r.IntN(3)) * time.Millisecond) }
+	switch r.IntN(4) {
+	case 0, 1: // a create, from a template or a snapshot
+		ctx, release, err := s.acquireCreateSlots(ctx, r.IntN(2) == 0)
+		if err != nil {
+			return
+		}
+		resumeLikeFirecracker(ctx, r, work)
+		release()
+	case 2: // a checkpoint: admission, then the resume of the new VM
+		ctx, inPlace, release, err := s.checkpointStartSlot(ctx, r.IntN(4) == 0)
+		if err != nil {
+			return
+		}
+		if !inPlace && s.checkpointSlotAtResume() {
+			var resumeRelease func()
+			ctx, resumeRelease, err = s.checkpointResumeSlot(ctx, &orchestrator.SandboxCheckpointRequest{SandboxId: "sbx"})
+			if err == nil {
+				resumeLikeFirecracker(ctx, r, work)
+				resumeRelease()
+			}
+		} else {
+			resumeLikeFirecracker(ctx, r, work)
+		}
+		release()
+	default: // a starting slot taken alone, as the prefetch harvest takes it
+		if err := s.waitForAcquire(ctx); err != nil {
+			return
+		}
+		work()
+		s.startingSandboxes.Release(1)
+	}
+}
+
+// resumeLikeFirecracker leaves the restore gate of ctx as fc.Process.Resume does.
+func resumeLikeFirecracker(ctx context.Context, r *rand.Rand, work func()) {
+	gate := fc.RestoreGateFrom(ctx)
+	if gate == nil {
+		work()
+
+		return
+	}
+	work()
+	if r.IntN(2) == 0 {
+		gate.Leave() // the VM runs; the envd wait goes on without the slot
+	}
+	work()
+}
+
+//nolint:paralleltest // shares the package's upload tracking
+func TestPausedExportIsTrackedUntilItsUploadEnds(t *testing.T) {
+	calls := 0
+	a := trackPausedExport("build-pending-a", func() { calls++ })
+	b := trackPausedExport("build-pending-b", func() {})
+	require.Subset(t, pendingUploads(), []string{"build-pending-a", "build-pending-b"})
+	expeditePausedExport("build-pending-a")
+	expeditePausedExport("build-other")
+	require.Equal(t, 1, calls)
+	a()
+	expeditePausedExport("build-pending-a")
+	require.Equal(t, 1, calls, "forgotten once the upload ended")
+	require.NotContains(t, pendingUploads(), "build-pending-a")
+	require.Contains(t, pendingUploads(), "build-pending-b")
+	b()
+	require.NotContains(t, pendingUploads(), "build-pending-b")
 }

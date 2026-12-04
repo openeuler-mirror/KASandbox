@@ -26,6 +26,8 @@ const archARM64 = "arm64"
 
 type apiClient struct {
 	client *client.Firecracker
+	// trackDirtyPages is decided per VM, by its Firecracker binary.
+	trackDirtyPages bool
 }
 
 func newApiClient(socketPath string) *apiClient {
@@ -99,7 +101,7 @@ func (c *apiClient) loadSnapshotWithBackend(
 		Context: ctx,
 		Body: &models.SnapshotLoadParams{
 			ResumeVM:            false,
-			EnableDiffSnapshots: trackDirtyPagesEnabled,
+			EnableDiffSnapshots: c.trackDirtyPages,
 			MemBackend:          backend,
 			SnapshotPath:        &snapfilePath,
 		},
@@ -414,7 +416,7 @@ func (c *apiClient) setMachineConfig(
 	// We use runtime.GOARCH (not TARGET_ARCH) because the orchestrator binary
 	// always runs on the same architecture as Firecracker.
 	smt := runtime.GOARCH != archARM64
-	trackDirtyPages := trackDirtyPagesEnabled
+	trackDirtyPages := c.trackDirtyPages
 	machineConfig := &models.MachineConfiguration{
 		VcpuCount:       &vCPUCount,
 		MemSizeMib:      &memoryMB,

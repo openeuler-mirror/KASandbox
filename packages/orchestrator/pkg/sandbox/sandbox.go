@@ -6,8 +6,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"net/http"
+	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -44,10 +47,12 @@ import (
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/scheduling"
 	buildenvd "github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/core/envd"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/metadata"
+	"github.com/e2b-dev/infra/packages/shared/pkg/fallback"
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	"github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	sbxlogger "github.com/e2b-dev/infra/packages/shared/pkg/logger/sandbox"
+	"github.com/e2b-dev/infra/packages/shared/pkg/numaspread"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage/header"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
@@ -417,6 +422,8 @@ type Sandbox struct {
 	// afterwards (see UseSyncWP).
 	useSyncWP bool
 
+	// numaHome is the NUMA node of the bulk copies of this sandbox's memory, zero for none; set before it is published.
+	numaHome numaspread.Home
 	Template template.Template
 
 	// liveEnvdVersion is the version the running envd reported on its most recent
@@ -973,6 +980,7 @@ func (f *Factory) CreateSandbox(
 	if err != nil {
 		return nil, fmt.Errorf("failed to create rootfs overlay: %w", err)
 	}
+	gateRootfsOnFCExit(rootfsProvider, cleanup)
 	cleanup.Add(ctx, rootfsProvider.Close)
 	go func() {
 		runErr := rootfsProvider.Start(execCtx)
@@ -1014,7 +1022,7 @@ func (f *Factory) CreateSandbox(
 	defer releaseCgroupFD(ctx, cgroupHandle, runtime.SandboxID)
 
 	cleanup.Add(ctx, func(ctx context.Context) error {
-		return cgroupHandle.Remove(ctx)
+		return cleanup.deferUntilFCExit(ctx, cgroupHandle.Remove)
 	})
 
 	vmmConfig := vmm.VMMConfig{
@@ -1241,6 +1249,12 @@ type resumeOptions struct {
 	// pre-/init auth window after the upgrade re-exec. Unlike skipLiveRegistration
 	// the sandbox IS meant to go live — just later.
 	deferMarkRunning bool
+	// nodeMirror reads the template memory through the per-node mirror (E2B_SLOT_DISABLE_IPV6).
+	nodeMirror bool
+	// attempt counts the attempts of ResumeSandbox from 0 (see retryFCStart).
+	attempt int
+	// starting is the number of resumes in flight, this one included (see minorAllowed).
+	starting int64
 }
 
 // describesCustomerStart reports whether this resume's start-path telemetry describes a
@@ -1261,6 +1275,22 @@ type resumeOptions struct {
 // init.calls counts throwaways, so the histogram must too.
 func (o *resumeOptions) describesCustomerStart() bool {
 	return !o.skipLiveRegistration
+}
+
+func (o *resumeOptions) mirror(memfile block.ReadonlyDevice, t template.Template) block.ReadonlyDevice {
+	if !o.nodeMirror {
+		return memfile
+	}
+
+	return block.WrapNodeMirror(memfile, t.Files().BuildID)
+}
+
+// E2B_HARVEST_FAULT_ONLY=1 resumes the harvest's throwaway without copying the init trace into its memory: a uffd
+// handler sees no access to a page the prefetch installed, so the trace would keep every block of the previous one.
+var harvestFaultOnly = os.Getenv("E2B_HARVEST_FAULT_ONLY") == "1"
+
+func (o *resumeOptions) copiesPrefetchLists() bool {
+	return !harvestFaultOnly || !o.skipLiveRegistration
 }
 
 // ResumeOption customizes a ResumeSandbox call.
@@ -1298,6 +1328,12 @@ func WithDeferredLiveRegistration() ResumeOption {
 	return func(o *resumeOptions) { o.deferMarkRunning = true }
 }
 
+// WithNodeMirror(true) reads the template memory through the per-node mirror when it is enabled. Only for creates from
+// a template: a snapshot is resumed once, and mirroring it would take the mirror from the template.
+func WithNodeMirror(on bool) ResumeOption {
+	return func(o *resumeOptions) { o.nodeMirror = on }
+}
+
 // ThrowawayResumeOptions are the resume options for a caller-reaped throwaway
 // (e.g. the pause-resume prefetch harvest): network-isolated and kept out of the
 // live registry. It is the single source of truth for that option set so callers
@@ -1307,8 +1343,107 @@ func ThrowawayResumeOptions() []ResumeOption {
 }
 
 // ResumeSandbox resumes the sandbox from already saved template or snapshot.
+// A resume whose Firecracker fails by itself before the VM runs is retried as a whole (see retryFCStart).
 // IMPORTANT: You must Close() the sandbox after you are done with it.
 func (f *Factory) ResumeSandbox(
+	ctx context.Context,
+	t template.Template,
+	config *Config,
+	runtime RuntimeMetadata,
+	startedAt time.Time,
+	endAt time.Time,
+	apiConfigToStore *orchestrator.SandboxConfig,
+	opts ...ResumeOption,
+) (*Sandbox, error) {
+	starting := resumesInFlight.Add(1)
+	defer resumesInFlight.Add(-1)
+
+	return retryFCStart(ctx, runtime.SandboxID, fcStartRetries, func(ctx context.Context, attempt int) (*Sandbox, error) {
+		// A failed attempt runs its cleanup before it returns; only the first attempt counts the per-start counters.
+		attemptOpts := append(opts[:len(opts):len(opts)], func(o *resumeOptions) {
+			o.attempt, o.starting = attempt, starting
+		})
+
+		return f.resumeSandbox(ctx, t, config, runtime, startedAt, endAt, apiConfigToStore, attemptOpts...)
+	})
+}
+
+var resumesInFlight atomic.Int64
+
+// minorMaxStarting (E2B_UFFD_MINOR_MAX_STARTING) is how many resumes may be in flight for one to use uffd-minor:
+// during a burst the handlers' page writes queue behind each other and UFFDIO_COPY is faster.
+var minorMaxStarting = minorMaxStartingFromEnv()
+
+func minorMaxStartingFromEnv() int64 {
+	v, err := strconv.ParseInt(os.Getenv("E2B_UFFD_MINOR_MAX_STARTING"), 10, 64)
+	if err != nil {
+		return 1
+	}
+
+	return v
+}
+
+func minorAllowed(starting int64) bool {
+	return minorMaxStarting <= 0 || starting <= minorMaxStarting
+}
+
+// fcStartRetries retries once a resume whose Firecracker or helper failed by itself before the VM ran: in bursts of
+// starts clone() fails now and then, and Firecracker panics or fails the snapshot load when it cannot spawn a thread.
+const fcStartRetries = 1
+
+// retryFCStart runs start again, at most retries more times, while it fails with an fc.StartExitError and ctx is not
+// done. start must tear a failed attempt down before it returns, so each attempt acquires its resources anew.
+func retryFCStart(
+	ctx context.Context,
+	sandboxID string,
+	retries int,
+	start func(ctx context.Context, attempt int) (*Sandbox, error),
+) (*Sandbox, error) {
+	for attempt := 0; ; attempt++ {
+		sbx, err := start(ctx, attempt)
+		var startExit *fc.StartExitError
+		if err == nil || !errors.As(err, &startExit) {
+			return sbx, err
+		}
+		retry := attempt < retries && ctx.Err() == nil
+		logger.L().Warn(ctx, "firecracker exited by itself during sandbox start",
+			logger.WithSandboxID(sandboxID),
+			zap.Int("attempt", attempt+1),
+			zap.Int("max_attempts", retries+1),
+			zap.Bool("retry", retry),
+			zap.String("exit_reason", startExit.Reason()),
+			zap.String("output_tail", startExit.Output),
+			zap.Error(err),
+		)
+		if !retry || !waitFCStartRetry(ctx, attempt) {
+			return sbx, err
+		}
+	}
+}
+
+// The wait before a retry is random, between half and all of fcStartRetryBackoff doubling up to fcStartRetryBackoffMax,
+// so that the starts a burst failed do not retry into the same burst.
+var (
+	fcStartRetryBackoff    = 20 * time.Millisecond
+	fcStartRetryBackoffMax = 200 * time.Millisecond
+)
+
+// waitFCStartRetry waits before the retry after attempt; false if ctx ended.
+func waitFCStartRetry(ctx context.Context, attempt int) bool {
+	d := min(fcStartRetryBackoff<<min(attempt, 8), fcStartRetryBackoffMax)
+	d = d/2 + rand.N(d/2+1)
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
+}
+
+// resumeSandbox is one attempt of ResumeSandbox.
+func (f *Factory) resumeSandbox(
 	ctx context.Context,
 	t template.Template,
 	config *Config,
@@ -1349,7 +1484,7 @@ func (f *Factory) ResumeSandbox(
 	sandboxFiles := t.Files().NewSandboxFiles(runtime.SandboxID)
 	cleanup.Add(ctx, cleanupFiles(f.config, sandboxFiles))
 
-	zap.L().Sugar().Infof("[ResumeSandbox] new sandbox files cost: %.3f ms, traceID=%s", time.Since(tFiles).Seconds()*1000, traceID)
+	zap.L().Sugar().Debugf("[ResumeSandbox] new sandbox files cost: %.3f ms, traceID=%s", time.Since(tFiles).Seconds()*1000, traceID)
 	telemetry.ReportEvent(ctx, "created sandbox files")
 
 	// Identity shared by everything this resume logs on the sandbox's behalf:
@@ -1364,8 +1499,9 @@ func (f *Factory) ResumeSandbox(
 		if err != nil {
 			return nil, fmt.Errorf("failed to get memfile: %w", err)
 		}
+		memfile = ropts.mirror(memfile, t)
 
-		zap.L().Sugar().Infof("[ResumeSandbox] t.Memfile cost: %.3f ms, traceID=%s", time.Since(tMemfile).Seconds()*1000, traceID)
+		zap.L().Sugar().Debugf("[ResumeSandbox] t.Memfile cost: %.3f ms, traceID=%s", time.Since(tMemfile).Seconds()*1000, traceID)
 		telemetry.ReportEvent(ctx, "got template memfile")
 
 		return uffd.New(memfile, fcUffdPath, sbxLogger), nil
@@ -1384,7 +1520,8 @@ func (f *Factory) ResumeSandbox(
 	// run before the normal cleanup list, and (LIFO) this one runs before the
 	// priority Stop — otherwise the fetchers keep issuing large memfile reads
 	// through Stop and the rest of the normal cleanup until a late cancel.
-	prefetchCtx, cancelPrefetch := context.WithCancel(execCtx)
+	numaHome := numaspread.HomeFor(runtime.SandboxID)
+	prefetchCtx, cancelPrefetch := context.WithCancel(numaHome.With(execCtx))
 	cleanup.AddPriority(ctx, func(context.Context) error {
 		cancelPrefetch()
 
@@ -1396,6 +1533,7 @@ func (f *Factory) ResumeSandbox(
 		if err != nil {
 			return
 		}
+		memfile = ropts.mirror(memfile, t)
 
 		meta, err := t.Metadata()
 		if err != nil {
@@ -1429,7 +1567,7 @@ func (f *Factory) ResumeSandbox(
 		useInit, useLastCycle := selectResumePrefetch(source)
 
 		var initMapping *metadata.MemoryPrefetchMapping
-		if useInit && meta.Prefetch != nil {
+		if useInit && meta.Prefetch != nil && ropts.copiesPrefetchLists() {
 			initMapping = meta.Prefetch.Memory
 		}
 
@@ -1485,7 +1623,11 @@ func (f *Factory) ResumeSandbox(
 	}()
 
 	// Slot initialization
-	ipsPromise := getNetworkSlot(ctx, f.networkPool, f.config.NetworkConfig, cleanup, config.Network, config.RuntimeNetwork, f.Sandboxes.NetworkReleased, runtime.SandboxType.EgressClass())
+	slotPool := f.networkPool
+	if throwawaySlotReturnNow && ropts.skipLiveRegistration {
+		slotPool = noReturnDelayPool{slotPool}
+	}
+	ipsPromise := getNetworkSlot(ctx, slotPool, f.config.NetworkConfig, cleanup, config.Network, config.RuntimeNetwork, f.Sandboxes.NetworkReleased, runtime.SandboxType.EgressClass())
 
 	// Rootfs initialization
 	overlayPromise := utils.NewPromise(func() (rootfs.Provider, error) {
@@ -1508,8 +1650,8 @@ func (f *Factory) ResumeSandbox(
 			return nil, fmt.Errorf("failed to create rootfs overlay: %w", err)
 		}
 
-		zap.L().Sugar().Infof("[ResumeSandbox] create NBD providers cost: %.3f ms, traceID=%s", time.Since(tNBD).Seconds()*1000, traceID)
-		cleanup.Add(ctx, overlay.Close)
+		zap.L().Sugar().Debugf("[ResumeSandbox] create NBD providers cost: %.3f ms, traceID=%s", time.Since(tNBD).Seconds()*1000, traceID)
+		gateRootfsOnFCExit(overlay, cleanup)
 
 		telemetry.ReportEvent(ctx, "created rootfs overlay")
 
@@ -1519,6 +1661,8 @@ func (f *Factory) ResumeSandbox(
 				sbxLogger.Error(ctx, "rootfs overlay error", zap.Error(runErr))
 			}
 		}()
+		// Start before Add: Add runs the close at once after a failed resume.
+		cleanup.Add(ctx, overlay.Close)
 
 		return overlay, nil
 	})
@@ -1540,7 +1684,7 @@ func (f *Factory) ResumeSandbox(
 			return struct{}{}, fmt.Errorf("failed to serve memory: %w", err)
 		}
 
-		zap.L().Sugar().Infof("[ResumeSandbox] serveMemory (uffd start) cost: %.3f ms, traceID=%s", time.Since(tServe).Seconds()*1000, traceID)
+		zap.L().Sugar().Debugf("[ResumeSandbox] serveMemory (uffd start) cost: %.3f ms, traceID=%s", time.Since(tServe).Seconds()*1000, traceID)
 		telemetry.ReportEvent(ctx, "started serving memory")
 
 		return struct{}{}, nil
@@ -1566,6 +1710,13 @@ func (f *Factory) ResumeSandbox(
 		telemetry.ReportEvent(ctx, "denied egress for resumed sandbox")
 	}
 
+	// Before the VM runs, drop the connections the slot tracks from the source sandbox: deny-egress accepts their replies.
+	if ropts.denyEgress {
+		if err := ips.FlushNamespaceConntrack(ctx); err != nil {
+			return nil, fmt.Errorf("failed to flush conntrack for resumed sandbox: %w", err)
+		}
+		telemetry.ReportEvent(ctx, "flushed conntrack for resumed sandbox")
+	}
 	overlay, err := overlayPromise.Wait(ctx)
 	if err != nil {
 		return nil, err
@@ -1623,7 +1774,7 @@ func (f *Factory) ResumeSandbox(
 	defaultUser, defaultsSource := resolveEnvdDefaultUser(meta, config.Envd.DefaultUser)
 	config.Envd.DefaultUser = defaultUser
 
-	if ropts.describesCustomerStart() {
+	if ropts.attempt == 0 && ropts.describesCustomerStart() {
 		recordEnvdDefaults(ctx, defaultsSource, runtime.SandboxType, workdirWithheld)
 	}
 
@@ -1632,7 +1783,7 @@ func (f *Factory) ResumeSandbox(
 	defer releaseCgroupFD(ctx, cgroupHandle, runtime.SandboxID)
 
 	cleanup.Add(ctx, func(ctx context.Context) error {
-		return cgroupHandle.Remove(ctx)
+		return cleanup.deferUntilFCExit(ctx, cgroupHandle.Remove)
 	})
 
 	vmmConfig := vmm.VMMConfig{
@@ -1695,6 +1846,10 @@ func (f *Factory) ResumeSandbox(
 			zap.String("proxy_addr", androidServices.ADBAddress),
 		)
 	}
+	// Before the slot returns: a resume failing before Firecracker starts must not keep its netns fd and TAP queue.
+	if p, ok := fcHandle.(*fc.Process); ok {
+		cleanup.AddNoContext(ctx, func() error { p.ReleaseStartFiles(); return nil })
+	}
 
 	resumeThrottleConfig := featureflags.GetTCPFirewallEgressThrottleConfig(ctx, f.featureFlags)
 	resumeDriveThrottleConfig := featureflags.GetBlockDriveThrottleConfig(ctx, f.featureFlags)
@@ -1746,6 +1901,7 @@ func (f *Factory) ResumeSandbox(
 		androidServices: androidServices,
 		process:   fcHandle,
 		sandboxes: f.Sandboxes,
+		numaHome:  numaHome,
 
 		cleanup:      cleanup,
 		featureFlags: f.featureFlags,
@@ -1760,8 +1916,18 @@ func (f *Factory) ResumeSandbox(
 		skipStartupMetrics: !ropts.describesCustomerStart(),
 	}
 
-	useMemfd := fc.FCSupportsMemfd(config.FirecrackerConfig.FirecrackerVersion) &&
-		f.featureFlags.BoolFlag(ctx, featureflags.UseMemFdFlag, sandboxLDContext(runtime, config))
+	// uffd-minor needs the memfd, which a resume with others in flight keeps while it copies the pages (minorAllowed).
+	ld := sandboxLDContext(runtime, config)
+	useMinor := f.featureFlags.BoolFlag(ctx, featureflags.UffdMinorFlag, ld)
+	useMemfd := useMinor || f.featureFlags.BoolFlag(ctx, featureflags.UseMemFdFlag, ld)
+	privateBecause := "flags"
+	if useMemfd && !fc.FCSupportsMemfd(config.FirecrackerConfig.FirecrackerVersion, config.FirecrackerConfig.FirecrackerPath(f.config)) {
+		useMemfd, privateBecause = false, "firecracker"
+	}
+	minor := useMemfd && useMinor && minorAllowed(ropts.starting)
+	fcUffd.SetSharedGuestMemory(minor)
+	memoryMode, memoryModeReason := resumeMemoryMode(useMemfd, useMinor, minor, privateBecause)
+	resumeMemoryModeCounter.Add(ctx, 1, metric.WithAttributes(attribute.String("mode", memoryMode), attribute.String("reason", memoryModeReason)))
 
 	// Synchronous WP fault delivery (vs the kernel's in-place WP_ASYNC clears).
 	// The serve loop resolves WP faults in both modes (inert under WP_ASYNC).
@@ -1769,12 +1935,23 @@ func (f *Factory) ResumeSandbox(
 	// use_sync_wp: FC's MemBackendConfig is deny_unknown_fields, so a mismatch
 	// fails the snapshot load loudly instead of silently downgrading.
 	useSyncWP := f.featureFlags.BoolFlag(ctx, featureflags.UseSyncWPFlag, sandboxLDContext(runtime, config))
+	// Keep the flag only for a binary that takes use_sync_wp, or every snapshot load fails; the resume then uses WP_ASYNC.
+	if useSyncWP {
+		if fcPath := config.FirecrackerConfig.FirecrackerPath(f.config); !fc.FCSupportsSyncWP(fcPath) {
+			useSyncWP = false
+			fallback.Note(ctx, "sandbox.sync_wp", "firecracker")
+			syncWPUnsupportedWarned.Do(func() {
+				logger.L().Warn(ctx, "use-sync-wp is on but the Firecracker binary has no use_sync_wp, resuming with WP_ASYNC",
+					zap.String("firecracker", fcPath))
+			})
+		}
+	}
 	// Throwaway resumes (e.g. the pause-resume prefetch harvest) promise "no
 	// per-sandbox metrics" and never pause, so counting them would inflate the
 	// wp_mode denominator with resumes that can never contribute wp_resolve or
 	// divergence samples — the same rule, and now the same predicate, as the
 	// other start-population counters.
-	if ropts.describesCustomerStart() {
+	if ropts.attempt == 0 && ropts.describesCustomerStart() {
 		wpMode := "async"
 		if useSyncWP {
 			wpMode = "sync"
@@ -1794,6 +1971,9 @@ func (f *Factory) ResumeSandbox(
 	sbx.Checks = NewChecks(sbx)
 
 	cleanup.AddPriority(ctx, func(ctx context.Context) error {
+		// The prefetch cancel registered earlier runs only after this handler.
+		cancelPrefetch()
+
 		// Stop the sandbox first if it is still running, otherwise do nothing
 		return sbx.Stop(ctx)
 	})
@@ -1896,7 +2076,7 @@ func (f *Factory) ResumeSandbox(
 		f.Sandboxes.MarkRunning(ctx, sbx)
 	}
 
-	zap.L().Sugar().Infof("[ResumeSandbox] wait envd ready cost: %.3f ms, traceID=%s", time.Since(tEnvd).Seconds()*1000, traceID)
+	zap.L().Sugar().Debugf("[ResumeSandbox] wait envd ready cost: %.3f ms, traceID=%s", time.Since(tEnvd).Seconds()*1000, traceID)
 	telemetry.ReportEvent(execCtx, "envd initialized")
 
 	sbx.androidServices = androidServices
@@ -1931,6 +2111,30 @@ func (f *Factory) ResumeSandbox(
 
 	return sbx, nil
 }
+
+// resumeMemoryModeCounter shows a node whose resumes quietly run on another memory backing than their flags ask for.
+var resumeMemoryModeCounter = utils.Must(otel.Meter("github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox").
+	Int64Counter("orchestrator.resume.memory_mode",
+		metric.WithDescription("Resumes by guest memory backing: mode memfd-minor, memfd-copy or private, and why")))
+
+func resumeMemoryMode(memfd, wantMinor, minor bool, privateBecause string) (mode, reason string) {
+	switch {
+	case minor:
+		return "memfd-minor", ""
+	case memfd && wantMinor:
+		return "memfd-copy", "minor-busy"
+	case memfd:
+		return "memfd-copy", "flags"
+	default:
+		return "private", privateBecause
+	}
+}
+
+var syncWPUnsupportedWarned sync.Once
+
+// E2B_INPLACE_CHECKPOINT=1 also applies memfd-export-skip-unchanged to the in-place export. Safe as every in-place
+// diff parents the template and the union is recorded before the skip, so a skipped block is compared again next time.
+var inPlaceSkipUnchanged = os.Getenv("E2B_INPLACE_CHECKPOINT") == "1"
 
 func startExecutionSpan(ctx context.Context) (context.Context, trace.Span) {
 	parentSpan := trace.SpanFromContext(ctx)
@@ -1986,9 +2190,12 @@ func (s *Sandbox) doStop(ctx context.Context) error {
 		}
 	}
 
-	fcStopErr := s.process.Stop(ctx)
+	deferred, fcStopErr := s.stopFC(ctx)
 	if fcStopErr != nil {
 		errs = append(errs, fmt.Errorf("failed to stop FC: %w", fcStopErr))
+	}
+	if deferred {
+		return errors.Join(errs...)
 	}
 
 	cgroupKillErr := s.cgroupHandle.Kill(ctx)
@@ -2404,7 +2611,7 @@ func (s *Sandbox) Pause(
 	// invoked after the guest has resumed in place (next to startSeal).
 	var startMemSeal func(context.Context)
 	if !pauseOpts.filesystemSnapshot {
-		mem, startMemSeal, err = s.processMemorySnapshot(ctx, buildID, pauseOpts.maintainSandbox, cleanup)
+		mem, startMemSeal, err = s.processMemorySnapshot(s.numaHome.With(ctx), buildID, pauseOpts.maintainSandbox, cleanup)
 		if err != nil {
 			return nil, err
 		}
@@ -2446,7 +2653,7 @@ func (s *Sandbox) Pause(
 	metadataFileLink := template.NewLocalFileLink(cachePaths.CacheMetadata())
 	cleanup.AddNoContext(ctx, metadataFileLink.Close)
 
-	err = m.ToFile(metadataFileLink.Path())
+	err = m.ToCacheFile(metadataFileLink.Path())
 	if err != nil {
 		return nil, err
 	}
@@ -2540,6 +2747,7 @@ func (s *Sandbox) Pause(
 		MemoryExportDeferred: memExportDeferred,
 		Snapfile:             snapfile,
 		Metafile:             metadataFileLink,
+		Files:                &cachePaths,
 		MemorySnapshot:       mem,
 		RootfsDiff:           rootfsDiff,
 		RootfsDiffHeader:     rootfsDiffHeader,
@@ -2549,7 +2757,8 @@ func (s *Sandbox) Pause(
 
 		BuildID: buildID,
 
-		cleanup: cleanup,
+		numaHome: s.numaHome,
+		cleanup:  cleanup,
 	}, nil
 }
 
@@ -2586,6 +2795,8 @@ type MemorySnapshot struct {
 	header   *header.Header
 	newBytes uint64
 
+	// expedite, when non-nil, lets the background comparison of the memory export stop queueing; see ExpediteExport.
+	expedite func()
 	// waitSealed, when non-nil (deferred CoW export), blocks until the
 	// background seal settles and returns its outcome — the earliest point
 	// the artifact bytes are known to exist in the local cache. Consumed via
@@ -2652,7 +2863,8 @@ func (s *Sandbox) processMemorySnapshot(ctx context.Context, buildID uuid.UUID, 
 	// this point, so hinting needs no pause. The guest is unaffected beyond
 	// a deferred RSS reduction: its driver holds reported pages isolated
 	// until the ACK.)
-	deferOK := keepMemfdOpen &&
+	// The CoW window needs the synchronous WP faults this VM was resumed with, whatever the flag reads now.
+	deferOK := keepMemfdOpen && s.useSyncWP &&
 		s.featureFlags.BoolFlag(ctx, featureflags.DeferMemoryExportFlag, sandboxLDContext(s.Runtime, s.Config))
 	fprPaused := false
 	if deferOK {
@@ -2802,7 +3014,14 @@ func (s *Sandbox) processMemorySnapshot(ctx context.Context, buildID uuid.UUID, 
 	if fcProc == nil {
 		return MemorySnapshot{}, nil, errors.New("in-place memory export requires the firecracker backend")
 	}
-	memfileDiff, memfileDiffHeader, provMemfileHeader, provMemfileDiff, provMemfileSwapDone, err := pauseProcessMemory(
+
+	// The memfd export leaves out the blocks that match skipBase; not with dedup, which compares the same pages itself.
+	var skipBase block.ReadonlyDevice
+	if memfd != nil && (!keepMemfdOpen || inPlaceSkipUnchanged) && dedupBase == nil &&
+		s.featureFlags.BoolFlag(ctx, featureflags.MemfdExportSkipUnchangedFlag, sandboxLDContext(s.Runtime, s.Config)) {
+		skipBase = block.WrapNodeMirror(originalMemfile, s.Template.Files().BuildID)
+	}
+	memfileDiff, memfileDiffHeader, provMemfileHeader, provMemfileDiff, provMemfileSwapDone, expediteExport, err := pauseProcessMemory(
 		ctx,
 		buildID,
 		memfileHeader,
@@ -2817,6 +3036,7 @@ func (s *Sandbox) processMemorySnapshot(ctx context.Context, buildID uuid.UUID, 
 		dedupBudget,
 		dedupInflightServe,
 		keepMemfdOpen,
+		skipBase,
 	)
 	if err != nil {
 		return MemorySnapshot{}, nil, fmt.Errorf("error while post processing: %w", err)
@@ -2842,6 +3062,7 @@ func (s *Sandbox) processMemorySnapshot(ctx context.Context, buildID uuid.UUID, 
 		BlockSize:             memfileHeader.Metadata.BlockSize,
 		header:                memfileHeader,
 		newBytes:              memfileDiffMetadata.Dirty.GetCardinality() * uint64(memfileDiffMetadata.BlockSize),
+		expedite:              expediteExport,
 	}, nil, nil
 }
 
@@ -3288,7 +3509,8 @@ func pauseProcessMemory(
 	dedupBudget block.DedupBudget,
 	dedupInflightServe bool,
 	keepMemfdOpen bool,
-) (d build.Diff, h *DiffHeader, provisionalHeader *header.Header, provisionalDiff build.Diff, provisionalSwapDone func(), e error) {
+	skipBase block.ReadonlyDevice,
+) (d build.Diff, h *DiffHeader, provisionalHeader *header.Header, provisionalDiff build.Diff, provisionalSwapDone func(), expedite func(), e error) {
 	ctx, span := tracer.Start(ctx, "process-memory")
 	defer span.End()
 
@@ -3318,10 +3540,10 @@ func pauseProcessMemory(
 	cache, err := fc.ExportMemory(
 		ctx, diffMetadata.Dirty, memfileDiffPath, diffMetadata.BlockSize, memfd, bgCopy,
 		originalMemfile, dedupBestEffort, dedupDirectIO, dedupBudget, diffMetadata.Empty, metaOut,
-		dedupInflightServe, keepMemfdOpen,
+		dedupInflightServe, keepMemfdOpen, skipBase,
 	)
 	if err != nil {
-		return nil, nil, nil, nil, nil, fmt.Errorf("failed to export memory: %w", err)
+		return nil, nil, nil, nil, nil, nil, fmt.Errorf("failed to export memory: %w", err)
 	}
 
 	diff, err := build.NewLocalDiffFromCache(
@@ -3329,7 +3551,7 @@ func pauseProcessMemory(
 		cache,
 	)
 	if err != nil {
-		return nil, nil, nil, nil, nil, fmt.Errorf("failed to create local diff from cache: %w", errors.Join(err, cache.Close()))
+		return nil, nil, nil, nil, nil, nil, fmt.Errorf("failed to create local diff from cache: %w", errors.Join(err, cache.Close()))
 	}
 
 	// Provisional local header: while the deduped header is still
@@ -3370,7 +3592,11 @@ func pauseProcessMemory(
 		setHeader(meta.ToDiffHeader(ctx, originalHeader, buildID))
 	}()
 
-	return diff, headerOut, provisionalHeader, provisionalDiff, provisionalSwapDone, nil
+	if e, ok := cache.(interface{ Expedite() }); ok {
+		expedite = e.Expedite
+	}
+
+	return diff, headerOut, provisionalHeader, provisionalDiff, provisionalSwapDone, expedite, nil
 }
 
 // buildProvisionalMemfile builds the provisional local header + its memfd-backed
@@ -4256,6 +4482,9 @@ func createCgroup(ctx context.Context, cgroupManager cgroup.Manager, cgroupName 
 	return handle, handle.GetFD()
 }
 
+// E2B_THROWAWAY_SLOT_RETURN_NOW=1 returns a throwaway's slot without network.ReturnDelay: nothing routes to it.
+var throwawaySlotReturnNow = os.Getenv("E2B_THROWAWAY_SLOT_RETURN_NOW") == "1"
+
 func getNetworkSlot(
 	ctx context.Context,
 	networkPool network.PoolInterface,
@@ -4285,11 +4514,21 @@ func getNetworkSlot(
 
 			// Async so sandbox cleanup doesn't block on the return delay or
 			// network teardown; the pool's Close waits for in-flight returns.
-			return networkPool.ReturnAsync(ctx, slot, networkReleased, network.ReturnDelay)
+			return cleanup.deferUntilFCExit(ctx, func(ctx context.Context) error {
+				return networkPool.ReturnAsync(ctx, slot, networkReleased, network.ReturnDelay)
+			})
 		})
 
 		return slot, nil
 	})
+}
+
+type noReturnDelayPool struct {
+	network.PoolInterface
+}
+
+func (p noReturnDelayPool) ReturnAsync(ctx context.Context, slot *network.Slot, released network.ReleaseNotify, _ time.Duration) error {
+	return p.PoolInterface.ReturnAsync(ctx, slot, released, 0)
 }
 
 // getExternalNetNSSlot networks the sandbox inside the pod netns given by the
@@ -4312,6 +4551,11 @@ func getExternalNetNSSlot(
 	// External netns slots don't go through networkPool.Get, so apply
 	// the user egress config (allow-internet, allow/deny CIDRs) here.
 	if err = slot.ConfigureInternet(ctx, networkConfig); err != nil {
+		// Never handed out, so nobody releases it; a tap left in place keeps the pod from networking another sandbox.
+		if rerr := slot.RemoveNetwork(); rerr != nil {
+			err = errors.Join(err, fmt.Errorf("remove external netns network: %w", rerr))
+		}
+
 		return nil, fmt.Errorf("failed to configure external netns internet access: %w", err)
 	}
 	cleanup.Add(ctx, func(ctx context.Context) error {

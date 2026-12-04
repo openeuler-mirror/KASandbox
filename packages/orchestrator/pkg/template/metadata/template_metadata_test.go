@@ -3,6 +3,7 @@ package metadata
 import (
 	"encoding/json"
 	"io"
+	"os"
 	"strings"
 	"testing"
 
@@ -329,4 +330,18 @@ func TestMarkFsQuiesced_SurvivesRoundTrip(t *testing.T) {
 	g3, err := deserialize(r3)
 	require.NoError(t, err)
 	assert.False(t, g3.IsFsQuiesced(), "a snapshot without fs_quiesced is not eligible (safe default)")
+}
+
+//nolint:paralleltest // sets the process environment
+func TestPassSkipFsyncToFirecracker(t *testing.T) {
+	saved := skipCacheMetaFsync
+	t.Cleanup(func() { skipCacheMetaFsync = saved })
+	t.Setenv(firecrackerSkipFsyncEnv, "1") // restored after the test
+	skipCacheMetaFsync = false
+	PassSkipFsyncToFirecracker()
+	_, set := os.LookupEnv(firecrackerSkipFsyncEnv)
+	assert.False(t, set, "a value set by hand stays with the switch off")
+	skipCacheMetaFsync = true
+	PassSkipFsyncToFirecracker()
+	assert.Equal(t, "1", os.Getenv(firecrackerSkipFsyncEnv))
 }

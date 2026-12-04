@@ -182,6 +182,38 @@ func TestNewCacheFromMemfd_NonZeroRangeStart(t *testing.T) {
 	require.Equal(t, expected[pageSize*3:pageSize*5], got)
 }
 
+func TestNewCacheFromMemfdAsyncSkipUnchanged(t *testing.T) {
+	t.Parallel()
+	pageSize := int64(header.PageSize)
+	memfd, data := newTestMemfd(t, pageSize*6)
+	parent := append([]byte(nil), data...)
+	for _, b := range []int64{0, 2, 4} {
+		parent[b*pageSize] ^= 0xff
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	metaOut := utils.NewSetOnce[*header.DiffMetadata]()
+	input := &header.DiffMetadata{Dirty: roaring.BitmapOf(0, 1, 2, 3, 4), Empty: roaring.BitmapOf(5), BlockSize: pageSize}
+	cache := NewCacheFromMemfdAsyncSkipUnchanged(ctx, baseView{data: parent}, pageSize, t.TempDir()+"/cache", memfd, input, metaOut)
+	// The work is detached from the request context.
+	cancel()
+	t.Cleanup(func() { _ = cache.Close() })
+	assert.Equal(t, pageSize, cache.BlockSize())
+	meta, err := metaOut.WaitWithContext(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, []uint32{0, 2, 4}, meta.Dirty.ToArray())
+	assert.Equal(t, []uint32{5}, meta.Empty.ToArray())
+	assert.Equal(t, []uint32{0, 1, 2, 3, 4}, input.Dirty.ToArray(), "the input is not modified")
+	size, err := cache.Size()
+	require.NoError(t, err)
+	assert.Equal(t, 3*pageSize, size)
+	for i, srcBlock := range []int64{0, 2, 4} {
+		got := make([]byte, pageSize)
+		_, err := cache.ReadAt(got, int64(i)*pageSize)
+		require.NoError(t, err)
+		require.Equal(t, data[srcBlock*pageSize:(srcBlock+1)*pageSize], got)
+	}
+}
+
 // Async: the copy detaches from the request context (cancelling the parent
 // ctx doesn't abort it). After Wait the file on disk has the full payload.
 func TestNewCacheFromMemfdAsync_DetachesAndFlushes(t *testing.T) {
@@ -606,4 +638,78 @@ func TestNewCacheFromMemfdKeepOpen(t *testing.T) {
 	_, err = second.ReadAt(got2, 0)
 	require.NoError(t, err)
 	require.Equal(t, expected, got2)
+}
+
+func setMemfdCopyPwrite(t *testing.T, pwrite bool) {
+	t.Helper()
+	saved := memfdCopyPwrite
+	t.Cleanup(func() { memfdCopyPwrite = saved })
+	memfdCopyPwrite = pwrite
+}
+
+//nolint:paralleltest // replaces the package's copy switch
+func TestMemfdExportEveryCopyMode(t *testing.T) {
+	blockSize := int64(header.HugepageSize)
+	for name, pwrite := range map[string]bool{"mmap": false, "pwrite": true} {
+		t.Run(name, func(t *testing.T) {
+			setMemfdCopyPwrite(t, pwrite)
+			memfd, expected := newTestMemfd(t, blockSize*40)
+			dirty := roaring.New()
+			dirty.AddRange(1, 20) // more than one segment
+			dirty.Add(22)
+			dirty.AddRange(30, 33)
+			cache, err := NewCacheFromMemfdAsync(t.Context(), blockSize, t.TempDir()+"/cache", memfd, dirty)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = cache.Close() })
+			require.NoError(t, cache.Wait(t.Context()))
+			var off int64
+			for _, b := range dirty.ToArray() {
+				got := make([]byte, blockSize)
+				_, err := cache.ReadAt(got, off)
+				require.NoError(t, err)
+				require.Equal(t, expected[int64(b)*blockSize:int64(b+1)*blockSize], got, "block %d", b)
+				off += blockSize
+			}
+		})
+	}
+}
+
+// The mapping copy is left out: on a full disk it takes SIGBUS instead of an error.
+//
+//nolint:paralleltest // replaces the package's copy switch
+func TestMemfdExportFullDisk(t *testing.T) {
+	if _, err := os.Stat("/dev/full"); err != nil {
+		t.Skipf("no /dev/full on this host: %v", err)
+	}
+	blockSize := int64(header.HugepageSize)
+	setMemfdCopyPwrite(t, true)
+	memfd, _ := newTestMemfd(t, blockSize*20)
+	t.Cleanup(func() { _ = memfd.Close() })
+	dirty := roaring.New()
+	dirty.AddRange(0, 18)
+	dir := t.TempDir()
+	cache, err := NewCache(int64(dirty.GetCardinality())*blockSize, blockSize, dir+"/cache", false)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = cache.Close() })
+	// /dev/full fails every write with ENOSPC. Through a link, as Cache.Close removes its file, which as root would be
+	// the device node itself.
+	full := dir + "/full"
+	require.NoError(t, os.Symlink("/dev/full", full))
+	cache.filePath = full
+	err = copyFromMemfd(t.Context(), cache, memfd, dirty, blockSize)
+	require.ErrorIs(t, err, unix.ENOSPC)
+	require.False(t, cache.isCached(0, int64(dirty.GetCardinality())*blockSize),
+		"a failed copy must not mark the whole cache as cached")
+	require.ErrorIs(t, exportFailure(t.Context(), cache.filePath, err), ErrMemoryExportFailed)
+}
+
+func TestExportFailureMarksTheLatchedError(t *testing.T) {
+	t.Parallel()
+	require.NoError(t, exportFailure(t.Context(), "memfile", nil))
+	cancelled := fmt.Errorf("copy: %w", context.Canceled)
+	require.Same(t, cancelled, exportFailure(t.Context(), "memfile", cancelled), "a closed cache is not a failure")
+	cause := errors.Join(unix.EIO, errors.New("close memfd: bad fd"))
+	err := exportFailure(t.Context(), "memfile", fmt.Errorf("pwrite: %w", cause))
+	require.ErrorIs(t, err, ErrMemoryExportFailed)
+	require.ErrorIs(t, err, unix.EIO, "the cause stays visible")
 }

@@ -52,6 +52,11 @@ func main() {
 		return
 	}
 
+	if len(os.Args) > 1 && os.Args[1] == "--tap-keeper" {
+		tapKeeperMain(os.Args[2:])
+
+		return
+	}
 	if len(os.Args) < 3 {
 		fmt.Fprintf(os.Stderr, "usage: %s [--prepare-vm <flags>] <netns-name-or-path> <command> [args...]\n", os.Args[0])
 		os.Exit(2)
@@ -79,6 +84,8 @@ func prepareVMMain(args []string) {
 
 	var prep prepareVMArgs
 	var probe bool
+	var mntns string
+	fs.StringVar(&mntns, "mntns", "", "mount namespace to copy a private mount namespace from")
 	fs.StringVar(&prep.sandboxDir, "sandbox-dir", "", "sandbox directory to mount tmpfs on")
 	fs.StringVar(&prep.rootfsSrc, "rootfs-src", "", "host rootfs link source")
 	fs.StringVar(&prep.rootfsName, "rootfs-name", "", "rootfs file name inside sandbox dir")
@@ -92,6 +99,12 @@ func prepareVMMain(args []string) {
 		os.Exit(2)
 	}
 
+	if mntns != "" {
+		if err := enterMountNS(mntns); err != nil {
+			fmt.Fprintf(os.Stderr, "fc-netns-exec: prepare-vm: %v\n", err)
+			os.Exit(1)
+		}
+	}
 	if probe {
 		fmt.Println("prepare-vm ok")
 		os.Exit(0)
@@ -147,9 +160,11 @@ func (p *prepareVMArgs) validate() error {
 // failure names its step, as the bash && chain shows the failing command on
 // stderr.
 func (p *prepareVMArgs) run() error {
-	// mount --make-rprivate /
-	if err := unix.Mount("", "/", "", unix.MS_REC|unix.MS_PRIVATE, ""); err != nil {
-		return fmt.Errorf("mount --make-rprivate /: %w", err)
+	// mount --make-rprivate /, unless the namespace copies the private pinned one: it walks the table under namespace_sem.
+	if os.Getenv("E2B_FC_MOUNT_PRIVATE") != "1" {
+		if err := unix.Mount("", "/", "", unix.MS_REC|unix.MS_PRIVATE, ""); err != nil {
+			return fmt.Errorf("mount --make-rprivate /: %w", err)
+		}
 	}
 
 	// -o X-mount.mkdir: create the mount point if it does not exist
@@ -178,6 +193,27 @@ func (p *prepareVMArgs) run() error {
 	kernelDst := filepath.Join(kernelDir, p.kernelName)
 	if err := os.Symlink(p.kernelSrc, kernelDst); err != nil {
 		return fmt.Errorf("symlink %s -> %s: %w", kernelDst, p.kernelSrc, err)
+	}
+
+	return nil
+}
+
+// enterMountNS joins the mount namespace at path on this locked thread and copies a private one from it, like
+// `nsenter --mount=<path> unshare -m`. setns(CLONE_NEWNS) refuses a thread sharing its fs_struct, hence CLONE_FS.
+func enterMountNS(path string) error {
+	if err := unix.Unshare(unix.CLONE_FS); err != nil {
+		return fmt.Errorf("unshare(CLONE_FS): %w", err)
+	}
+	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return fmt.Errorf("open mount namespace %q: %w", path, err)
+	}
+	defer unix.Close(fd)
+	if err := unix.Setns(fd, unix.CLONE_NEWNS); err != nil {
+		return fmt.Errorf("setns(%q, CLONE_NEWNS): %w", path, err)
+	}
+	if err := unix.Unshare(unix.CLONE_NEWNS); err != nil {
+		return fmt.Errorf("unshare(CLONE_NEWNS): %w", err)
 	}
 
 	return nil

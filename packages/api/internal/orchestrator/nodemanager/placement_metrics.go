@@ -13,6 +13,8 @@ type SandboxResources struct {
 
 type PlacementMetrics struct {
 	sandboxesInProgress *smap.Map[SandboxResources]
+	// inProgressCPUs sums sandboxesInProgress under the map's shard lock, so scoring a node does not copy the map.
+	inProgressCPUs atomic.Int64
 
 	createSuccess atomic.Uint64
 	createFails   atomic.Uint64
@@ -48,10 +50,27 @@ func (p *PlacementMetrics) InProgressCount() uint32 {
 	return uint32(p.sandboxesInProgress.Count())
 }
 
+func (p *PlacementMetrics) InProgressCPUs() int64 {
+	return p.inProgressCPUs.Load()
+}
+
 func (p *PlacementMetrics) StartPlacing(sandboxID string, resources SandboxResources) {
-	p.sandboxesInProgress.Insert(sandboxID, resources)
+	p.sandboxesInProgress.Upsert(sandboxID, resources, func(exist bool, old, resources SandboxResources) SandboxResources {
+		if exist {
+			p.inProgressCPUs.Add(-old.CPUs)
+		}
+		p.inProgressCPUs.Add(resources.CPUs)
+
+		return resources
+	})
 }
 
 func (p *PlacementMetrics) removeSandbox(sandboxID string) {
-	p.sandboxesInProgress.Remove(sandboxID)
+	p.sandboxesInProgress.RemoveCb(sandboxID, func(_ string, resources SandboxResources, exists bool) bool {
+		if exists {
+			p.inProgressCPUs.Add(-resources.CPUs)
+		}
+
+		return exists
+	})
 }

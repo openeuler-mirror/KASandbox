@@ -4,10 +4,18 @@ package fc
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"fmt"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	txtTemplate "text/template"
+	"time"
+
+	"go.uber.org/zap"
 
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/cfg"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/artifact"
@@ -125,11 +133,62 @@ func (sb *StartScriptBuilder) firecrackerCommand(args startScriptArgs, rootfsPat
 		return fmt.Sprintf("ip netns exec %s %s", args.NamespaceID, firecrackerArgs)
 	}
 
-	if rootfsPaths.TemplateID == "" || rootfsPaths.BuildID == "" {
+	if rootfsPaths.TemplateID == "" || rootfsPaths.BuildID == "" || !netnsExecHelperUsable(helper) {
 		return fmt.Sprintf("ip netns exec %s %s", args.NamespaceID, firecrackerArgs)
 	}
 
 	return fmt.Sprintf("%s %s %s", helper, args.NamespaceID, firecrackerArgs)
+}
+
+var (
+	// usableNetnsExecHelpers caches by path whether the helper runs; WarmupPinnedMountNS probes it at startup.
+	usableNetnsExecHelpers sync.Map
+	// probeNetnsExecHelperMu makes the starts that come together wait for one probe of a helper.
+	probeNetnsExecHelperMu sync.Mutex
+)
+
+const netnsExecHelperProbeTimeout = 5 * time.Second
+
+// netnsExecHelperUsable reports whether the helper runs; if not, every start would fail, so ip netns exec is used.
+func netnsExecHelperUsable(path string) bool {
+	if usable, ok := usableNetnsExecHelpers.Load(path); ok {
+		return usable.(bool)
+	}
+	probeNetnsExecHelperMu.Lock()
+	defer probeNetnsExecHelperMu.Unlock()
+	if usable, ok := usableNetnsExecHelpers.Load(path); ok {
+		return usable.(bool)
+	}
+	// LookPath also resolves a bare name in PATH, as the start script's shell does.
+	resolved, err := exec.LookPath(path)
+	if err == nil {
+		err = probeNetnsExecHelper(resolved)
+	}
+	if err != nil {
+		zap.L().Warn("fc netns exec helper is not usable, starting firecracker with ip netns exec",
+			zap.String("path", path), zap.Error(err))
+	}
+	usableNetnsExecHelpers.Store(path, err == nil)
+
+	return err == nil
+}
+
+// probeNetnsExecHelper runs the helper without arguments, which must exit 2 with its usage.
+func probeNetnsExecHelper(path string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), netnsExecHelperProbeTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, path)
+	cmd.Env = append(os.Environ(), helperGoMaxProcsEnv)
+	err := cmd.Run()
+	var exitErr *exec.ExitError
+	switch {
+	case errors.As(err, &exitErr) && exitErr.ExitCode() == 2:
+		return nil
+	case err == nil:
+		return errors.New("exited 0 without arguments, expected the usage exit 2")
+	default:
+		return err
+	}
 }
 
 // GenerateScript builds and executes the start script template with the provided arguments

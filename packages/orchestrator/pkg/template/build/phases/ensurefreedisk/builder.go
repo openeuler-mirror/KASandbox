@@ -214,6 +214,9 @@ func (b *EnsureFreeDiskBuilder) Build(
 			if err := metafile.Close(); err != nil {
 				logger.L().Warn(ctx, "failed to close unowned resize-disk metadata", zap.Error(err))
 			}
+			if err := cachePaths.Close(); err != nil {
+				logger.L().Warn(ctx, "failed to remove unowned resize-disk cache directory", zap.Error(err))
+			}
 		}
 	}()
 	if err := meta.ToFile(metafile.Path()); err != nil {
@@ -227,6 +230,7 @@ func (b *EnsureFreeDiskBuilder) Build(
 		rootfsDiff,
 		rootfsHeader,
 		metafile,
+		cachePaths,
 	)
 	rootfsDiff = nil
 	metafile = nil

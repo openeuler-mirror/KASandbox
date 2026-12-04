@@ -5,6 +5,7 @@ package network
 import (
 	"context"
 	"errors"
+	"math/rand/v2"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -85,6 +86,23 @@ func TestReturn_NoPanicDuringClose(t *testing.T) {
 
 		wg.Wait()
 	}
+}
+
+func TestGet_WithoutPrewarmedSlots(t *testing.T) {
+	t.Parallel()
+	// Pre-warming off: Get builds the slot itself, and fakeStorage fails the Acquire.
+	pool := NewPool(0, 4, &fakeStorage{}, Config{IsolateNetNSDir: "false"})
+	pool.Populate(t.Context())
+	slot, err := pool.Get(t.Context(), nil, EgressClassSandbox)
+	require.ErrorIs(t, err, context.Canceled)
+	require.ErrorContains(t, err, "failed to acquire network slot")
+	assert.Nil(t, slot)
+	// Populate closes newSlots on its way out, and a Get racing the shutdown can see that before done.
+	pool = NewPool(2, 4, &fakeStorage{}, Config{IsolateNetNSDir: "false"})
+	close(pool.newSlots)
+	slot, err = pool.Get(t.Context(), nil, EgressClassSandbox)
+	require.ErrorIs(t, err, ErrClosed)
+	assert.Nil(t, slot)
 }
 
 func TestClose_Idempotent(t *testing.T) {
@@ -276,4 +294,57 @@ func TestShouldIsolateNetNSDir(t *testing.T) {
 			assert.Equal(t, tt.want, cfg.shouldIsolateNetNSDir())
 		})
 	}
+}
+
+// The slots have no namespace and are recycled without a reset; the namespace work is for the root tests on a host.
+func TestPoolConservesSlotsUnderLoad(t *testing.T) {
+	t.Parallel()
+	const total = 48
+	var mu sync.Mutex
+	releases := map[int]int{}
+	storage := &fakeStorage{releaseFn: func(s *Slot) error {
+		mu.Lock()
+		releases[s.Idx]++
+		mu.Unlock()
+
+		return nil
+	}}
+	pool := NewPool(1, total, storage, Config{IsolateNetNSDir: "false"})
+	close(pool.newSlots) // as Populate leaves it; every slot comes from the reused pool
+	for i := range total {
+		pool.reusedSlots <- newTestSlot(i)
+	}
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	for w := range 24 {
+		wg.Go(func() {
+			r := rand.New(rand.NewPCG(uint64(w), 11))
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Millisecond)
+				slot, err := pool.Get(ctx, nil, EgressClassSandbox)
+				cancel()
+				if err != nil {
+					continue
+				}
+				time.Sleep(time.Duration(r.IntN(200)) * time.Microsecond)
+				_ = pool.returnSlot(context.Background(), slot, noopRelease, 0)
+			}
+		})
+	}
+	time.Sleep(200 * time.Millisecond)
+	_ = pool.Close(t.Context()) // without root the namespace cleanup of a test slot fails; the slot is still released
+	close(stop)
+	wg.Wait()
+	mu.Lock()
+	defer mu.Unlock()
+	require.Len(t, releases, total, "every slot is released")
+	for idx, n := range releases {
+		require.Equal(t, 1, n, "slot %d released once", idx)
+	}
+	require.Empty(t, pool.reusedSlots)
 }

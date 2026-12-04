@@ -28,6 +28,7 @@ type DirectProvider struct {
 
 	// TODO: Remove when the snapshot flow is improved
 	finishedOperations chan struct{}
+	exitWait           func(context.Context)
 	// TODO: Remove when the snapshot flow is improved
 	closed atomic.Bool
 
@@ -129,7 +130,15 @@ func (o *DirectProvider) FoldSealed(_ context.Context) (*block.Cache, error) {
 	return nil, nil
 }
 
+// SetExitWait sets the FC exit gate the close waits for: FC writes this file directly.
+func (o *DirectProvider) SetExitWait(wait func(context.Context)) {
+	o.exitWait = wait
+}
+
 func (o *DirectProvider) Close(ctx context.Context) error {
+	if o.exitWait != nil {
+		o.exitWait(ctx)
+	}
 	o.finishedOperations <- struct{}{}
 
 	if !o.closed.CompareAndSwap(false, true) {

@@ -87,6 +87,8 @@ type Slot struct {
 	// which the pool guarantees between Get and the recycle give-back.
 	egressDSCP atomic.Uint32
 
+	tap heldTap
+
 	vPeerIp net.IP
 	vEthIp  net.IP
 	vrtMask net.IPMask
@@ -370,7 +372,36 @@ func (s *Slot) CloseFirewall() error {
 		return nil
 	}
 
-	if err := s.Firewall.Close(); err != nil {
+	// A lasting socket is already bound to the slot namespace, so no setns is needed. The firewall is dropped even when
+	// the delete fails: Close closes the socket anyway, and keeping it would leak it and pin the namespace.
+	if s.Firewall.inSlotNamespace() {
+		err := s.Firewall.Close()
+		s.Firewall = nil
+		if err != nil {
+			return fmt.Errorf("error closing firewall: %w", err)
+		}
+
+		return nil
+	}
+	// A per-operation socket (or the transient fallback of a failed lasting-socket reset) opens in the calling thread's
+	// namespace, so the delete runs inside the slot namespace. A namespace already gone took the table with it.
+	n, err := ns.GetNS(s.NamespacePath())
+	if err != nil {
+		var notExist ns.NSPathNotExistErr
+		if errors.As(err, &notExist) {
+			closeErr := s.Firewall.closeConn()
+			s.Firewall = nil
+			if closeErr != nil {
+				return fmt.Errorf("error closing firewall: conn: %w", closeErr)
+			}
+
+			return nil
+		}
+
+		return fmt.Errorf("error closing firewall: failed to get slot network namespace '%s': %w", s.NamespaceID(), err)
+	}
+	defer n.Close()
+	if err := n.Do(func(_ ns.NetNS) error { return s.Firewall.Close() }); err != nil {
 		return fmt.Errorf("error closing firewall: %w", err)
 	}
 	s.Firewall = nil

@@ -125,6 +125,7 @@ type Config struct {
 	// recommended for CNI-only deployments where sandboxes bring their own
 	// external netns and never acquire a slot from this pool; otherwise startup
 	// eagerly creates `size` netns/veth/iptables rule sets that nothing uses.
+	// Template builds and harvest throwaways still take pool slots there; Get then creates each on demand.
 	NewSlotsPoolSize    int `env:"NETWORK_POOL_NEW_SLOTS_SIZE"    envDefault:"300"`
 	ReusedSlotsPoolSize int `env:"NETWORK_POOL_REUSED_SLOTS_SIZE" envDefault:"1000"`
 }
@@ -293,6 +294,7 @@ func (p *Pool) createNetworkSlot(ctx context.Context) (*Slot, error) {
 
 		return nil, fmt.Errorf("failed to create network: %w", err)
 	}
+	ips.holdTap(ctx)
 
 	return ips, nil
 }
@@ -417,6 +419,8 @@ func (p *Pool) releaseWarmSlot() {
 	p.warmMu.Unlock()
 }
 
+// Get takes a slot for a tenant. A slot handed to a tenant without rules releases its sticky firewall socket: the next
+// commit to its namespace is at the earliest the tenant's own update or the next tenant's Get.
 func (p *Pool) Get(ctx context.Context, network *orchestrator.SandboxNetworkConfig, class EgressClass) (*Slot, error) {
 	var slot *Slot
 
@@ -430,12 +434,28 @@ func (p *Pool) Get(ctx context.Context, network *orchestrator.SandboxNetworkConf
 
 		slot = s
 	default:
+		if p.newSlotsSize == 0 {
+			// Pre-warming is off: Populate closed newSlots empty.
+			s, err := p.createNetworkSlot(ctx)
+			if err != nil {
+				return nil, err
+			}
+			acquiredSlots.Add(ctx, 1, metric.WithAttributes(attribute.String("pool", "new")))
+			telemetry.ReportEvent(ctx, "new network slot")
+			slot = s
+
+			break
+		}
 		select {
 		case <-p.done:
 			return nil, ErrClosed
 		case <-ctx.Done():
 			return nil, ctx.Err()
-		case s := <-p.newSlots:
+		case s, ok := <-p.newSlots:
+			// Populate closes the channel on its way out, and a closed channel wins this select as readily as done.
+			if !ok {
+				return nil, ErrClosed
+			}
 			newSlotsAvailableCounter.Add(ctx, -1)
 			acquiredSlots.Add(ctx, 1, metric.WithAttributes(attribute.String("pool", "new")))
 			telemetry.ReportEvent(ctx, "new network slot")
@@ -451,6 +471,11 @@ func (p *Pool) Get(ctx context.Context, network *orchestrator.SandboxNetworkConf
 		}
 
 		return nil, err
+	}
+
+	// ConfigureInternet marks custom rules before it commits them.
+	if stickyConnActive() && slot.Firewall != nil && !slot.firewallCustomRules.Load() {
+		slot.Firewall.releaseSticky()
 	}
 
 	return slot, nil
@@ -548,6 +573,8 @@ func (p *Pool) recycle(ctx context.Context, slot *Slot) error {
 	if err := slot.ResetInternet(ctx); err != nil {
 		return p.cleanupWith(ctx, slot, fmt.Errorf("error resetting slot internet access: %w", err))
 	}
+	// Starts that open the TAP by name, such as template builds, drop the held queue; hold it again on the way back.
+	slot.holdTap(ctx)
 
 	reused, cause := p.tryReuse(ctx, slot)
 	if reused {
@@ -603,6 +630,7 @@ func (p *Pool) cleanup(ctx context.Context, slot *Slot) error {
 func (p *Pool) cleanupSlot(ctx context.Context, slot *Slot, deleteHostRules bool) error {
 	var errs []error
 
+	slot.ReleaseHeldTap(ctx)
 	err := slot.removeNetwork(deleteHostRules)
 	if err != nil {
 		errs = append(errs, fmt.Errorf("cannot remove network when releasing slot '%d': %w", slot.Idx, err))

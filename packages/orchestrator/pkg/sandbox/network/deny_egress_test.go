@@ -23,6 +23,8 @@ import (
 // orchestrator can still drive the resume by connecting INTO the guest; there
 // must be no destination/set accept that would let the guest open a connection
 // outward.
+// The accept matches the reply direction only, so no connection the guest, or a
+// previous tenant of the slot, opened before passes either.
 //
 // It builds a real slot netns + nftables ruleset, so it needs root; it skips
 // otherwise — same gating as the other privileged integration tests in this
@@ -46,6 +48,8 @@ func TestDenyEgress_InstallsAllProtocolDrop(t *testing.T) { //nolint:paralleltes
 	base := summarizeFilterChain(t, slot.NamespaceID())
 	require.Falsef(t, base.hasUnconditionalDrop,
 		"default ruleset must not drop all egress, got %+v", base)
+	require.Falsef(t, base.hasReplyDirectionAccept,
+		"default ruleset must accept ESTABLISHED/RELATED in both directions, got %+v", base)
 
 	require.NoError(t, slot.DenyEgress(t.Context()))
 
@@ -59,6 +63,8 @@ func TestDenyEgress_InstallsAllProtocolDrop(t *testing.T) { //nolint:paralleltes
 		"DenyEgress must leave no protocol-qualified rule — TCP must be dropped too, not proxied; got %+v", got)
 	require.Truef(t, got.hasEstablishedAccept,
 		"DenyEgress must still accept ESTABLISHED/RELATED so the control path replies, got %+v", got)
+	require.Truef(t, got.hasReplyDirectionAccept,
+		"DenyEgress must accept ESTABLISHED/RELATED only in the reply direction, so connections opened from the guest stay dropped; got %+v", got)
 	require.Falsef(t, got.hasAllowSetAccept,
 		"DenyEgress must NOT accept any allow-set/destination — all guest-initiated egress is dropped, including to the orchestrator IP; got %+v", got)
 }
@@ -88,6 +94,8 @@ type filterChainSummary struct {
 	hasProtocolQualifiedRule bool
 	// hasEstablishedAccept is a conntrack-state accept (return traffic).
 	hasEstablishedAccept bool
+	// hasReplyDirectionAccept is a conntrack accept that also matches the direction (only DenyEgress has one).
+	hasReplyDirectionAccept bool
 	// hasAllowSetAccept is a set-lookup accept (the predefined allow set).
 	hasAllowSetAccept bool
 	// dropIsLast is true when the final rule in the chain is the unconditional
@@ -126,7 +134,7 @@ func summarizeFilterChain(t *testing.T, nsName string) filterChainSummary {
 
 	var s filterChainSummary
 	for i, r := range rules {
-		var drop, accept, l4proto, setLookup, ct bool
+		var drop, accept, l4proto, setLookup, ct, ctDirection bool
 		for _, e := range r.Exprs {
 			switch x := e.(type) {
 			case *expr.Meta:
@@ -144,6 +152,9 @@ func summarizeFilterChain(t *testing.T, nsName string) filterChainSummary {
 				setLookup = true
 			case *expr.Ct:
 				ct = true
+				if x.Key == expr.CtKeyDIRECTION {
+					ctDirection = true
+				}
 			}
 		}
 
@@ -156,6 +167,9 @@ func summarizeFilterChain(t *testing.T, nsName string) filterChainSummary {
 		}
 		if accept && ct {
 			s.hasEstablishedAccept = true
+		}
+		if accept && ctDirection {
+			s.hasReplyDirectionAccept = true
 		}
 		if accept && setLookup {
 			s.hasAllowSetAccept = true
