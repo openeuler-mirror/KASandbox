@@ -54,6 +54,12 @@ type CNIConfig struct {
 	// RunPodSandbox 直接从池中取用，把并发创建时的串行 CNI 开销挡在池外。
 	// 0 表示关闭池化，每次创建走实时 CNI ADD。
 	PoolSize int
+	// PoolPrepareSandboxNet makes the prewarm pool also set up the sandbox
+	// network in each pooled netns (taps, default route, ip_forward, tap ARP
+	// settings), so the orchestrator skips that work when it creates the
+	// sandbox. Needs an orchestrator that detects prepared netns; an older
+	// one fails on the existing taps.
+	PoolPrepareSandboxNet bool
 }
 
 type E2BEngine interface {

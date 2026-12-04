@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -148,6 +149,15 @@ func (e *grpcE2BEngine) warmCNIPoolEntry() (*CNIRecord, error) {
 	if err != nil {
 		e.unmarkPendingNetNS(e.cniManager.NetNSName(warmID))
 		return nil, err
+	}
+	if e.cniConfig.PoolPrepareSandboxNet {
+		if err = prepareSandboxNetNS(rec.NetNSPath, rec.Gateway); err != nil {
+			if delErr := e.cniManager.Del(context.Background(), rec, cniPoolPodConfig); delErr != nil {
+				err = errors.Join(err, fmt.Errorf("cni del: %w", delErr))
+			}
+			e.unmarkPendingNetNS(rec.NetNSName)
+			return nil, fmt.Errorf("prepare sandbox network in %s: %w", rec.NetNSName, err)
+		}
 	}
 	return rec, nil
 }
