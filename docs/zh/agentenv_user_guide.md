@@ -459,6 +459,10 @@ bash cri-multiplex/agentenv-verify/run.sh webhook --help
 - cri-multiplex 二进制已安装，其 `--help` 输出包含 AgentENV 参数。已有共享 mux 时，核对当前服务实际使用的二进制。
 - `kubectl get nodes` 能看到目标节点为 `Ready`。已有测试命名空间可用于后续验证。
 
+**使用 KubeKey 新建集群时**，按 [集群部署流程](./e2b_user_guide.md#62-集群部署)使用默认的 `v4.0.8`。旧版 `v3.1.10` 至 `v3.1.12` 会尝试把 `iptables` 切到 legacy，可能导致 AgentENV 网络初始化失败。部署脚本按版本保存二进制，可用 `./kk-v4.0.8 version --short` 确认版本。
+
+部署前后，在目标节点执行 `iptables --version` 和 `iptables-restore --version`。KubeKey 4 会保留节点已有的后端。若部署前输出 `(legacy)`，请先让集群管理员核对 CNI、kube-proxy 和 AgentENV 的网络配置。若 `aenv.service` 使用自定义 PATH，也要按该 PATH 核对 `iptables-restore`。集群就绪后，执行第 8.5 节的 Pod 创建和删除验证。
+
 从第 8.2 节到第 8.3 节，依次确认两段连接。kubelet 连接 cri-multiplex 的 **CRI socket**，cri-multiplex 连接 AgentENV 的 **Runtime socket**。
 
 ### 8.2 部署 cri-multiplex（启用 AgentENV）
@@ -471,7 +475,7 @@ sudo systemctl cat cri-multiplex
 sudo systemctl show cri-multiplex -p ExecStart -p DropInPaths --no-pager
 ```
 
-服务已存在时，沿用当前服务，直接进入下一步。首次部署时，由管理员从已安装的 KASandbox RPM 中定位 `k8s-deploy.sh`，通常可用 `rpm -ql <已安装的KASandbox包名> | grep '/k8s-deploy.sh$'` 查找。用实际路径执行 `sudo bash /实际安装目录/k8s-deploy.sh cri-multiplex`。这个子命令会写入基础 unit，并可能切换 kubelet endpoint 和重启 kubelet，请在维护窗口操作。
+服务已存在时，沿用当前服务，直接进入下一步。首次部署时，由管理员从已安装的 KASandbox RPM 中定位 `k8s-deploy.sh`，通常可用 `rpm -ql <已安装的KASandbox包名> | grep '/k8s-deploy.sh$'` 查找。用实际路径执行 `sudo bash /实际安装目录/k8s-deploy.sh cri-multiplex`。这个子命令会写入基础 unit 并启动 mux。kubelet endpoint 按第 8.3 节单独配置。
 
 **给当前 mux 增加 AgentENV 参数。** 复制上一步查到的完整 `ExecStart=` 启动命令，运行 `sudo systemctl edit cri-multiplex`。将下方结构写到编辑器顶部的修改区域。若看到注明下方内容会被丢弃的分界线，请把配置写在分界线之上。空的 `ExecStart=` 用于清除原定义，下一条 `ExecStart=` 写完整启动命令。保留原有 CRI socket、状态目录、CubeSandbox、E2B 和其他后端参数，再在命令末尾追加 AgentENV 参数。
 
@@ -481,7 +485,7 @@ ExecStart=
 ExecStart=<复制原来的完整启动命令> --agentenv-enabled=true --agentenv-runtime-address=unix:///run/aenv/agentenv-runtime.sock
 ```
 
-示例使用默认 Runtime socket。自定义路径请替换为第 5.3 节确认的值。若 mux 以非 root 身份运行，确认服务运行账号有权连接 Runtime socket。
+示例使用默认 Runtime socket。自定义路径请替换为第 5.3 节确认的值。标准 Runtime 安装会授权 root 运行的 mux。手动部署 Runtime 或更换 mux 运行账号时，请核对 socket 权限和 `aenv.service` 的 `AENV_RUNTIME_GRPC_ALLOWED_UIDS`。若 CRI 返回 `broken pipe` 或 `connection reset by peer`，可在 `aenv.service` 日志中检查是否有 `unauthorized UID/GID`。
 
 **加载、检查并重启。** 保存后，先确认 `DropInPaths` 列出本次写入的文件，`ExecStart` 同时包含 `agentenv-enabled` 和 `agentenv-runtime-address`。显示较长时可用 `--no-pager` 查看完整输出。如果 `DropInPaths` 为空，回到编辑器检查配置是否写在有效区域。
 
@@ -787,6 +791,7 @@ Runtime 恢复后，`restartPolicy: Always` 的 Pod 可以由 kubelet 创建新�
 | dry-run 成功，`kubectl get pods` 查不到 Pod | dry-run 只做准入校验。按第 9.2 节运行实际创建命令。 |
 | `no runtime for "agentenv" is configured` | 确认 kubelet 的 endpoint。若已指向 mux，按第 8.2 节检查 drop-in、当前进程的 AgentENV 参数和 Runtime socket。 |
 | Pod 一直 `Pending` 或 `FailedCreatePodSandBox` | `kubectl describe pod` 查看调度和创建事件。确认 RuntimeClass、节点 endpoint、mux 启动参数、socket 路径与访问权限。 |
+| `iptables-restore preflight failed` 或 `xtables.lock: Permission denied` | 查看 `aenv.service` 日志。若 iptables 后端发生变化，按第 8.1 节核对 KubeKey 版本和实际后端。若日志提示 `xtables.lock` 权限错误，请核对服务用户是否能访问所需的锁文件。 |
 | Pod 准入失败 | 检查 `e2b-webhook` 的 Deployment、Service、`caBundle` 与日志，确认 AgentENV HTTP 地址可达、Secret 键名正确。 |
 | 准入报 `agentenv template resolution failed` | 按第 8.5 节查看 `resolve=denied` 的原因，核对 `sandbox.cri/template`、模板 build 状态和 Webhook API 鉴权。 |
 | 模板无法启动 | 到 Pod 所在节点用 `aenv template list` 确认模板 ID 或别名，检查 Runtime 日志和对应模板是否可运行。 |
