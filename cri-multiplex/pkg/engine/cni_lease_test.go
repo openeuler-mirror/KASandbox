@@ -120,3 +120,51 @@ func TestReleaseStaleLeasesDryRun(t *testing.T) {
 		t.Fatalf("dry run removed a lease: %v", err)
 	}
 }
+
+// A restarted cri-multiplex has to release the leases its previous run left behind before any android sandbox is
+// created, while the android CNI manager is still nil: the reconcile creates it.
+func TestReconcileCNILeasesBeforeFirstAndroidSandbox(t *testing.T) {
+	root := t.TempDir()
+	confDir, binDir, netnsDir := filepath.Join(root, "conf"), filepath.Join(root, "bin"), filepath.Join(root, "netns")
+	leaseDir := filepath.Join(root, "leases", "test-net")
+	for _, d := range []string{confDir, binDir, netnsDir, leaseDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// On DEL the plugin removes the leases owned by CNI_CONTAINERID, the way host-local does.
+	plugin := "#!/bin/sh\n" +
+		"if [ \"$CNI_COMMAND\" = DEL ]; then\n" +
+		"  for f in " + leaseDir + "/*; do\n" +
+		"    [ -f \"$f\" ] || continue\n" +
+		"    if [ \"$(head -n1 \"$f\" | tr -d '\\r')\" = \"$CNI_CONTAINERID\" ]; then rm -f \"$f\"; fi\n" +
+		"  done\n" +
+		"fi\n" +
+		"exit 0\n"
+	if err := os.WriteFile(filepath.Join(binDir, "fake-bridge"), []byte(plugin), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	conf := `{"cniVersion":"1.0.0","name":"test-net","plugins":[{"type":"fake-bridge",` +
+		`"ipam":{"type":"host-local","dataDir":"` + filepath.Dir(leaseDir) + `"}}]}`
+	if err := os.WriteFile(filepath.Join(confDir, "10-test.conflist"), []byte(conf), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	writeLeases(t, leaseDir, map[string]string{"10.0.0.4": "gone\r\neth0"})
+	a := &AndroidEngine{
+		cfg: AndroidConfig{CNI: CNIConfig{
+			Enabled: true, ConfDir: confDir, BinDir: binDir, NetNSDir: netnsDir, NetNSPrefix: "android-",
+		}},
+		pods: map[string]*AndroidSandboxRecord{},
+	}
+	m := &CleanupManager{stateStore: newCleanupTestStore(t), android: a}
+
+	if err := m.reconcileCNILeases(context.Background()); err != nil {
+		t.Fatalf("reconcileCNILeases() error: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(leaseDir, "10.0.0.4")); !os.IsNotExist(err) {
+		t.Fatalf("lease left by the previous run is still present (stat error %v)", err)
+	}
+	if a.currentCNIManager() == nil {
+		t.Fatal("android CNI manager was not created")
+	}
+}

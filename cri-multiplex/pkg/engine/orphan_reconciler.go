@@ -357,12 +357,18 @@ func (m *CleanupManager) reconcileCNILeases(ctx context.Context) error {
 			releasers = append(releasers, r)
 		}
 	}
-	if m.android != nil && m.android.cfg.CNI.Enabled && m.android.cniManager != nil {
-		r, ok := m.android.cniManager.(cniLeaseReleaser)
-		if !ok {
-			log.Printf("[Cleanup] WARNING: android cni manager %T cannot release stale leases", m.android.cniManager)
-		} else {
-			releasers = append(releasers, r)
+	if m.android != nil && m.android.cfg.CNI.Enabled {
+		// The android manager is created by the first android sandbox, but a restarted process has to release the
+		// leases its previous run left behind before any sandbox is created, so create it here when it is missing.
+		if err := m.android.ensureCNIManager(); err != nil {
+			log.Printf("[Cleanup] WARNING: android cni manager unavailable, stale leases not released: %v", err)
+		} else if mgr := m.android.currentCNIManager(); mgr != nil {
+			r, ok := mgr.(cniLeaseReleaser)
+			if !ok {
+				log.Printf("[Cleanup] WARNING: android cni manager %T cannot release stale leases", mgr)
+			} else {
+				releasers = append(releasers, r)
+			}
 		}
 	}
 	if len(releasers) == 0 {
@@ -373,8 +379,11 @@ func (m *CleanupManager) reconcileCNILeases(ctx context.Context) error {
 		if m.e2b != nil && m.e2b.cniManager != nil && m.e2b.isPendingNetNS(m.e2b.cniManager.NetNSName(containerID)) {
 			return true
 		}
-		return m.android != nil && m.android.cniManager != nil &&
-			m.android.isPendingNetNS(m.android.cniManager.NetNSName(containerID))
+		if m.android == nil {
+			return false
+		}
+		mgr := m.android.currentCNIManager()
+		return mgr != nil && m.android.isPendingNetNS(mgr.NetNSName(containerID))
 	}
 	var errs []error
 	for _, r := range releasers {
