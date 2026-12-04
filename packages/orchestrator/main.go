@@ -222,6 +222,10 @@ func run(config cfg.Config) (success bool) {
 	}(globalLogger)
 	logger.ReplaceGlobals(ctx, globalLogger)
 
+	if slots, err := presizeFDTable(); err != nil {
+		globalLogger.Warn(ctx, "failed to presize the fd table", zap.Int("slots", slots), zap.Error(err))
+	}
+
 	// LOGS_COLLECTOR_ADDRESS is optional: empty disables log forwarding, and a value that is not an absolute
 	// http(s) URL (e.g. "localhost:30006") is treated as unset instead of failing one request per log line.
 	logsCollectorAddress, logsCollectorValid := env.ValidLogsCollectorAddress()
