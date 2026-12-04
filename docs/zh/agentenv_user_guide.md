@@ -428,14 +428,14 @@ CRI socket 默认是 `/run/cri-multiplex.sock`。使用自定义路径时，加�
 
 ```bash
 sudo cat "$out/result.json"
-sudo jq '{pod_ip, sdk_exec, exit37, stats, pod_ip_http, native_proxy_http}' \
+sudo jq '{pod_ip, envd_token_auth, sdk_exec, exit37, stats, pod_ip_http, native_proxy_http}' \
   "$out/live-result.json"
 ```
 
 | 文件 | 怎么看 |
 | --- | --- |
 | `result.json` | `result` 为 `PASS`，`cleanup` 为 `true`，表示本次测试 Pod、CRI Sandbox 和 AgentENV Sandbox 已回收。 |
-| `live-result.json` | `sdk_exec`、`exit37`、`stats`、`pod_ip_http` 和 `native_proxy_http` 均为 `true`。最后两项分别表示从节点通过 PodIP 直连和通过 AgentENV `/proxy` 访问 Sandbox 内的 18080 端口成功。 |
+| `live-result.json` | `envd_token_auth`、`sdk_exec`、`exit37`、`stats`、`pod_ip_http` 和 `native_proxy_http` 均为 `true`。`envd_token_auth` 表示缺失或无效 token 被拒绝，且正确 token 可访问 envd。最后两项分别验证 PodIP 直连和通过 AgentENV `/proxy` 访问 Sandbox 内的 18080 端口。 |
 | `cri-pod.json`、`cri-container.json` | 记录测试 Pod 运行时的 CRI 状态，分别应为 `SANDBOX_READY` 和 `CONTAINER_RUNNING`。 |
 
 脚本会在退出时清理本次测试 Pod，正常完成后在 `kubectl -n agentenv-e2e get pods` 中查不到它。如果没有生成 `result.json`，先看终端最后一条错误，再查看本次输出目录里已生成的记录。每次重跑要重新执行生成输出路径的命令。
@@ -605,6 +605,7 @@ kubectl -n e2b logs -l app.kubernetes.io/name=e2b-webhook --since=5m --prefix |
 | 探针、日志、远程执行 | 业务就绪可用应用的 HTTP 健康端点。CRI `ExecSync` 不支持 `exec` 探针。业务日志、命令、文件和端口访问见第 9.1 节。 |
 | 容量 | Kubernetes 按 Pod requests 调度 AgentENV Pod。这条路径绕过 E2B scheduler 的 Sandbox 数量限制。 |
 | 生命周期 | 更新 mux 和 Runtime 后，新建的 Kubernetes Sandbox 由 kubelet 管理。通过 Kubernetes 创建和删除 Pod。模板不配置实例 TTL，Admin Pause 和 HTTP timeout 会拒绝这类 Sandbox。Runtime 重启后，kubelet 可以根据 Pod 策略新建 Sandbox。业务应按新实例处理。 |
+| envd 鉴权 | 更新 mux 和 Runtime 后，经 kubelet 新建的 Sandbox 自动启用每个 Sandbox 独立的 envd token。Pod 仍只需填写模板注解。已有 Sandbox 在重建后使用该策略。 |
 
 ## 9. 创建沙箱
 
@@ -689,6 +690,8 @@ print(sandbox.commands.run("echo agentenv-ok").stdout.strip())
 ```
 
 这里的两个路由头告诉 `/proxy` 将命令送到哪个原生 Sandbox，以及 Sandbox 内 `envd` 的哪个端口。示例使用默认 envd 端口 `49983`。验证结束后可在当前终端执行 `unset E2B_API_KEY`，并按第 9.2 节删除测试 Pod。
+
+对启用 envd 鉴权的 Sandbox，`Sandbox.connect` 使用 API Key 连接控制面，并使用返回的 `envdAccessToken` 访问 envd。直接向 `/proxy` 发送 envd 请求时，授权方也可通过 `GET /sandboxes/{sandboxID}` 获取该字段，用 `X-Access-Token` 请求头传递。这里的 `sandboxID` 是原生 Sandbox ID。token 只用于对应的 Sandbox，不写入 Pod YAML、注解或日志。
 
 AgentENV Sandbox 内的命令、文件和业务流量通过 SDK 或 AgentENV proxy 访问。CRI 逻辑容器可用于查询状态和管理生命周期。以下是常见命令的表现。
 
