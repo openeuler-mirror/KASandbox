@@ -320,7 +320,8 @@ func (e *Engine) reconcileOrphanNetNS(opts engine.ReconcileOptions) error {
 // CNILeasePending implements engine.CNILeaseHolder. A sandbox is pending from before its CNI ADD until it is
 // recorded and persisted.
 func (e *Engine) CNILeasePending(containerID string) bool {
-	return e.cniManager != nil && e.isPendingNetNS(e.cniManager.NetNSName(containerID))
+	mgr := e.currentCNIManager()
+	return mgr != nil && e.isPendingNetNS(mgr.NetNSName(containerID))
 }
 
 // CNILeaseOwners implements engine.CNILeaseHolder: the CNI container IDs of the recorded and the persisted sandboxes.
@@ -351,15 +352,29 @@ func (e *Engine) CNILeaseOwners() (map[string]bool, error) {
 
 // ReleaseStaleCNILeases implements engine.CNILeaseHolder.
 func (e *Engine) ReleaseStaleCNILeases(ctx context.Context, pending func(string) bool, inUse func() (map[string]bool, error), dryRun bool) (int, error) {
-	if !e.cfg.CNI.Enabled || e.cniManager == nil {
+	if !e.cfg.CNI.Enabled {
 		return 0, nil
 	}
-	r, ok := e.cniManager.(util.CNILeaseReleaser)
+	// The manager is created by the first android sandbox, but a restarted process has to release the leases its
+	// previous run left behind before any sandbox is created, so create it here when it does not exist yet.
+	if err := e.ensureCNIManager(); err != nil {
+		log.Printf("[Engine] WARNING: android cni manager unavailable, stale leases not released: %v", err)
+		return 0, nil
+	}
+	mgr := e.currentCNIManager()
+	r, ok := mgr.(util.CNILeaseReleaser)
 	if !ok {
-		log.Printf("[Engine] WARNING: android cni manager %T cannot release stale leases", e.cniManager)
+		log.Printf("[Engine] WARNING: android cni manager %T cannot release stale leases", mgr)
 		return 0, nil
 	}
 	return r.ReleaseStaleLeases(ctx, pending, inUse, dryRun)
+}
+
+// currentCNIManager returns the lazily created CNI manager; it is set under e.mu by ensureCNIManager.
+func (e *Engine) currentCNIManager() util.CNINetworkManager {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.cniManager
 }
 
 func pastGrace(updatedAt time.Time, grace time.Duration, now time.Time) bool {
