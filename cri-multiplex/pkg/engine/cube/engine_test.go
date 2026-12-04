@@ -404,6 +404,59 @@ func TestPauseRemoveKeepsSnapshotForResume(t *testing.T) {
 	}
 }
 
+func TestSecondPauseRemoveKeepsSnapshotAfterResume(t *testing.T) {
+	fake := &fakeClient{}
+	eng := newTestEngine(t, fake)
+	if _, err := eng.RunPodSandbox(context.Background(), podRequest()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.Pause(context.Background(), "uid-1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.StopPodSandbox(context.Background(), &runtime.StopPodSandboxRequest{PodSandboxId: "uid-1"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.RemovePodSandbox(context.Background(), &runtime.RemovePodSandboxRequest{PodSandboxId: "uid-1"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.RunPodSandbox(context.Background(), podRequest()); err != nil {
+		t.Fatal(err)
+	}
+	eng.mu.Lock()
+	parked := eng.pods["uid-1"]
+	if parked == nil || !parked.ParkedAt.IsZero() || parked.State != podRunning {
+		eng.mu.Unlock()
+		t.Fatalf("resume left park timestamp, pod = %+v", parked)
+	}
+	// The first cycle's park time used to survive resume and make the next
+	// immediate Remove look past the detach grace.
+	parked.ParkedAt = time.Now().Add(-time.Hour)
+	eng.mu.Unlock()
+
+	snap, err := eng.Pause(context.Background(), "uid-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.StopPodSandbox(context.Background(), &runtime.StopPodSandboxRequest{PodSandboxId: "uid-1"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.RemovePodSandbox(context.Background(), &runtime.RemovePodSandboxRequest{PodSandboxId: "uid-1"}); err != nil {
+		t.Fatal(err)
+	}
+	if len(fake.destroys) != 0 {
+		t.Fatalf("second pause cleanup destroyed the snapshot: %+v", fake.destroys)
+	}
+	req := podRequest()
+	req.Config.Annotations[annTemplateID] = "csnap-268d988dc802"
+	if _, err := eng.RunPodSandbox(context.Background(), req); err != nil {
+		t.Fatal(err)
+	}
+	last := fake.creates[len(fake.creates)-1]
+	if last.Resume == nil || last.Resume.PauseSnapshotID != snap || last.Cold != nil {
+		t.Fatalf("second resume = %+v", last)
+	}
+}
+
 func TestLaterRemoveOfPausedSandboxTombstones(t *testing.T) {
 	orig := pauseDetachGrace
 	pauseDetachGrace = 0

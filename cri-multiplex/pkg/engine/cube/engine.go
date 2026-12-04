@@ -405,6 +405,7 @@ func (e *Engine) resume(ctx context.Context, pod *CubePodState) (*runtime.RunPod
 		return nil, err
 	}
 	pod.State = podRunning
+	pod.ParkedAt = time.Time{}
 	pod.SandboxIP = result.SandboxIP
 	pod.EnvdAccessToken = token
 	if result.SandboxUUID != "" {
@@ -504,8 +505,11 @@ func (e *Engine) destroy(ctx context.Context, id string) error {
 		if pod.State == podParked && !pod.ParkedAt.IsZero() && time.Since(pod.ParkedAt) >= pauseDetachGrace {
 			return e.hardDestroy(ctx, pod)
 		}
+		// A new pause starts its own detach window. Reusing the previous
+		// ParkedAt makes the agent's immediate Remove look like a later delete.
+		freshPause := pod.State == podPaused
 		pod.State = podParked
-		if pod.ParkedAt.IsZero() {
+		if freshPause || pod.ParkedAt.IsZero() {
 			pod.ParkedAt = time.Now()
 		}
 		log.Printf("[CubeEngine] parked paused sandbox cri=%s snap=%s", id, pod.PauseSnapshotID)
