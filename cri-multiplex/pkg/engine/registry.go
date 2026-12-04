@@ -31,6 +31,7 @@ type BackendModule struct {
 	Reconciler Reconciler
 	Restorer   StateRestorer
 	Health     HealthChecker
+	CNILeases  CNILeaseHolder
 }
 
 type imageRoute struct {
@@ -135,6 +136,7 @@ func (r *Registry) Register(m BackendModule) error {
 		Reconciler: m.Reconciler,
 		Restorer:   m.Restorer,
 		Health:     m.Health,
+		CNILeases:  m.CNILeases,
 	}
 
 	r.modules[stored.Descriptor.Type] = stored

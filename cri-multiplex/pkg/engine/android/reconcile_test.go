@@ -1,0 +1,81 @@
+package android
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"reflect"
+	"testing"
+
+	"github.com/cri-multiplex/pkg/engine/util"
+)
+
+// The CNI lease owners are the recorded sandboxes and the persisted ones: a sandbox keeps running when persisting
+// its state fails.
+func TestCNILeaseOwnersIncludeRecordedAndPersistedPods(t *testing.T) {
+	store := newCleanupTestStore(t)
+	if err := saveAndroidPodTo(store, AndroidPodState{SandboxID: "stored", CNIRecord: &util.CNIRecord{SandboxID: "stored"}}); err != nil {
+		t.Fatal(err)
+	}
+	e := &Engine{stateStore: store, pods: map[string]*AndroidSandboxRecord{
+		"live":   {CRISandboxID: "live", CNIRecord: &util.CNIRecord{SandboxID: "live"}},
+		"no-cni": {CRISandboxID: "no-cni"},
+	}}
+
+	owners, err := e.CNILeaseOwners()
+	if err != nil {
+		t.Fatalf("CNILeaseOwners() error: %v", err)
+	}
+	if want := map[string]bool{"stored": true, "live": true}; !reflect.DeepEqual(owners, want) {
+		t.Fatalf("CNILeaseOwners() = %v, want %v", owners, want)
+	}
+}
+
+// A restarted cri-multiplex has to release the leases its previous run left behind before any android sandbox is
+// created, while the CNI manager is still nil: the release creates it.
+func TestReleaseStaleCNILeasesBeforeFirstSandbox(t *testing.T) {
+	root := t.TempDir()
+	confDir, binDir, netnsDir := filepath.Join(root, "conf"), filepath.Join(root, "bin"), filepath.Join(root, "netns")
+	leaseDir := filepath.Join(root, "leases", "test-net")
+	for _, d := range []string{confDir, binDir, netnsDir, leaseDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// On DEL the plugin removes the leases owned by CNI_CONTAINERID, the way host-local does.
+	plugin := "#!/bin/sh\n" +
+		"if [ \"$CNI_COMMAND\" = DEL ]; then\n" +
+		"  for f in " + leaseDir + "/*; do\n" +
+		"    [ -f \"$f\" ] || continue\n" +
+		"    if [ \"$(head -n1 \"$f\" | tr -d '\\r')\" = \"$CNI_CONTAINERID\" ]; then rm -f \"$f\"; fi\n" +
+		"  done\n" +
+		"fi\n" +
+		"exit 0\n"
+	conf := `{"cniVersion":"1.0.0","name":"test-net","plugins":[{"type":"fake-bridge",` +
+		`"ipam":{"type":"host-local","dataDir":"` + filepath.Dir(leaseDir) + `"}}]}`
+	lease := filepath.Join(leaseDir, "10.0.0.4")
+	for path, content := range map[string]string{
+		filepath.Join(binDir, "fake-bridge"):       plugin,
+		filepath.Join(confDir, "10-test.conflist"): conf,
+		lease: "gone\r\neth0",
+	} {
+		if err := os.WriteFile(path, []byte(content), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e := &Engine{cfg: Config{CNI: util.CNIConfig{
+		Enabled: true, ConfDir: confDir, BinDir: binDir, NetNSDir: netnsDir, NetNSPrefix: "android-",
+	}}}
+
+	released, err := e.ReleaseStaleCNILeases(context.Background(), func(string) bool { return false },
+		func() (map[string]bool, error) { return map[string]bool{}, nil }, false)
+	if err != nil || released != 1 {
+		t.Fatalf("ReleaseStaleCNILeases() = %d, %v; want 1, nil", released, err)
+	}
+	if _, err := os.Stat(lease); !os.IsNotExist(err) {
+		t.Fatalf("lease left by the previous run is still present (stat error %v)", err)
+	}
+	if e.currentCNIManager() == nil {
+		t.Fatal("CNI manager was not created")
+	}
+}

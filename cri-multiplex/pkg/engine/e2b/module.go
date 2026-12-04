@@ -13,12 +13,14 @@ func (e *Engine) Module() engine.BackendModule {
 		Cleaner:    e,
 		Reconciler: e,
 		Restorer:   e,
+		CNILeases:  e,
 	}
 }
 
 var (
-	_ engine.RuntimeEngine = (*Engine)(nil)
-	_ engine.Cleaner       = (*Engine)(nil)
-	_ engine.Reconciler    = (*Engine)(nil)
-	_ engine.StateRestorer = (*Engine)(nil)
+	_ engine.RuntimeEngine  = (*Engine)(nil)
+	_ engine.Cleaner        = (*Engine)(nil)
+	_ engine.Reconciler     = (*Engine)(nil)
+	_ engine.StateRestorer  = (*Engine)(nil)
+	_ engine.CNILeaseHolder = (*Engine)(nil)
 )
