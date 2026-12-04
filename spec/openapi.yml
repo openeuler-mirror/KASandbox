@@ -2906,7 +2906,12 @@ paths:
   /sandboxes/transform:
     post:
       summary: Transform sandbox create request
-      description: Transform a sandbox-create request into orchestrator gRPC parameters.
+      description: |
+        Transform a sandbox-create request into orchestrator gRPC parameters without creating a sandbox.
+        Team API keys supply the team context automatically. Admin tokens and service JWTs
+        must include X-Team-ID to select the team used for template access, limits, and defaults.
+        Admin credentials without X-Team-ID are rejected during authentication (401).
+        An invalid team ID returns 400; an unknown team returns 404.
       tags: [sandboxes]
       security:
         - ApiKeyAuth: []
@@ -2933,6 +2938,8 @@ paths:
           $ref: "#/components/responses/401"
         "400":
           $ref: "#/components/responses/400"
+        "404":
+          $ref: "#/components/responses/404"
         "500":
           $ref: "#/components/responses/500"
 

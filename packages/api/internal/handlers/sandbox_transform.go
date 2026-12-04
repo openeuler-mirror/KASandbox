@@ -34,10 +34,18 @@ import (
 // The request body only contains the template name (ID or alias). All other
 // sandbox parameters are populated with sensible defaults. This endpoint does
 // NOT create the sandbox.
+// Admin credentials must be accompanied by X-Team-ID so authentication can
+// populate the team context used for template access and sandbox defaults.
 func (a *APIStore) PostSandboxesTransform(c *gin.Context) {
 	ctx := c.Request.Context()
 
-	teamInfo := auth.MustGetTeamInfo(c)
+	teamInfo, ok := auth.GetTeamInfo(c)
+	if !ok || teamInfo == nil || teamInfo.Team == nil {
+		a.sendAPIStoreError(c, http.StatusBadRequest, "Team context is required; admin requests must include X-Team-ID")
+
+		return
+	}
+
 	c.Set("teamID", teamInfo.ID.String())
 
 	body, err := ginutils.ParseBody[api.PostSandboxesTransformJSONRequestBody](ctx, c)
