@@ -385,9 +385,8 @@ webhook_deploy_method() {
     printf 'deploy.sh'
 }
 
-# 等价部署：用仓库里同一份 chart 渲染 e2b-webhook 清单并注入证书，
-# 与 deploy.sh deploy-webhook 的步骤 2–6 一一对应（只是不经过 deploy.sh）。
-webhook_deploy_via_chart() {
+# 等价部署：先准备证书、等待服务就绪，再注册带 caBundle 的准入配置。
+webhook_deploy_via_chart() (
     local log_file="${LOG_DIR}/deploy-webhook.log"
     local chart values manifest registry
 
@@ -402,6 +401,11 @@ webhook_deploy_via_chart() {
     values="${WV_TMP}/webhook-values.yaml"
     manifest="${WV_TMP}/webhook-manifest.yaml"
     : > "${log_file}"
+    # 本函数也会在 if ! ... 中调用，失败分支必须显式 return，不能依赖 errexit。
+    trap 'status=$?; if [ "$status" -ne 0 ]; then
+        kubectl delete mutatingwebhookconfiguration "${WV_MWC}" --ignore-not-found=true >>"${log_file}" 2>&1 ||
+            log_error "清理失败，请执行 kubectl delete mutatingwebhookconfiguration ${WV_MWC}";
+        fi; exit "$status"' EXIT
 
     if ! (
         cd "${REPO_ROOT}" || exit 1
@@ -418,8 +422,21 @@ webhook_deploy_via_chart() {
         return 1
     fi
 
+    if ! kubectl create namespace "${WV_NAMESPACE}" --dry-run=client -o yaml \
+        | kubectl apply -f - >>"${log_file}" 2>&1; then
+        log_error "创建命名空间失败，日志: ${log_file}"
+        return 1
+    fi
+    if ! kubectl delete mutatingwebhookconfiguration "${WV_MWC}" --ignore-not-found=true >>"${log_file}" 2>&1; then
+        return 1
+    fi
+    if ! webhook_setup_certs >>"${log_file}" 2>&1; then
+        log_error "证书/Secret 配置失败，日志: ${log_file}"
+        return 1
+    fi
     if ! helm template e2b-api "${chart}" -f "${values}" \
-        --show-only templates/e2b-webhook.yaml > "${manifest}" 2>>"${log_file}"; then
+        --show-only templates/e2b-webhook.yaml --set webhook.registerAdmission=false \
+        --set-file "webhook.caBundle=${WV_TMP}/webhook-ca-bundle" > "${manifest}" 2>>"${log_file}"; then
         log_error "helm template 失败，日志: ${log_file}"
         return 1
     fi
@@ -429,16 +446,25 @@ webhook_deploy_via_chart() {
         return 1
     fi
 
-    if ! webhook_setup_certs >>"${log_file}" 2>&1; then
-        log_error "证书/Secret/caBundle 配置失败，日志: ${log_file}"
+    if ! kubectl -n "${WV_NAMESPACE}" rollout status "deploy/${WV_DEPLOYMENT}" --timeout=300s >>"${log_file}" 2>&1; then
+        log_error "webhook 未就绪，日志: ${log_file}"
+        return 1
+    fi
+    if ! helm template e2b-api "${chart}" -f "${values}" \
+        --show-only templates/e2b-webhook.yaml --set webhook.registerAdmission=true \
+        --set-file "webhook.caBundle=${WV_TMP}/webhook-ca-bundle" > "${manifest}" 2>>"${log_file}"; then
+        return 1
+    fi
+    if ! kubectl apply -f "${manifest}" >>"${log_file}" 2>&1; then
+        log_error "注册 webhook 失败，日志: ${log_file}"
         return 1
     fi
     return 0
-}
+)
 
-# 生成自签证书、创建 TLS 与 api-key Secret、把证书注入 MWC 的 caBundle。
+# 生成自签证书和 Secret，输出供模板使用的 caBundle 文件。
 webhook_setup_certs() {
-    local tls_dir svc fqdn ca_bundle api_key count patch
+    local tls_dir svc fqdn api_key
 
     svc="${WV_SERVICE}.${WV_NAMESPACE}"
     fqdn="${svc}.svc"
@@ -453,38 +479,31 @@ webhook_setup_certs() {
         return 1
     fi
 
-    kubectl -n "${WV_NAMESPACE}" delete secret "${WV_TLS_SECRET}" --ignore-not-found=true >/dev/null 2>&1 || true
     if ! kubectl -n "${WV_NAMESPACE}" create secret tls "${WV_TLS_SECRET}" \
-        --cert="${tls_dir}/tls.crt" --key="${tls_dir}/tls.key" >/dev/null; then
+        --cert="${tls_dir}/tls.crt" --key="${tls_dir}/tls.key" --dry-run=client -o yaml \
+        | kubectl apply -f - >/dev/null; then
         log_error "创建 TLS Secret 失败"
         rm -rf "${tls_dir}"
         return 1
     fi
 
     api_key=$(webhook_api_key 2>/dev/null || true)
-    kubectl -n "${WV_NAMESPACE}" delete secret "${WV_APIKEY_SECRET}" --ignore-not-found=true >/dev/null 2>&1 || true
     if [ -n "${api_key}" ]; then
-        kubectl -n "${WV_NAMESPACE}" create secret generic "${WV_APIKEY_SECRET}" \
-            --from-literal=api-key="${api_key}" >/dev/null
+        if ! kubectl -n "${WV_NAMESPACE}" create secret generic "${WV_APIKEY_SECRET}" \
+            --from-literal=api-key="${api_key}" --dry-run=client -o yaml \
+            | kubectl apply -f - >/dev/null; then
+            rm -rf "${tls_dir}"
+            return 1
+        fi
     fi
 
-    ca_bundle=$(kubectl -n "${WV_NAMESPACE}" get secret "${WV_TLS_SECRET}" \
-        -o jsonpath='{.data.tls\.crt}' 2>/dev/null || true)
+    if ! base64 < "${tls_dir}/tls.crt" | tr -d '\n' > "${WV_TMP}/webhook-ca-bundle"; then
+        rm -rf "${tls_dir}"
+        return 1
+    fi
     rm -rf "${tls_dir}"
-    if [ -z "${ca_bundle}" ]; then
-        log_error "读取不到 ${WV_TLS_SECRET} 的 tls.crt，无法注入 caBundle"
-        return 1
-    fi
-
-    count=$(kubectl get mutatingwebhookconfiguration "${WV_MWC}" -o jsonpath='{.webhooks}' 2>/dev/null | jq 'length' 2>/dev/null || echo 0)
-    if [ "${count:-0}" -lt 1 ]; then
-        log_error "MutatingWebhookConfiguration ${WV_MWC} 没有 webhook 条目"
-        return 1
-    fi
-    patch=$(jq -nc --arg cb "${ca_bundle}" --argjson n "${count}" \
-        '[range(0; $n) | {op: "replace", path: "/webhooks/\(.)/clientConfig/caBundle", value: $cb}]')
-    if ! kubectl patch mutatingwebhookconfiguration "${WV_MWC}" --type=json -p "${patch}" >/dev/null; then
-        log_error "注入 caBundle 失败"
+    if [ ! -s "${WV_TMP}/webhook-ca-bundle" ]; then
+        log_error "生成的 caBundle 为空"
         return 1
     fi
     return 0
@@ -504,7 +523,7 @@ webhook_deploy_fresh() {
     if [ "${method}" = "deploy.sh" ]; then
         # deploy.sh 会 source .env，因此必须把开关写进文件；原文件已在基线里备份。
         webhook_env_file_force ENABLE_WEBHOOK true
-        # deploy.sh 在本仓库没有执行位，用 bash 显式调用。
+        # 用 bash 调用也兼容缺少执行位的旧安装包。
         if ! ( cd "${REPO_ROOT}/deploy" && run_with_timeout 1800 bash ./deploy.sh deploy-webhook ) >"${log_file}" 2>&1; then
             log_error "deploy.sh deploy-webhook 失败，日志: ${log_file}"
             tail -30 "${log_file}" >&2 || true
