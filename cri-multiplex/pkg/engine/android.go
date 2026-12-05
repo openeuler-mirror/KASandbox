@@ -339,6 +339,13 @@ func (e *AndroidEngine) ensureCNIManager() error {
 	return nil
 }
 
+// currentCNIManager returns the lazily created CNI manager; it is set under e.mu by ensureCNIManager.
+func (e *AndroidEngine) currentCNIManager() cniNetworkManager {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.cniManager
+}
+
 func (e *AndroidEngine) validateHostPrerequisites() error {
 	launchPath := filepath.Join(e.cfg.ArtifactsDir, "bin", "launch_cvd")
 	if st, err := os.Stat(launchPath); err != nil {

@@ -60,9 +60,14 @@ type CNIRecord struct {
 	ParseMs  int64 // 结果解析
 }
 
+// DefaultCNIConfDir is the CNI configuration directory of the dedicated e2b network that the deployment writes
+// (k8s-deploy.sh). It is not the node's /etc/cni/net.d: the network there belongs to the cluster CNI, and the stale
+// lease release would treat the leases of other pods on it as leaked.
+const DefaultCNIConfDir = "/etc/cni/net-e2b.d"
+
 func NewCNIManager(cfg CNIConfig) (*CNIManager, error) {
 	if cfg.ConfDir == "" {
-		cfg.ConfDir = "/etc/cni/net.d"
+		cfg.ConfDir = DefaultCNIConfDir
 	}
 	if cfg.BinDir == "" {
 		cfg.BinDir = "/opt/cni/bin"
