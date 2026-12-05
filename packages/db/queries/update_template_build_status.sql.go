@@ -13,6 +13,44 @@ import (
 	"github.com/google/uuid"
 )
 
+const failTemplateBuild = `-- name: FailTemplateBuild :one
+WITH failed AS (
+    UPDATE "public"."env_builds"
+    SET status = $1,
+        finished_at = $2,
+        reason = $3,
+        version = $4
+    WHERE id = $5
+      AND status_group NOT IN ('ready', 'failed')
+    RETURNING id
+)
+SELECT EXISTS (SELECT 1 FROM failed) AS recorded
+`
+
+type FailTemplateBuildParams struct {
+	Status     types.BuildStatus
+	FinishedAt *time.Time
+	Reason     types.BuildReason
+	Version    *string
+	BuildID    uuid.UUID
+}
+
+// Several pollers watch the same build, and it keeps the first terminal outcome
+// recorded: a build that already ended is left as it is, and the result tells
+// the caller whether this write ended the build.
+func (q *Queries) FailTemplateBuild(ctx context.Context, arg FailTemplateBuildParams) (bool, error) {
+	row := q.db.QueryRow(ctx, failTemplateBuild,
+		arg.Status,
+		arg.FinishedAt,
+		arg.Reason,
+		arg.Version,
+		arg.BuildID,
+	)
+	var recorded bool
+	err := row.Scan(&recorded)
+	return recorded, err
+}
+
 const updateEnvBuildStatus = `-- name: UpdateEnvBuildStatus :exec
 UPDATE "public"."env_builds"
 SET status = $1,
