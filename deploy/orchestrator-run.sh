@@ -57,7 +57,7 @@ export NODE_ID="$(resolve_node_id)"
 export HOST_IP="$LOCAL_IP"
 export LOCAL_IP="$LOCAL_IP"
 
-# ---- 与 Nomad job / K8S DaemonSet 对齐的兼容变量映射（.env 显式配置优先）----
+# ---- 宿主机进程的环境变量映射（.env 显式配置优先）----
 # Redis 可选：ENABLE_REDIS=false 时清空注入地址（触发代码内 ErrRedisDisabled 降级），存储后端强制 memory
 if [ "${ENABLE_REDIS:-true}" != "true" ]; then
     unset REDIS_URL REDIS_CLUSTER_URL REDIS_ENDPOINT
@@ -85,7 +85,7 @@ export CONSUL_TOKEN="${CONSUL_TOKEN:-${CONSUL_ACL_TOKEN:-}}"
 export GCP_DOCKER_REPOSITORY_NAME="${GCP_DOCKER_REPOSITORY_NAME:-${HARBOR_HOST:-}}"
 export API_SECRET="${API_SECRET:-${EDGE_API_SECRET:-}}"
 export ORCHESTRATOR_SERVICES="${ORCHESTRATOR_SERVICES:-orchestrator,template-manager}"
-# Harbor 自签 CA：Go（go-containerregistry）经 SSL_CERT_FILE 加载，对齐 DaemonSet 时代的同名变量
+# Harbor 自签 CA：Go（go-containerregistry）经 SSL_CERT_FILE 加载
 if [ -z "${SSL_CERT_FILE:-}" ] && [ -f /etc/harbor/certs/harbor.crt ]; then
     export SSL_CERT_FILE=/etc/harbor/certs/harbor.crt
 fi

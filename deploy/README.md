@@ -14,6 +14,8 @@
 2. 按用户指南中的部署模式选择 Nomad 或 Kubernetes 流程
 3. 不要将包含密码、Token 或 API Key 的本地配置提交到仓库
 
+Orchestrator 仅支持直接运行宿主机二进制：Kubernetes 模式使用 `e2b-orchestrator.service`；Nomad 模式可选 systemd 或 `raw_exec` Job。Kubernetes 模式需配置 `ORCHESTRATOR_TYPE=systemd` 和 `ORCHESTRATOR_STATIC_NODES`，不构建或部署 orchestrator 容器镜像。
+
 ## 主要入口
 
 | 文件 | 用途 |
@@ -57,7 +59,6 @@ deploy/
 ├── create_sandbox.py
 ├── create_template.py
 ├── nomad/                    # Nomad Job 定义
-├── dockerfiles/              # 镜像构建 Dockerfile
 └── dep/                      # 部署资源（镜像包/证书/Ingress 配置）
     ├── harbor.cnf
     ├── ingress-nginx.yaml
