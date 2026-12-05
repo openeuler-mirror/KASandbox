@@ -569,7 +569,13 @@ EOF
 
         info "initializing user into postgres..."
         chmod +x "$BIN_DIR/seed-db"
-        POSTGRES_CONNECTION_STRING="$POSTGRES_CONNECTION_STRING" "$BIN_DIR/seed-db" | tee "$SCRIPT_DIR/user.txt"
+        # seed-db reads the e-mail from stdin; feed the same default as the k8s path so that an unattended deploy works
+        if ! POSTGRES_CONNECTION_STRING="$POSTGRES_CONNECTION_STRING" "$BIN_DIR/seed-db" \
+            > "$SCRIPT_DIR/user.txt" 2>&1 <<< "admin@e2b.dev"; then
+            cat "$SCRIPT_DIR/user.txt"
+            error "初始化用户失败（seed-db），输出如上。请排查原因后重新执行部署，部署脚本会在团队尚未创建时重新初始化用户。"
+        fi
+        cat "$SCRIPT_DIR/user.txt"
 
         # 从 user.txt 中提取变量
         local team_id token api_key
