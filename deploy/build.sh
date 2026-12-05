@@ -720,7 +720,7 @@ download_packages() {
 
     echo "开始下载 $ARCH 架构软件包..."
 
-    # 国内网络不可达源使用镜像: docker 用华为云镜像, github 用 ghfast.top 代理（同 L1503 websocat 的做法）
+    # 国内网络不可达源使用镜像: docker 用华为云镜像, github 用 ghfast.top 代理
     local gh_proxy="https://ghfast.top"
     case "$ARCH" in
         x86_64)
@@ -1682,6 +1682,11 @@ make_images() {
     # 1. 保存原镜像的 Entrypoint 和 Cmd 配置
     # 注意: join 输出的是空格分隔的参数串，可直接用于 --change "ENTRYPOINT ..."
     local image_name="$1"
+    # websocat is not downloaded here: the user provides a static build that matches the image architecture
+    local websocat_bin="${WEBSOCAT_BIN:-$DEP_DIR/websocat}"
+    if [ ! -f "$websocat_bin" ]; then
+        error "未找到 websocat 可执行文件：${websocat_bin}。websocat 用于沙箱内 SSH 连接的 WebSocket 代理，本工具不提供下载。请自行获取与镜像架构（x86_64 或 aarch64）相符的 websocat 静态可执行文件（musl 版本），放置于上述路径，或通过环境变量 WEBSOCAT_BIN 指定其路径后重新执行。"
+    fi
     local orig_entry orig_cmd
     orig_entry=$($DOCKER_CMD inspect "$image_name" --format='{{join .Config.Entrypoint " "}}')
     orig_cmd=$($DOCKER_CMD inspect "$image_name" --format='{{join .Config.Cmd " "}}')
@@ -1714,17 +1719,12 @@ make_images() {
     eval "${INSTALL_CMD}"
     '
 
-    $DOCKER_CMD exec "$temp_image" bash -c '
-        ARCH=$(uname -m)
-        case "$ARCH" in
-            x86_64)  WS_ARCH="x86_64-unknown-linux-musl" ;;
-            aarch64) WS_ARCH="aarch64-unknown-linux-musl" ;;
-            *) echo "不支持的架构: $ARCH" >&2; exit 1 ;;
-        esac
-        echo "下载 websocat for $ARCH ($WS_ARCH)"
-        wget -O /usr/local/bin/websocat "https://ghfast.top/https://github.com/vi/websocat/releases/latest/download/websocat.${WS_ARCH}" && \
-        chmod a+x /usr/local/bin/websocat && \
-        websocat --version'
+    # Install the websocat provided by the user (checked at the top of this function)
+    $DOCKER_CMD cp "$websocat_bin" "$temp_image:/usr/local/bin/websocat" &&
+        $DOCKER_CMD exec "$temp_image" bash -c 'chmod a+x /usr/local/bin/websocat && websocat --version' || {
+        $DOCKER_CMD rm -f "$temp_image" >/dev/null 2>&1
+        error "websocat 无法在镜像内运行：${websocat_bin}。请确认该文件为静态可执行文件，且其架构与镜像一致。"
+    }
 
     # 4. 停止容器并导出导入（关键：恢复原来的 Entrypoint 和 Cmd）
     # 原镜像无 ENTRYPOINT/CMD 时（join 输出为空或 <no value>）跳过对应 --change，

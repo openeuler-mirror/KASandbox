@@ -492,7 +492,7 @@ K8S 模式包含 Nomad 模式的全部组件（除 Docker / Docker Compose 外�
 | openssl | SSL 证书 | `yum install -y openssl` |
 | python3 / pip | E2B SDK | `yum install -y python3 python3-pip` |
 | socat | 端口转发 | `yum install -y socat` |
-| websocat | WebSocket 代理 | https://github.com/vi/websocat/releases/latest/download/websocat.aarch64-unknown-linux-musl |
+| websocat | WebSocket 代理（沙箱内 SSH 连接） | 本工具不提供下载，需自行获取与架构相符的静态可执行文件（musl 版本），见 7.1 制作沙箱镜像 |
 
 ### 4.5 Mooncake 配置（可选）
 
@@ -1272,6 +1272,8 @@ kubectl -n e2b get secret e2b-webhook-tls e2b-api-key
 ./build.sh --make ubuntu:22.04
 ```
 
+> **执行前准备 websocat**：本工具不提供 websocat 的下载。请自行获取与镜像架构（x86_64 或 aarch64）相符的 websocat 静态可执行文件（musl 版本），放置于 `build.sh` 所在目录下的 `dep/websocat`，或通过环境变量 `WEBSOCAT_BIN` 指定其路径。未准备该文件时，脚本将终止并给出提示。
+
 脚本内部流程：
 
 1. 保存原镜像的 ENTRYPOINT 和 CMD
@@ -1312,10 +1314,9 @@ docker exec temp-images bash -c " \
 
 ```bash
 # 4. 安装 websocat（用于 SSH 代理连接沙箱）
-docker exec temp-images bash -c ' \
-    wget -O /usr/local/bin/websocat https://github.com/vi/websocat/releases/latest/download/websocat.aarch64-unknown-linux-musl && \
-    chmod a+x /usr/local/bin/websocat && \
-    websocat --version'
+# websocat 需自行获取与镜像架构相符的静态可执行文件（musl 版本），此处假定其位于当前目录的 ./websocat
+docker cp ./websocat temp-images:/usr/local/bin/websocat
+docker exec temp-images bash -c 'chmod a+x /usr/local/bin/websocat && websocat --version'
 ```
 
 ```bash
@@ -1359,10 +1360,9 @@ docker exec temp-images bash -c " \
 
 ```bash
 # 4. 安装 websocat（用于 SSH 代理连接沙箱）
-docker exec temp-images bash -c ' \
-    wget -O /usr/local/bin/websocat https://github.com/vi/websocat/releases/latest/download/websocat.aarch64-unknown-linux-musl && \
-    chmod a+x /usr/local/bin/websocat && \
-    websocat --version'
+# websocat 需自行获取与镜像架构相符的静态可执行文件（musl 版本），此处假定其位于当前目录的 ./websocat
+docker cp ./websocat temp-images:/usr/local/bin/websocat
+docker exec temp-images bash -c 'chmod a+x /usr/local/bin/websocat && websocat --version'
 ```
 
 ```bash
