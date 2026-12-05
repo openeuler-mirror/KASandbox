@@ -27,9 +27,15 @@ COPY vmm-netns-exec /opt/e2b-infra/bin/
 RUN chmod +x /opt/e2b-infra/bin/vmm-netns-exec
 
 #将/opt/e2b-infra/bin下mooncake相关安装到系统路径下
-COPY *.rpm /opt/e2b-infra/bin/
+# vmm-netns-exec is listed so that the source list is never empty: the legacy builder rejects an empty
+# wildcard with "no source files were specified", which does not say what is missing.
+COPY vmm-netns-exec *.rpm /opt/e2b-infra/bin/
 
-RUN if ls /opt/e2b-infra/bin/*.rpm >/dev/null 2>&1; then rpm -ivh /opt/e2b-infra/bin/*.rpm; else echo "No RPM packages found, skipping"; fi
+RUN if ! ls /opt/e2b-infra/bin/*.rpm >/dev/null 2>&1; then \
+        echo "错误：未在 /opt/e2b-infra/bin 中找到 Mooncake 与 spdiag 的 RPM 包。orchestrator 依赖其中的 libmooncake_store.so、libspdiag.so.1 等动态库，请参考《E2B 使用文档》将 RPM 包复制到 /opt/e2b-infra/bin/ 后重新执行部署。" >&2; \
+        exit 1; \
+    fi; \
+    rpm -ivh /opt/e2b-infra/bin/*.rpm
 
 
 RUN ldconfig

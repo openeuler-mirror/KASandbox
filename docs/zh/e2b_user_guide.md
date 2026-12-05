@@ -572,7 +572,7 @@ cp mooncake-*.rpm spdiag-*.rpm /opt/e2b-infra/bin/
 
 > **注意**：
 > - RPM 包版本需与编排二进制编译时链接的库一致（`build.sh -m` 链接 `-lmooncake_store -lmooncake_common -lspdiag`，见 [4.5 Mooncake 配置（可选）](#45-mooncake-配置可选)）；版本不匹配会导致容器内 orchestrator 启动失败。
-> - 若 `/opt/e2b-infra/bin` 下没有任何 `.rpm`，Dockerfile 会打印 `No RPM packages found, skipping` 跳过安装——镜像可构建成功，但容器启动时会因缺少 `libmooncake_store.so` / `libspdiag.so` 等库而失败，务必确认包已就位再构建。
+> - 若 `/opt/e2b-infra/bin` 下没有任何 `.rpm`，构建 orchestrator 镜像时会报错退出，并提示按本节复制 RPM 包。orchestrator 运行依赖其中的 `libmooncake_store.so`、`libspdiag.so.1` 等库，缺少时无法启动，因此构建镜像前务必确认 RPM 包已就位。
 
 ### 4.6 组件开关（可选）
 
