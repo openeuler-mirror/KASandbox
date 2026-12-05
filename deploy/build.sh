@@ -1682,10 +1682,10 @@ make_images() {
     # 1. 保存原镜像的 Entrypoint 和 Cmd 配置
     # 注意: join 输出的是空格分隔的参数串，可直接用于 --change "ENTRYPOINT ..."
     local image_name="$1"
-    # websocat is prepared by the user beforehand (E2B user guide, section 7.1.1)
+    # websocat is prepared by the user beforehand, see the E2B user guide
     local websocat_bin="${WEBSOCAT_BIN:-$DEP_DIR/websocat}"
     if [ ! -f "$websocat_bin" ]; then
-        error "未找到 websocat 可执行文件：${websocat_bin}。请按《E2B 使用文档》7.1.1 节准备 websocat，或通过环境变量 WEBSOCAT_BIN 指定其路径后重新执行。"
+        error "未找到 websocat 可执行文件：${websocat_bin}。请参考《E2B 使用文档》准备 websocat，或通过环境变量 WEBSOCAT_BIN 指定其路径后重新执行。"
     fi
     local orig_entry orig_cmd
     orig_entry=$($DOCKER_CMD inspect "$image_name" --format='{{join .Config.Entrypoint " "}}')
