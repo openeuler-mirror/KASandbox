@@ -889,9 +889,9 @@ curl -sk http://<SERVER_IP>:2900/api/v2.0/health | jq .
 
 `prep` 会自动：
 
-- 安装系统依赖（conntrack、socat、ipvsadm、ipset、curl、tar、hostname、chrony）。多节点部署时，各目标节点也需具备 `hostname` 和可用的 NTP 服务。KubeKey 会调用 `hostname` 收集节点信息，并通过 `timedatectl` 配置时间同步。
-- 下载 KubeKey（默认 `v4.0.8`，可用 `KUBEKEY_VERSION` 指定）。二进制保存为脚本同目录下的 `kk-<版本>`，便于复用或离线安装。
-- 下载 CNI 插件（默认 `v1.9.1`，可用 `CNI_PLUGINS_VERSION` 指定）
+- 安装系统依赖（conntrack, socat, ipvsadm, ipset, curl, tar）
+- 下载 KubeKey（默认 v4.0.8，可用 `KUBEKEY_VERSION` 指定）
+- 下载 CNI 插件（默认 v1.9.1，可用 `CNI_PLUGINS_VERSION` 指定）
 - 生成集群配置文件 `config-k8s-arm64.yaml`（自动填充本机 IP）
 
 多节点时可通过环境变量指定 IP 和 SSH 密码：
@@ -909,12 +909,6 @@ HOST_IP=10.0.0.5 NODE_PASSWORD=secret ./k8s-deploy.sh prep
 ```bash
 ./k8s-deploy.sh create
 ```
-
-使用 KubeKey 4.x 时，脚本会将 `v1alpha2` 集群配置临时转换成 `inventory.yaml` 和 `config.yaml`。已有定制配置时，可以在建集群前先用 `./kk-v4.0.8 create convert --input <集群配置文件>` 查看转换结果和提示。Kubernetes 仍由 `spec.kubernetes.version` 指定，containerd、etcd、Calico 等按新版 KubeKey 的版本矩阵选取。下载默认走中国区源，需要使用上游源时可设置 `KKZONE=`。
-
-默认中国区在线部署从 `registry.aliyuncs.com/google_containers` 拉取 Kubernetes 控制面镜像与内置 etcd 镜像。CoreDNS、Calico 等沿用 KubeKey 的镜像源。配置了 `registry.privateRegistry` 时，请在私有仓库备齐所需镜像。Ingress 清单从 `k8s.m.daocloud.io` 拉取带 SHA-256 摘要的镜像，部署前也需确认节点可以访问该镜像源。
-
-源配置中的 `etcd.type: kubekey` 会转换为 `etcd.deployment_type: internal`，新建集群的 etcd 由 kubeadm 以静态 Pod 管理，镜像标签由 Kubernetes 版本决定。使用独立 etcd 节点的部署，请在建集群前按 [KubeKey 配置迁移指南](https://github.com/kubesphere/kubekey/blob/v4.0.8/docs/zh/reference/config-migration.md) 核对拓扑和证书。
 
 或使用 `all` 一步完成（需通过 `CONFIG_FILE` 指定已编辑的配置）：
 
@@ -940,7 +934,7 @@ CONFIG_FILE=config-k8s-arm64.yaml ./k8s-deploy.sh all
 |------|------|--------|
 | `KUBEKEY_VERSION` | KubeKey 版本 | v4.0.8 |
 | `K8S_VERSION` | K8S 版本 | v1.32.5 |
-| `CNI_PLUGINS_VERSION` | CNI 插件版本，KubeKey 4.x 建集群时也使用此值 | v1.9.1 |
+| `CNI_PLUGINS_VERSION` | CNI 插件版本 | v1.9.1 |
 | `CLUSTER_NAME` | 集群名 | k8s |
 | `CONFIG_FILE` | 配置文件路径（create/all 使用） | - |
 | `HOST_IP` | 本机 IP | 自动探测 |
@@ -1194,7 +1188,7 @@ cri-multiplex 的 systemd 单元已内置 `-cni-enabled`，沙箱 Pod 网络由 
 
 - 启动时从 `-cni-conf-dir` 加载**文件名排序第一个**的 CNI 配置（优先 `.conflist`，无则退化 `.conf`/`.json`）；配置仅在启动时加载一次，修改后须 `systemctl restart cri-multiplex` 生效。
 - 配置目录使用 e2b 专有路径 `/etc/cni/net-e2b.d`（systemd 单元内置），与集群 CNI 的 `/etc/cni/net.d`（calico 等）隔离，不会误用集群 CNI 插件链；`./k8s-deploy.sh cri-multiplex` 部署时自动生成默认配置 `e2b-bridge.conflist`（bridge + host-local，子网 `10.12.0.0/22`，可用环境变量 `E2B_CNI_SUBNET` 覆盖；文件已存在则跳过，不覆盖自定义配置）。
-- 沙箱创建时执行配置中的插件链，已验证的组合为 `bridge` + `host-local`（IPAM）；插件二进制通过 `./k8s-deploy.sh download-cni` 安装到 `/opt/cni/bin`（版本由 `CNI_PLUGINS_VERSION` 控制，默认 `v1.9.1`）。
+- 沙箱创建时执行配置中的插件链，已验证的组合为 `bridge` + `host-local`（IPAM）；插件二进制通过 `./k8s-deploy.sh download-cni` 安装到 `/opt/cni/bin`（版本由 `CNI_PLUGINS_VERSION` 控制，默认 v1.9.1）。
 
 默认生成的 `/etc/cni/net-e2b.d/e2b-bridge.conflist` 内容如下（多节点时按下文修改各节点子网）：
 
