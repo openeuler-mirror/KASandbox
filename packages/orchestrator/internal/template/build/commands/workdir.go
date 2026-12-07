@@ -33,8 +33,8 @@ func (w *Workdir) Execute(
 ) (metadata.Context, error) {
 	args := step.GetArgs()
 	// args: [path]
-	if len(args) < 1 {
-		return metadata.Context{}, fmt.Errorf("WORKDIR requires a path argument")
+	if len(args) < 1 || args[0] == "" {
+		return metadata.Context{}, fmt.Errorf("WORKDIR requires a non-empty path argument")
 	}
 
 	workDir := defaultRelativeToAbsoluteWorkdir
@@ -54,31 +54,7 @@ func (w *Workdir) Execute(
 		lvl,
 		prefix,
 		sandboxID,
-		// Use mkdir -p to create any missing parents
-		// Find the first existing parent and chown from there
-		// This ensures that if we have e.g. /home/user and we create /home/user/project/test
-		// we only chown /home/user/project (including /home/user/project/test) and not /home or /home/user
-		fmt.Sprintf(`
-			target="%s"
-
-			# Exit early if target already exists
-			if [ -d "$target" ]; then
-			    exit 0
-			fi
-
-			# Find the first non-existent parent
-			first_new=""
-			check="$target"
-			while [ ! -d "$check" ]; do
-			    first_new="$check"
-			    check=$(dirname "$check")
-			done
-
-			# Create and chown from the top (only if we found new directories to create)
-			if [ -n "$first_new" ]; then
-			    mkdir -p "$target" && chown -R %s:%s "$first_new"
-			fi
-    `, workdirArg, cmdMetadata.User, cmdMetadata.User),
+		createWorkdirCommand(workdirArg, cmdMetadata.User),
 		metadata.Context{
 			User:    "root",
 			OsType:  cmdMetadata.OsType,
@@ -87,7 +63,7 @@ func (w *Workdir) Execute(
 		},
 	)
 	if err != nil {
-		return metadata.Context{}, fmt.Errorf("failed to create workdir: %w", err)
+		return metadata.Context{}, fmt.Errorf("failed to create workdir %q: %w", workdirArg, err)
 	}
 
 	return saveWorkdirMeta(ctx, proxy, sandboxID, cmdMetadata, workdirArg)
@@ -105,9 +81,9 @@ func saveWorkdirMeta(
 		ctx,
 		proxy,
 		sandboxID,
-		fmt.Sprintf(`cd "%s" && pwd`, workdir),
+		workdirPathCommand(workdir),
 		metadata.Context{
-			User: "root",
+			User:   "root",
 			OsType: cmdMetadata.OsType,
 			// Workdir can't be set here to not error when current workdir is deleted
 		},
