@@ -890,8 +890,8 @@ curl -sk http://<SERVER_IP>:2900/api/v2.0/health | jq .
 `prep` 会自动：
 
 - 安装系统依赖（conntrack, socat, ipvsadm, ipset, curl, tar）
-- 下载 KubeKey（默认 v3.1.10，可用 `KUBEKEY_VERSION` 指定）
-- 下载 CNI 插件（默认 v1.6.2，可用 `CNI_PLUGINS_VERSION` 指定）
+- 下载 KubeKey（默认 v4.0.8，可用 `KUBEKEY_VERSION` 指定）
+- 下载 CNI 插件（默认 v1.9.1，可用 `CNI_PLUGINS_VERSION` 指定）
 - 生成集群配置文件 `config-k8s-arm64.yaml`（自动填充本机 IP）
 
 多节点时可通过环境变量指定 IP 和 SSH 密码：
@@ -932,9 +932,9 @@ CONFIG_FILE=config-k8s-arm64.yaml ./k8s-deploy.sh all
 
 | 变量 | 说明 | 默认值 |
 |------|------|--------|
-| `KUBEKEY_VERSION` | KubeKey 版本 | v3.1.10 |
+| `KUBEKEY_VERSION` | KubeKey 版本 | v4.0.8 |
 | `K8S_VERSION` | K8S 版本 | v1.32.5 |
-| `CNI_PLUGINS_VERSION` | CNI 插件版本 | v1.6.2 |
+| `CNI_PLUGINS_VERSION` | CNI 插件版本 | v1.9.1 |
 | `CLUSTER_NAME` | 集群名 | k8s |
 | `CONFIG_FILE` | 配置文件路径（create/all 使用） | - |
 | `HOST_IP` | 本机 IP | 自动探测 |
@@ -1188,7 +1188,7 @@ cri-multiplex 的 systemd 单元已内置 `-cni-enabled`，沙箱 Pod 网络由 
 
 - 启动时从 `-cni-conf-dir` 加载**文件名排序第一个**的 CNI 配置（优先 `.conflist`，无则退化 `.conf`/`.json`）；配置仅在启动时加载一次，修改后须 `systemctl restart cri-multiplex` 生效。
 - 配置目录使用 e2b 专有路径 `/etc/cni/net-e2b.d`（systemd 单元内置），与集群 CNI 的 `/etc/cni/net.d`（calico 等）隔离，不会误用集群 CNI 插件链；`./k8s-deploy.sh cri-multiplex` 部署时自动生成默认配置 `e2b-bridge.conflist`（bridge + host-local，子网 `10.12.0.0/22`，可用环境变量 `E2B_CNI_SUBNET` 覆盖；文件已存在则跳过，不覆盖自定义配置）。
-- 沙箱创建时执行配置中的插件链，已验证的组合为 `bridge` + `host-local`（IPAM）；插件二进制通过 `./k8s-deploy.sh download-cni` 安装到 `/opt/cni/bin`（版本由 `CNI_PLUGINS_VERSION` 控制，默认 v1.6.2）。
+- 沙箱创建时执行配置中的插件链，已验证的组合为 `bridge` + `host-local`（IPAM）；插件二进制通过 `./k8s-deploy.sh download-cni` 安装到 `/opt/cni/bin`（版本由 `CNI_PLUGINS_VERSION` 控制，默认 v1.9.1）。
 
 默认生成的 `/etc/cni/net-e2b.d/e2b-bridge.conflist` 内容如下（多节点时按下文修改各节点子网）：
 
@@ -2385,9 +2385,9 @@ kubectl get svc ingress-nginx-controller -n ingress-nginx
 
 | 变量 | 说明 | 默认值 |
 |------|------|--------|
-| `KUBEKEY_VERSION` | KubeKey 版本 | `v3.1.10` |
+| `KUBEKEY_VERSION` | KubeKey 版本 | `v4.0.8` |
 | `K8S_VERSION` | K8S 版本 | `v1.32.5` |
-| `CNI_PLUGINS_VERSION` | CNI 插件版本 | `v1.6.2` |
+| `CNI_PLUGINS_VERSION` | CNI 插件版本 | `v1.9.1` |
 | `CLUSTER_NAME` | 集群名 | `k8s` |
 | `CONFIG_FILE` | 集群配置文件路径（create/all） | - |
 | `HOST_IP` | 本机 IP | 自动探测 |
