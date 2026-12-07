@@ -15,13 +15,16 @@ set -euo pipefail
 #   ./k8s-deploy.sh download-cni    # 单独下载 CNI 插件
 # 完整说明执行: ./k8s-deploy.sh help
 
-KUBEKEY_VERSION="${KUBEKEY_VERSION:-v3.1.10}"
+DEFAULT_KUBEKEY_VERSION=v4.0.8
+DEFAULT_CNI_PLUGINS_VERSION=v1.9.1
+KUBEKEY_VERSION="${KUBEKEY_VERSION:-$DEFAULT_KUBEKEY_VERSION}"
 K8S_VERSION="${K8S_VERSION:-v1.32.5}"
-CNI_PLUGINS_VERSION="${CNI_PLUGINS_VERSION:-v1.6.2}"
+CNI_PLUGINS_VERSION="${CNI_PLUGINS_VERSION:-$DEFAULT_CNI_PLUGINS_VERSION}"
 CLUSTER_NAME="${CLUSTER_NAME:-k8s}"
 CONFIG_FILE="${CONFIG_FILE:-}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+KUBEKEY_BIN="$SCRIPT_DIR/kk-$KUBEKEY_VERSION"
 
 # ===================== 输出函数 =====================
 info()    { echo "==> $*"; }
@@ -63,11 +66,11 @@ install_system_deps() {
     case "$pkg_mgr" in
         dnf|yum)
             "$pkg_mgr" update -y
-            "$pkg_mgr" install -y conntrack socat ipvsadm ipset curl tar
+            "$pkg_mgr" install -y conntrack socat ipvsadm ipset curl tar hostname chrony
             ;;
         apt-get)
             apt-get update -y
-            apt-get install -y conntrack socat ipvsadm ipset curl tar
+            apt-get install -y conntrack socat ipvsadm ipset curl tar hostname chrony
             ;;
     esac
     # 加载内核模块（ipvs 转发依赖）
@@ -78,25 +81,42 @@ install_system_deps() {
 
 # 下载 KubeKey 二进制
 download_kubekey() {
-    if [ -x "$SCRIPT_DIR/kk" ]; then
-        info "kk 已存在，跳过下载"
+    if [[ ! "$KUBEKEY_VERSION" =~ ^v[34]\.[0-9]+\.[0-9]+(-[[:alnum:].-]+)?$ ]]; then
+        error "无效的 KubeKey 版本: $KUBEKEY_VERSION"
+    fi
+    if [ -f "$KUBEKEY_BIN" ] && [ -x "$KUBEKEY_BIN" ]; then
+        info "已找到 KubeKey $KUBEKEY_VERSION: $KUBEKEY_BIN"
         return
     fi
     info "下载 KubeKey $KUBEKEY_VERSION ..."
-    export KKZONE=cn
-    if ! curl -sfL "https://get-kk.kubesphere.io" | VERSION="$KUBEKEY_VERSION" sh -; then
-        error "KubeKey 下载失败，请检查网络连接或手动下载: https://get-kk.kubesphere.io"
+    if ! (
+        set -o pipefail
+        download_dir="$(mktemp -d "$SCRIPT_DIR/.kk-download.XXXXXX")" || exit 1
+        trap 'rm -rf -- "$download_dir"' EXIT
+        cd "$download_dir" || exit 1
+        if ! curl -sfL "https://get-kk.kubesphere.io" |
+            KKZONE="${KKZONE-cn}" VERSION="$KUBEKEY_VERSION" SKIP_WEB_INSTALLER=true SKIP_PACKAGE=true sh - || [ ! -f kk ]; then
+            if [ "${KKZONE-cn}" != cn ]; then
+                exit 1
+            fi
+            warn "中国区源下载失败，改用 KubeKey 官方发布包"
+            archive="kubekey-$KUBEKEY_VERSION-linux-$(detect_arch).tar.gz"
+            curl -fSL -o "$archive" "https://github.com/kubesphere/kubekey/releases/download/$KUBEKEY_VERSION/$archive" || exit 1
+            tar -xzf "$archive" --no-same-owner || exit 1
+        fi
+        chmod +x kk && mv -fT -- kk "$KUBEKEY_BIN"
+    ); then
+        error "KubeKey 下载失败，请检查网络连接，或将官方 $KUBEKEY_VERSION 的 kk 二进制安装到 $KUBEKEY_BIN"
     fi
-    chmod +x "$SCRIPT_DIR/kk"
-    success "KubeKey 下载完成: $SCRIPT_DIR/kk"
+    success "KubeKey 下载完成: $KUBEKEY_BIN"
 }
 
 # 下载 CNI 插件二进制到 /opt/cni/bin
 # KubeKey 默认使用 calico，但节点上仍需 bridge/host-local 等基础 CNI 插件
-# 环境变量 CNI_PLUGINS_VERSION 可指定版本（默认 v1.6.2）
+# 环境变量 CNI_PLUGINS_VERSION 可指定版本。
 download_cni_plugins() {
     local version arch tar_name download_url
-    version="${CNI_PLUGINS_VERSION:-v1.9.1}"
+    version="$CNI_PLUGINS_VERSION"
     arch="$(detect_arch)"
     tar_name="cni-plugins-linux-${arch}-${version}.tgz"
     download_url="https://github.com/containernetworking/plugins/releases/download/${version}/${tar_name}"
@@ -208,14 +228,34 @@ resolve_config_file() {
 }
 
 # 创建 K8S 集群
-create_cluster() {
+create_cluster() (
     resolve_config_file
+    case "$RESOLVED_CONFIG" in
+        /*) ;;
+        *) RESOLVED_CONFIG="$PWD/$RESOLVED_CONFIG" ;;
+    esac
+    download_kubekey
     info "根据配置创建集群: $RESOLVED_CONFIG"
     cd "$SCRIPT_DIR"
-    export KKZONE=cn
-    ./kk create cluster -f "$RESOLVED_CONFIG"
+    export KKZONE="${KKZONE-cn}"
+    if [[ "$KUBEKEY_VERSION" == v4.* ]]; then
+        # 转换后的 inventory 含节点 SSH 配置，只在本次部署中使用。
+        work_dir="$(mktemp -d)"
+        trap 'rm -f -- "$work_dir/inventory.yaml" "$work_dir/config.yaml"; rmdir -- "$work_dir"' EXIT
+        "$KUBEKEY_BIN" create convert --input "$RESOLVED_CONFIG" --output "$work_dir" || exit $?
+        # 让 kubeadm 按 Kubernetes 版本选择内置 etcd 的镜像标签和仓库。
+        local -a settings=(--set "zone=$KKZONE" --set "cni.cni_plugins_version=$CNI_PLUGINS_VERSION"
+            --set 'etcd.image.registry=' --set 'etcd.image.tag=')
+        # 转换器仅在指定了私有仓库时生成 image_registry。中国区缺失的镜像改用有对应标签的仓库。
+        if [ "$KKZONE" = cn ] && ! grep -q '^[[:blank:]]*image_registry:' "$work_dir/config.yaml"; then
+            settings+=(--set 'kubernetes.image_repository=registry.aliyuncs.com/google_containers')
+        fi
+        "$KUBEKEY_BIN" create cluster -i "$work_dir/inventory.yaml" -c "$work_dir/config.yaml" "${settings[@]}" || exit $?
+    else
+        "$KUBEKEY_BIN" create cluster -f "$RESOLVED_CONFIG" || exit $?
+    fi
     success "K8S 集群创建完成"
-}
+)
 
 # 验证集群状态
 verify_cluster() {
@@ -301,17 +341,21 @@ configure_domain_access() {
         return
     fi
 
-    if grep -qF 'rewrite name regex .*\.e2b\.app\.$' "$tmp_corefile"; then
+    local rewrite_rule='rewrite name regex .*\.e2b\.app\.$ edge-api.e2b.svc.cluster.local'
+    if grep -qF "$rewrite_rule" "$tmp_corefile" ||
+       grep -qF 'rewrite name regex .*.e2b.app.$ edge-api.e2b.svc.cluster.local' "$tmp_corefile"; then
         success "CoreDNS rewrite 规则已存在，跳过"
     else
-        # 在 'ready' 行后插入（4 空格缩进，KubeKey 默认布局）；找不到则回退到 'errors' 行
-        # 注意: sed a\ 命令会吃掉单个反斜杠，故 \. 需写成 \\. 才能原样输出
-        if grep -q "^    ready$" "$tmp_corefile"; then
-            sed -i '/^    ready$/a\    rewrite name regex .*.e2b.app.$ edge-api.e2b.svc.cluster.local' "$tmp_corefile"
-        elif grep -q "^    errors$" "$tmp_corefile"; then
-            sed -i '/^    errors$/a\    rewrite name regex .*.e2b.app.$ edge-api.e2b.svc.cluster.local' "$tmp_corefile"
+        # KubeKey 3 和 4 的缩进不同，沿用对应插件行的缩进。
+        local anchor=ready
+        if ! grep -qE '^[[:blank:]]+ready[[:blank:]]*$' "$tmp_corefile"; then
+            anchor=errors
+        fi
+        local anchor_pattern='^([[:blank:]]+)'"$anchor"'[[:blank:]]*$'
+        if grep -qE "$anchor_pattern" "$tmp_corefile"; then
+            sed -i -E "0,/$anchor_pattern/s//&\n\\1${rewrite_rule//\\/\\\\}/" "$tmp_corefile"
         else
-            warn "无法识别 Corefile 结构，请手动添加: rewrite name regex .*.e2b.app.$ edge-api.e2b.svc.cluster.local"
+            warn "无法识别 Corefile 结构，请手动添加: $rewrite_rule"
             rm -f "$tmp_corefile"
             return
         fi
@@ -720,9 +764,9 @@ main() {
             echo "  download-cni      单独下载并安装 CNI 插件到 /opt/cni/bin"
             echo ""
             echo "环境变量:"
-            echo "  KUBEKEY_VERSION      KubeKey 版本（默认 v3.1.10）"
+            echo "  KUBEKEY_VERSION      KubeKey 版本（默认 $DEFAULT_KUBEKEY_VERSION）"
             echo "  K8S_VERSION          K8S 版本（默认 v1.32.5）"
-            echo "  CNI_PLUGINS_VERSION  CNI 插件版本（默认 v1.6.2）"
+            echo "  CNI_PLUGINS_VERSION  CNI 插件版本（默认 $DEFAULT_CNI_PLUGINS_VERSION）"
             echo "  CLUSTER_NAME         集群名（默认 k8s）"
             echo "  CONFIG_FILE              指定配置文件路径（create/all 使用）"
             echo "  HOST_IP                  本机 IP（默认自动探测，prep 生成配置时使用）"
@@ -743,7 +787,7 @@ main() {
             echo "  E2B_CNI_SUBNET=10.12.4.0/22 $0 cri-multiplex    # 多节点：指定不重叠子网"
             echo "  $0 kubelet-endpoint                      # 单独切换 kubelet endpoint 并重启"
             echo "  $0 cri-multiplex-uninstall               # 卸载 cri-multiplex 并恢复 kubelet endpoint"
-            echo "  CNI_PLUGINS_VERSION=v1.6.2 $0 download-cni      # 指定版本下载 CNI 插件"
+            echo "  CNI_PLUGINS_VERSION=$DEFAULT_CNI_PLUGINS_VERSION $0 download-cni    # 指定版本下载 CNI 插件"
             ;;
         *)
             error "未知操作: $action（支持: prep / create / all / configure-domain / cri-multiplex / cri-multiplex-uninstall / kubelet-endpoint / buildkit / download-cni / help）"

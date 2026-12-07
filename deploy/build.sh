@@ -195,12 +195,13 @@ pull_docker_images() {
 
 install_consul() {
     info "开始安装 Consul..."
-    ./install-consul.sh --version "${CONSUL_VERSION}" || error "Consul 安装失败"
+    # 兼容旧 RPM 中脚本缺少执行位，并从脚本目录定位安装器。
+    bash "$WORK_DIR/install-consul.sh" --version "${CONSUL_VERSION}" || error "Consul 安装失败"
 }
 
 install_nomad() {
     info "开始安装 Nomad..."
-    ./install-nomad.sh --version "${NOMAD_VERSION}" || error "Nomad 安装失败"
+    bash "$WORK_DIR/install-nomad.sh" --version "${NOMAD_VERSION}" || error "Nomad 安装失败"
 }
 
 install_docker() {
@@ -1849,10 +1850,10 @@ make_images() {
     # 1. 保存原镜像的 Entrypoint 和 Cmd 配置
     # 注意: join 输出的是空格分隔的参数串，可直接用于 --change "ENTRYPOINT ..."
     local image_name="$1"
-    # websocat is not downloaded here: the user provides a static build that matches the image architecture
+    # websocat is prepared by the user beforehand, see the E2B user guide
     local websocat_bin="${WEBSOCAT_BIN:-$DEP_DIR/websocat}"
     if [ ! -f "$websocat_bin" ]; then
-        error "未找到 websocat 可执行文件：${websocat_bin}。websocat 用于沙箱内 SSH 连接的 WebSocket 代理，本工具不提供下载。请自行获取与镜像架构（x86_64 或 aarch64）相符的 websocat 静态可执行文件（musl 版本），放置于上述路径，或通过环境变量 WEBSOCAT_BIN 指定其路径后重新执行。"
+        error "未找到 websocat 可执行文件：${websocat_bin}。请参考《E2B 使用文档》准备 websocat，或通过环境变量 WEBSOCAT_BIN 指定其路径后重新执行。"
     fi
     local orig_entry orig_cmd
     orig_entry=$($DOCKER_CMD inspect "$image_name" --format='{{join .Config.Entrypoint " "}}')
