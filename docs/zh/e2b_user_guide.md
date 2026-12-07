@@ -23,7 +23,7 @@
 - [4. 环境准备](#4-环境准备)
   - [4.1 系统要求](#41-系统要求)
   - [4.2 修改配置文件](#42-修改配置文件)
-  - [4.3 关闭 SELinux](#43-关闭-selinux)
+  - [4.3 配置 SELinux Permissive](#43-配置-selinux-permissive)
   - [4.4 组件下载](#44-组件下载)
   - [4.5 Mooncake 配置（可选）](#45-mooncake-配置可选)
   - [4.6 组件开关（可选）](#46-组件开关可选)
@@ -395,11 +395,20 @@ export TEMPLATE_MANAGER_LIMITS_CPU_COUNT=2048           # CPU 上限 ≈2 核
 export TEMPLATE_MANAGER_LIMITS_MEMORY_MB=8192           # 内存上限 8GB
 ```
 
-### 4.3 关闭 SELinux
+### 4.3 配置 SELinux Permissive
+
+`./build.sh --install` 和 `--install-client` 会自动持久化配置：首次修改前备份
+`/etc/selinux/config` 到 `/etc/selinux/config.e2b.bak`，设置 `SELINUX=permissive`，
+并在当前状态为 Enforcing 时执行下列命令，立即进入 Permissive：
 
 ```bash
 setenforce 0
 ```
+
+单独执行 `setenforce 0` 仅影响本次运行。安装脚本写入配置后，重启也会保持 Permissive，
+SELinux 仍记录 AVC 审计，但不阻断访问。已有 `SELINUX=disabled` 的节点保持原配置，
+当前为 Disabled 时不执行 `setenforce`；未安装 SELinux 工具时跳过。
+可用 `./check-env.sh` 分别检查当前状态和开机配置。
 
 ### 4.4 组件下载
 

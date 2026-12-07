@@ -44,6 +44,39 @@ check() {
     fi
 }
 
+check_selinux() {
+    if ! command -v getenforce >/dev/null 2>&1; then
+        ok "未安装 SELinux 工具，跳过检查"
+        return
+    fi
+    local state boot_mode
+    state=$(getenforce) || state=unknown
+    boot_mode=$(awk -F= '
+        /^[[:space:]]*SELINUX[[:space:]]*=/ {
+            mode=$2
+            sub(/#.*/, "", mode)
+            gsub(/[[:space:]"\047]/, "", mode)
+        }
+        END { print mode }
+    ' /etc/selinux/config 2>/dev/null) || boot_mode=unknown
+    case "$state" in
+        Disabled|Permissive)
+            ok "SELinux 当前: $state"
+            ;;
+        *)
+            warn "SELinux 当前: $state；安装时会设置为 Permissive，启动前可执行 setenforce 0"
+            WARN_COUNT=$((WARN_COUNT + 1))
+            ;;
+    esac
+    case "$boot_mode" in
+        disabled|permissive) ok "SELinux 开机配置: $boot_mode" ;;
+        *)
+            warn "SELinux 开机配置: ${boot_mode:-未配置}；安装时会备份并设置 SELINUX=permissive"
+            WARN_COUNT=$((WARN_COUNT + 1))
+            ;;
+    esac
+}
+
 # ===================== 通用条件（install 与 start 均需要）=====================
 check_common() {
     info "===== 通用条件 ====="
@@ -80,13 +113,7 @@ check_common() {
         ok "磁盘可用空间充足（当前: $((disk_avail_mb/1024))GB）"
     fi
 
-    # SELinux 提示（build.sh install 会执行 setenforce 0）
-    if command -v getenforce >/dev/null 2>&1 && [ "$(getenforce)" != "Disabled" ]; then
-        warn "SELinux 未关闭（当前: $(getenforce)），建议执行 setenforce 0"
-        WARN_COUNT=$((WARN_COUNT + 1))
-    else
-        ok "SELinux 状态正常"
-    fi
+    check_selinux
 }
 
 # ===================== --install 前置条件 =====================

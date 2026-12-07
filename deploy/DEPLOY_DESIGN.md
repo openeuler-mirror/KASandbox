@@ -219,7 +219,7 @@ E2B Infra 是一个基于沙箱（Sandbox）的代码执行平台，支持在隔
 yum_install                     init-client.sh
     │                                  │
     ▼                                  ▼
-setenforce 0                    start_postgres
+configure_selinux               start_postgres
     │                                  │
     ▼                                  ▼
 install_e2b                     deploy_harbor
@@ -261,7 +261,7 @@ install_nginx
 yum_install                     init-client.sh
     │                                  │
     ▼                                  ▼
-setenforce 0                    start_postgres
+configure_selinux               start_postgres
     │                                  │
     ▼                                  ▼
 install_e2b                     deploy_harbor
@@ -660,10 +660,14 @@ iptables -t nat -A OUTPUT -p tcp -d 127.0.0.1 --dport 80 -j REDIRECT --to-port 3
 
 ### 10.1 SELinux
 
-安装时自动关闭：
-```bash
-setenforce 0
-```
+`build.sh --install` 和 `--install-client` 自动将已启用的 SELinux 切到 Permissive，
+并在 `/etc/selinux/config` 写入 `SELINUX=permissive`，使重启后配置保持生效。
+Permissive 保留策略及 AVC 审计，不阻断策略违规访问，不等于禁用 SELinux。
+
+首次修改前将原配置备份到 `/etc/selinux/config.e2b.bak`，重复安装不覆盖备份。
+已有 `SELINUX=disabled` 保持不变，运行状态为 Disabled 时不调用 `setenforce`。
+未安装 SELinux 工具时跳过；已启用但缺少配置文件，或备份、写入、运行时切换失败时停止安装并报错。
+`check-env.sh` 分别检查运行状态和开机配置。
 
 ### 10.2 SSL 证书
 
