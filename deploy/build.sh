@@ -195,12 +195,13 @@ pull_docker_images() {
 
 install_consul() {
     info "开始安装 Consul..."
-    ./install-consul.sh --version "${CONSUL_VERSION}" || error "Consul 安装失败"
+    # 兼容旧 RPM 中脚本缺少执行位，并从脚本目录定位安装器。
+    bash "$WORK_DIR/install-consul.sh" --version "${CONSUL_VERSION}" || error "Consul 安装失败"
 }
 
 install_nomad() {
     info "开始安装 Nomad..."
-    ./install-nomad.sh --version "${NOMAD_VERSION}" || error "Nomad 安装失败"
+    bash "$WORK_DIR/install-nomad.sh" --version "${NOMAD_VERSION}" || error "Nomad 安装失败"
 }
 
 install_docker() {
