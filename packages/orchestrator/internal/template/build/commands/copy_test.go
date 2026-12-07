@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -145,6 +146,9 @@ type testCase struct {
 	// Types: "file", "dir", "symlink"
 	// Example: {"app/": "dir", "app/main.js": "file", "link": "symlink"}
 	files map[string]string
+
+	// Existing destination entries, created before running the copy script.
+	preexistingTargetPaths map[string]string
 
 	// Input: the path within the extracted files to copy from
 	// Examples: "." (root), "app/" (subdirectory), "src/main.js" (specific file)
@@ -407,6 +411,48 @@ func TestCopyScriptBehavior(t *testing.T) { //nolint:paralleltest // no idea why
 			},
 		},
 		{
+			name:        "single_file_to_new_nested_directory_trailing_slash",
+			description: "COPY file /a/b/c/ creates the directory chain and keeps the source filename",
+			files: map[string]string{
+				"test.sh": "file",
+			},
+			copyFrom:      "test.sh",
+			copyTo:        "a/b/c/",
+			shouldSucceed: true,
+			expectedPaths: map[string]string{
+				"a/b/c/test.sh": "file",
+			},
+		},
+		{
+			name:        "single_file_to_preexisting_directory_no_slash",
+			description: "COPY file /existing-dir places the file inside an existing directory",
+			files: map[string]string{
+				"test.sh": "file",
+			},
+			preexistingTargetPaths: map[string]string{
+				"dest/": "dir",
+			},
+			copyFrom:      "test.sh",
+			copyTo:        "dest",
+			shouldSucceed: true,
+			expectedPaths: map[string]string{
+				"dest/test.sh": "file",
+			},
+		},
+		{
+			name:        "symlink_to_new_directory_trailing_slash",
+			description: "COPY symlink /newdir/ creates the directory and preserves the link",
+			files: map[string]string{
+				"link.txt": "symlink",
+			},
+			copyFrom:      "link.txt",
+			copyTo:        "newdir/",
+			shouldSucceed: true,
+			expectedPaths: map[string]string{
+				"newdir/link.txt": "symlink",
+			},
+		},
+		{
 			name:        "multiple_files_root_level",
 			description: "Multiple files at root, copied to target directory",
 			files: map[string]string{
@@ -654,12 +700,18 @@ func TestCopyScriptBehavior(t *testing.T) { //nolint:paralleltest // no idea why
 				verifyFilesAndDirs(t, unpackDir, tc.files)
 			}
 
+			createFilesAndDirs(t, targetBaseDir, tc.preexistingTargetPaths)
+
 			// Internal: construct SourcePath (sbxUnpackPath + user's copyFrom path)
 			// This mimics how copy.go constructs the path: filepath.Join(sbxUnpackPath, sourcePath)
 			sourcePath := filepath.Join(unpackDir, tc.copyFrom)
 
-			// Make target path absolute
+			// Preserve the trailing slash: filepath.Join removes it, but Docker
+			// COPY semantics distinguish a directory target from a renamed file.
 			targetPathOrFile := filepath.Join(targetBaseDir, tc.copyTo)
+			if strings.HasSuffix(tc.copyTo, "/") {
+				targetPathOrFile += "/"
+			}
 
 			// Set owner if not specified
 			owner := tc.owner
@@ -711,6 +763,35 @@ func TestCopyScriptBehavior(t *testing.T) { //nolint:paralleltest // no idea why
 					}
 				}
 			}
+		})
+	}
+}
+
+func TestCopyScriptAndroidTrailingSlash(t *testing.T) {
+	uid, gid := getCurrentUser()
+	for _, entryType := range []string{"file", "symlink"} {
+		t.Run(entryType, func(t *testing.T) {
+			sourceDir, targetDir, _ := setupTestEnvironment(t)
+			t.Setenv("HOME", targetDir)
+			// Each COPY instruction has its own unpack directory. The first
+			// instruction creates the target; later copy_items steps reuse it.
+			for _, name := range []string{"first.txt", "second.txt"} {
+				unpackDir := filepath.Join(sourceDir, name, "unpack")
+				createFilesAndDirs(t, unpackDir, map[string]string{name: entryType})
+				script := renderTemplate(t, copyScriptData{
+					IsAndroid:  true,
+					SourcePath: filepath.Join(unpackDir, name),
+					TargetPath: "data/local/tmp/preset/single/",
+					Owner:      fmt.Sprintf("%d:%d", uid, gid),
+					User:       "root",
+				})
+				stdout, stderr, exitCode := executeScript(t, script, targetDir)
+				require.Equal(t, 0, exitCode, "stdout: %s, stderr: %s", stdout, stderr)
+			}
+			verifyFilesAndDirs(t, targetDir, map[string]string{
+				"data/local/tmp/preset/single/first.txt":  entryType,
+				"data/local/tmp/preset/single/second.txt": entryType,
+			})
 		})
 	}
 }
