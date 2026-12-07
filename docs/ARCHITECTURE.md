@@ -106,6 +106,12 @@ The control-plane entry point (Gin, OpenAPI-generated from `spec/openapi.yml`, p
 - **Auth** (via `packages/auth`): team API keys (`X-API-Key`, `e2b_` prefix), auth-provider JWTs
   (OIDC), and either an admin token or a service JWT verified from the configured admin JWKS.
   Backed by an auth DB (Postgres) with a Redis team cache.
+- **Sandbox transform**: `POST /sandboxes/transform` resolves a template into orchestrator
+  create parameters without creating a sandbox. Admin tokens and service JWTs require
+  `X-Team-ID`; the team authenticator loads its template access, limits, and defaults.
+  Missing credentials or a missing team header fail authentication with 401, malformed team
+  IDs return 400, and unknown teams return 404. The handler also rejects a missing team
+  context with a JSON 400 instead of panicking. See [sandbox-transform.md](sandbox-transform.md).
 - **Workload identity**: sandbox create accepts an optional `iam.tokens` map of caller-named
   workload-token definitions (each an exact `audience` and `tokenType`). A non-empty, validated
   map enables workload identity, whose identity the orchestrator derives from the sandbox's
