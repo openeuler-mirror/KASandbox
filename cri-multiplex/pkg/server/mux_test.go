@@ -69,6 +69,19 @@ func (f *fakeRuntimeEngine) RemovePodSandbox(ctx context.Context, req *runtime.R
 	return &runtime.RemovePodSandboxResponse{}, nil
 }
 
+func (f *fakeRuntimeEngine) PruneRouteIfAbsent(id string, drop func() error) (bool, error) {
+	f.record("PruneRouteIfAbsent")
+	if !f.removed[id] {
+		return false, nil
+	}
+	if drop != nil {
+		if err := drop(); err != nil {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
 func (f *fakeRuntimeEngine) PodSandboxStatus(ctx context.Context, req *runtime.PodSandboxStatusRequest) (*runtime.PodSandboxStatusResponse, error) {
 	f.record("PodSandboxStatus")
 	if f.err != nil {
@@ -777,5 +790,47 @@ func TestMuxStatusCallsHealthButStaysReady(t *testing.T) {
 		if !cond.Status {
 			t.Fatalf("condition %s = false, want true (health must not flip readiness)", cond.Type)
 		}
+	}
+}
+
+func TestListPodSandboxPrunesExpiredCubeRoutesOnly(t *testing.T) {
+	container := newFakeEngine(engine.EngineTypeContainer)
+	e2b := newFakeEngine(engine.EngineTypeE2B)
+	e2b.removed = map[string]bool{"e2b-gone": true}
+	cube := newFakeEngine(engine.EngineTypeCube)
+	cube.removed = map[string]bool{"cube-gone": true}
+	reg := engine.NewRegistry(engine.EngineTypeContainer)
+	for _, mod := range []engine.BackendModule{
+		{Descriptor: engine.BackendDescriptor{Type: engine.EngineTypeContainer, Handler: "container"}, Engine: container},
+		{Descriptor: engine.BackendDescriptor{Type: engine.EngineTypeE2B, Handler: "e2b"}, Engine: e2b},
+		{Descriptor: engine.BackendDescriptor{Type: engine.EngineTypeCube, Handler: "cube"}, Engine: cube},
+	} {
+		if err := reg.Register(mod); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := reg.Freeze(); err != nil {
+		t.Fatal(err)
+	}
+	s := NewMuxServer(reg, nil, MuxOptions{})
+	setPod(t, s, "cube-gone", engine.EngineTypeCube)
+	setContainer(t, s, "cube-gone-c", "cube-gone", engine.EngineTypeCube)
+	setPod(t, s, "cube-live", engine.EngineTypeCube)
+	setPod(t, s, "e2b-gone", engine.EngineTypeE2B)
+
+	if _, err := s.ListPodSandbox(context.Background(), &runtime.ListPodSandboxRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := s.Routes().PodBackend("cube-gone"); ok {
+		t.Fatal("expired cube pod route survived ListPodSandbox")
+	}
+	if _, ok := s.Routes().ContainerBackend("cube-gone-c"); ok {
+		t.Fatal("expired cube container route survived ListPodSandbox")
+	}
+	if _, ok := s.Routes().PodBackend("cube-live"); !ok {
+		t.Fatal("live cube route was pruned")
+	}
+	if _, ok := s.Routes().PodBackend("e2b-gone"); !ok {
+		t.Fatal("e2b route was pruned")
 	}
 }

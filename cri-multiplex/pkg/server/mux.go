@@ -384,7 +384,52 @@ func (s *MuxServer) ListPodSandbox(ctx context.Context, req *runtime.ListPodSand
 	if succeeded == 0 && len(errs) > 0 {
 		return nil, fmt.Errorf("all engines failed: %w", errors.Join(errs...))
 	}
+	// Cube keeps a stopped record for a bounded window, then drops it without a
+	// NotFound on the original Remove. Routes must follow that record: once
+	// the engine has no record, the pod route and its container routes are gone.
+	s.pruneExpiredCubeRoutes()
 	return &runtime.ListPodSandboxResponse{Items: allItems}, nil
+}
+
+// podRouteGuard deletes a route only while that sandbox's inflight operation
+// is held and it has re-checked that no local record exists. A status-then-delete
+// in the mux can land between forget and SetPod and drop the route of a sandbox
+// that just cold-created.
+type podRouteGuard interface {
+	PruneRouteIfAbsent(id string, drop func() error) (bool, error)
+}
+
+// pruneExpiredCubeRoutes drops cube routes whose engine no longer has a record.
+// Paused, parked, and freshly stopped sandboxes still have a record, so their
+// routes stay until the record itself expires. Other backends are left alone.
+func (s *MuxServer) pruneExpiredCubeRoutes() {
+	if s == nil || s.reg == nil || s.routes == nil {
+		return
+	}
+	mod, ok := s.reg.Get(engine.EngineTypeCube)
+	if !ok || mod == nil || mod.Engine == nil {
+		return
+	}
+	guard, ok := mod.Engine.(podRouteGuard)
+	if !ok {
+		return
+	}
+	for _, rec := range s.routes.Snapshot() {
+		if rec.Kind != "pod" || rec.Engine != engine.EngineTypeCube {
+			continue
+		}
+		id := rec.ID
+		pruned, err := guard.PruneRouteIfAbsent(id, func() error {
+			return s.routes.DeleteSandbox(id)
+		})
+		if err != nil {
+			log.Printf("[MuxServer] WARNING: prune expired cube route sandbox=%s: %v", id, err)
+			continue
+		}
+		if pruned {
+			log.Printf("[MuxServer] pruned expired cube route sandbox=%s", id)
+		}
+	}
 }
 
 func (s *MuxServer) ListContainers(ctx context.Context, req *runtime.ListContainersRequest) (*runtime.ListContainersResponse, error) {

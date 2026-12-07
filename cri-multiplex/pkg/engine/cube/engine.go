@@ -117,6 +117,17 @@ type Engine struct {
 	// record, so Reconcile can honor GracePeriod before destroying them.
 	orphanMu   sync.Mutex
 	orphanSeen map[string]time.Time
+	// missingSince tracks running CRI records whose Cubelet sandbox was absent
+	// from a successful List. The sandbox id is part of the mark: a cold create
+	// that replaces the native starts the grace window over. A dial failure does
+	// not count: that is reachability, not proof the native sandbox is gone.
+	missingSince map[string]missingWatch
+}
+
+// missingWatch is the first successful List that omitted one native sandbox.
+type missingWatch struct {
+	sandbox string
+	at      time.Time
 }
 
 var _ engine.RuntimeEngine = (*Engine)(nil)
@@ -152,14 +163,15 @@ func normalizeConfig(cfg Config) Config {
 func newEngine(cfg Config, client cubeClient) *Engine {
 	cfg = normalizeConfig(cfg)
 	e := &Engine{
-		cfg:         cfg,
-		client:      client,
-		inflight:    map[string]struct{}{},
-		pods:        map[string]*CubePodState{},
-		persistCh:   make(chan struct{}, 1),
-		persistStop: make(chan struct{}),
-		persistDone: make(chan struct{}),
-		orphanSeen:  map[string]time.Time{},
+		cfg:          cfg,
+		client:       client,
+		inflight:     map[string]struct{}{},
+		pods:         map[string]*CubePodState{},
+		persistCh:    make(chan struct{}, 1),
+		persistStop:  make(chan struct{}),
+		persistDone:  make(chan struct{}),
+		orphanSeen:   map[string]time.Time{},
+		missingSince: map[string]missingWatch{},
 	}
 	if hide := strings.TrimSpace(cfg.HideLabel); hide != "" {
 		key, value, found := strings.Cut(hide, "=")
