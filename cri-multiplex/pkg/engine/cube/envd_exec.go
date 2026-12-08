@@ -8,8 +8,10 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -17,6 +19,9 @@ import (
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/encoding/protojson"
+
+	envdprocess "github.com/cri-multiplex/pkg/envd/process"
 )
 
 const (
@@ -31,13 +36,21 @@ const (
 	// cannot OOM cri-multiplex (KASandbox #67).
 	envdMaxExecOutputBytesDefault = 16 * 1024 * 1024
 	envdDefaultUser               = "root"
-	envdDefaultTimeout            = 60 * time.Second
 	envdInitRetryDelay            = 50 * time.Millisecond
 	envdAccessTokenHeader         = "X-Access-Token"
+	envdKillTimeout               = 5 * time.Second
 )
 
 // Overridable in tests.
-var envdMaxExecOutputBytes = envdMaxExecOutputBytesDefault
+var (
+	envdMaxExecOutputBytes = envdMaxExecOutputBytesDefault
+	envdDefaultTimeout     = 60 * time.Second
+)
+
+// errGuestPIDMismatch means /proc/<pid> still exists but is not the bash
+// command this ExecSync started. The pid was reused, so neither the tree
+// walk nor SendSignal may touch it.
+var errGuestPIDMismatch = errors.New("guest pid no longer matches the exec command")
 
 type envdStartRequest struct {
 	Process envdProcessConfig `json:"process"`
@@ -185,31 +198,61 @@ func (e *Engine) execViaEnvd(ctx context.Context, sandboxIP, accessToken string,
 		return nil, status.Error(codes.InvalidArgument, "exec command is empty")
 	}
 
+	// CRI timeout 0 means the command is not stopped. The default below is only
+	// a bound on the HTTP read so a guest that never closes the stream cannot
+	// pin the handler. That internal deadline must not SIGKILL the command.
 	timeout := time.Duration(timeoutSec) * time.Second
 	if timeout <= 0 {
 		timeout = envdDefaultTimeout
 	}
-	ctx, cancel := context.WithTimeout(ctx, timeout)
+	execCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	stdin := false
-	payload, err := json.Marshal(envdStartRequest{
+	quoted := shellQuoteArgs(cmd)
+	result, pid, err := e.startEnvdProcess(execCtx, ip, accessToken, envdStartRequest{
 		Process: envdProcessConfig{
 			Cmd:  "/bin/bash",
-			Args: []string{"-l", "-c", shellQuoteArgs(cmd)},
+			Args: []string{"-l", "-c", quoted},
 			Envs: map[string]string{},
 			Cwd:  "/",
 		},
-		Stdin: &stdin,
+		Stdin: boolPtr(false),
 	})
-	if err != nil {
-		return nil, status.Errorf(codes.Internal, "marshal envd start request: %v", err)
+	if err != nil && execCtx.Err() != nil {
+		// Re-check the parent after the call. A cancel that arrives during the
+		// read must still stop the guest, including when the CRI timeout is 0.
+		stopGuest := timeoutSec > 0 || ctx.Err() != nil
+		if !stopGuest {
+			log.Printf("[CubeEngine] envd exec hit the %s read deadline with CRI timeout 0; leaving guest pid %d running", timeout, pid)
+			return nil, status.Errorf(codes.DeadlineExceeded, "envd exec read deadline exceeded after %s; command left running because the CRI timeout was 0: %v", timeout, err)
+		}
+		if pid > 0 {
+			if killErr := e.terminateGuestProcess(ip, accessToken, pid, quoted); killErr != nil {
+				return nil, status.Errorf(codes.DeadlineExceeded, "envd exec timed out; guest pid %d was not confirmed dead: %v", pid, killErr)
+			}
+		}
+		return nil, status.Errorf(codes.DeadlineExceeded, "envd exec timed out: %v", err)
 	}
+	if err != nil {
+		return nil, err
+	}
+	return result, nil
+}
 
+func boolPtr(v bool) *bool { return &v }
+
+// startEnvdProcess starts one guest process and reads its Connect stream.
+// pid is the envd start-event pid when one was seen, including when the
+// stream is cut short by context cancellation.
+func (e *Engine) startEnvdProcess(ctx context.Context, ip, accessToken string, start envdStartRequest) (*envdExecResult, int, error) {
+	payload, err := json.Marshal(start)
+	if err != nil {
+		return nil, 0, status.Errorf(codes.Internal, "marshal envd start request: %v", err)
+	}
 	url := fmt.Sprintf("http://%s:%d/process.Process/Start", ip, envdHTTPPort)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, encodeConnectEnvelope(payload))
 	if err != nil {
-		return nil, status.Errorf(codes.Internal, "create envd request: %v", err)
+		return nil, 0, status.Errorf(codes.Internal, "create envd request: %v", err)
 	}
 	req.Header.Set("Content-Type", envdConnectContentType)
 	req.Header.Set("Connect-Protocol-Version", envdConnectProtoVer)
@@ -221,28 +264,179 @@ func (e *Engine) execViaEnvd(ctx context.Context, sandboxIP, accessToken string,
 
 	resp, err := e.envdClient().Do(req)
 	if err != nil {
-		if ctx.Err() == context.DeadlineExceeded {
-			return nil, status.Errorf(codes.DeadlineExceeded, "envd exec timed out: %v", err)
+		if ctx.Err() != nil {
+			return nil, 0, status.Errorf(codes.DeadlineExceeded, "envd exec timed out: %v", err)
 		}
-		return nil, status.Errorf(codes.Unavailable, "envd exec request failed: %v", err)
+		return nil, 0, status.Errorf(codes.Unavailable, "envd exec request failed: %v", err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode == http.StatusUnauthorized {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return nil, status.Errorf(codes.PermissionDenied, "envd unauthorized: %s", strings.TrimSpace(string(body)))
+		return nil, 0, status.Errorf(codes.PermissionDenied, "envd unauthorized: %s", strings.TrimSpace(string(body)))
 	}
 	if resp.StatusCode >= http.StatusBadRequest {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return nil, status.Errorf(codes.Internal, "envd returned %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		return nil, 0, status.Errorf(codes.Internal, "envd returned %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 
 	return parseEnvdProcessStream(resp.Body)
 }
 
-func parseEnvdProcessStream(r io.Reader) (*envdExecResult, error) {
+// terminateGuestProcess stops the guest process envd started for ExecSync and
+// its descendants. SIGKILL on the leader alone leaves /bin/sh -c children
+// running; the tree walk uses /proc parent links so it does not depend on the
+// leader being its own process group. The script exits 0 only when that pid
+// is gone. SendSignal runs only when the walk could not confirm that; a
+// cmdline mismatch means the pid was reused and is not signaled. The caller's
+// context is already cancelled, so this uses its own timeout.
+func (e *Engine) terminateGuestProcess(ip, accessToken string, pid int, cmdline string) error {
+	if pid <= 0 {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), envdKillTimeout)
+	defer cancel()
+	treeErr := e.killGuestTree(ctx, ip, accessToken, pid, cmdline)
+	if treeErr == nil || errors.Is(treeErr, errGuestPIDMismatch) {
+		return treeErr
+	}
+	if sigErr := e.signalGuest(ctx, ip, accessToken, pid); sigErr != nil {
+		return errors.Join(treeErr, sigErr)
+	}
+	return nil
+}
+
+func (e *Engine) killGuestTree(ctx context.Context, ip, accessToken string, pid int, cmdline string) error {
+	result, _, err := e.startEnvdProcess(ctx, ip, accessToken, envdStartRequest{
+		Process: envdProcessConfig{
+			Cmd:  "/bin/bash",
+			Args: []string{"-c", guestKillScript(pid, cmdline)},
+			Envs: map[string]string{},
+			Cwd:  "/",
+		},
+		Stdin: boolPtr(false),
+	})
+	if err != nil {
+		return err
+	}
+	switch result.ExitCode {
+	case 0:
+		return nil
+	case 2:
+		return errGuestPIDMismatch
+	default:
+		return fmt.Errorf("guest kill script exited %d", result.ExitCode)
+	}
+}
+
+// guestKillScript walks /proc without ps or awk. Exit 0 means pid is gone,
+// exit 1 means it was still present after SIGKILL, and exit 2 means the pid
+// now belongs to a different command.
+func guestKillScript(pid int, cmdline string) string {
+	return fmt.Sprintf(`pid=%d
+want=%s
+proc_state() {
+  local key val
+  [ -r "/proc/$1/status" ] || return 1
+  while read -r key val _; do
+    if [ "$key" = "State:" ]; then
+      printf '%%s' "$val"
+      return 0
+    fi
+  done < "/proc/$1/status" || true
+  return 1
+}
+dead() {
+  local st
+  [ -d "/proc/$1" ] || return 0
+  st=$(proc_state "$1" || true)
+  case "$st" in
+    Z*|X*) return 0 ;;
+  esac
+  return 1
+}
+if dead "$pid"; then
+  exit 0
+fi
+cmd=""
+while IFS= read -r -d '' part || [ -n "$part" ]; do
+  cmd="$cmd $part"
+done < "/proc/$pid/cmdline"
+# bash -c may exec the command, so the same pid's cmdline no longer contains bash.
+trimmed=${cmd# }
+if [[ "$trimmed" != "$want" && "$trimmed" != *" $want" && "$trimmed" != *" $want "* ]]; then
+  exit 2
+fi
+killtree() {
+  local p="$1" d c pp
+  for d in /proc/[0-9]*; do
+    [ -r "$d/status" ] || continue
+    c="${d#/proc/}"
+    pp=""
+    while read -r key val _; do
+      if [ "$key" = "PPid:" ]; then
+        pp="$val"
+        break
+      fi
+    done < "$d/status" || true
+    if [ "$pp" = "$p" ]; then
+      killtree "$c"
+    fi
+  done
+  kill -KILL "$p" 2>/dev/null || true
+}
+killtree "$pid"
+if dead "$pid"; then
+  exit 0
+fi
+exit 1
+`, pid, bashSingleQuote(cmdline))
+}
+
+func bashSingleQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func (e *Engine) signalGuest(ctx context.Context, ip, accessToken string, pid int) error {
+	payload, err := protojson.Marshal(&envdprocess.SendSignalRequest{
+		Process: &envdprocess.ProcessSelector{
+			Selector: &envdprocess.ProcessSelector_Pid{Pid: uint32(pid)},
+		},
+		Signal: envdprocess.Signal_SIGNAL_SIGKILL,
+	})
+	if err != nil {
+		return err
+	}
+	url := fmt.Sprintf("http://%s:%d/process.Process/SendSignal", ip, envdHTTPPort)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(payload))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Connect-Protocol-Version", envdConnectProtoVer)
+	req.SetBasicAuth(envdDefaultUser, "")
+	if tok := strings.TrimSpace(accessToken); tok != "" {
+		req.Header.Set(envdAccessTokenHeader, tok)
+	}
+	resp, err := e.envdClient().Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode == http.StatusNotFound || strings.Contains(strings.ToLower(string(body)), "not_found") {
+		return nil
+	}
+	if resp.StatusCode >= http.StatusBadRequest {
+		return fmt.Errorf("envd signal returned %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	return nil
+}
+
+func parseEnvdProcessStream(r io.Reader) (*envdExecResult, int, error) {
 	var stdout, stderr strings.Builder
 	var exitCode int32 = -1
+	var pid int
 	sawEnd := false
 	truncated := false
 	retained := 0
@@ -272,24 +466,27 @@ func parseEnvdProcessStream(r io.Reader) (*envdExecResult, error) {
 			if err == io.EOF || err == io.ErrUnexpectedEOF {
 				break
 			}
-			return nil, status.Errorf(codes.Internal, "read envd stream: %v", err)
+			return nil, pid, status.Errorf(codes.Internal, "read envd stream: %v", err)
 		}
 		if flags&envdConnectCompressed != 0 {
-			return nil, status.Error(codes.Internal, "unsupported compressed Connect stream message")
+			return nil, pid, status.Error(codes.Internal, "unsupported compressed Connect stream message")
 		}
 		if flags&envdConnectEndStream != 0 {
 			if err := parseConnectEndStream(payload); err != nil {
-				return nil, status.Errorf(codes.Internal, "envd stream error: %v", err)
+				return nil, pid, status.Errorf(codes.Internal, "envd stream error: %v", err)
 			}
 			continue
 		}
 
 		var msg envdStartResponse
 		if err := json.Unmarshal(payload, &msg); err != nil {
-			return nil, status.Errorf(codes.Internal, "decode envd event: %v", err)
+			return nil, pid, status.Errorf(codes.Internal, "decode envd event: %v", err)
 		}
 		if msg.Event == nil {
 			continue
+		}
+		if msg.Event.Start != nil && msg.Event.Start.PID > 0 {
+			pid = msg.Event.Start.PID
 		}
 		if msg.Event.Data != nil {
 			// Once capped, skip decoding further data chunks to avoid
@@ -298,14 +495,14 @@ func parseEnvdProcessStream(r io.Reader) (*envdExecResult, error) {
 				if msg.Event.Data.Stdout != "" {
 					text, err := decodeEnvdBytes(msg.Event.Data.Stdout)
 					if err != nil {
-						return nil, status.Errorf(codes.Internal, "decode stdout: %v", err)
+						return nil, pid, status.Errorf(codes.Internal, "decode stdout: %v", err)
 					}
 					appendCapped(&stdout, text)
 				}
 				if msg.Event.Data.Stderr != "" {
 					text, err := decodeEnvdBytes(msg.Event.Data.Stderr)
 					if err != nil {
-						return nil, status.Errorf(codes.Internal, "decode stderr: %v", err)
+						return nil, pid, status.Errorf(codes.Internal, "decode stderr: %v", err)
 					}
 					appendCapped(&stderr, text)
 				}
@@ -315,9 +512,9 @@ func parseEnvdProcessStream(r io.Reader) (*envdExecResult, error) {
 			code, ok := msg.Event.End.exitCode()
 			if !ok {
 				if msg.Event.End.Error != "" {
-					return nil, status.Errorf(codes.Internal, "process failed: %s", msg.Event.End.Error)
+					return nil, pid, status.Errorf(codes.Internal, "process failed: %s", msg.Event.End.Error)
 				}
-				return nil, status.Error(codes.Internal, "process EndEvent missing exit code")
+				return nil, pid, status.Error(codes.Internal, "process EndEvent missing exit code")
 			}
 			exitCode = int32(code)
 			sawEnd = true
@@ -325,13 +522,13 @@ func parseEnvdProcessStream(r io.Reader) (*envdExecResult, error) {
 	}
 
 	if !sawEnd {
-		return nil, status.Error(codes.Internal, "envd stream ended without EndEvent")
+		return nil, pid, status.Error(codes.Internal, "envd stream ended without EndEvent")
 	}
 	return &envdExecResult{
 		Stdout:   []byte(stdout.String()),
 		Stderr:   []byte(stderr.String()),
 		ExitCode: exitCode,
-	}, nil
+	}, pid, nil
 }
 
 func (e *envdEndEvent) exitCode() (int, bool) {

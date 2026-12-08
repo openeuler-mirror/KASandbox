@@ -9,8 +9,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	runtime "k8s.io/cri-api/pkg/apis/runtime/v1"
 )
 
@@ -194,7 +198,7 @@ func TestParseEnvdProcessStreamExitZeroOmitted(t *testing.T) {
 	// proto3 JSON may omit exitCode=0; recover from status / exited.
 	_, _ = buf.Write(connectEnvelope(0, `{"event":{"end":{"exited":true,"status":"exit status 0"}}}`))
 	_, _ = buf.Write(connectEnvelope(envdConnectEndStream, `{}`))
-	result, err := parseEnvdProcessStream(&buf)
+	result, _, err := parseEnvdProcessStream(&buf)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -215,7 +219,7 @@ func TestParseEnvdProcessStreamCapsOutput(t *testing.T) {
 	_, _ = buf.Write(connectEnvelope(0, `{"event":{"end":{"exitCode":0,"exited":true,"status":"exit status 0"}}}`))
 	_, _ = buf.Write(connectEnvelope(envdConnectEndStream, `{}`))
 
-	result, err := parseEnvdProcessStream(&buf)
+	result, _, err := parseEnvdProcessStream(&buf)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -227,6 +231,262 @@ func TestParseEnvdProcessStreamCapsOutput(t *testing.T) {
 	}
 	if string(result.Stdout) != "abcdefgh" {
 		t.Fatalf("stdout = %q", result.Stdout)
+	}
+}
+
+func TestExecSyncTimeoutKillsGuestTree(t *testing.T) {
+	const wantPID = 42
+	var mu sync.Mutex
+	var killScripts []string
+	var signals []int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/process.Process/Start":
+			body, _ := io.ReadAll(r.Body)
+			payload := body
+			if len(body) >= 5 {
+				payload = body[5:]
+			}
+			var start envdStartRequest
+			_ = json.Unmarshal(payload, &start)
+			script := ""
+			if len(start.Process.Args) > 0 {
+				script = start.Process.Args[len(start.Process.Args)-1]
+			}
+			if strings.Contains(script, "killtree") {
+				mu.Lock()
+				killScripts = append(killScripts, script)
+				mu.Unlock()
+				w.Header().Set("Content-Type", envdConnectContentType)
+				_, _ = w.Write(connectEnvelope(0, `{"event":{"start":{"pid":99}}}`))
+				_, _ = w.Write(connectEnvelope(0, `{"event":{"end":{"exitCode":1,"exited":true,"status":"exit status 1"}}}`))
+				_, _ = w.Write(connectEnvelope(envdConnectEndStream, `{}`))
+				return
+			}
+			w.Header().Set("Content-Type", envdConnectContentType)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(connectEnvelope(0, `{"event":{"start":{"pid":42}}}`))
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			<-r.Context().Done()
+		case "/process.Process/SendSignal":
+			if got := r.Header.Get("Content-Type"); got != "application/json" {
+				t.Errorf("signal content-type = %q", got)
+			}
+			var body struct {
+				Process struct {
+					PID int `json:"pid"`
+				} `json:"process"`
+				Signal string `json:"signal"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if body.Signal != "SIGNAL_SIGKILL" {
+				t.Errorf("signal = %q", body.Signal)
+			}
+			mu.Lock()
+			signals = append(signals, body.Process.PID)
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	eng := newTestEngine(t, &fakeClient{})
+	eng.envdHTTP = &http.Client{Transport: rewriteHostTransport{
+		base: srv.Client().Transport,
+		host: strings.TrimPrefix(srv.URL, "http://"),
+	}}
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	_, err := eng.execViaEnvd(ctx, "10.0.0.8", "tok", []string{"sleep", "30"}, 30)
+	if status.Code(err) != codes.DeadlineExceeded {
+		t.Fatalf("err = %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(killScripts) != 1 || !strings.Contains(killScripts[0], "pid=42") || !strings.Contains(killScripts[0], "/proc/") || !strings.Contains(killScripts[0], "exit 2") {
+		t.Fatalf("kill script = %#v", killScripts)
+	}
+	if len(signals) != 1 || signals[0] != wantPID {
+		t.Fatalf("signals = %#v", signals)
+	}
+}
+
+func TestExecSyncTimeoutSkipsSignalWhenTreeConfirms(t *testing.T) {
+	var mu sync.Mutex
+	var signals int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/process.Process/Start":
+			body, _ := io.ReadAll(r.Body)
+			payload := body
+			if len(body) >= 5 {
+				payload = body[5:]
+			}
+			if strings.Contains(string(payload), "killtree") {
+				w.Header().Set("Content-Type", envdConnectContentType)
+				_, _ = w.Write(connectEnvelope(0, `{"event":{"end":{"exitCode":0,"exited":true,"status":"exit status 0"}}}`))
+				_, _ = w.Write(connectEnvelope(envdConnectEndStream, `{}`))
+				return
+			}
+			w.Header().Set("Content-Type", envdConnectContentType)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(connectEnvelope(0, `{"event":{"start":{"pid":42}}}`))
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			<-r.Context().Done()
+		case "/process.Process/SendSignal":
+			mu.Lock()
+			signals++
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	eng := newTestEngine(t, &fakeClient{})
+	eng.envdHTTP = &http.Client{Transport: rewriteHostTransport{
+		base: srv.Client().Transport,
+		host: strings.TrimPrefix(srv.URL, "http://"),
+	}}
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	_, err := eng.execViaEnvd(ctx, "10.0.0.8", "tok", []string{"sleep", "30"}, 30)
+	if status.Code(err) != codes.DeadlineExceeded {
+		t.Fatalf("err = %v", err)
+	}
+	if strings.Contains(err.Error(), "not confirmed dead") {
+		t.Fatalf("confirmed tree kill was reported unconfirmed: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if signals != 0 {
+		t.Fatalf("SendSignal calls = %d, want 0", signals)
+	}
+}
+
+func TestExecSyncZeroTimeoutDoesNotKill(t *testing.T) {
+	prev := envdDefaultTimeout
+	envdDefaultTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { envdDefaultTimeout = prev })
+
+	var kills int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if strings.Contains(string(body), "killtree") || r.URL.Path == "/process.Process/SendSignal" {
+			kills++
+			http.Error(w, "should not kill", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", envdConnectContentType)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(connectEnvelope(0, `{"event":{"start":{"pid":42}}}`))
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	eng := newTestEngine(t, &fakeClient{})
+	eng.envdHTTP = &http.Client{Transport: rewriteHostTransport{
+		base: srv.Client().Transport,
+		host: strings.TrimPrefix(srv.URL, "http://"),
+	}}
+	_, err := eng.execViaEnvd(context.Background(), "10.0.0.8", "tok", []string{"sleep", "30"}, 0)
+	if status.Code(err) != codes.DeadlineExceeded || !strings.Contains(err.Error(), "CRI timeout was 0") {
+		t.Fatalf("err = %v", err)
+	}
+	if kills != 0 {
+		t.Fatalf("kill attempts = %d", kills)
+	}
+}
+
+func TestExecSyncCancelWithZeroTimeoutStillKills(t *testing.T) {
+	var kills int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if strings.Contains(string(body), "killtree") {
+			kills++
+			w.Header().Set("Content-Type", envdConnectContentType)
+			_, _ = w.Write(connectEnvelope(0, `{"event":{"end":{"exitCode":0,"exited":true,"status":"exit status 0"}}}`))
+			_, _ = w.Write(connectEnvelope(envdConnectEndStream, `{}`))
+			return
+		}
+		w.Header().Set("Content-Type", envdConnectContentType)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(connectEnvelope(0, `{"event":{"start":{"pid":42}}}`))
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	eng := newTestEngine(t, &fakeClient{})
+	eng.envdHTTP = &http.Client{Transport: rewriteHostTransport{
+		base: srv.Client().Transport,
+		host: strings.TrimPrefix(srv.URL, "http://"),
+	}}
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	_, err := eng.execViaEnvd(ctx, "10.0.0.8", "tok", []string{"sleep", "30"}, 0)
+	if status.Code(err) != codes.DeadlineExceeded {
+		t.Fatalf("err = %v", err)
+	}
+	if strings.Contains(err.Error(), "CRI timeout was 0") {
+		t.Fatalf("parent cancel was treated as an internal read deadline: %v", err)
+	}
+	if kills != 1 {
+		t.Fatalf("kill attempts = %d", kills)
+	}
+}
+
+func TestExecSyncTimeoutReportsUnconfirmedKill(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/process.Process/Start" {
+			body, _ := io.ReadAll(r.Body)
+			payload := body
+			if len(body) >= 5 {
+				payload = body[5:]
+			}
+			if strings.Contains(string(payload), "killtree") {
+				http.Error(w, "kill failed", http.StatusInternalServerError)
+				return
+			}
+			w.Header().Set("Content-Type", envdConnectContentType)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(connectEnvelope(0, `{"event":{"start":{"pid":42}}}`))
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			<-r.Context().Done()
+			return
+		}
+		http.Error(w, "signal failed", http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	eng := newTestEngine(t, &fakeClient{})
+	eng.envdHTTP = &http.Client{Transport: rewriteHostTransport{
+		base: srv.Client().Transport,
+		host: strings.TrimPrefix(srv.URL, "http://"),
+	}}
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	_, err := eng.execViaEnvd(ctx, "10.0.0.8", "tok", []string{"sleep", "30"}, 30)
+	if status.Code(err) != codes.DeadlineExceeded {
+		t.Fatalf("err = %v", err)
+	}
+	if err == nil || !strings.Contains(err.Error(), "not confirmed dead") || !strings.Contains(err.Error(), "42") {
+		t.Fatalf("err = %v", err)
 	}
 }
 
