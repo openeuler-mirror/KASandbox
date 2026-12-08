@@ -238,8 +238,10 @@ vi .env
 # 6. 启动
 ./build.sh --start
 
-# 7. 制作并上传沙箱镜像到 Harbor（必须，详见 7.1/7.2）
-./build.sh --make ubuntu:22.04
+# 7. 按 7.1 手动准备 ubuntu:22.04-custom，再上传 Harbor（详见 7.2）
+docker login <SERVER_IP>:2900 -u admin
+docker tag ubuntu:22.04-custom <SERVER_IP>:2900/e2b-orchestration/ubuntu:22.04-custom
+docker push <SERVER_IP>:2900/e2b-orchestration/ubuntu:22.04-custom
 
 # 8. 构建模板（--server-ip / --harbor-ip 与 .env 中 SERVER_IP 保持一致，
 #    默认基于镜像 ubuntu:22.04-custom 构建，产出模板别名 ubuntu-22-04-custom-1）
@@ -277,8 +279,10 @@ vi .env
 # 5. 按 6.5 准备 Ingress Controller 后，配置 *.e2b.app 域名访问
 ./k8s-deploy.sh configure-domain
 
-# 6. 制作并上传沙箱镜像到 Harbor（必须，详见 7.1/7.2；K8S 模式使用 HTTPS 端口 30443）
-./build.sh --make ubuntu:22.04
+# 6. 按 7.1 手动准备 ubuntu:22.04-custom，再上传 Harbor（详见 7.2）
+docker login <SERVER_IP>:30443 -u admin
+docker tag ubuntu:22.04-custom <SERVER_IP>:30443/e2b-orchestration/ubuntu:22.04-custom
+docker push <SERVER_IP>:30443/e2b-orchestration/ubuntu:22.04-custom
 
 # 7. 构建模板（--server-ip / --harbor-ip 与 .env 中 SERVER_IP 保持一致，
 #    默认基于镜像 ubuntu:22.04-custom 构建，产出模板别名 ubuntu-22-04-custom-1）
@@ -1380,30 +1384,11 @@ kubectl -n e2b get secret e2b-webhook-tls e2b-api-key
 - 已执行 `docker login` 或 containerd 已配置 Harbor 证书
 - 本地或镜像仓库中已有基础镜像（如 `ubuntu:22.04`）
 
-#### 7.1.1 方式一：脚本制作（推荐）
+如果已有安装好必要组件的镜像，可直接进入 [7.2 上传镜像到 Harbor](#72-上传镜像到-harbor)。需要自定义镜像时，请按以下手动流程准备。
 
-如果已有安装好必要组件的镜像，可跳过本步，直接进入 [7.2 上传镜像到 Harbor](#72-上传镜像到-harbor)。
+#### 7.1.1 方式一：手动制作
 
-沙箱镜像需包含以下组件：systemd、openssh-server、websocat、socat、curl 等。以下以 `ubuntu:22.04` 为例。
-
-```bash
-# 自动完成安装组件、导出、推送全流程
-./build.sh --make ubuntu:22.04
-```
-
-> **执行前准备 websocat**：本工具不提供 websocat 的下载。请自行获取与镜像架构（x86_64 或 aarch64）相符的 websocat 静态可执行文件（musl 版本），放置于 `build.sh` 所在目录下的 `dep/websocat`，或通过环境变量 `WEBSOCAT_BIN` 指定其路径。未准备该文件时，脚本将终止并给出提示。
-
-脚本内部流程：
-
-1. 保存原镜像的 ENTRYPOINT 和 CMD
-2. 启动临时容器，安装 systemd、openssh-server、websocat 等组件
-3. 导出容器并恢复原始 ENTRYPOINT/CMD
-4. 推送到 Harbor：`<HARBOR_URL>/e2b-orchestration/ubuntu:22.04`
-5. 验证并清理临时容器
-
-#### 7.1.2 方式二：手动制作
-
-手动流程与脚本一致（保存 ENTRYPOINT/CMD → 启动临时容器 → 安装组件 → websocat → 导出恢复 → 清理），仅安装命令因发行版而异。以下给出 Ubuntu 与 openEuler 两个示例。
+沙箱镜像需包含 systemd、openssh-server、websocat、socat、curl 等组件。请自行准备与镜像架构相符的 websocat 静态可执行文件（musl 版本）。以下给出 Ubuntu 与 openEuler 两个示例。
 
 **Ubuntu 示例**
 
@@ -1500,7 +1485,7 @@ docker rm -f temp-images
 
 > **提示**：除安装命令外，两示例其余步骤完全一致，仅替换基础镜像名与最终镜像标签即可。
 
-#### 7.1.3 方式三：直接使用测试镜像
+#### 7.1.2 方式二：直接使用测试镜像
 
 如果仅用于测试，可直接使用基础镜像跳过制作步骤。`--download` 阶段已拉取 `ubuntu:22.04`，可直接上传到 Harbor 使用：
 
@@ -1542,8 +1527,6 @@ docker push <SERVER_IP>:30443/e2b-orchestration/ubuntu:22.04-custom
 docker tag ubuntu:22.04-custom <SERVER_IP>:2900/e2b-orchestration/ubuntu:22.04-custom
 docker push <SERVER_IP>:2900/e2b-orchestration/ubuntu:22.04-custom
 ```
-
-> `--make` 脚本已自动完成登录和推送，无需手动执行。
 
 **验证镜像已上传**
 
@@ -1714,7 +1697,7 @@ sbx.kill()
 
 通过 websocat 代理连接沙箱的 SSH 服务。
 
-**前提**：沙箱镜像包含 openssh-server 且镜像内已设置用户密码（[7.1.2 手动制作](#712-方式二手动制作) 示例已安装 openssh-server 与 passwd，构建镜像时可通过 `passwd <user>` 设置密码）；使用 [7.1.3 测试镜像](#713-方式三直接使用测试镜像) 的沙箱无法 SSH 连接。
+**前提**：沙箱镜像包含 openssh-server 且镜像内已设置用户密码（[7.1.1 手动制作](#711-方式一手动制作) 示例已安装 openssh-server 与 passwd，构建镜像时可通过 `passwd <user>` 设置密码）；使用 [7.1.2 测试镜像](#712-方式二直接使用测试镜像) 的沙箱无法 SSH 连接。
 
 ```bash
 # 设置沙箱 ID
@@ -2300,8 +2283,11 @@ journalctl -u e2b-orchestrator.service -f              # 查看日志
 模板与沙箱镜像更新通过 Harbor + create_template.py 完成，不影响控制面组件：
 
 ```bash
-# 1. 制作并上传新沙箱镜像
-./build.sh --make ubuntu:22.04
+# 1. 按 7.1 手动准备新沙箱镜像，再按 7.2 上传 Harbor
+#    以下为 K8S 模式；Nomad 模式将端口改为 2900
+docker login <SERVER_IP>:30443 -u admin
+docker tag ubuntu:22.04-custom <SERVER_IP>:30443/e2b-orchestration/ubuntu:22.04-custom
+docker push <SERVER_IP>:30443/e2b-orchestration/ubuntu:22.04-custom
 
 # 2. 构建新模板（模板别名递增，不覆盖旧模板）
 python3 create_template.py --server-ip <SERVER_IP> --harbor-ip <SERVER_IP>
@@ -2477,7 +2463,6 @@ kubectl get svc ingress-nginx-controller -n ingress-nginx
 | 启动 | `./build.sh --start` | `./build.sh --k8s <node> --start` |
 | 停止 | `./build.sh --stop` | `./build.sh --stop` |
 | 部署 Worker | - | `./deploy-worker.sh worker1` |
-| 制作沙箱镜像 | `./build.sh --make <image>` | `./build.sh --make <image>` |
 | 上传镜像到 Harbor | `docker push <IP>:2900/...` | `docker push <IP>:30443/...` |
 | 构建模板 | `python3 create_template.py` | `python3 create_template.py` |
 | 创建沙箱（SDK） | `python3 create_sandbox.py --server-ip <IP>` | `python3 create_sandbox.py --server-ip <IP>` |
