@@ -311,17 +311,25 @@ func batchGetInto(
 }
 
 type storeFactory struct {
-	store     *mooncakestore.Store
-	pool      *numaBufferPool
-	once      sync.Once
-	closeOnce sync.Once
-	err       error
+	store      *mooncakestore.Store
+	pool       *numaBufferPool
+	replicaNum int
+	once       sync.Once
+	closeOnce  sync.Once
+	err        error
 }
 
 var globalStoreFactory = &storeFactory{}
 
 func getStoreFactory() (*storeFactory, error) {
 	globalStoreFactory.once.Do(func() {
+		replicaNum, err := parseMooncakeReplicaNum(os.Getenv("MOONCAKE_REPLICA_NUM"))
+		if err != nil {
+			globalStoreFactory.err = err
+			return
+		}
+		globalStoreFactory.replicaNum = replicaNum
+
 		store, err := mooncakestore.New()
 		if err != nil {
 			globalStoreFactory.err = fmt.Errorf("failed to create mooncake store: %w", err)
@@ -978,6 +986,7 @@ type mooncakeStorage struct {
 	store      *mooncakestore.Store
 	bucketName string // used as a key-prefix / namespace
 	upload     *mooncakeUploadConfig
+	replicaNum int
 }
 
 var _ StorageProvider = (*mooncakeStorage)(nil)
@@ -1006,6 +1015,7 @@ func NewMooncakeStorageProvider(_ context.Context, bucketName string) (*mooncake
 		store:      factory.store,
 		bucketName: bucketName,
 		upload:     uploadCfg,
+		replicaNum: factory.replicaNum,
 	}
 	mooncakeInstances[bucketName] = instance
 	return instance, nil
@@ -1055,7 +1065,7 @@ func (s *mooncakeStorage) UploadSignedURL(_ context.Context, path string, ttl ti
 }
 
 func (s *mooncakeStorage) OpenSeekable(_ context.Context, path string, _ SeekableObjectType) (Seekable, error) {
-	return newMooncakeSeekable(s.store, s.key(path)), nil
+	return newMooncakeSeekable(s.store, s.key(path), s.replicaNum), nil
 }
 
 func (s *mooncakeStorage) OpenBlob(_ context.Context, path string, _ ObjectType) (Blob, error) {
@@ -1064,6 +1074,7 @@ func (s *mooncakeStorage) OpenBlob(_ context.Context, path string, _ ObjectType)
 		store:          s.store,
 		path:           key,
 		chunkKeyPrefix: key + "#c#",
+		replicaNum:     s.replicaNum,
 	}, nil
 }
 
@@ -1079,6 +1090,7 @@ type mooncakeBlob struct {
 	store          *mooncakestore.Store
 	path           string
 	chunkKeyPrefix string
+	replicaNum     int
 }
 
 var _ Blob = (*mooncakeBlob)(nil)
@@ -1088,10 +1100,25 @@ var (
 	errLegacyBlobTooLarge = errors.New("legacy single-object Mooncake blob exceeds the 4 MiB registered buffer limit")
 )
 
+// putWithReplicas writes value with the configured replica count. A nil config
+// keeps the Mooncake default of a single replica.
+func putWithReplicas(store *mooncakestore.Store, replicaNum int, key string, value []byte) error {
+	var cfg *mooncakestore.ReplicateConfig
+	if replicaNum > 1 {
+		cfg = &mooncakestore.ReplicateConfig{ReplicaNum: replicaNum}
+	}
+	return store.Put(key, value, cfg)
+}
+
+// put writes value with the configured replica count.
+func (o *mooncakeBlob) put(key string, value []byte) error {
+	return putWithReplicas(o.store, o.replicaNum, key, value)
+}
+
 func (o *mooncakeBlob) Put(ctx context.Context, data []byte) error {
 	invalidateCachedMetadata(o.path)
 	if len(data) <= MemoryChunkSize {
-		return o.store.Put(o.path, data, nil)
+		return o.put(o.path, data)
 	}
 
 	if err := o.deleteObjectAndChunks(); err != nil {
@@ -1114,7 +1141,7 @@ func (o *mooncakeBlob) Put(ctx context.Context, data []byte) error {
 			cChunk := C.CBytes(chunk)
 			defer C.free(cChunk)
 
-			return o.store.Put(o.chunkKey(off), unsafe.Slice((*byte)(cChunk), len(chunk)), nil)
+			return o.put(o.chunkKey(off), unsafe.Slice((*byte)(cChunk), len(chunk)))
 		})
 	}
 
@@ -1127,7 +1154,7 @@ func (o *mooncakeBlob) Put(ctx context.Context, data []byte) error {
 	if err != nil {
 		return fmt.Errorf("failed to marshal metadata: %w", err)
 	}
-	if err := o.store.Put(o.path, metaBytes, nil); err != nil {
+	if err := o.put(o.path, metaBytes); err != nil {
 		return fmt.Errorf("failed to write metadata: %w", err)
 	}
 	storeCachedMetadata(o.path, meta)
@@ -1195,7 +1222,7 @@ func (o *mooncakeBlob) StoreReader(ctx context.Context, r io.Reader) error {
 			cChunk := C.CBytes(chunk)
 			defer C.free(cChunk)
 
-			return o.store.Put(o.chunkKey(off), unsafe.Slice((*byte)(cChunk), len(chunk)), nil)
+			return o.put(o.chunkKey(off), unsafe.Slice((*byte)(cChunk), len(chunk)))
 		})
 
 		if last {
@@ -1214,7 +1241,7 @@ func (o *mooncakeBlob) StoreReader(ctx context.Context, r io.Reader) error {
 	if err != nil {
 		return fmt.Errorf("failed to marshal metadata: %w", err)
 	}
-	if err := o.store.Put(o.path, metaBytes, nil); err != nil {
+	if err := o.put(o.path, metaBytes); err != nil {
 		return fmt.Errorf("failed to write metadata: %w", err)
 	}
 	storeCachedMetadata(o.path, meta)
@@ -1395,6 +1422,7 @@ type mooncakeSeekable struct {
 	store          *mooncakestore.Store
 	path           string
 	chunkKeyPrefix string
+	replicaNum     int
 	metaMu         sync.Mutex
 	meta           *mooncakeObjectMeta
 	metaErr        error
@@ -1410,12 +1438,18 @@ var (
 	//_ BatchReader     = (*mooncakeSeekable)(nil)
 )
 
-func newMooncakeSeekable(store *mooncakestore.Store, path string) *mooncakeSeekable {
+func newMooncakeSeekable(store *mooncakestore.Store, path string, replicaNum int) *mooncakeSeekable {
 	return &mooncakeSeekable{
 		store:          store,
 		path:           path,
 		chunkKeyPrefix: path + "#c#",
+		replicaNum:     replicaNum,
 	}
+}
+
+// put writes value with the configured replica count.
+func (o *mooncakeSeekable) put(key string, value []byte) error {
+	return putWithReplicas(o.store, o.replicaNum, key, value)
 }
 
 func (o *mooncakeSeekable) RegisterBuffer(ptr uintptr, size uint64) error {
@@ -1772,7 +1806,7 @@ func (o *mooncakeSeekable) StoreFile(ctx context.Context, localPath string) erro
 
 			cChunk := C.CBytes(chunk)
 			defer C.free(cChunk)
-			return o.store.Put(o.chunkKey(off), unsafe.Slice((*byte)(cChunk), len(chunk)), nil)
+			return o.put(o.chunkKey(off), unsafe.Slice((*byte)(cChunk), len(chunk)))
 		})
 	}
 
@@ -1787,7 +1821,7 @@ func (o *mooncakeSeekable) StoreFile(ctx context.Context, localPath string) erro
 		return fmt.Errorf("failed to marshal metadata: %w", err)
 	}
 
-	if err := o.store.Put(o.path, metaBytes, nil); err != nil {
+	if err := o.put(o.path, metaBytes); err != nil {
 		return fmt.Errorf("failed to write metadata: %w", err)
 	}
 	storeCachedMetadata(o.path, meta)

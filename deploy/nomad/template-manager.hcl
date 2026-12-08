@@ -71,6 +71,7 @@ job "template-manager" {
         MC_TCP_BIND_ADDRESS           = "$${attr.unique.network.ip-address}"
         MOONCAKE_LOCAL_BUFFER_SIZE    = "${MOONCAKE_LOCAL_BUFFER_SIZE}"
         MOONCAKE_GLOBAL_SEGMENT_SIZE  = "${MOONCAKE_GLOBAL_SEGMENT_SIZE}"
+        MOONCAKE_REPLICA_NUM          = "${MOONCAKE_REPLICA_NUM}"
         MOONCAKE_PROTOCOL             = "${MOONCAKE_PROTOCOL}"
         MC_URMA_TRANS_MODE            = "${MC_URMA_TRANS_MODE}"
         MOONCAKE_DEVICE_NAME          = "${MOONCAKE_DEVICE_NAME}"

@@ -527,6 +527,7 @@ export STORAGE_PROVIDER=MooncakeBucket
 | `GLOG_logtostderr` | 日志输出到 stderr | `1` |
 | `MOONCAKE_LOCAL_BUFFER_SIZE` | 本地缓冲区大小 | `536870912`（512MB） |
 | `MOONCAKE_GLOBAL_SEGMENT_SIZE` | 全局段大小 | `0` |
+| `MOONCAKE_REPLICA_NUM` | 目标写入副本数（1–64；实际副本数受 Mooncake 版本及可用 segment 限制） | `1` |
 | `MOONCAKE_PROTOCOL` | 传输协议 | `ub` |
 | `MC_URMA_TRANS_MODE` | URMA 传输模式 | `RM` |
 | `MOONCAKE_DEVICE_NAME` | 设备名 | `bonding_dev_0` |
@@ -541,6 +542,14 @@ export STORAGE_PROVIDER=MooncakeBucket
 | `MC_MAX_WR` | 最大写并发 | `4` |
 | `MC_URMA_BONDING_MULTIPATH_ENABLE` | URMA bonding 多路径传输开关 | `on` |
 | `MC_UB_NUMA_AFFINITY_ENABLE` | UB NUMA 亲和开关 | `on` |
+
+`MOONCAKE_REPLICA_NUM` 会先去除首尾空白，未设置或去除空白后为空时使用默认值 `1`；
+非整数或超出 `1–64` 范围会导致 Mooncake 存储初始化失败，修正配置后需重启相关进程。
+`64` 是应用侧防止异常大值触发过量分配的上限，不代表集群具有相应容量。
+
+副本数表示写入目标，不保证成功返回时已达到该数量。支持 best-effort 内存副本分配的 Mooncake 版本，
+在资源不足时可能以少于目标的副本数成功；无法分配任何副本或底层写入失败时仍返回错误。
+具体行为以部署的 Mooncake 动态库版本为准，应检查实际副本数是否满足冗余要求。
 
 **配置示例**
 
@@ -2241,6 +2250,7 @@ kubectl get svc ingress-nginx-controller -n ingress-nginx
 | `MC_TCP_BIND_ADDRESS` | 本地绑定地址（自动获取，无需设置） | 同上 |
 | `MOONCAKE_LOCAL_BUFFER_SIZE` | 本地缓冲区大小 | `536870912`（512MB） |
 | `MOONCAKE_GLOBAL_SEGMENT_SIZE` | 全局段大小 | `0` |
+| `MOONCAKE_REPLICA_NUM` | 目标写入副本数（1–64；实际副本数受 Mooncake 版本及可用 segment 限制，见 [4.5](#45-mooncake-配置可选)） | `1` |
 | `MOONCAKE_PROTOCOL` | 传输协议 | `ub` |
 | `MC_URMA_TRANS_MODE` | URMA 传输模式 | `RM` |
 | `MOONCAKE_DEVICE_NAME` | 设备名 | `bonding_dev_0` |
