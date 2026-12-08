@@ -12,13 +12,13 @@ import (
 
 // Run under POSIX sh (as used by Android) and Bash, without dirname in PATH.
 // All writes stay in t.TempDir; chown is recorded rather than run on the host.
-func runWorkdirScript(t *testing.T, shell, script, path, cwd string) (string, error) {
+func runWorkdirScript(t *testing.T, shell, script, path, cwd string, envs ...string) (string, error) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, shell, "-c", script)
 	cmd.Dir = cwd
-	cmd.Env = []string{"PATH=" + path, "WORKDIR_CHOWN_LOG=" + filepath.Join(cwd, "chown.log")}
+	cmd.Env = append([]string{"PATH=" + path, "WORKDIR_CHOWN_LOG=" + filepath.Join(cwd, "chown.log")}, envs...)
 	cmd.WaitDelay = time.Second
 	output, err := cmd.CombinedOutput()
 	if ctx.Err() != nil {
@@ -40,12 +40,16 @@ func workdirTestTools(t *testing.T, dir string) string {
 	if err := os.Mkdir(bin, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	mkdir, err := exec.LookPath("mkdir")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(mkdir, filepath.Join(bin, "mkdir")); err != nil {
-		t.Fatal(err)
+	// Keep touch available so injection tests would create their marker if a
+	// command substitution were accidentally evaluated. dirname stays absent.
+	for _, tool := range []string{"mkdir", "touch"} {
+		binary, err := exec.LookPath(tool)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(binary, filepath.Join(bin, tool)); err != nil {
+			t.Fatal(err)
+		}
 	}
 	writeWorkdirTestTool(t, filepath.Join(bin, "chown"), `printf '%s\n' "$@" > "$WORKDIR_CHOWN_LOG"`)
 	return bin
@@ -97,7 +101,7 @@ func TestWorkdirExistingDirectoryNeedsNoTools(t *testing.T) {
 func TestWorkdirPathsArePassedLiterally(t *testing.T) {
 	dir := t.TempDir()
 	bin := workdirTestTools(t, dir)
-	firstNew := filepath.Join(dir, `project "$HOME" 'quoted' $(touch injected)`)
+	firstNew := filepath.Join(dir, "project \"quoted\" 'quoted' $(touch injected) `touch injected-backtick`")
 	target := filepath.Join(firstNew, "nested")
 	output, err := runWorkdirScript(t, "/bin/sh", createWorkdirCommand(target, "root"), bin, dir)
 	if err != nil {
@@ -110,6 +114,60 @@ func TestWorkdirPathsArePassedLiterally(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "injected")); !os.IsNotExist(err) {
 		t.Fatalf("path was interpreted as a command: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "injected-backtick")); !os.IsNotExist(err) {
+		t.Fatalf("path was interpreted as a command: %v", err)
+	}
+}
+
+func TestWorkdirExpandsEnvironmentReferences(t *testing.T) {
+	for _, shell := range []string{"/bin/sh", "/bin/bash"} {
+		t.Run(filepath.Base(shell), func(t *testing.T) {
+			dir := t.TempDir()
+			bin := workdirTestTools(t, dir)
+			name := "project with spaces \"double\" 'single' $(touch injected) `touch injected-backtick` * $HOME"
+			firstNew := filepath.Join(dir, name)
+			target := dir + "/$WORKDIR_NAME/${USER}/${WORKDIR_SUFFIX}"
+			want := filepath.Join(firstNew, "root", "app")
+			envs := []string{"WORKDIR_NAME=" + name, "USER=root", "WORKDIR_SUFFIX=app"}
+			output, err := runWorkdirScript(t, shell, createWorkdirCommand(target, "root"), bin, dir, envs...)
+			if err != nil {
+				t.Fatalf("create expanded directory: %v\n%s", err, output)
+			}
+			assertWorkdirChown(t, dir, "root:root", firstNew)
+			output, err = runWorkdirScript(t, shell, workdirPathCommand(target), bin, dir, envs...)
+			if err != nil || strings.TrimSuffix(output, "\n") != want {
+				t.Fatalf("resolve expanded path = %q, %v; want %q", output, err, want)
+			}
+			for _, marker := range []string{"injected", "injected-backtick"} {
+				if _, err := os.Stat(filepath.Join(dir, marker)); !os.IsNotExist(err) {
+					t.Fatalf("environment value executed a command: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestWorkdirEscapedAndUnsupportedExpansionsStayLiteral(t *testing.T) {
+	for _, shell := range []string{"/bin/sh", "/bin/bash"} {
+		t.Run(filepath.Base(shell), func(t *testing.T) {
+			dir := t.TempDir()
+			bin := workdirTestTools(t, dir)
+			target := dir + `/\$USER/\${HOME}/${UNSET:-$(touch injected)}/$((1+1))`
+			want := dir + `/$USER/${HOME}/${UNSET:-$(touch injected)}/$((1+1))`
+			envs := []string{"USER=root", "HOME=/root"}
+			output, err := runWorkdirScript(t, shell, createWorkdirCommand(target, "root"), bin, dir, envs...)
+			if err != nil {
+				t.Fatalf("create literal directory: %v\n%s", err, output)
+			}
+			output, err = runWorkdirScript(t, shell, workdirPathCommand(target), bin, dir, envs...)
+			if err != nil || strings.TrimSuffix(output, "\n") != want {
+				t.Fatalf("resolve literal path = %q, %v; want %q", output, err, want)
+			}
+			if _, err := os.Stat(filepath.Join(dir, "injected")); !os.IsNotExist(err) {
+				t.Fatalf("unsupported expansion executed a command: %v", err)
+			}
+		})
 	}
 }
 

@@ -83,8 +83,9 @@ func saveWorkdirMeta(
 		sandboxID,
 		workdirPathCommand(workdir),
 		metadata.Context{
-			User:   "root",
-			OsType: cmdMetadata.OsType,
+			User:    "root",
+			OsType:  cmdMetadata.OsType,
+			EnvVars: cmdMetadata.EnvVars,
 			// Workdir can't be set here to not error when current workdir is deleted
 		},
 		func(stdout, stderr string) {
