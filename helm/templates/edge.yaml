@@ -63,6 +63,7 @@ spec:
           value: "{{ .Values.edgeProxyPort | int }}"
         - name: DNS_SERVER
           value: "api.e2b.svc.cluster.local:5353"
+        # client-proxy 从沙箱路由目录获取 OrchestratorIP；静态节点清单仅由 API 消费。
         - name: ORCHESTRATOR_TYPE
           value: "systemd"
         - name: ORCHESTRATOR_PORT

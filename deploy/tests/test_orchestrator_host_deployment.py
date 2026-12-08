@@ -47,14 +47,27 @@ class HostOrchestratorDeploymentTests(unittest.TestCase):
             )
             mock.chmod(0o755)
 
-    def configure_env(self, orchestrator_type=None):
+    def configure_env(self, orchestrator_type=None, *, static_nodes="node1=192.0.2.1",
+                      enable_api=True):
         config = (ROOT / "deploy/.env").read_text()
         config = re.sub(r"^export ORCHESTRATOR_TYPE=.*\n", "", config, flags=re.M)
         config += '\nexport ENABLE_POSTGRES=false ENABLE_REDIS=false ENABLE_EDGE=false\n'
-        config += 'export ORCHESTRATOR_STATIC_NODES="node1=192.0.2.1"\n'
+        config += f'export ORCHESTRATOR_STATIC_NODES="{static_nodes}"\n'
+        config += f'export ENABLE_API={str(enable_api).lower()}\n'
         if orchestrator_type is not None:
             config += f"export ORCHESTRATOR_TYPE={orchestrator_type}\n"
         (self.deploy / ".env").write_text(config)
+
+    def stub_handlers(self, script, marker, functions):
+        """Keep real argument parsing/validation while preventing host mutations."""
+        path = self.deploy / script
+        content = path.read_text()
+        self.assertEqual(content.count(marker), 1)
+        stubs = "\n".join(
+            f'{name}() {{ printf "%s %s\\n" "{name}" "$*" >> "$COMMAND_LOG"; }}'
+            for name in functions
+        )
+        path.write_text(content.replace(marker, stubs + "\n" + marker))
 
     def run_script(self, *args, check=True):
         result = subprocess.run(["bash", *map(str, args)], env=self.env,
@@ -122,6 +135,115 @@ class HostOrchestratorDeploymentTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("不支持", result.stdout)
                 self.assertEqual(self.commands.read_text(), "")
+
+    def test_legacy_config_allows_cleanup_and_unrelated_build_actions(self):
+        self.stub_handlers("build.sh", "# ===================== 执行逻辑阶段", (
+            "set_container_runtime", "stop", "uninstall", "undeploy_component",
+            "download_packages", "make_images", "deploy_component",
+            "nomad_job_stop", "nomad_job_delete", "nomad_job_list",
+        ))
+        for setting in ("k8s", "unknown"):
+            self.configure_env(setting, static_nodes="")
+            for args, handler in (
+                (("--stop",), "stop"), (("--uninstall",), "uninstall"),
+                (("--remove", "harbor"), "undeploy_component harbor"),
+                (("--download", "harbor"), "download_packages harbor"),
+                (("--make", "api"), "make_images api"),
+                (("--deploy", "harbor"), "deploy_component harbor"),
+                (("--nomad-job", "stop", "all"), "nomad_job_stop all"),
+                (("--nomad-job", "delete", "api"), "nomad_job_delete api"),
+                (("--nomad-job", "list"), "nomad_job_list"),
+            ):
+                with self.subTest(setting=setting, args=args):
+                    self.commands.write_text("")
+                    self.run_script(self.deploy / "build.sh", "--k8s", "node1", *args)
+                    self.assertIn(handler, self.commands.read_text())
+
+    def test_build_deployment_actions_still_reject_legacy_config(self):
+        self.stub_handlers("build.sh", "# ===================== 执行逻辑阶段", (
+            "set_container_runtime", "install", "install_client", "start",
+            "deploy_component", "nomad_job_deploy", "nomad_job_start",
+        ))
+        self.configure_env("k8s")
+        for args in (("--install",), ("--install-client",), ("--start",),
+                     ("--deploy", "services"), ("--nomad-job", "deploy", "api"),
+                     ("--nomad-job", "start", "all")):
+            with self.subTest(args=args):
+                result = self.run_script(self.deploy / "build.sh", "--k8s", "node1",
+                                         *args, check=False)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("不支持", result.stdout)
+                self.assertEqual(self.commands.read_text(), "")
+
+    def test_empty_static_nodes_rejected_before_api_deploy(self):
+        self.stub_handlers("deploy.sh", '\nmain "$@"', (
+            "set_container_runtime", "build_and_push_dockerfiles", "push_prebuilt_images",
+            "deploy_webhook", "init_database", "deploy_k8s", "deploy_nomad",
+        ))
+        for mode, setting, nodes, enable_api in (
+            ("k8s", None, "", True), ("k8s", "systemd", " \t ", True),
+            ("nomad", "systemd", "", True), ("nomad", "systemd", "", False),
+        ):
+            with self.subTest(mode=mode, setting=setting, nodes=nodes, enable_api=enable_api):
+                self.configure_env(setting, static_nodes=nodes, enable_api=enable_api)
+                result = self.run_script(self.deploy / "deploy.sh", "--type", mode, check=False)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("ORCHESTRATOR_STATIC_NODES", result.stdout)
+                self.assertIn("node1=192.0.2.1", result.stdout)
+                self.assertEqual(self.commands.read_text(), "")
+
+    def test_empty_static_nodes_rejected_before_api_start(self):
+        self.stub_handlers("build.sh", "# ===================== 执行逻辑阶段", (
+            "set_container_runtime", "start", "deploy_component",
+            "nomad_job_deploy", "nomad_job_start",
+        ))
+        for mode in ("k8s", "nomad"):
+            self.configure_env("systemd", static_nodes="")
+            for args in (("--start",), ("--deploy", "services"),
+                         ("--nomad-job", "deploy", "api"), ("--nomad-job", "start")):
+                with self.subTest(mode=mode, args=args):
+                    mode_args = ("--k8s", "node1") if mode == "k8s" else ()
+                    result = self.run_script(self.deploy / "build.sh", *mode_args,
+                                             *args, check=False)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("ORCHESTRATOR_STATIC_NODES", result.stdout)
+                    self.assertEqual(self.commands.read_text(), "")
+
+    def test_empty_static_nodes_allowed_without_api_deployment(self):
+        self.stub_handlers("deploy.sh", '\nmain "$@"', (
+            "set_container_runtime", "build_and_push_dockerfiles", "push_prebuilt_images",
+            "deploy_webhook", "init_database", "deploy_k8s", "deploy_nomad",
+        ))
+        for mode in ("k8s", "nomad"):
+            for args, handler in (
+                (("--build-image", "api"), "build_and_push_dockerfiles false api"),
+                (("createapikey",), "init_database"),
+                (("deploy-webhook",), "deploy_webhook"),
+            ):
+                with self.subTest(mode=mode, args=args):
+                    self.configure_env("systemd", static_nodes="")
+                    self.commands.write_text("")
+                    self.run_script(self.deploy / "deploy.sh", "--type", mode, *args)
+                    self.assertIn(handler, self.commands.read_text())
+
+        self.configure_env("systemd", static_nodes="", enable_api=False)
+        self.commands.write_text("")
+        self.run_script(self.deploy / "deploy.sh", "--type", "k8s")
+        self.assertIn("deploy_k8s", self.commands.read_text())
+
+    def test_empty_static_nodes_allowed_for_worker_install_and_external_api_start(self):
+        self.stub_handlers("build.sh", "# ===================== 执行逻辑阶段", (
+            "set_container_runtime", "install_client", "start",
+        ))
+        for args, enable_api, handler in (
+            (("--install-client",), True, "install_client"),
+            (("--start",), False, "start"),
+        ):
+            with self.subTest(args=args):
+                self.configure_env(None, static_nodes="", enable_api=enable_api)
+                self.commands.write_text("")
+                self.run_script(self.deploy / "build.sh", "--k8s", "node1", *args)
+                self.assertIn(handler, self.commands.read_text())
 
     def test_worker_distributes_systemd_files_without_container_mode(self):
         self.configure_env()

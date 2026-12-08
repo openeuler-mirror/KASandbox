@@ -2254,7 +2254,20 @@ if [ "${ACTION_HELP:-false}" = true ]; then
     exit 0
 fi
 
-configure_orchestrator_type "$DEPLOY_MODE"
+# 清理与下载/镜像制作等操作允许读取旧配置；仅部署、启动时校验承载方式。
+if [ "$ACTION_INSTALL" = true ] || [ "$ACTION_INSTALL_CLIENT" = true ] || \
+   [ "$ACTION_START" = true ] || [ "$DEPLOY_COMPONENT" = "services" ] || \
+   { [ "$NOMAD_JOB" = true ] && [[ "${NOMAD_JOB_ARGS[0]:-}" = deploy || "${NOMAD_JOB_ARGS[0]:-}" = start ]]; }; then
+    configure_orchestrator_type "$DEPLOY_MODE"
+fi
+
+# 安装 worker 不需要 API 节点清单；启动/部署 API 时须在任何运行时操作前检查。
+if [ "$ACTION_START" = true ] || [ "$DEPLOY_COMPONENT" = "services" ] || \
+   { [ "$NOMAD_JOB" = true ] && \
+     [[ "${NOMAD_JOB_ARGS[0]:-}" = deploy || "${NOMAD_JOB_ARGS[0]:-}" = start ]] && \
+     [[ "${NOMAD_JOB_ARGS[1]:-all}" = api || "${NOMAD_JOB_ARGS[1]:-all}" = all ]]; }; then
+    validate_orchestrator_static_nodes "$DEPLOY_MODE"
+fi
 
 # 仅在需要容器运行时的操作前初始化
 # install-client、download、help 等不依赖容器运行时，避免在无 docker/nerdctl 环境报错
