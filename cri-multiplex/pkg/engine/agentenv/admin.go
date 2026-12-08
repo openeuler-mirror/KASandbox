@@ -20,6 +20,9 @@ func (e *Engine) AdminPauseSandbox(ctx context.Context, ref engine.SandboxRef, o
 	if err != nil {
 		return nil, err
 	}
+	if mapping.kubeletManaged() {
+		return nil, status.Error(codes.FailedPrecondition, "pause is not supported for kubelet-managed AgentENV sandboxes; use Kubernetes to manage the Pod")
+	}
 	operationID := strings.TrimSpace(opts.OperationID)
 	if operationID == "" {
 		return nil, status.Error(codes.InvalidArgument, "operation_id is required for AgentENV pause")
@@ -202,6 +205,9 @@ func sandboxRuntimeInfoFromProto(info *runtimeapi.SandboxRuntimeInfo, mapping po
 		CRISandboxID: mapping.CRISandboxID,
 		SandboxID:    mapping.CRISandboxID,
 		State:        runtimePhaseName(info.GetPhase()),
+		PodName:      mapping.Name,
+		PodNamespace: mapping.Namespace,
+		PodUID:       mapping.PodUID,
 		NodeName:     nodeName,
 		NetNSPath:    info.GetNetnsPath(),
 		HostIP:       nodeIP,

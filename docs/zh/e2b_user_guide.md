@@ -26,7 +26,7 @@
   - [4.2 修改配置文件](#42-修改配置文件)
   - [4.3 关闭 SELinux](#43-关闭-selinux)
   - [4.4 组件下载](#44-组件下载)
-    - [4.4.5 Python SDK 源码安装（checkpoint 必需）](#445-python-sdk-源码安装checkpoint-必需)
+    - [4.4.5 Python SDK 源码安装](#445-python-sdk-源码安装)
   - [4.5 Mooncake 配置（可选）](#45-mooncake-配置可选)
   - [4.6 组件开关（可选）](#46-组件开关可选)
   - [4.7 Orchestrator 承载方式（可选）](#47-orchestrator-承载方式可选)
@@ -52,6 +52,7 @@
   - [7.3 构建模板](#73-构建模板)
 - [8. 创建沙箱](#8-创建沙箱)
   - [8.1 方式一：SDK 创建](#81-方式一sdk-创建)
+    - [8.1.5 SDK 常用接口](#815-sdk-常用接口)
   - [8.2 方式二：K8S 沙箱 Pod 创建](#82-方式二k8s-沙箱-pod-创建)
   - [8.3 环境变量说明](#83-环境变量说明)
   - [8.4 认证信息](#84-认证信息)
@@ -537,10 +538,10 @@ K8S 模式包含 Nomad 模式的全部组件（除 Docker / Docker Compose 外�
 
 | 包 | 版本 | 安装命令 | 用途 |
 |-----|------|----------|------|
-| e2b | 2.20.0 | `python -m pip install e2b==2.20.0` | 标准沙箱操作；本仓 checkpoint 扩展请使用下节的源码安装 |
+| e2b | 2.20.0（PyPI） | `python -m pip install e2b==2.20.0` | 标准沙箱操作；使用本仓 SDK 时按下节源码安装 |
 | e2b_code_interpreter | 2.4.1 | `python -m pip install e2b_code_interpreter==2.4.1` | 可选，仅调用 `run_code()` 等代码解释器接口时需要 |
 
-PyPI 发布包与本仓 SDK 的功能、版本号可能不同。使用 `sandbox.checkpoint` 前，请按 [4.4.5](#445-python-sdk-源码安装checkpoint-必需) 安装并检查接口。
+PyPI 发布包与本仓 SDK 的功能、版本号可能不同。使用本仓 SDK 时，请按 [4.4.5](#445-python-sdk-源码安装) 安装并确认导入来源。
 
 **系统依赖**
 
@@ -555,16 +556,16 @@ PyPI 发布包与本仓 SDK 的功能、版本号可能不同。使用 `sandbox.
 | openssl | SSL 证书 | `yum install -y openssl` |
 | python3 / pip | E2B SDK | `yum install -y python3 python3-pip` |
 | socat | 端口转发 | `yum install -y socat` |
-| websocat | WebSocket 代理 | https://github.com/vi/websocat/releases/latest/download/websocat.aarch64-unknown-linux-musl |
+| websocat | WebSocket 代理（沙箱内 SSH 连接） | 本工具不提供下载，需自行获取与架构相符的静态可执行文件（musl 版本），见 7.1 制作沙箱镜像 |
 
-#### 4.4.5 Python SDK 源码安装（checkpoint 必需）
+#### 4.4.5 Python SDK 源码安装
 
-本仓的 `py-sdk/` 提供 `Sandbox.checkpoint` 和 `AsyncSandbox.checkpoint`。需要 Python **3.10 及以上、低于 4.0**，并具备 `pip`、`venv`。以下命令在 [1.2 获取源码](#12-获取源码) 得到的 **KASandbox 仓库根目录**执行：
+本仓的 `py-sdk/` 提供同步 `Sandbox`、异步 `AsyncSandbox` 和模板构建等接口。需要 Python **3.10 及以上、低于 4.0**，并具备 `pip`、`venv`。以下命令在 [1.2 获取源码](#12-获取源码) 得到的 **KASandbox 仓库根目录**执行：
 
 ```bash
 python3 --version
-python3 -m venv ~/.venvs/kasandbox-checkpoint
-source ~/.venvs/kasandbox-checkpoint/bin/activate
+python3 -m venv ~/.venvs/kasandbox-sdk
+source ~/.venvs/kasandbox-sdk/bin/activate
 python -m pip install --upgrade pip
 
 # 开发安装：后续修改 py-sdk/ 中的 Python 源码会直接生效
@@ -574,19 +575,20 @@ python -m pip check
 
 安装时 `pip` 会根据 `py-sdk/pyproject.toml` 安装运行依赖，并在隔离构建环境中安装 `poetry-core`；无需预先安装 Poetry 命令行。服务器无法联网时，需提前准备构建依赖和运行依赖。
 
-验证导入来源和 checkpoint 接口：
+验证版本、导入来源和基础接口（不连接服务端）：
 
 ```bash
 python - <<'PY'
 from importlib.metadata import version
 import e2b
-from e2b import Sandbox, AsyncSandbox
+from e2b import Sandbox, AsyncSandbox, Template
 
 print("e2b version:", version("e2b"))
 print("e2b source:", e2b.__file__)
-assert hasattr(Sandbox, "checkpoint"), "同步 SDK 缺少 checkpoint 接口"
-assert hasattr(AsyncSandbox, "checkpoint"), "异步 SDK 缺少 checkpoint 接口"
-print("checkpoint SDK ready")
+assert callable(Sandbox.create), "同步 SDK 缺少创建沙箱接口"
+assert callable(AsyncSandbox.create), "异步 SDK 缺少创建沙箱接口"
+assert callable(Template.build), "SDK 缺少模板构建接口"
+print("KASandbox SDK ready")
 PY
 ```
 
@@ -611,7 +613,9 @@ python -m pip check
 
 只分发一个 wheel 不包含全部依赖；离线安装还需准备对应 Python 版本和架构的依赖包。仅设置 `PYTHONPATH=.../py-sdk` 也不能替代安装，因为依赖和 `e2b` 包元数据仍然需要安装。
 
-后续运行示例时使用同一虚拟环境中的 `python`。checkpoint 示例只依赖 `e2b`，建议使用专用环境；安装或升级 `e2b_code_interpreter` 可能根据依赖约束替换 `e2b`，操作后应重新检查导入路径、checkpoint 接口及 `python -m pip check` 结果。
+后续运行示例时使用同一虚拟环境中的 `python`。基础沙箱操作只需安装 `e2b`；
+安装或升级 `e2b_code_interpreter` 可能根据依赖约束替换 `e2b`，操作后应重新检查导入路径、基础接口及 `python -m pip check` 结果。
+安装完成后，配置认证信息并使用 [8.1 SDK 创建](#81-方式一sdk-创建) 中的示例和接口说明。
 
 ### 4.5 Mooncake 配置（可选）
 
@@ -696,7 +700,7 @@ cp mooncake-*.rpm spdiag-*.rpm /opt/e2b-infra/bin/
 
 > **注意**：
 > - RPM 包版本需与编排二进制编译时链接的库一致（`build.sh -m` 链接 `-lmooncake_store -lmooncake_common -lspdiag`，见 [4.5 Mooncake 配置（可选）](#45-mooncake-配置可选)）；版本不匹配会导致容器内 orchestrator 启动失败。
-> - 若 `/opt/e2b-infra/bin` 下没有任何 `.rpm`，Dockerfile 会打印 `No RPM packages found, skipping` 跳过安装——镜像可构建成功，但容器启动时会因缺少 `libmooncake_store.so` / `libspdiag.so` 等库而失败，务必确认包已就位再构建。
+> - 若 `/opt/e2b-infra/bin` 下没有任何 `.rpm`，构建 orchestrator 镜像时会报错退出，并提示按本节复制 RPM 包。orchestrator 运行依赖其中的 `libmooncake_store.so`、`libspdiag.so.1` 等库，缺少时无法启动，因此构建镜像前务必确认 RPM 包已就位。
 
 ### 4.6 组件开关（可选）
 
@@ -1185,7 +1189,7 @@ cri-multiplex 的 systemd 单元已内置 `-cni-enabled`，沙箱 Pod 网络由 
 
 - 启动时从 `-cni-conf-dir` 加载**文件名排序第一个**的 CNI 配置（优先 `.conflist`，无则退化 `.conf`/`.json`）；配置仅在启动时加载一次，修改后须 `systemctl restart cri-multiplex` 生效。
 - 配置目录使用 e2b 专有路径 `/etc/cni/net-e2b.d`（systemd 单元内置），与集群 CNI 的 `/etc/cni/net.d`（calico 等）隔离，不会误用集群 CNI 插件链；`./k8s-deploy.sh cri-multiplex` 部署时自动生成默认配置 `e2b-bridge.conflist`（bridge + host-local，子网 `10.12.0.0/22`，可用环境变量 `E2B_CNI_SUBNET` 覆盖；文件已存在则跳过，不覆盖自定义配置）。
-- 沙箱创建时执行配置中的插件链，已验证的组合为 `bridge` + `host-local`（IPAM）；插件二进制通过 `./k8s-deploy.sh download-cni` 安装到 `/opt/cni/bin`（版本由 `CNI_PLUGINS_VERSION` 控制，默认 v1.6.2）。
+- 沙箱创建时执行配置中的插件链，已验证的组合为 `bridge` + `host-local`（IPAM）；插件二进制通过 `./k8s-deploy.sh download-cni` 安装到 `/opt/cni/bin`（版本由 `CNI_PLUGINS_VERSION` 控制，默认 v1.9.1）。
 
 默认生成的 `/etc/cni/net-e2b.d/e2b-bridge.conflist` 内容如下（多节点时按下文修改各节点子网）：
 
@@ -1387,6 +1391,8 @@ kubectl -n e2b get secret e2b-webhook-tls e2b-api-key
 ./build.sh --make ubuntu:22.04
 ```
 
+> **执行前准备 websocat**：本工具不提供 websocat 的下载。请自行获取与镜像架构（x86_64 或 aarch64）相符的 websocat 静态可执行文件（musl 版本），放置于 `build.sh` 所在目录下的 `dep/websocat`，或通过环境变量 `WEBSOCAT_BIN` 指定其路径。未准备该文件时，脚本将终止并给出提示。
+
 脚本内部流程：
 
 1. 保存原镜像的 ENTRYPOINT 和 CMD
@@ -1427,10 +1433,9 @@ docker exec temp-images bash -c " \
 
 ```bash
 # 4. 安装 websocat（用于 SSH 代理连接沙箱）
-docker exec temp-images bash -c ' \
-    wget -O /usr/local/bin/websocat https://github.com/vi/websocat/releases/latest/download/websocat.aarch64-unknown-linux-musl && \
-    chmod a+x /usr/local/bin/websocat && \
-    websocat --version'
+# websocat 需自行获取与镜像架构相符的静态可执行文件（musl 版本），此处假定其位于当前目录的 ./websocat
+docker cp ./websocat temp-images:/usr/local/bin/websocat
+docker exec temp-images bash -c 'chmod a+x /usr/local/bin/websocat && websocat --version'
 ```
 
 ```bash
@@ -1474,10 +1479,9 @@ docker exec temp-images bash -c " \
 
 ```bash
 # 4. 安装 websocat（用于 SSH 代理连接沙箱）
-docker exec temp-images bash -c ' \
-    wget -O /usr/local/bin/websocat https://github.com/vi/websocat/releases/latest/download/websocat.aarch64-unknown-linux-musl && \
-    chmod a+x /usr/local/bin/websocat && \
-    websocat --version'
+# websocat 需自行获取与镜像架构相符的静态可执行文件（musl 版本），此处假定其位于当前目录的 ./websocat
+docker cp ./websocat temp-images:/usr/local/bin/websocat
+docker exec temp-images bash -c 'chmod a+x /usr/local/bin/websocat && websocat --version'
 ```
 
 ```bash
@@ -1650,7 +1654,7 @@ Template.build(
 #### 8.1.1 前提条件
 
 - API 服务已启动（见 [5. 部署：Nomad 模式（单机）](#5-部署nomad-模式单机) / [6. 部署：K8S 模式（生产）](#6-部署k8s-模式生产)）
-- 已安装 Python SDK：标准操作可使用 `python -m pip install e2b==2.20.0`；需要 checkpoint 时按 [4.4.5 源码安装](#445-python-sdk-源码安装checkpoint-必需) 操作
+- 已安装 Python SDK：本仓 SDK 按 [4.4.5 源码安装](#445-python-sdk-源码安装) 操作；标准操作也可使用 `python -m pip install e2b==2.20.0`
 - 认证信息已写入 `/root/.e2b/config.json`（部署时自动生成，见 [8.4 认证信息](#84-认证信息)）
 
 #### 8.1.2 一键脚本
@@ -1725,6 +1729,27 @@ ssh -o "ProxyCommand=websocat --binary -B 65536 ws://8081-${SANDBOX_ID}.e2b.app"
     -o "UserKnownHostsFile=/dev/null" \
     user@8081-${SANDBOX_ID}.e2b.app
 ```
+
+#### 8.1.5 SDK 常用接口
+
+以下为同步接口的常用形式，省略可选参数；`sbx` 为 `Sandbox.create()` 或 `Sandbox.connect()` 返回的对象。
+
+| 接口 | 返回值 | 说明 |
+|------|--------|------|
+| `Sandbox.create(template, timeout=..., request_timeout=...)` | `Sandbox` | 基于已构建的模板创建沙箱；`timeout` 为存活时间，`request_timeout` 为客户端请求超时，单位均为秒 |
+| `Sandbox.connect(sandbox_id)` | `Sandbox` | 连接已有沙箱；接收沙箱 ID |
+| `sbx.get_info()` | `SandboxInfo` | 查询沙箱及模板、存活时间等信息 |
+| `sbx.set_timeout(timeout)` | `None` | 从当前时间起重设沙箱剩余存活时间（秒） |
+| `sbx.commands.run(cmd)` | `CommandResult` | 前台执行命令，结果包含 `stdout`、`stderr` 和 `exit_code` |
+| `sbx.files.write(path, data)` | `WriteInfo` | 写入单个文件，`data` 可为文本或字节 |
+| `sbx.files.read(path)` | `str` | 读取文本；二进制读取使用 `format="bytes"`，返回 `bytearray` |
+| `sbx.files.list(path)` | `List[EntryInfo]` | 列出目录内容 |
+| `sbx.kill()` | `bool` | 销毁沙箱并释放资源 |
+
+异步调用使用 `AsyncSandbox`，对应的网络操作需要 `await`，例如
+`sbx = await AsyncSandbox.create(template)`、`await sbx.commands.run("whoami")` 和 `await sbx.kill()`。
+认证配置见 [8.3](#83-环境变量说明) 和 [8.4](#84-认证信息)，模板构建见 [7.3](#73-构建模板)，
+状态保存与回滚接口见 [8.5](#85-checkpoint-创建与恢复)。接口错误会抛出异常，示例程序应使用 `try/finally` 释放沙箱。
 
 ### 8.2 方式二：K8S 沙箱 Pod 创建
 
@@ -1812,7 +1837,8 @@ kubectl get pod -l batch-sandbox.sandbox.opensandbox.io/pod-index \
 
 #### 8.5.1 前置条件与请求链路
 
-- 按 [4.4.5](#445-python-sdk-源码安装checkpoint-必需) 安装本仓 SDK，并准备已构建的模板、API 地址和团队 API Key。
+- 按 [4.4.5](#445-python-sdk-源码安装) 安装本仓 SDK，并准备已构建的模板、API 地址和团队 API Key；
+  可先用 `hasattr(Sandbox, "checkpoint")` 和 `hasattr(AsyncSandbox, "checkpoint")` 检查当前 SDK 是否提供接口。
 - 宿主上的 e2b-infra orchestrator 及 Firecracker 需要支持 checkpoint / 原地恢复；只安装 SDK 不会给旧服务端增加该能力。
 - SDK 所在机器应能访问 API 服务，以及 `*.e2b.app` 对应的沙箱代理入口。K8S 模式见 [6.5 配置域名访问](#65-配置域名访问)；在远程机器运行 SDK 时，也要在该机器配置解析和访问路由。
 
@@ -2561,7 +2587,7 @@ kubectl get svc ingress-nginx-controller -n ingress-nginx
 
 | 变量 | 说明 | 默认值 |
 |------|------|--------|
-| `CNI_PLUGINS_VERSION` | cri-multiplex 沙箱使用的 CNI 插件版本（`k8s-deploy.sh download-cni`） | `v1.6.2` |
+| `CNI_PLUGINS_VERSION` | cri-multiplex 沙箱使用的 CNI 插件版本（`k8s-deploy.sh download-cni`） | `v1.9.1` |
 | `KUBELET_FLAGS_FILE` | kubelet 配置文件路径（cri-multiplex 用） | `/var/lib/kubelet/kubeadm-flags.env` |
 | `ENABLE_WEBHOOK` | 是否启用 e2b-webhook | `false` |
 | `WEBHOOK_REQUIRE_API_POOL` | webhook Deployment 是否强制 `node-role.kubernetes.io/<API_NODE_POOL>` | `false` |

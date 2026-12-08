@@ -95,7 +95,7 @@ func main() {
 	adminSocket := flag.String("admin-socket", defaultAdminSocket, "Unix socket path for the node-local admin service")
 	stateDir := flag.String("state-dir", defaultStateDir, "cri-multiplex persistent state directory")
 	cniEnabled := flag.Bool("cni-enabled", false, "Enable CNI networking for E2B and Android pod sandboxes")
-	cniConfDir := flag.String("cni-conf-dir", "/etc/cni/net.d", "CNI configuration directory")
+	cniConfDir := flag.String("cni-conf-dir", util.DefaultConfDir, "CNI configuration directory of the dedicated e2b network (not the cluster's /etc/cni/net.d)")
 	cniBinDir := flag.String("cni-bin-dir", "/opt/cni/bin", "CNI plugin binary directory")
 	cniIfName := flag.String("cni-ifname", "eth0", "CNI interface name inside the pod netns")
 	cniNetNSDir := flag.String("cni-netns-dir", "/var/run/netns", "Directory for named CNI network namespaces")

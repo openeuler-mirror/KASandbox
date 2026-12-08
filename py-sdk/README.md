@@ -12,35 +12,45 @@
 ## What is E2B?
 [E2B](https://www.e2b.dev/) is an open-source infrastructure that allows you to run AI-generated code in secure isolated sandboxes in the cloud. To start and control sandboxes, use our [JavaScript SDK](https://www.npmjs.com/package/e2b) or [Python SDK](https://pypi.org/project/e2b).
 
-## KASandbox：源码安装与 checkpoint
+## KASandbox：Python SDK 源码安装
 
-本仓 SDK 增加了 `Sandbox.checkpoint` 和 `AsyncSandbox.checkpoint`，用于在同一沙箱内创建和恢复 checkpoint。使用这些扩展时，请安装本仓源码；下面的上游 PyPI 安装与云服务教程不能替代本地部署配置。
+本仓的 `py-sdk/` 提供同步沙箱、异步沙箱和模板构建等接口。连接自建 KASandbox 环境时，请安装本仓 SDK，并按用户指南配置 API 地址和认证信息。
 
 在 **KASandbox 仓库根目录**执行（Python >= 3.10、< 4.0）：
 
 ```bash
-python3 -m venv ~/.venvs/kasandbox-checkpoint
-source ~/.venvs/kasandbox-checkpoint/bin/activate
+python3 -m venv ~/.venvs/kasandbox-sdk
+source ~/.venvs/kasandbox-sdk/bin/activate
 python -m pip install --upgrade pip
 python -m pip install -e ./py-sdk
 python -m pip check
 python - <<'PY'
+from importlib.metadata import version
 import e2b
-from e2b import Sandbox, AsyncSandbox
+from e2b import Sandbox, AsyncSandbox, Template
 
-print(e2b.__file__)
-assert hasattr(Sandbox, "checkpoint")
-assert hasattr(AsyncSandbox, "checkpoint")
+print("e2b version:", version("e2b"))
+print("e2b source:", e2b.__file__)
+assert callable(Sandbox.create)
+assert callable(AsyncSandbox.create)
+assert callable(Template.build)
+print("KASandbox SDK ready")
 PY
 ```
 
 如已进入 `py-sdk/` 目录，安装命令改为 `python -m pip install -e .`。无需开发模式时，去掉 `-e` 即可。`pip` 会安装依赖及所需的构建后端；仅设置 `PYTHONPATH` 不能代替安装。安装后运行程序应继续使用同一虚拟环境。
 
-- [SDK 安装、wheel 构建和导入验证](../docs/zh/e2b_user_guide.md#445-python-sdk-源码安装checkpoint-必需)
-- [自建环境的 checkpoint 完整示例、API、异步调用和故障排查](../docs/zh/e2b_user_guide.md#85-checkpoint-创建与恢复)
-- [checkpoint SDK 的模块结构与协议说明](e2b/checkpointd/README.md)
+- [SDK 安装、wheel 构建和导入验证](../docs/zh/e2b_user_guide.md#445-python-sdk-源码安装)
 
-checkpoint 服务由宿主 orchestrator 提供，需部署支持该能力的 e2b-infra / Firecracker；guest 中不需要另装 checkpointd。checkpoint 随沙箱清理，持久化快照应使用 `create_snapshot()`。`e2b_code_interpreter` 不是 checkpoint 的依赖，安装它后请重新验证 `e2b` 来源和接口。
+基础沙箱操作只需 `e2b`；`e2b_code_interpreter` 仅在调用 `run_code()` 等代码解释器接口时需要。
+安装或升级其他 SDK 包后，请重新验证 `e2b` 导入来源和 `python -m pip check` 结果。
+
+## KASandbox SDK 接口说明
+
+- [创建沙箱与常用接口](../docs/zh/e2b_user_guide.md#81-方式一sdk-创建)：创建、连接、命令执行、文件操作、超时设置和销毁。
+- [模板构建接口与示例](../docs/zh/e2b_user_guide.md#73-构建模板)。
+- [Checkpoint 接口、同步 / 异步示例和故障排查](../docs/zh/e2b_user_guide.md#85-checkpoint-创建与恢复)。
+- [Checkpoint 模块结构与协议说明](e2b/checkpointd/README.md)。
 
 ## Run your first Sandbox
 

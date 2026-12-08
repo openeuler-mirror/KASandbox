@@ -81,7 +81,7 @@ RPC 错误映射复用 `e2b.envd.rpc.handle_rpc_exception()`；
 传入 `0` 表示客户端不设超时，但服务端和代理仍可有独立截止时间。
 `restore()` 报错或客户端超时后，guest 可能已经回滚，需先检查状态再决定后续操作。
 
-源码安装见[用户指南 4.4.5](../../../docs/zh/e2b_user_guide.md#445-python-sdk-源码安装checkpoint-必需)，
+源码安装见[用户指南 4.4.5](../../../docs/zh/e2b_user_guide.md#445-python-sdk-源码安装)，
 完整的同步 / 异步示例、生命周期与故障排查见[用户指南 8.5](../../../docs/zh/e2b_user_guide.md#85-checkpoint-创建与恢复)。
 
 ## 重新生成

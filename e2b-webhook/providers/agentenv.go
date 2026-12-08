@@ -11,10 +11,13 @@ import (
 	"time"
 
 	"github.com/e2b/e2b-webhook/provider"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 )
 
 const (
-	agentENVProviderName = "agentenv"
+	agentENVProviderName     = "agentenv"
+	agentENVAdmittedTemplate = "aenv.dev/admitted-template"
 
 	agentENVTemplateRefMaxLen     = 512
 	agentENVTemplateResponseLimit = 1 << 20
@@ -23,10 +26,16 @@ const (
 
 // TemplateResolver 将模板别名或 ID 解析为 Runtime 使用的模板 ID。
 type TemplateResolver interface {
-	ResolveTemplate(ctx context.Context, templateRef string) (string, error)
+	ResolveTemplate(ctx context.Context, templateRef string) (ResolvedAgentENVTemplate, error)
 }
 
-// AgentENVProvider 将 RuntimeClass 命中的对象解析为 AgentENV 注入注解。
+type ResolvedAgentENVTemplate struct {
+	ID       string
+	CPUCount int64
+	MemoryMB int64
+}
+
+// AgentENVProvider 校验选择 AgentENV RuntimeClass 的对象所引用的模板。
 type AgentENVProvider struct {
 	resolver TemplateResolver
 }
@@ -48,16 +57,70 @@ func (p *AgentENVProvider) Resolve(ctx context.Context, req provider.Request) (*
 	if templateRef == "" {
 		return nil, fmt.Errorf("annotation %s is required", provider.AnnTemplate)
 	}
-	canonicalID, err := p.resolver.ResolveTemplate(ctx, templateRef)
+	template, err := p.resolver.ResolveTemplate(ctx, templateRef)
 	if err != nil {
 		return nil, err
 	}
-	canonicalID = strings.TrimSpace(canonicalID)
+	canonicalID := strings.TrimSpace(template.ID)
 	if canonicalID == "" || len(canonicalID) > agentENVTemplateRefMaxLen {
 		return nil, fmt.Errorf("resolved template ID must be 1..%d bytes", agentENVTemplateRefMaxLen)
 	}
 
-	return &provider.Result{RuntimeClass: agentENVProviderName}, nil
+	result := &provider.Result{RuntimeClass: agentENVProviderName}
+	if req.PodSpec == nil {
+		return result, nil
+	}
+	if pin, exists := req.Annotations[agentENVAdmittedTemplate]; exists && pin != canonicalID {
+		return nil, fmt.Errorf("annotation %s disagrees with the resolved template", agentENVAdmittedTemplate)
+	}
+	resources, err := agentENVPodResources(req.PodSpec, template)
+	if err != nil {
+		return nil, err
+	}
+	result.PodResources = resources
+	result.Annotations = map[string]string{agentENVAdmittedTemplate: canonicalID}
+	return result, nil
+}
+
+// 一个 AgentENV Pod 只启动一台 VM，由唯一的逻辑容器承担调度记账。
+func agentENVPodResources(spec *corev1.PodSpec, template ResolvedAgentENVTemplate) (*corev1.ResourceRequirements, error) {
+	if len(spec.Containers) != 1 || len(spec.InitContainers) != 0 {
+		return nil, fmt.Errorf("AgentENV requires one logical container without init containers")
+	}
+	if template.CPUCount <= 0 || template.MemoryMB <= 0 || template.MemoryMB > (1<<63-1)>>20 {
+		return nil, fmt.Errorf("template API returned invalid CPU or memory resources")
+	}
+	resources := spec.Containers[0].Resources.DeepCopy()
+	expected := []struct {
+		name     corev1.ResourceName
+		quantity resource.Quantity
+	}{
+		{corev1.ResourceCPU, *resource.NewQuantity(template.CPUCount, resource.DecimalSI)},
+		{corev1.ResourceMemory, *resource.NewQuantity(template.MemoryMB<<20, resource.BinarySI)},
+	}
+	changed := false
+	for _, entry := range []struct {
+		name   string
+		values *corev1.ResourceList
+	}{{"requests", &resources.Requests}, {"limits", &resources.Limits}} {
+		if *entry.values == nil {
+			*entry.values = make(corev1.ResourceList)
+		}
+		for _, required := range expected {
+			if value, found := (*entry.values)[required.name]; found {
+				if value.Cmp(required.quantity) != 0 {
+					return nil, fmt.Errorf("resources.%s.%s = %s; template requires %s", entry.name, required.name, value.String(), required.quantity.String())
+				}
+				continue
+			}
+			(*entry.values)[required.name] = required.quantity
+			changed = true
+		}
+	}
+	if !changed {
+		return nil, nil
+	}
+	return resources, nil
 }
 
 // AgentENVTemplateResolver 通过 AgentENV 只读模板 API 解析模板。
@@ -100,37 +163,39 @@ func NewAgentENVTemplateResolver(apiURL, apiKey string, timeout time.Duration) (
 }
 
 // ResolveTemplate 先解析 alias，再校验 build 状态并返回 canonical 身份。
-func (r *AgentENVTemplateResolver) ResolveTemplate(ctx context.Context, templateRef string) (string, error) {
+func (r *AgentENVTemplateResolver) ResolveTemplate(ctx context.Context, templateRef string) (ResolvedAgentENVTemplate, error) {
+	var result ResolvedAgentENVTemplate
 	if r == nil || r.client == nil {
-		return "", fmt.Errorf("template resolver is not configured")
+		return result, fmt.Errorf("template resolver is not configured")
 	}
 	// 一次解析共用超时预算，避免多个只读请求累计超过准入超时。
 	ctx, cancel := context.WithTimeout(ctx, r.client.Timeout)
 	defer cancel()
 	templateRef = strings.TrimSpace(templateRef)
 	if templateRef == "" || len(templateRef) > agentENVTemplateRefMaxLen {
-		return "", fmt.Errorf("template reference must be 1..%d characters", agentENVTemplateRefMaxLen)
+		return result, fmt.Errorf("template reference must be 1..%d characters", agentENVTemplateRefMaxLen)
 	}
 
 	canonicalTemplateID, err := r.resolveTemplateID(ctx, templateRef)
 	if err != nil {
-		return "", err
+		return result, err
 	}
 	template, err := r.getTemplate(ctx, canonicalTemplateID)
 	if err != nil {
-		return "", err
+		return result, err
 	}
 	if template.TemplateID != "" {
 		canonicalTemplateID = strings.TrimSpace(template.TemplateID)
 	}
 	if canonicalTemplateID == "" {
-		return "", fmt.Errorf("template API returned an empty template ID")
+		return result, fmt.Errorf("template API returned an empty template ID")
 	}
 
-	if err := validateAgentENVLatestBuild(template.Builds); err != nil {
-		return "", err
+	build, err := agentENVLatestBuild(template.Builds)
+	if err != nil {
+		return result, err
 	}
-	return canonicalTemplateID, nil
+	return ResolvedAgentENVTemplate{ID: canonicalTemplateID, CPUCount: build.CPUCount, MemoryMB: build.MemoryMB}, nil
 }
 
 func (r *AgentENVTemplateResolver) resolveTemplateID(ctx context.Context, templateRef string) (string, error) {
@@ -216,11 +281,13 @@ type agentENVTemplateBuild struct {
 	BuildID   string    `json:"buildID"`
 	Status    string    `json:"status"`
 	CreatedAt time.Time `json:"createdAt"`
+	CPUCount  int64     `json:"cpuCount"`
+	MemoryMB  int64     `json:"memoryMB"`
 }
 
-func validateAgentENVLatestBuild(builds []agentENVTemplateBuild) error {
+func agentENVLatestBuild(builds []agentENVTemplateBuild) (agentENVTemplateBuild, error) {
 	if len(builds) == 0 {
-		return fmt.Errorf("template has no builds")
+		return agentENVTemplateBuild{}, fmt.Errorf("template has no builds")
 	}
 	latest := builds[0]
 	for _, build := range builds[1:] {
@@ -229,10 +296,10 @@ func validateAgentENVLatestBuild(builds []agentENVTemplateBuild) error {
 		}
 	}
 	if !strings.EqualFold(strings.TrimSpace(latest.Status), "ready") {
-		return fmt.Errorf("latest template build %s is not ready", latest.BuildID)
+		return agentENVTemplateBuild{}, fmt.Errorf("latest template build %s is not ready", latest.BuildID)
 	}
 	if strings.TrimSpace(latest.BuildID) == "" {
-		return fmt.Errorf("template API returned an empty build ID")
+		return agentENVTemplateBuild{}, fmt.Errorf("template API returned an empty build ID")
 	}
-	return nil
+	return latest, nil
 }

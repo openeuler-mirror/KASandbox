@@ -84,6 +84,105 @@ func (f reconcileFunc) Reconcile(ctx context.Context, opts ReconcileOptions) err
 	return f(ctx, opts)
 }
 
+// fakeLeaseHolder releases, from the leases of the shared network, those whose owner is neither pending nor in use.
+type fakeLeaseHolder struct {
+	name      string
+	pending   map[string]bool
+	owners    map[string]bool
+	ownersErr error
+	leases    []string
+	released  []string
+	events    *[]string
+}
+
+func (h *fakeLeaseHolder) CNILeasePending(id string) bool { return h.pending[id] }
+
+func (h *fakeLeaseHolder) CNILeaseOwners() (map[string]bool, error) { return h.owners, h.ownersErr }
+
+func (h *fakeLeaseHolder) ReleaseStaleCNILeases(_ context.Context, pending func(string) bool, inUse func() (map[string]bool, error), _ bool) (int, error) {
+	*h.events = append(*h.events, h.name+" leases")
+	live, err := inUse()
+	if err != nil {
+		return 0, err
+	}
+	for _, id := range h.leases {
+		if !pending(id) && !live[id] {
+			h.released = append(h.released, id)
+		}
+	}
+	return len(h.released), nil
+}
+
+func newLeaseTestRegistry(t *testing.T, events *[]string, holders map[EngineType]*fakeLeaseHolder) *Registry {
+	t.Helper()
+	reg := NewRegistry("")
+	for _, typ := range []EngineType{EngineTypeE2B, EngineTypeAndroid} {
+		typ := typ
+		if err := reg.Register(BackendModule{
+			Descriptor: BackendDescriptor{Type: typ, Handler: string(typ)},
+			Engine:     &stubEngine{typ: typ},
+			Reconciler: reconcileFunc(func(context.Context, ReconcileOptions) error {
+				*events = append(*events, string(typ)+" reconcile")
+				return nil
+			}),
+			CNILeases: holders[typ],
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := reg.Freeze(); err != nil {
+		t.Fatal(err)
+	}
+	return reg
+}
+
+// The backends share the CNI network, so a lease is kept when any backend creates or uses its sandbox, and leases
+// are released before the backends' own reconcile removes orphan netns.
+func TestCleanupManagerReconcilesCNILeasesAcrossBackends(t *testing.T) {
+	var events []string
+	e2b := &fakeLeaseHolder{
+		name:   "e2b",
+		owners: map[string]bool{"e2b-live": true},
+		leases: []string{"e2b-live", "android-live", "android-new", "gone"},
+		events: &events,
+	}
+	android := &fakeLeaseHolder{
+		name:    "android",
+		pending: map[string]bool{"android-new": true},
+		owners:  map[string]bool{"android-live": true},
+		events:  &events,
+	}
+	reg := newLeaseTestRegistry(t, &events, map[EngineType]*fakeLeaseHolder{EngineTypeE2B: e2b, EngineTypeAndroid: android})
+	m := NewCleanupManager(newCleanupTestStore(t), reg, CleanupConfig{Enabled: true})
+
+	if err := m.Reconcile(context.Background()); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	if len(e2b.released) != 1 || e2b.released[0] != "gone" {
+		t.Fatalf("released %v, want only the lease of the gone sandbox", e2b.released)
+	}
+	if len(events) != 4 || events[2] != "e2b reconcile" && events[2] != "android reconcile" ||
+		events[0] != "e2b leases" && events[0] != "android leases" || events[1] != "e2b leases" && events[1] != "android leases" {
+		t.Fatalf("events %v, want both lease releases before the module reconcilers", events)
+	}
+}
+
+// When the owners of one backend cannot be loaded, no lease is released.
+func TestCleanupManagerKeepsCNILeasesWhenOwnersUnknown(t *testing.T) {
+	var events []string
+	e2b := &fakeLeaseHolder{name: "e2b", leases: []string{"android-live"}, events: &events}
+	android := &fakeLeaseHolder{name: "android", ownersErr: errors.New("state unreadable"), events: &events}
+	reg := newLeaseTestRegistry(t, &events, map[EngineType]*fakeLeaseHolder{EngineTypeE2B: e2b, EngineTypeAndroid: android})
+	m := NewCleanupManager(newCleanupTestStore(t), reg, CleanupConfig{Enabled: true})
+
+	if err := m.Reconcile(context.Background()); err == nil {
+		t.Fatal("Reconcile did not report the owner load failure")
+	}
+	if len(e2b.released) != 0 {
+		t.Fatalf("released %v although the android owners are unknown", e2b.released)
+	}
+}
+
 func TestCleanupRetryTaskDeletedAfterSuccess(t *testing.T) {
 	store := newCleanupTestStore(t)
 	now := time.Now()

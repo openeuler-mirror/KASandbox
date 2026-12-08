@@ -285,9 +285,11 @@ func TestAdminGetSandboxRuntimeResolvesCRIToNativeID(t *testing.T) {
 	}}
 	engine, _ := newTestEngine(t, &fakeLifecycle{}, admin)
 	if err := engine.putPod(podRecord{
-
 		CRISandboxID:    "cri-3",
 		NativeSandboxID: nativeID,
+		PodUID:          "pod-uid",
+		Name:            "agentenv-demo",
+		Namespace:       "sandbox-test",
 	}); err != nil {
 		t.Fatalf("seed mapping: %v", err)
 	}
@@ -305,8 +307,25 @@ func TestAdminGetSandboxRuntimeResolvesCRIToNativeID(t *testing.T) {
 	if runtimeInfo.Extra["native_sandbox_id"] != nativeID || len(runtimeInfo.HostPorts) != 1 {
 		t.Fatalf("runtime details mismatch: %+v", runtimeInfo)
 	}
+	if runtimeInfo.PodName != "agentenv-demo" || runtimeInfo.PodNamespace != "sandbox-test" || runtimeInfo.PodUID != "pod-uid" || runtimeInfo.NodeName != engine.config.NodeName {
+		t.Fatalf("Pod 归属映射不完整: %+v", runtimeInfo)
+	}
 }
 
+func TestAdminPauseRejectsKubeletManagedSandbox(t *testing.T) {
+	instance, _ := newTestEngine(t, &fakeLifecycle{}, &fakeAdmin{})
+	if err := instance.putPod(podRecord{
+		CRISandboxID: "cri-3.1", PodUID: "cri-3", Name: "demo", Namespace: "default",
+		NativeSandboxID: "019a0000-0000-7000-8000-000000000005",
+		LogDirectory:    "/var/log/pods/default_demo_cri-3",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, err := instance.AdminPauseSandbox(context.Background(), core.SandboxRef{CRISandboxID: "cri-3.1"}, core.AdminOpOptions{OperationID: "pause"})
+	if status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("暂停 kubelet 管理的 Sandbox 应返回 FailedPrecondition，实际: %v", err)
+	}
+}
 func TestCleanupSandboxDeletesNativeAndCRIMapping(t *testing.T) {
 	const nativeID = "019a0000-0000-7000-8000-000000000004"
 	var deleted string
