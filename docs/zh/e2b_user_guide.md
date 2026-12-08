@@ -26,6 +26,7 @@
   - [4.2 修改配置文件](#42-修改配置文件)
   - [4.3 关闭 SELinux](#43-关闭-selinux)
   - [4.4 组件下载](#44-组件下载)
+    - [4.4.5 Python SDK 源码安装](#445-python-sdk-源码安装)
   - [4.5 Mooncake 配置（可选）](#45-mooncake-配置可选)
   - [4.6 组件开关（可选）](#46-组件开关可选)
   - [4.7 Orchestrator 承载方式（可选）](#47-orchestrator-承载方式可选)
@@ -38,7 +39,7 @@
   - [5.5 验证](#55-验证)
 - [6. 部署：K8S 模式（生产）](#6-部署k8s-模式生产)
   - [6.1 前置条件](#61-前置条件)
-  - [6.2 集群部署](#62-集群部署)
+  - [6.2 已有集群检查](#62-已有集群检查)
   - [6.3 Master 节点部署](#63-master-节点部署)
   - [6.4 Worker 节点部署](#64-worker-节点部署)
   - [6.5 配置域名访问](#65-配置域名访问)
@@ -51,9 +52,11 @@
   - [7.3 构建模板](#73-构建模板)
 - [8. 创建沙箱](#8-创建沙箱)
   - [8.1 方式一：SDK 创建](#81-方式一sdk-创建)
+    - [8.1.5 SDK 常用接口](#815-sdk-常用接口)
   - [8.2 方式二：K8S 沙箱 Pod 创建](#82-方式二k8s-沙箱-pod-创建)
   - [8.3 环境变量说明](#83-环境变量说明)
   - [8.4 认证信息](#84-认证信息)
+  - [8.5 Checkpoint 创建与恢复](#85-checkpoint-创建与恢复)
 - [9. E2B 插件部署](#9-e2b-插件部署)
   - [9.1 部署插件](#91-部署插件)
   - [9.2 插件部署流程](#92-插件部署流程)
@@ -250,6 +253,8 @@ python3 create_sandbox.py --server-ip <SERVER_IP>
 
 ### 2.3 K8S 模式快速上手
 
+**前提**：用户需自行安装并配置 Kubernetes 集群、containerd 和集群 CNI，使目标节点处于 `Ready` 状态，并在部署机器上安装 `kubectl`、配置可用的 kubeconfig。本文从已有集群上的 KASandbox 部署开始，集群检查见 [6.2](#62-已有集群检查)。
+
 ```bash
 # 1. 安装 RPM 包（KASandbox 与 e2b-infra 两个包，顺序不能反；或从源码构建，见第 1 章「源码编译」）
 #    KASandbox：部署脚本、.env、helm、nomad、cri-multiplex、e2b-webhook
@@ -262,27 +267,24 @@ cd /opt/e2b-infra
 # 2. 修改 .env：SERVER_IP 为本机 IP，DEPLOY_MODE=k8s
 vi .env
 
-# 3. 生成集群配置并创建集群（自动部署 ingress-nginx、配置域名）
-./k8s-deploy.sh prep && ./k8s-deploy.sh create
-
-# 4. 下载组件、安装并启动 Master 节点
+# 3. 下载组件、安装并启动 KASandbox Master 节点组件
 ./build.sh --download
 ./build.sh --k8s <节点名> --install --start
 
-# 5. 部署 Worker 节点（可多个）
+# 4. 在已加入集群的 Worker 节点上部署 KASandbox 组件（可多个）
 ./deploy-worker.sh worker1 worker2
 
-# 6. 配置 *.e2b.app 域名访问
+# 5. 按 6.5 准备 Ingress Controller 后，配置 *.e2b.app 域名访问
 ./k8s-deploy.sh configure-domain
 
-# 7. 制作并上传沙箱镜像到 Harbor（必须，详见 7.1/7.2；K8S 模式使用 HTTPS 端口 30443）
+# 6. 制作并上传沙箱镜像到 Harbor（必须，详见 7.1/7.2；K8S 模式使用 HTTPS 端口 30443）
 ./build.sh --make ubuntu:22.04
 
-# 8. 构建模板（--server-ip / --harbor-ip 与 .env 中 SERVER_IP 保持一致，
+# 7. 构建模板（--server-ip / --harbor-ip 与 .env 中 SERVER_IP 保持一致，
 #    默认基于镜像 ubuntu:22.04-custom 构建，产出模板别名 ubuntu-22-04-custom-1）
 python3 create_template.py --server-ip <SERVER_IP> --harbor-ip <SERVER_IP>
 
-# 9. 创建沙箱（默认模板即上一步产出的 ubuntu-22-04-custom-1，可用 --template 指定其他别名）
+# 8. 创建沙箱（默认模板即上一步产出的 ubuntu-22-04-custom-1，可用 --template 指定其他别名）
 python3 create_sandbox.py --server-ip <SERVER_IP>
 ```
 
@@ -369,6 +371,7 @@ systemctl restart e2b-orchestrator cri-multiplex
 | Harbor | 2900（HTTP）/ 30443（HTTPS） | 镜像仓库，协议由 `HARBOR_PROTOCOL` 控制 |
 | cri-multiplex | `/run/cri-multiplex.sock` | CRI gRPC 多路复用（K8S 模式可选） |
 | envd | 49983（沙箱内） | 沙箱内守护进程，供 SDK 操作沙箱 |
+| Checkpoint API | 49984（逻辑路由端口） | 由宿主 orchestrator 处理，经沙箱域名访问，见 [8.5](#85-checkpoint-创建与恢复) |
 
 ### 3.3 目录结构
 
@@ -493,13 +496,13 @@ K8S 模式包含 Nomad 模式的全部组件（除 Docker / Docker Compose 外�
 
 | 组件 | 说明 | 安装方式 |
 |------|------|----------|
-| Kubernetes | K8S 集群（kubelet, kubectl, kubeadm） | 需预先安装，脚本不负责部署 |
-| Nginx Ingress Controller | Ingress 路由控制器 | 内置清单 `dep/ingress-nginx.yaml`，未安装时手动 apply（见 [6.1 前置条件](#61-前置条件)） |
-| containerd | 容器运行时 | K8S 节点自带 |
+| Kubernetes | 已就绪的集群、节点 kubelet 与部署机器上的 kubectl | 用户自行安装并配置，本文不提供集群安装步骤 |
+| Nginx Ingress Controller | Ingress 路由控制器 | 内置清单 `dep/ingress-nginx.yaml`，未安装时手动 apply（见 [6.5 配置域名访问](#65-配置域名访问)） |
+| containerd | 容器运行时 | 用户在安装 Kubernetes 时自行准备并配置 |
 | nerdctl | containerd CLI | 替代 Docker 命令 |
 | helm | K8S 包管理器 | 用于卸载 e2b-api |
 
-> **注意**：K8S 集群、kubectl 需在运行脚本前自行安装配置。Ingress Controller 可使用内置清单部署。
+> **注意**：Kubernetes、containerd、集群 CNI 和 kubectl 需由用户在运行 KASandbox 部署脚本前自行安装配置。Ingress Controller 可使用内置清单部署，见 [6.5 配置域名访问](#65-配置域名访问)。
 
 #### 4.4.3 容器镜像
 
@@ -533,10 +536,12 @@ K8S 模式包含 Nomad 模式的全部组件（除 Docker / Docker Compose 外�
 
 **Python 依赖**
 
-| 包 | 版本 | 安装命令 |
-|-----|------|----------|
-| e2b | 2.20.0 | `pip install e2b==2.20.0` |
-| e2b_code_interpreter | 2.4.1 | `pip install e2b_code_interpreter==2.4.1` |
+| 包 | 版本 | 安装命令 | 用途 |
+|-----|------|----------|------|
+| e2b | 2.20.0（PyPI） | `python -m pip install e2b==2.20.0` | 标准沙箱操作；使用本仓 SDK 时按下节源码安装 |
+| e2b_code_interpreter | 2.4.1 | `python -m pip install e2b_code_interpreter==2.4.1` | 可选，仅调用 `run_code()` 等代码解释器接口时需要 |
+
+PyPI 发布包与本仓 SDK 的功能、版本号可能不同。使用本仓 SDK 时，请按 [4.4.5](#445-python-sdk-源码安装) 安装并确认导入来源。
 
 **系统依赖**
 
@@ -552,6 +557,65 @@ K8S 模式包含 Nomad 模式的全部组件（除 Docker / Docker Compose 外�
 | python3 / pip | E2B SDK | `yum install -y python3 python3-pip` |
 | socat | 端口转发 | `yum install -y socat` |
 | websocat | WebSocket 代理（沙箱内 SSH 连接） | 本工具不提供下载，需自行获取与架构相符的静态可执行文件（musl 版本），见 7.1 制作沙箱镜像 |
+
+#### 4.4.5 Python SDK 源码安装
+
+本仓的 `py-sdk/` 提供同步 `Sandbox`、异步 `AsyncSandbox` 和模板构建等接口。需要 Python **3.10 及以上、低于 4.0**，并具备 `pip`、`venv`。以下命令在 [1.2 获取源码](#12-获取源码) 得到的 **KASandbox 仓库根目录**执行：
+
+```bash
+python3 --version
+python3 -m venv ~/.venvs/kasandbox-sdk
+source ~/.venvs/kasandbox-sdk/bin/activate
+python -m pip install --upgrade pip
+
+# 开发安装：后续修改 py-sdk/ 中的 Python 源码会直接生效
+python -m pip install -e ./py-sdk
+python -m pip check
+```
+
+安装时 `pip` 会根据 `py-sdk/pyproject.toml` 安装运行依赖，并在隔离构建环境中安装 `poetry-core`；无需预先安装 Poetry 命令行。服务器无法联网时，需提前准备构建依赖和运行依赖。
+
+验证版本、导入来源和基础接口（不连接服务端）：
+
+```bash
+python - <<'PY'
+from importlib.metadata import version
+import e2b
+from e2b import Sandbox, AsyncSandbox, Template
+
+print("e2b version:", version("e2b"))
+print("e2b source:", e2b.__file__)
+assert callable(Sandbox.create), "同步 SDK 缺少创建沙箱接口"
+assert callable(AsyncSandbox.create), "异步 SDK 缺少创建沙箱接口"
+assert callable(Template.build), "SDK 缺少模板构建接口"
+print("KASandbox SDK ready")
+PY
+```
+
+开发安装后，`e2b source` 应指向当前仓库的 `py-sdk/e2b/__init__.py`。版本号取自 `pyproject.toml`，不能仅凭版本号判断是否包含本仓扩展。
+
+不需要联动源码修改时，可以改用普通安装：
+
+```bash
+python -m pip install ./py-sdk
+```
+
+也可以先构建 wheel，再分发到其他机器安装：
+
+```bash
+# 在仓库根目录构建；产物位于 py-sdk/dist/
+bash py-sdk/scripts/build-wheel.sh
+
+# 在目标虚拟环境中安装 wheel，仍需满足其运行依赖
+python -m pip install py-sdk/dist/e2b-*.whl
+python -m pip check
+```
+
+只分发一个 wheel 不包含全部依赖；离线安装还需准备对应 Python 版本和架构的依赖包。仅设置 `PYTHONPATH=.../py-sdk` 也不能替代安装，因为依赖和 `e2b` 包元数据仍然需要安装。
+
+后续运行示例时使用同一虚拟环境中的 `python`。基础沙箱操作只需安装 `e2b`；
+安装或升级 `e2b_code_interpreter` 可能根据依赖约束替换 `e2b`，操作后应重新检查导入路径、基础接口及 `python -m pip check` 结果。
+安装完成后，配置认证信息并使用 [8.1 SDK 创建](#81-方式一sdk-创建) 中的示例和接口说明。
 
 ### 4.5 Mooncake 配置（可选）
 
@@ -858,98 +922,33 @@ curl -sk http://<SERVER_IP>:2900/api/v2.0/health | jq .
 
 ## 6. 部署：K8S 模式（生产）
 
-适用于多节点/生产环境，使用 Kubernetes + containerd + nerdctl。
+适用于多节点/生产环境，在已有 Kubernetes 集群上部署 KASandbox，使用 containerd + nerdctl。**Kubernetes 集群由用户自行安装、扩容和维护，本文不包含集群安装步骤。**
 
 > **可选组件**：ingress-nginx（`*.e2b.app` 域名访问，通过 E2B SDK 执行沙箱命令时需要，见 [6.5 配置域名访问](#65-配置域名访问)）、cri-multiplex 与 e2b-webhook 均为 K8S 模式下的可选组件，分别见 [6.7 可选组件：cri-multiplex](#67-可选组件cri-multiplex) 与 [6.8 可选组件：e2b-webhook](#68-可选组件e2b-webhook)。如不需要 K8S 原生调度沙箱 Pod，可直接跳过。
 
 ### 6.1 前置条件
 
-- K8S 集群已就绪
-- kubectl 可正常访问集群
+- 用户已自行安装 Kubernetes 集群，目标节点已加入集群且处于 `Ready` 状态
+- 节点的 containerd、集群 CNI 与 DNS 已配置并正常运行
+- 部署机器已安装 kubectl、配置 kubeconfig，当前上下文指向目标集群，并具有部署所需权限
 - 启用 Mooncake（`STORAGE_PROVIDER=MooncakeBucket`）时：构建 orchestrator 镜像前需将 Mooncake / spdiag 的 RPM 包复制到 `/opt/e2b-infra/bin/`，见 [4.5.1 K8S 模式：orchestrator 镜像构建前置（复制 RPM 包）](#451-k8s-模式orchestrator-镜像构建前置复制-rpm-包)
 
-### 6.2 集群部署
+### 6.2 已有集群检查
 
-> **说明**：本节仅给出一种参考方案（通过 `k8s-deploy.sh` + KubeKey）用于 K8S 集群安装，并非强制要求。建议根据实际环境自行安装开源版本的 Kubernetes 集群。集群已就绪时可直接从 [6.3 Master 节点部署](#63-master-节点部署) 开始。
-
-以下参考方案通过 `k8s-deploy.sh` 使用 KubeKey 部署 K8S 集群（支持 x86_64 / arm64）。
-
-**前置条件**：
-
-- 系统：openEuler2403sp3（或兼容发行版）
-- 已安装 RPM 包（`k8s-deploy.sh` 位于 `/opt/e2b-infra/`）
-- 可访问外网（下载 KubeKey、CNI 插件）
-- 多节点时需在配置文件中配置节点 SSH 密码
-
-**步骤一：生成集群配置**（`prep`：安装依赖、下载 kk/CNI、生成配置）
+在运行 KASandbox 部署脚本前，确认当前 kubectl 上下文和集群状态：
 
 ```bash
-./k8s-deploy.sh prep
+kubectl config current-context
+kubectl cluster-info
+kubectl get nodes -o wide
+kubectl get pods -n kube-system -o wide
 ```
 
-`prep` 会自动：
-
-- 安装系统依赖（conntrack, socat, ipvsadm, ipset, curl, tar）
-- 下载 KubeKey（默认 v4.0.8，可用 `KUBEKEY_VERSION` 指定）
-- 下载 CNI 插件（默认 v1.9.1，可用 `CNI_PLUGINS_VERSION` 指定）
-- 生成集群配置文件 `config-k8s-arm64.yaml`（自动填充本机 IP）
-
-多节点时可通过环境变量指定 IP 和 SSH 密码：
-
-```bash
-HOST_IP=10.0.0.5 NODE_PASSWORD=secret ./k8s-deploy.sh prep
-```
-
-**步骤二：编辑配置文件**
-
-编辑生成的 `config-k8s-arm64.yaml`，按需修改节点列表、SSH 密码、K8S 版本等。
-
-**步骤三：创建集群**（`create`：创建集群、验证状态、部署 ingress-nginx、配置域名）
-
-```bash
-./k8s-deploy.sh create
-```
-
-或使用 `all` 一步完成（需通过 `CONFIG_FILE` 指定已编辑的配置）：
-
-```bash
-CONFIG_FILE=config-k8s-arm64.yaml ./k8s-deploy.sh all
-```
-
-**可用的子命令**：
-
-| 命令 | 说明 |
-|------|------|
-| `prep` | 安装依赖、下载 kk/CNI、生成集群配置 |
-| `create` | 根据配置创建集群、验证状态、部署 ingress-nginx、配置域名 |
-| `all` | prep + create（需通过 `CONFIG_FILE` 指定已编辑配置） |
-| `configure-domain` | 单独配置 `*.e2b.app` 域名访问（见 [6.5 配置域名访问](#65-配置域名访问)） |
-| `cri-multiplex` | 部署 cri-multiplex（见 [6.7 可选组件：cri-multiplex](#67-可选组件cri-multiplex)） |
-| `buildkit` | 安装并启用 buildkit |
-| `download-cni` | 单独下载并安装 CNI 插件到 `/opt/cni/bin` |
-
-**常用环境变量**：
-
-| 变量 | 说明 | 默认值 |
-|------|------|--------|
-| `KUBEKEY_VERSION` | KubeKey 版本 | v4.0.8 |
-| `K8S_VERSION` | K8S 版本 | v1.32.5 |
-| `CNI_PLUGINS_VERSION` | CNI 插件版本 | v1.9.1 |
-| `CLUSTER_NAME` | 集群名 | k8s |
-| `CONFIG_FILE` | 配置文件路径（create/all 使用） | - |
-| `HOST_IP` | 本机 IP | 自动探测 |
-| `NODE_PASSWORD` | 节点 SSH 密码（必须提供） | - |
-
-**验证集群**：
-
-```bash
-kubectl get nodes
-kubectl get pods -A
-```
+确认目标节点为 `Ready`，集群网络与 DNS 组件正常运行。若未满足上述条件，请先按所用 Kubernetes 发行版的文档自行完成安装或修复，再继续 [6.3 Master 节点部署](#63-master-节点部署)。
 
 ### 6.3 Master 节点部署
 
-依次执行组件下载、安装与启动三步。
+在已有集群上依次执行 KASandbox 组件下载、安装与启动三步。
 
 **步骤一：组件下载**
 
@@ -987,6 +986,8 @@ kubectl get pods -A
 ### 6.4 Worker 节点部署
 
 **前置条件确认**
+
+目标 Worker 节点需由用户预先加入 Kubernetes 集群并处于 `Ready` 状态。以下脚本在已有节点上配置 KASandbox 组件。
 
 Worker 部署依赖 Master 节点生成的安装包与证书，执行前请确认以下产物已就绪。脚本启动时会自动执行预检（`preflight_check`），任一缺失即报错退出：
 
@@ -1110,7 +1111,7 @@ kubectl rollout restart deployment coredns -n kube-system
 
 ### 6.6 验证
 
-验证 K8S 是否部署成功，检查以下组件是否正常运行。
+验证 KASandbox 在已有 K8S 集群中是否部署成功，检查以下组件是否正常运行。
 
 **核心组件（必须正常运行，位于 `e2b` 命名空间）**
 
@@ -1224,7 +1225,7 @@ cri-multiplex 的 systemd 单元已内置 `-cni-enabled`，沙箱 Pod 网络由 
 | `isGateway` | 网桥配置子网网关 IP，作为沙箱默认网关 |
 | `ipMasq` | 沙箱出网流量 SNAT 为节点 IP（访问节点外网络必需） |
 | `hairpinMode` | 允许沙箱经网桥回环访问映射到自身的端口/服务 |
-| `ipam.ranges` | 沙箱 IP 池。**须与集群 Pod CIDR（KubeKey 默认 10.233.64.0/18）及主机网段错开**；host-local 为节点本地分配，多节点时各节点划分不重叠子段（见下文多节点配置） |
+| `ipam.ranges` | 沙箱 IP 池。**须与已有集群实际使用的 Pod CIDR 及主机网段错开**；host-local 为节点本地分配，多节点时各节点划分不重叠子段（见下文多节点配置） |
 | `ipam.routes` | 注入沙箱网络命名空间的路由，默认路由指向网桥网关 |
 | `ipam.dataDir` | host-local 分配记录目录（按网络名分目录）；示例显式设为 e2b 专有路径，与集群 CNI 的默认 `/var/lib/cni/networks` 隔离 |
 
@@ -1653,7 +1654,7 @@ Template.build(
 #### 8.1.1 前提条件
 
 - API 服务已启动（见 [5. 部署：Nomad 模式（单机）](#5-部署nomad-模式单机) / [6. 部署：K8S 模式（生产）](#6-部署k8s-模式生产)）
-- 已安装 Python SDK：`pip install e2b==2.20.0 e2b_code_interpreter==2.4.1`
+- 已安装 Python SDK：本仓 SDK 按 [4.4.5 源码安装](#445-python-sdk-源码安装) 操作；标准操作也可使用 `python -m pip install e2b==2.20.0`
 - 认证信息已写入 `/root/.e2b/config.json`（部署时自动生成，见 [8.4 认证信息](#84-认证信息)）
 
 #### 8.1.2 一键脚本
@@ -1697,7 +1698,8 @@ os.environ["E2B_DOMAIN"] = "e2b.app"
 # 2. 读取认证信息
 with open("/root/.e2b/config.json") as f:
     data = json.load(f)
-os.environ["E2B_ACCESS_TOKEN"] = data["accessToken"]
+if data.get("accessToken"):
+    os.environ["E2B_ACCESS_TOKEN"] = data["accessToken"]
 os.environ["E2B_API_KEY"] = data["teamApiKey"]
 
 # 3. 创建沙箱（模板名替换为实际已构建的别名，默认镜像构建产出 ubuntu-22-04-custom-1）
@@ -1727,6 +1729,27 @@ ssh -o "ProxyCommand=websocat --binary -B 65536 ws://8081-${SANDBOX_ID}.e2b.app"
     -o "UserKnownHostsFile=/dev/null" \
     user@8081-${SANDBOX_ID}.e2b.app
 ```
+
+#### 8.1.5 SDK 常用接口
+
+以下为同步接口的常用形式，省略可选参数；`sbx` 为 `Sandbox.create()` 或 `Sandbox.connect()` 返回的对象。
+
+| 接口 | 返回值 | 说明 |
+|------|--------|------|
+| `Sandbox.create(template, timeout=..., request_timeout=...)` | `Sandbox` | 基于已构建的模板创建沙箱；`timeout` 为存活时间，`request_timeout` 为客户端请求超时，单位均为秒 |
+| `Sandbox.connect(sandbox_id)` | `Sandbox` | 连接已有沙箱；接收沙箱 ID |
+| `sbx.get_info()` | `SandboxInfo` | 查询沙箱及模板、存活时间等信息 |
+| `sbx.set_timeout(timeout)` | `None` | 从当前时间起重设沙箱剩余存活时间（秒） |
+| `sbx.commands.run(cmd)` | `CommandResult` | 前台执行命令，结果包含 `stdout`、`stderr` 和 `exit_code` |
+| `sbx.files.write(path, data)` | `WriteInfo` | 写入单个文件，`data` 可为文本或字节 |
+| `sbx.files.read(path)` | `str` | 读取文本；二进制读取使用 `format="bytes"`，返回 `bytearray` |
+| `sbx.files.list(path)` | `List[EntryInfo]` | 列出目录内容 |
+| `sbx.kill()` | `bool` | 销毁沙箱并释放资源 |
+
+异步调用使用 `AsyncSandbox`，对应的网络操作需要 `await`，例如
+`sbx = await AsyncSandbox.create(template)`、`await sbx.commands.run("whoami")` 和 `await sbx.kill()`。
+认证配置见 [8.3](#83-环境变量说明) 和 [8.4](#84-认证信息)，模板构建见 [7.3](#73-构建模板)，
+状态保存与回滚接口见 [8.5](#85-checkpoint-创建与恢复)。接口错误会抛出异常，示例程序应使用 `try/finally` 释放沙箱。
 
 ### 8.2 方式二：K8S 沙箱 Pod 创建
 
@@ -1792,7 +1815,7 @@ kubectl get pod -l batch-sandbox.sandbox.opensandbox.io/pod-index \
 | `E2B_API_URL` | E2B API 地址 | `http://<IP>:3000` |
 | `E2B_HTTP_SSL` | 是否启用 SSL | `false`（本地部署） |
 | `E2B_DOMAIN` | E2B 域名 | `e2b.app` |
-| `E2B_ACCESS_TOKEN` | 访问令牌 | 从 `/root/.e2b/config.json` 获取 |
+| `E2B_ACCESS_TOKEN` | 可选的访问令牌；部署仅提供 API Key 时不设置 | 从 `/root/.e2b/config.json` 获取非空的 `accessToken` |
 | `E2B_API_KEY` | 团队 API Key | 从 `/root/.e2b/config.json` 获取 |
 
 ### 8.4 认证信息
@@ -1805,6 +1828,185 @@ kubectl get pod -l batch-sandbox.sandbox.opensandbox.io/pod-index \
     "teamApiKey": "e2b_xxxxx"
 }
 ```
+
+部分 e2b-infra 版本只提供 `teamApiKey`，`accessToken` 为空或不存在；此时设置 `E2B_API_KEY` 即可，不要把空值或 `None` 写入 `os.environ`。
+
+### 8.5 Checkpoint 创建与恢复
+
+`sandbox.checkpoint` 用于保存运行中沙箱的内存、vCPU、设备和沙箱磁盘状态，并在**同一个沙箱内回滚**。创建期间虚机会短暂暂停，完成后继续运行；恢复会丢弃目标 checkpoint 之后的沙箱内部修改。
+
+#### 8.5.1 前置条件与请求链路
+
+- 按 [4.4.5](#445-python-sdk-源码安装) 安装本仓 SDK，并准备已构建的模板、API 地址和团队 API Key；
+  可先用 `hasattr(Sandbox, "checkpoint")` 和 `hasattr(AsyncSandbox, "checkpoint")` 检查当前 SDK 是否提供接口。
+- 宿主上的 e2b-infra orchestrator 及 Firecracker 需要支持 checkpoint / 原地恢复；只安装 SDK 不会给旧服务端增加该能力。
+- SDK 所在机器应能访问 API 服务，以及 `*.e2b.app` 对应的沙箱代理入口。K8S 模式见 [6.5 配置域名访问](#65-配置域名访问)；在远程机器运行 SDK 时，也要在该机器配置解析和访问路由。
+
+SDK 默认使用形如 `http://49984-<sandbox_id>.e2b.app` 的地址，实际域名以部署返回值为准。请求经代理到达宿主 orchestrator，由它执行 checkpoint，**沙箱内部不需要启动 checkpointd 进程**；沙箱内的 envd 仍用于命令执行和文件操作，默认端口为 49983。
+
+这里的 49984 是沙箱地址中的逻辑路由端口，不表示服务器对外监听 `SERVER_IP:49984`。SDK 自动携带路由头和沙箱流量令牌。`is_available()` 返回 `True` 只说明宿主 checkpoint 接口应答，完整功能还需通过创建、恢复和状态校验确认。
+
+#### 8.5.2 创建、恢复与清理示例
+
+激活源码 SDK 虚拟环境，将下面代码保存为 `checkpoint_example.py`，替换 `SERVER_IP` 和 `TEMPLATE` 后执行 `python checkpoint_example.py`。认证文件路径也可按实际部署修改。示例会创建沙箱，并在结束或异常时销毁它。
+
+```python
+import json
+import os
+from time import perf_counter
+
+from e2b import Sandbox
+
+SERVER_IP = "<SERVER_IP>"
+TEMPLATE = "ubuntu-22-04-custom-1"
+CONFIG_PATH = "/root/.e2b/config.json"
+
+os.environ["E2B_API_URL"] = f"http://{SERVER_IP}:3000"
+os.environ["E2B_HTTP_SSL"] = "false"
+os.environ["E2B_DOMAIN"] = "e2b.app"
+with open(CONFIG_PATH, encoding="utf-8") as f:
+    config = json.load(f)
+os.environ["E2B_API_KEY"] = config["teamApiKey"]
+if config.get("accessToken"):
+    os.environ["E2B_ACCESS_TOKEN"] = config["accessToken"]
+
+# timeout 是沙箱存活时间；request_timeout 是客户端请求超时，单位均为秒。
+sbx = Sandbox.create(TEMPLATE, timeout=3600, request_timeout=120)
+try:
+    sandbox_id = sbx.sandbox_id
+    print("sandbox_id:", sandbox_id)
+    if not sbx.checkpoint.is_available(request_timeout=10):
+        raise RuntimeError("checkpoint 接口未就绪，请检查服务端及代理")
+
+    # 1. 创建基线，供后续 checkpoint 建立增量链。
+    root = sbx.checkpoint.create(name="root", request_timeout=120)
+    print("root:", root.checkpoint_id, "mem_mode:", root.mem_mode)
+
+    # 2. 在 tmpfs 写入并保留 8 MiB 数据，同时准备文件标记。
+    # /dev/shm 需要有足够空间；此例用于功能校验，不用于精确测量脏页量。
+    payload = b"A" * (8 * 1024 * 1024)
+    sbx.files.write("/dev/shm/checkpoint-payload.bin", payload)
+    sbx.files.write("/tmp/checkpoint-state.txt", "snapshot-1")
+    sbx.commands.run("sync")
+
+    start = perf_counter()
+    target = sbx.checkpoint.create(name="snapshot-1", request_timeout=120)
+    print("create wall ms:", (perf_counter() - start) * 1000)
+    print("target:", target.checkpoint_id, "mem_mode:", target.mem_mode)
+
+    # 3. 修改状态，再回滚到 snapshot-1。restore 接收 ID，而不是名称。
+    sbx.files.write("/dev/shm/checkpoint-payload.bin", b"B" * len(payload))
+    sbx.files.write("/tmp/checkpoint-state.txt", "after-snapshot")
+    sbx.commands.run("sync")
+
+    start = perf_counter()
+    restored = sbx.checkpoint.restore(target.checkpoint_id, request_timeout=120)
+    print("restore wall ms:", (perf_counter() - start) * 1000)
+    if not restored:
+        raise RuntimeError("服务端未确认恢复成功")
+
+    # 4. 校验仍为原沙箱，且内存文件与文件标记均回到目标状态。
+    assert sbx.sandbox_id == sandbox_id
+    assert sbx.files.read("/tmp/checkpoint-state.txt") == "snapshot-1"
+    assert bytes(sbx.files.read("/dev/shm/checkpoint-payload.bin", format="bytes")) == payload
+    print("restore verified")
+
+    for item in sbx.checkpoint.list(request_timeout=30):
+        print(item.checkpoint_id, item.name, item.created_at, item.mem_mode)
+
+    # 5. 用 ID 删除 checkpoint；先删目标，再删基线。
+    if not sbx.checkpoint.delete(target.checkpoint_id, request_timeout=30):
+        raise RuntimeError("目标 checkpoint 删除未成功")
+    if not sbx.checkpoint.delete(root.checkpoint_id, request_timeout=30):
+        raise RuntimeError("基线 checkpoint 删除未成功")
+finally:
+    sbx.kill()
+```
+
+流程为：创建沙箱 → 创建 root → 写入 8 MiB 和文件标记 → 创建 snapshot-1 → 修改状态 → 恢复 snapshot-1 → 校验 → 删除 checkpoint → 销毁沙箱。
+
+`create wall ms` 和 `restore wall ms` 只包围各自的 SDK 调用，不包含前面的写入、`sync`、沙箱创建及后面的校验和删除；它们包含网络往返、代理、服务端处理及恢复接口的就绪等待，不能直接等同于 Firecracker 的底层快照或回滚耗时。写入 8 MiB 也不意味着实际脏页恰好为 8 MiB，guest 的文件服务和后台进程同样会修改内存。
+
+#### 8.5.3 API 与返回信息
+
+同步接口通过 `sbx.checkpoint` 调用：
+
+| 方法 | 返回值 | 说明 |
+|------|--------|------|
+| `create(name=None, request_timeout=None)` | `CheckpointInfo` | 保存当前状态，`name` 为可选标签 |
+| `restore(checkpoint_id, request_timeout=None)` | `bool` | 将当前沙箱回滚到指定 ID；失败也可能抛异常 |
+| `list(request_timeout=None)` | `List[CheckpointInfo]` | 列出当前沙箱可见的 checkpoint |
+| `delete(checkpoint_id, request_timeout=None)` | `bool` | 删除指定 ID；失败也可能抛异常 |
+| `is_available(request_timeout=None)` | `bool` | 检查宿主 checkpoint 接口是否应答 |
+| `is_running(request_timeout=None)` | `bool` | `is_available()` 的兼容名称 |
+
+`CheckpointInfo` 包含 `checkpoint_id`、可选的 `name`、`created_at` 和 `mem_mode`。当前 SDK 的 `create()` 不填充 `created_at`，可通过 `list()` 获取服务端返回的创建时间戳（秒）。`mem_mode` 的含义见 [8.5.5](#855-增量与生命周期)。
+
+健康检查收到 HTTP 502 时返回 `False`；请求超时会抛出 `httpx.TimeoutException`，认证错误或其他服务端错误也会抛异常，不会统一转成 `False`。
+
+#### 8.5.4 异步调用
+
+沿用上例的环境变量和认证配置，将沙箱操作部分改为 `AsyncSandbox`，checkpoint 方法需要 `await`：
+
+```python
+import asyncio
+from e2b import AsyncSandbox
+
+
+async def main():
+    sbx = await AsyncSandbox.create(
+        "ubuntu-22-04-custom-1", timeout=3600, request_timeout=120
+    )
+    try:
+        if not await sbx.checkpoint.is_available(request_timeout=10):
+            raise RuntimeError("checkpoint 接口未就绪")
+        await sbx.files.write("/tmp/checkpoint-async.txt", "before")
+        await sbx.commands.run("sync")
+        target = await sbx.checkpoint.create(name="async-demo", request_timeout=120)
+        await sbx.files.write("/tmp/checkpoint-async.txt", "after")
+        if not await sbx.checkpoint.restore(target.checkpoint_id, request_timeout=120):
+            raise RuntimeError("服务端未确认恢复成功")
+        assert await sbx.files.read("/tmp/checkpoint-async.txt") == "before"
+        for item in await sbx.checkpoint.list(request_timeout=30):
+            print(item.checkpoint_id, item.mem_mode)
+        if not await sbx.checkpoint.delete(target.checkpoint_id, request_timeout=30):
+            raise RuntimeError("checkpoint 删除未成功")
+    finally:
+        await sbx.kill()
+
+
+asyncio.run(main())
+```
+
+#### 8.5.5 增量与生命周期
+
+- `mem_mode="incremental"` 表示内存镜像按脏页保存；`"full"` 表示保存完整 guest 内存；`None` 表示服务端未上报该字段。它描述的是内存保存方式，不能据此推断磁盘保存方式。
+- 首个 checkpoint 通常需要完整基线，具体取决于服务端的根快照策略。后续 checkpoint 若持续为 `full`，应检查 Firecracker 脏页跟踪配置和服务端日志，也可能涉及基线或增量链重建；不能仅凭一个字段断定唯一原因。
+- checkpoint 属于当前沙箱，存储于宿主本地；销毁沙箱会清理其 checkpoint。不要把它用作跨节点迁移、宿主重启后的持久备份，也不要把 `checkpoint_id` 传给 `Sandbox.create()`。
+- 删除可能涉及增量链依赖处理，应以 `list()` 的可见结果为准，不应假设返回成功就立即释放所有关联磁盘空间。
+- 回滚前停止并发写入和并行的 checkpoint / restore，按应用需要刷新缓冲。外部数据库、对象存储、挂载的外部卷和远端服务不会随沙箱一起回滚；网络连接和客户端流可能需要重新建立。
+
+本仓同时提供另一套持久化快照 API，两者的 ID 和恢复方式不同：
+
+| 场景 | 保存接口 | 恢复方式 | 生命周期 |
+|------|----------|----------|----------|
+| 当前沙箱内回滚 | `sbx.checkpoint.create()` | `sbx.checkpoint.restore(checkpoint_id)`，沙箱 ID 保持不变 | 随当前沙箱清理 |
+| 保存为持久化快照，创建新沙箱 | `sbx.create_snapshot()` | `Sandbox.create(snapshot.snapshot_id)` | 成功持久化后可独立于源沙箱保留，需单独删除快照 |
+
+#### 8.5.6 超时与故障排查
+
+SDK 默认请求超时为 60 秒；可通过 `request_timeout=120` 覆盖某次请求，或在 `Sandbox.create(..., request_timeout=120)` 中设置返回对象的默认值。`request_timeout=0` 表示客户端不设超时，但代理和服务端仍可能设置独立超时。`Sandbox.create(timeout=3600)` 设置的是沙箱存活时间，不会把 checkpoint 请求超时改成一小时。
+
+| 现象 | 检查与处理 |
+|------|------------|
+| `Sandbox` 没有 `checkpoint` 属性 | 检查当前解释器和 `e2b.__file__`，按 4.4.5 在同一环境重新安装源码；确认后续安装其他包没有替换它 |
+| 健康检查超时、502 或域名无法解析 | 检查沙箱仍然存活、SDK 所在机器的域名解析、代理入口及 orchestrator；仅 API 端口 3000 可达不足以完成 checkpoint 调用 |
+| 健康检查成功，但 create / restore 失败 | 查看同一 sandbox ID 的宿主 orchestrator 和 Firecracker 日志，确认服务端能力、存储空间和快照链；健康检查不验证这些条件 |
+| restore 长时间不返回，日志出现 `rollback succeeded but the guest's envd never answered` | 说明底层回滚已经成功，后续 envd 就绪检查失败；分别检查 guest 是否运行、envd 状态、网络与代理可达性 |
+| 日志出现 `syncing took too long` | 结合前后的 envd 重试和超时日志判断；此信息可能来自等待 envd 的超时，不代表示例中的 shell `sync` 命令耗时过长 |
+| 已设置较长 `request_timeout`，仍然提前失败 | 检查服务端就绪等待和代理超时；客户端参数不能延长服务端内部截止时间 |
+
+恢复报错或客户端超时后，沙箱可能已经完成回滚，不能据此判断它还停留在调用前的状态。先保存日志并检查沙箱状态，避免自动反复 restore；区分底层回滚耗时与 envd 就绪等待，才能判断性能瓶颈所在。
 
 ---
 
@@ -2381,17 +2583,11 @@ kubectl get svc ingress-nginx-controller -n ingress-nginx
 | `MOONCAKE_UPLOAD_SIGNING_SECRET` | 上传 URL 的 HMAC 密钥（多副本共用同一入口时必填） | 空（进程内随机生成） |
 | `MOONCAKE_UPLOAD_MAX_BYTES` | 单次上传体积上限（字节） | `10737418240`（10GiB） |
 
-**K8S 集群（k8s-deploy.sh）**
+**已有 K8S 集群上的 KASandbox 组件配置**
 
 | 变量 | 说明 | 默认值 |
 |------|------|--------|
-| `KUBEKEY_VERSION` | KubeKey 版本 | `v4.0.8` |
-| `K8S_VERSION` | K8S 版本 | `v1.32.5` |
-| `CNI_PLUGINS_VERSION` | CNI 插件版本 | `v1.9.1` |
-| `CLUSTER_NAME` | 集群名 | `k8s` |
-| `CONFIG_FILE` | 集群配置文件路径（create/all） | - |
-| `HOST_IP` | 本机 IP | 自动探测 |
-| `NODE_PASSWORD` | 节点 SSH 密码（必须提供） | - |
+| `CNI_PLUGINS_VERSION` | cri-multiplex 沙箱使用的 CNI 插件版本（`k8s-deploy.sh download-cni`） | `v1.9.1` |
 | `KUBELET_FLAGS_FILE` | kubelet 配置文件路径（cri-multiplex 用） | `/var/lib/kubelet/kubeadm-flags.env` |
 | `ENABLE_WEBHOOK` | 是否启用 e2b-webhook | `false` |
 | `WEBHOOK_REQUIRE_API_POOL` | webhook Deployment 是否强制 `node-role.kubernetes.io/<API_NODE_POOL>` | `false` |
@@ -2435,6 +2631,7 @@ kubectl get svc ingress-nginx-controller -n ingress-nginx
 | cri-multiplex | `/run/cri-multiplex.sock` | K8S 可选 | CRI gRPC 多路复用器 socket |
 | e2b-webhook Service | `443 → 8443` | K8S 可选 | 准入控制器 Service |
 | envd | `49983`（沙箱内） | 通用 | 沙箱内守护进程，供 SDK 操作沙箱 |
+| Checkpoint API | `49984`（逻辑路由端口） | 通用 | 经沙箱域名代理，由宿主 orchestrator 应答；无需在 guest 内监听 |
 | Mooncake Master | `50055` | 可选 | 分布式内存语义层 Master（`MOONCAKE_MASTER_ADDR`） |
 | Mooncake Metadata | `8015` | 可选 | 元数据服务（`MOONCAKE_METADATA_SERVER`） |
 | dnsmasq | `5353` | 通用 | 本地 DNS（`DNS_PORT`） |
@@ -2449,7 +2646,7 @@ kubectl get svc ingress-nginx-controller -n ingress-nginx
 deploy/
 ├── .env                      # 环境变量配置（必须修改 SERVER_IP）
 ├── build.sh                  # 主部署脚本（安装/启动/停止/卸载/部署）
-├── k8s-deploy.sh             # K8S 集群部署脚本（KubeKey / cri-multiplex / 域名）
+├── k8s-deploy.sh             # 已有集群上的辅助配置（cri-multiplex / 域名等）
 ├── deploy-worker.sh          # K8S Worker 节点部署脚本
 ├── remote-worker-setup.sh    # Worker 远程初始化脚本（deploy-worker.sh 调用）
 ├── check-env.sh              # 部署前环境检查脚本
@@ -2483,7 +2680,7 @@ deploy/
 /opt/e2b-infra/
 ├── .env                      # 环境变量配置（必须修改 SERVER_IP）
 ├── build.sh                  # 主部署脚本
-├── k8s-deploy.sh             # K8S 集群部署脚本
+├── k8s-deploy.sh             # 已有集群上的辅助配置（cri-multiplex / 域名等）
 ├── deploy.sh                 # K8S 部署执行脚本
 ├── deploy-worker.sh          # Worker 节点部署脚本
 ├── deploy-e2b-plugin.sh      # E2B 插件部署脚本
