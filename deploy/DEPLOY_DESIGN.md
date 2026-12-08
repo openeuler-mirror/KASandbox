@@ -667,7 +667,12 @@ Permissive 保留策略及 AVC 审计，不阻断策略违规访问，不等于�
 首次修改前将原配置备份到 `/etc/selinux/config.e2b.bak`，重复安装不覆盖备份。
 已有 `SELINUX=disabled` 保持不变，运行状态为 Disabled 时不调用 `setenforce`。
 未安装 SELinux 工具时跳过；已启用但缺少配置文件，或备份、写入、运行时切换失败时停止安装并报错。
-`check-env.sh` 分别检查运行状态和开机配置。
+`check-env.sh` 分别检查运行状态和开机配置；读取失败或已启用但缺少配置文件时计为 FAIL，
+可由安装修复的开机配置仅告警。当前为 Disabled 且无配置文件时允许通过。
+
+卸载不自动恢复 SELinux 配置。需要恢复时，请对比备份并手动恢复原 `SELINUX` 值，
+保留安装后的其他管理员修改；恢复 Enforcing 前需确认策略允许现有服务运行。
+具体步骤见[用户指南](../docs/zh/e2b_user_guide.md#43-配置-selinux-permissive)。
 
 ### 10.2 SSL 证书
 

@@ -410,6 +410,18 @@ SELinux 仍记录 AVC 审计，但不阻断访问。已有 `SELINUX=disabled` �
 当前为 Disabled 时不执行 `setenforce`；未安装 SELinux 工具时跳过。
 可用 `./check-env.sh` 分别检查当前状态和开机配置。
 
+如安装时生成了备份，需要恢复原配置（包括卸载后）时，先对比备份：
+
+```bash
+diff -u /etc/selinux/config.e2b.bak /etc/selinux/config
+```
+
+参照备份，手动将 `/etc/selinux/config` 中的 `SELINUX` 值恢复为原值，保留安装后其他管理员修改。
+恢复 Enforcing 前，应先确认 SELinux 策略允许现有服务运行；当前为 Permissive 时，
+可执行 `setenforce 1` 使运行状态立即生效，开机状态以配置文件为准。
+当前为 Disabled，或需要恢复 `SELINUX=disabled` 时，需修改配置并重启才能生效。
+卸载脚本不自动覆盖此配置，原始备份保留供手动恢复。
+
 ### 4.4 组件下载
 
 > **重要**：安装前**必须**先下载好所有组件包，否则 `--install` 会失败。
