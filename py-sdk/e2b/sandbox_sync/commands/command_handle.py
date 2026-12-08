@@ -1,3 +1,4 @@
+import codecs
 from typing import Optional, Callable, Any, Generator, Union, Tuple
 
 from e2b.envd.rpc import handle_rpc_exception
@@ -32,13 +33,18 @@ class CommandHandle:
         events: Generator[
             Union[process_pb2.StartResponse, process_pb2.ConnectResponse], Any, None
         ],
+        encoding: str = "utf-8",
     ):
         self._pid = pid
         self._handle_kill = handle_kill
         self._events = events
 
-        self._stdout: str = ""
-        self._stderr: str = ""
+        decoder_factory = codecs.getincrementaldecoder(encoding)
+        self._stdout_decoder = decoder_factory(errors="replace")
+        self._stderr_decoder = decoder_factory(errors="replace")
+
+        self._stdout_chunks: list[str] = []
+        self._stderr_chunks: list[str] = []
 
         self._result: Optional[CommandResult] = None
         self._iteration_exception: Optional[Exception] = None
@@ -50,6 +56,21 @@ class CommandHandle:
         :return: Generator of command outputs
         """
         return self._handle_events()
+
+    def _flush_decoders(
+        self,
+    ) -> list[Union[Tuple[Stdout, None, None], Tuple[None, Stderr, None]]]:
+        """Collect the final output from both streams, including incomplete characters."""
+        tails: list[Union[Tuple[Stdout, None, None], Tuple[None, Stderr, None]]] = []
+        stdout = self._stdout_decoder.decode(b"", final=True)
+        if stdout:
+            self._stdout_chunks.append(stdout)
+            tails.append((stdout, None, None))
+        stderr = self._stderr_decoder.decode(b"", final=True)
+        if stderr:
+            self._stderr_chunks.append(stderr)
+            tails.append((None, stderr, None))
+        return tails
 
     def _handle_events(
         self,
@@ -66,23 +87,31 @@ class CommandHandle:
             for event in self._events:
                 if event.event.HasField("data"):
                     if event.event.data.stdout:
-                        out = event.event.data.stdout.decode("utf-8", "replace")
-                        self._stdout += out
-                        yield out, None, None
+                        out = self._stdout_decoder.decode(event.event.data.stdout)
+                        if out:
+                            self._stdout_chunks.append(out)
+                            yield out, None, None
                     if event.event.data.stderr:
-                        out = event.event.data.stderr.decode("utf-8", "replace")
-                        self._stderr += out
-                        yield None, out, None
+                        out = self._stderr_decoder.decode(event.event.data.stderr)
+                        if out:
+                            self._stderr_chunks.append(out)
+                            yield None, out, None
                     if event.event.data.pty:
                         yield None, None, event.event.data.pty
                 if event.event.HasField("end"):
+                    tails = self._flush_decoders()
                     self._result = CommandResult(
-                        stdout=self._stdout,
-                        stderr=self._stderr,
+                        stdout="".join(self._stdout_chunks),
+                        stderr="".join(self._stderr_chunks),
                         exit_code=event.event.end.exit_code,
                         error=event.event.end.error,
                     )
+                    yield from tails
+
+            if self._result is None:
+                yield from self._flush_decoders()
         except Exception as e:
+            yield from self._flush_decoders()
             raise handle_rpc_exception(e)
 
     def disconnect(self) -> None:
@@ -131,8 +160,8 @@ class CommandHandle:
 
         if self._result.exit_code != 0:
             raise CommandExitException(
-                stdout=self._stdout,
-                stderr=self._stderr,
+                stdout="".join(self._stdout_chunks),
+                stderr="".join(self._stderr_chunks),
                 exit_code=self._result.exit_code,
                 error=self._result.error,
             )

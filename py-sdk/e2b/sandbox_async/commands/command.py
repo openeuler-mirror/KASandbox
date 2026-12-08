@@ -13,7 +13,11 @@ from e2b.envd.process import process_connect, process_pb2
 from e2b.envd.rpc import authentication_header, handle_rpc_exception
 from e2b.envd.versions import ENVD_COMMANDS_STDIN
 from e2b.exceptions import SandboxException
-from e2b.sandbox.commands.main import ProcessInfo, _get_command_shell
+from e2b.sandbox.commands.main import (
+    ProcessInfo,
+    _get_command_shell,
+    _resolve_output_encoding,
+)
 from e2b.sandbox.commands.command_handle import CommandResult
 from e2b.sandbox.os_type import OsType
 from e2b.sandbox_async.commands.command_handle import AsyncCommandHandle, Stderr, Stdout
@@ -149,6 +153,8 @@ class Commands:
         stdin: Optional[bool] = None,
         timeout: Optional[float] = 60,
         request_timeout: Optional[float] = None,
+        *,
+        encoding: Optional[str] = None,
     ) -> CommandResult:
         """
         Start a new command and wait until it finishes executing.
@@ -163,6 +169,7 @@ class Commands:
         :param stdin: If `True`, the command will have a stdin stream that you can send data to using `sandbox.commands.send_stdin()`
         :param timeout: Timeout for the command connection in **seconds**. Using `0` will not limit the command connection time
         :param request_timeout: Timeout for the request in **seconds**
+        :param encoding: Text encoding for stdout and stderr. Defaults to GBK on Windows sandboxes and UTF-8 otherwise.
 
         :return: `CommandResult` result of the command execution
         """
@@ -181,6 +188,8 @@ class Commands:
         stdin: Optional[bool] = None,
         timeout: Optional[float] = 60,
         request_timeout: Optional[float] = None,
+        *,
+        encoding: Optional[str] = None,
     ) -> AsyncCommandHandle:
         """
         Start a new command and return a handle to interact with it.
@@ -195,6 +204,7 @@ class Commands:
         :param stdin: If `True`, the command will have a stdin stream that you can send data to using `sandbox.commands.send_stdin()`
         :param timeout: Timeout for the command connection in **seconds**. Using `0` will not limit the command connection time
         :param request_timeout: Timeout for the request in **seconds**
+        :param encoding: Text encoding for stdout and stderr. Defaults to GBK on Windows sandboxes and UTF-8 otherwise.
 
         :return: `AsyncCommandHandle` handle to interact with the running command
         """
@@ -212,7 +222,10 @@ class Commands:
         stdin: Optional[bool] = None,
         timeout: Optional[float] = 60,
         request_timeout: Optional[float] = None,
+        *,
+        encoding: Optional[str] = None,
     ):
+        """Run a command, decoding stdout and stderr with the specified encoding or the guest OS default."""
         # Check version for stdin support
         if stdin is False and self._envd_version < ENVD_COMMANDS_STDIN:
             raise SandboxException(
@@ -231,6 +244,7 @@ class Commands:
             timeout,
             request_timeout,
             stdin,
+            encoding=encoding,
             on_stdout=on_stdout,
             on_stderr=on_stderr,
         )
@@ -248,7 +262,9 @@ class Commands:
         stdin: bool,
         on_stdout: Optional[OutputHandler[Stdout]],
         on_stderr: Optional[OutputHandler[Stderr]],
+        encoding: Optional[str] = None,
     ) -> AsyncCommandHandle:
+        output_encoding = _resolve_output_encoding(self._os_type, encoding)
         shell_cmd, shell_args = _get_command_shell(self._os_type, cmd)
         events = self._rpc.astart(
             process_pb2.StartRequest(
@@ -282,6 +298,7 @@ class Commands:
                 pid=start_event.event.start.pid,
                 handle_kill=lambda: self.kill(start_event.event.start.pid),
                 events=events,
+                encoding=output_encoding,
                 on_stdout=on_stdout,
                 on_stderr=on_stderr,
             )
@@ -295,9 +312,11 @@ class Commands:
         request_timeout: Optional[float] = None,
         on_stdout: Optional[OutputHandler[Stdout]] = None,
         on_stderr: Optional[OutputHandler[Stderr]] = None,
+        *,
+        encoding: Optional[str] = None,
     ) -> AsyncCommandHandle:
         """
-        Connects to a running command.
+        Connects to a running command. Pass the same encoding override used when starting the command.
         You can use `AsyncCommandHandle.wait()` to wait for the command to finish and get execution results.
 
         :param pid: Process ID of the command to connect to. You can get the list of processes using `sandbox.commands.list()`
@@ -305,9 +324,11 @@ class Commands:
         :param timeout: Timeout for the command connection in **seconds**. Using `0` will not limit the command connection time
         :param on_stdout: Callback for command stdout output
         :param on_stderr: Callback for command stderr output
+        :param encoding: Text encoding for stdout and stderr. Defaults to GBK on Windows sandboxes and UTF-8 otherwise.
 
         :return: `AsyncCommandHandle` handle to interact with the running command
         """
+        output_encoding = _resolve_output_encoding(self._os_type, encoding)
         events = self._rpc.aconnect(
             process_pb2.ConnectRequest(
                 process=process_pb2.ProcessSelector(pid=pid),
@@ -333,6 +354,7 @@ class Commands:
                 pid=start_event.event.start.pid,
                 handle_kill=lambda: self.kill(start_event.event.start.pid),
                 events=events,
+                encoding=output_encoding,
                 on_stdout=on_stdout,
                 on_stderr=on_stderr,
             )

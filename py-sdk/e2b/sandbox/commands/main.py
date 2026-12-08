@@ -1,7 +1,27 @@
+import codecs
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
 from e2b.sandbox.os_type import OsType
+
+
+def _resolve_output_encoding(os_type: Optional[OsType], encoding: Optional[str]) -> str:
+    """Select a byte-to-text decoder that supports incremental output with replacement."""
+    selected = (
+        encoding
+        if encoding is not None
+        else ("gbk" if os_type == "windows" else "utf-8")
+    )
+    factory = codecs.getincrementaldecoder(selected)
+    try:
+        probe = factory(errors="replace").decode(b"", final=False)
+    except (AssertionError, TypeError, ValueError) as exc:
+        raise ValueError(
+            f"{selected!r} cannot decode command output with replacement"
+        ) from exc
+    if not isinstance(probe, str):
+        raise ValueError(f"{selected!r} must be a text encoding")
+    return selected
 
 
 def _get_command_shell(os_type: Optional[OsType], cmd: str) -> Tuple[str, List[str]]:
