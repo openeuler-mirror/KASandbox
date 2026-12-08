@@ -94,6 +94,53 @@ source "$WORK_DIR/common.sh"
 ARCH="$(detect_default_arch)"
 
 # ===================== 安装函数 =====================
+configure_selinux() {
+    local config="/etc/selinux/config" state boot_mode
+    if ! command -v getenforce >/dev/null 2>&1; then
+        info "未安装 SELinux 工具，跳过 SELinux 配置"
+        return
+    fi
+    state=$(getenforce) || error "无法读取 SELinux 运行状态"
+    case "$state" in
+        Enforcing|Permissive|Disabled) ;;
+        *) error "无法识别 SELinux 运行状态: $state" ;;
+    esac
+
+    if [ -f "$config" ]; then
+        boot_mode=$(awk -F= '
+            /^[[:space:]]*SELINUX[[:space:]]*=/ {
+                mode=$2
+                sub(/#.*/, "", mode)
+                gsub(/[[:space:]"\047]/, "", mode)
+            }
+            END { print mode }
+        ' "$config") || error "无法读取 $config"
+        # 保留管理员已有的 Disabled 配置；其他节点持久化为 Permissive。
+        if [ "$boot_mode" != "disabled" ] && [ "$boot_mode" != "permissive" ]; then
+            if [ ! -e "${config}.e2b.bak" ]; then
+                cp -p "$config" "${config}.e2b.bak" || error "备份 SELinux 配置失败"
+            fi
+            if grep -qE '^[[:space:]]*SELINUX[[:space:]]*=' "$config"; then
+                sed -i --follow-symlinks -E 's/^[[:space:]]*SELINUX[[:space:]]*=.*/SELINUX=permissive/' "$config" \
+                    || error "持久化 SELinux Permissive 配置失败"
+            else
+                printf '\nSELINUX=permissive\n' >> "$config" \
+                    || error "写入 SELinux Permissive 配置失败"
+            fi
+            boot_mode=permissive
+            info "SELinux 已持久化为 Permissive；原配置备份: ${config}.e2b.bak"
+        fi
+    elif [ "$state" != "Disabled" ]; then
+        error "SELinux 已启用但缺少 $config，无法持久化配置"
+    fi
+
+    if [ "$state" = "Enforcing" ]; then
+        setenforce 0 || error "切换 SELinux 到 Permissive 失败"
+        state=Permissive
+    fi
+    info "SELinux 当前: $state；开机配置: ${boot_mode:-未配置}"
+}
+
 install_base_packages() {
     # 自动识别包管理器，兼容 yum/apt
     if command -v apt-get >/dev/null 2>&1; then
@@ -649,7 +696,7 @@ uninstall_fc_directories() {
 install() {
     info "===== 开始批量安装组件（本机IP：$HOST_IP）====="
     install_base_packages
-    command -v setenforce >/dev/null 2>&1 && setenforce 0
+    configure_selinux
     install_e2b
     install_orchestrator_systemd
     if [ "$DEPLOY_MODE" = "nomad" ]; then
@@ -674,7 +721,7 @@ install() {
 install_client() {
     info "===== 开始批量安装客户端组件（本机IP：$HOST_IP）====="
     install_base_packages
-    command -v setenforce >/dev/null 2>&1 && setenforce 0
+    configure_selinux
     # 配置harbor证书
     configure_harbor_cert_trust
     cp -fv "$WORK_DIR/init-client.sh" "$E2B_DIR/init-client.sh"
