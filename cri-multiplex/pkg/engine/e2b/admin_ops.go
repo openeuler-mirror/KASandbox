@@ -136,15 +136,21 @@ func operationReuseError(req, rec E2BOperation) error {
 			"operation %s belongs to e2b sandbox %s, not %s",
 			req.OperationID, rec.E2BSandboxID, req.E2BSandboxID)
 	}
-	if rec.TemplateID != "" && req.TemplateID != "" && rec.TemplateID != req.TemplateID {
-		return status.Errorf(codes.FailedPrecondition,
-			"operation %s was recorded for template %s, cannot be reused for template %s",
-			req.OperationID, rec.TemplateID, req.TemplateID)
-	}
-	if rec.BuildID != "" && req.BuildID != "" && rec.BuildID != req.BuildID {
-		return status.Errorf(codes.FailedPrecondition,
-			"operation %s was recorded for build %s, cannot be reused for build %s",
-			req.OperationID, rec.BuildID, req.BuildID)
+	// Failed 记录允许用修正后的 template/build 重试：调用方可能先用错误的
+	// 参数（例如源 build）触发拒绝，再换 API 预分配的 snapshot build 重试。
+	// 此时只保留 action/sandbox 归属校验，不锁定失败记录的 template/build；
+	// Succeeded/Running 仍需锁定，避免“旧 op + 新 build”被复用时假成功。
+	if rec.State != OperationStateFailed {
+		if rec.TemplateID != "" && req.TemplateID != "" && rec.TemplateID != req.TemplateID {
+			return status.Errorf(codes.FailedPrecondition,
+				"operation %s was recorded for template %s, cannot be reused for template %s",
+				req.OperationID, rec.TemplateID, req.TemplateID)
+		}
+		if rec.BuildID != "" && req.BuildID != "" && rec.BuildID != req.BuildID {
+			return status.Errorf(codes.FailedPrecondition,
+				"operation %s was recorded for build %s, cannot be reused for build %s",
+				req.OperationID, rec.BuildID, req.BuildID)
+		}
 	}
 	return nil
 }
