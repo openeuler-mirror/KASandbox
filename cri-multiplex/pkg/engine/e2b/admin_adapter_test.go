@@ -62,7 +62,7 @@ func TestAdminCreateSandboxRequiresTeamID(t *testing.T) {
 func TestAdminPauseSandboxResolvesSingleSidedRef(t *testing.T) {
 	client := &fakeSandboxServiceClient{}
 	e := newTestEngine(client)
-	e.tracker.Add("cri-1", &podInfo{sandboxID: "cri-1", e2bSandboxID: "e2b-1", state: stateRunning, teamID: "team-1"})
+	e.tracker.Add("cri-1", &podInfo{sandboxID: "cri-1", e2bSandboxID: "e2b-1", state: stateRunning, teamID: "team-1", buildID: "build-1"})
 
 	result, err := e.AdminPauseSandbox(context.Background(),
 		engine.SandboxRef{CRISandboxID: "cri-1"},
@@ -75,7 +75,7 @@ func TestAdminPauseSandboxResolvesSingleSidedRef(t *testing.T) {
 	}
 }
 
-// 产品 ID 反查、team_id 缺省沿用 pod、timeout 转秒。
+// 产品 ID 反查、team_id 缺省沿用 pod、timeout 转秒；checkpoint 必须显式传预分配 build。
 func TestAdminCheckpointSandboxResolvesProductRef(t *testing.T) {
 	client := &fakeSandboxServiceClient{}
 	e := newTestEngine(client)
@@ -84,14 +84,18 @@ func TestAdminCheckpointSandboxResolvesProductRef(t *testing.T) {
 
 	result, err := e.AdminCheckpointSandbox(context.Background(),
 		engine.SandboxRef{SandboxID: "e2b-2"},
-		engine.AdminOpOptions{OperationID: "op-2", Timeout: 90 * time.Second})
+		engine.AdminOpOptions{
+			OperationID: "op-2",
+			Timeout:     90 * time.Second,
+			Metadata:    map[string]string{"build_id": "build-snap"},
+		})
 	if err != nil {
 		t.Fatalf("AdminCheckpointSandbox: %v", err)
 	}
 	if !result.VMResumed || !result.SnapshotPersisted {
 		t.Fatalf("result = %+v", result)
 	}
-	if client.lastCheckpoint.GetSandboxId() != "e2b-2" || client.lastCheckpoint.GetBuildId() != "build-2" {
+	if client.lastCheckpoint.GetSandboxId() != "e2b-2" || client.lastCheckpoint.GetBuildId() != "build-snap" {
 		t.Fatalf("checkpoint request = %+v", client.lastCheckpoint)
 	}
 }

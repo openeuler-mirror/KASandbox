@@ -131,6 +131,67 @@ func operationReuseError(req, rec E2BOperation) error {
 			"operation %s belongs to sandbox %s, not %s",
 			req.OperationID, rec.CRISandboxID, req.CRISandboxID)
 	}
+	if rec.E2BSandboxID != "" && req.E2BSandboxID != "" && rec.E2BSandboxID != req.E2BSandboxID {
+		return status.Errorf(codes.FailedPrecondition,
+			"operation %s belongs to e2b sandbox %s, not %s",
+			req.OperationID, rec.E2BSandboxID, req.E2BSandboxID)
+	}
+	if rec.TemplateID != "" && req.TemplateID != "" && rec.TemplateID != req.TemplateID {
+		return status.Errorf(codes.FailedPrecondition,
+			"operation %s was recorded for template %s, cannot be reused for template %s",
+			req.OperationID, rec.TemplateID, req.TemplateID)
+	}
+	if rec.BuildID != "" && req.BuildID != "" && rec.BuildID != req.BuildID {
+		return status.Errorf(codes.FailedPrecondition,
+			"operation %s was recorded for build %s, cannot be reused for build %s",
+			req.OperationID, rec.BuildID, req.BuildID)
+	}
+	return nil
+}
+
+// validateSnapshotDestination 拒绝把沙箱的源 build 作为 Pause/Checkpoint 的落盘目标。
+// 请求里的 build_id 必须是 API 预分配的新快照 build；使用源 build 会让
+// orchestrator 把增量快照写进模板构建目录，覆盖模板的完整快照。
+//
+// 这里只硬性拒绝 build_id：从快照恢复的沙箱再次 pause 时，API 可能复用同一个
+// snapshot template，但 build 一定是新的，所以 template_id 相等不能作为拒绝条件。
+func validateSnapshotDestination(pod *podInfo, op E2BOperation) error {
+	if pod.buildID == "" {
+		return status.Errorf(codes.FailedPrecondition,
+			"%s cannot verify the snapshot destination: sandbox %s has no recorded source build",
+			op.Action, pod.sandboxID)
+	}
+	if op.BuildID == pod.buildID {
+		return status.Errorf(codes.FailedPrecondition,
+			"%s build_id %s is the sandbox's source build; an API-preallocated snapshot build is required",
+			op.Action, op.BuildID)
+	}
+	return nil
+}
+
+// validateSucceededOperation 校验幂等命中时记录里的 build 仍然可信。
+// 旧版本可能把源 build 记成 Succeeded；这种记录不能再返回成功。
+func (e *Engine) validateSucceededOperation(op, rec E2BOperation) error {
+	pod, ok := e.tracker.Get(op.CRISandboxID)
+	if !ok || pod.state == stateRemoved {
+		return status.Errorf(codes.FailedPrecondition,
+			"sandbox %s is gone; cannot confirm the recorded %s", op.CRISandboxID, op.Action)
+	}
+	if pod.buildID == "" {
+		return status.Errorf(codes.FailedPrecondition,
+			"recorded %s for sandbox %s cannot be confirmed: sandbox has no recorded source build",
+			op.Action, op.CRISandboxID)
+	}
+	if rec.BuildID == "" {
+		return status.Errorf(codes.FailedPrecondition,
+			"recorded %s for sandbox %s has no snapshot build id; cannot confirm",
+			op.Action, op.CRISandboxID)
+	}
+	if rec.BuildID == pod.buildID {
+		return status.Errorf(codes.FailedPrecondition,
+			"recorded %s for sandbox %s used source build %q; refusing to report success",
+			op.Action, op.CRISandboxID, rec.BuildID)
+	}
 	return nil
 }
 
@@ -210,6 +271,9 @@ func (e *Engine) AdminPause(ctx context.Context, op E2BOperation, timeoutSeconds
 	mu, rec, err := e.beginAdminOperation(op)
 	if err != nil {
 		if errors.Is(err, errOperationAlreadySucceeded) {
+			if checkErr := e.validateSucceededOperation(op, rec); checkErr != nil {
+				return rec.StartedAt, rec.FinishedAt, checkErr
+			}
 			return rec.StartedAt, rec.FinishedAt, nil
 		}
 		return time.Time{}, time.Time{}, err
@@ -217,6 +281,10 @@ func (e *Engine) AdminPause(ctx context.Context, op E2BOperation, timeoutSeconds
 
 	pod, err := e.validateAdminOpTarget(op)
 	if err != nil {
+		rec = e.finishAdminOperation(mu, rec, err)
+		return rec.StartedAt, rec.FinishedAt, err
+	}
+	if err := validateSnapshotDestination(pod, op); err != nil {
 		rec = e.finishAdminOperation(mu, rec, err)
 		return rec.StartedAt, rec.FinishedAt, err
 	}
@@ -252,6 +320,9 @@ func (e *Engine) AdminCheckpoint(ctx context.Context, op E2BOperation, timeoutSe
 	mu, rec, err := e.beginAdminOperation(op)
 	if err != nil {
 		if errors.Is(err, errOperationAlreadySucceeded) {
+			if checkErr := e.validateSucceededOperation(op, rec); checkErr != nil {
+				return false, rec.StartedAt, rec.FinishedAt, checkErr
+			}
 			return true, rec.StartedAt, rec.FinishedAt, nil
 		}
 		return false, time.Time{}, time.Time{}, err
@@ -259,6 +330,10 @@ func (e *Engine) AdminCheckpoint(ctx context.Context, op E2BOperation, timeoutSe
 
 	pod, err := e.validateAdminOpTarget(op)
 	if err != nil {
+		rec = e.finishAdminOperation(mu, rec, err)
+		return false, rec.StartedAt, rec.FinishedAt, err
+	}
+	if err := validateSnapshotDestination(pod, op); err != nil {
 		rec = e.finishAdminOperation(mu, rec, err)
 		return false, rec.StartedAt, rec.FinishedAt, err
 	}
