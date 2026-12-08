@@ -15,6 +15,19 @@ warn() {
     echo -e "\033[33m⚠️ $*\033[0m"
 }
 
+# 仅在部署或启动 API 前调用；Nomad 始终部署 API，ENABLE_API 仅控制 K8S chart。
+validate_orchestrator_static_nodes() {
+    local deploy_mode="$1"
+    [ "${ORCHESTRATOR_TYPE:-}" = "systemd" ] || return 0
+    if [ "$deploy_mode" = "k8s" ] && [ "${ENABLE_API:-true}" != "true" ]; then
+        return 0
+    fi
+    local static_nodes="${ORCHESTRATOR_STATIC_NODES:-}"
+    if [ -z "${static_nodes//[[:space:]]/}" ]; then
+        error "部署 systemd 模式 API 必须配置 ORCHESTRATOR_STATIC_NODES，格式：node1=192.0.2.1,node2=192.0.2.2（节点名须与 orchestrator 的 NODE_ID 一致）"
+    fi
+}
+
 # 默认架构检测：x86_64→x86_64，aarch64/arm64→arm64，其他→unknown（通过 echo 返回，调用方用 $(detect_default_arch) 接收）
 detect_default_arch() {
     case "$(uname -m)" in

@@ -164,13 +164,9 @@ load_env() {
         ENABLE_API="true"
     fi
     export ENABLE_API
-    # systemd 模式静态清单：k8s 注入 helm 静态 Endpoints，nomad 注入 api job ORCHESTRATOR_STATIC_NODES；
-    # 空清单部署会静默成功但 API 无节点可调度——提前告警
+    # systemd 模式静态清单：k8s/nomad 均向 API 注入；在实际部署前校验。
     if [ "$ORCHESTRATOR_TYPE" = "systemd" ]; then
         export ORCHESTRATOR_STATIC_NODES=${ORCHESTRATOR_STATIC_NODES:-}
-        if [ -z "$ORCHESTRATOR_STATIC_NODES" ]; then
-            warn "ORCHESTRATOR_STATIC_NODES 未配置：API 静态发现按空清单运行，请在 .env 配置后重跑 deploy"
-        fi
     fi
 }
 
@@ -725,6 +721,11 @@ init_database() {
 main() {
     parse_args "$@"
     load_env
+    # 构建镜像、初始化数据库和独立 webhook 部署不消费 API 节点清单。
+    if [ "$DEPLOY_WEBHOOK_MODE" != true ] && [ "$BUILD_ONLY_MODE" != true ] && \
+       [ "$CREATE_API_KEY_MODE" != true ]; then
+        validate_orchestrator_static_nodes "$DEPLOY_TYPE"
+    fi
     set_container_runtime "$CONTAINER_RUNTIME"
 
     if [ "$DEPLOY_WEBHOOK_MODE" = true ]; then
