@@ -323,6 +323,13 @@ var globalStoreFactory = &storeFactory{}
 
 func getStoreFactory() (*storeFactory, error) {
 	globalStoreFactory.once.Do(func() {
+		replicaNum, err := parseMooncakeReplicaNum(os.Getenv("MOONCAKE_REPLICA_NUM"))
+		if err != nil {
+			globalStoreFactory.err = err
+			return
+		}
+		globalStoreFactory.replicaNum = replicaNum
+
 		store, err := mooncakestore.New()
 		if err != nil {
 			globalStoreFactory.err = fmt.Errorf("failed to create mooncake store: %w", err)
@@ -352,17 +359,6 @@ func getStoreFactory() (*storeFactory, error) {
 		protocol := env.GetEnv("MOONCAKE_PROTOCOL", "tcp")
 		deviceName := env.GetEnv("MOONCAKE_DEVICE_NAME", "")
 		masterAddr := env.GetEnv("MOONCAKE_MASTER_ADDR", "localhost:50051")
-
-		replicaNum, err := env.GetEnvAsInt("MOONCAKE_REPLICA_NUM", 1)
-		if err != nil {
-			globalStoreFactory.err = fmt.Errorf("invalid MOONCAKE_REPLICA_NUM: %w", err)
-			return
-		}
-		if replicaNum < 1 {
-			globalStoreFactory.err = fmt.Errorf("invalid MOONCAKE_REPLICA_NUM: must be >= 1, got %d", replicaNum)
-			return
-		}
-		globalStoreFactory.replicaNum = replicaNum
 
 		if err := store.Setup(localHostname, metadataServer, globalSegSize, localBufSize,
 			protocol, deviceName, masterAddr); err != nil {
