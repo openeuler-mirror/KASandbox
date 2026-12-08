@@ -6,3 +6,5 @@ sections:
     href: ./e2b_user_guide.md
   - label: E2B对接StratoVirt支持Android沙箱用户指南
     href: ./e2b_android_user_guide.md
+  - label: E2B对接StratoVirt支持Windows沙箱用户指南
+    href: ./e2b_windows_user_guide.md
