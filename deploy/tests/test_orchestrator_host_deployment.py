@@ -4,6 +4,7 @@ Run: python3 -m unittest discover -s deploy/tests -v
 Nomad rendering requires envsubst; Helm checks also require helm on PATH.
 """
 
+import json
 import os
 from pathlib import Path
 import re
@@ -115,14 +116,24 @@ class HostOrchestratorDeploymentTests(unittest.TestCase):
                     self.assertEqual("rendered/template-manager.hcl" in log, setting == "nomad")
 
     def test_removed_modes_fail_before_any_runtime_call(self):
-        for mode, setting, images in (("k8s", "k8s", ""), ("nomad", "k8s", ""),
-                                     ("k8s", "systemd", "api,orchestrator")):
-            with self.subTest(mode=mode, setting=setting, images=images):
+        for mode, setting in (("k8s", "k8s"), ("nomad", "k8s"),
+                              ("k8s", "nomad"), ("nomad", "unknown")):
+            with self.subTest(mode=mode, setting=setting):
                 self.configure_env(setting)
                 result = self.run_script(self.deploy / "deploy.sh", "--type", mode,
-                                         "--build-image", images, check=False)
+                                         check=False)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("不支持", result.stdout)
+                self.assertEqual(self.commands.read_text(), "")
+
+    def test_removed_orchestrator_image_fails_before_any_runtime_call(self):
+        for setting in (None, "systemd", "k8s"):
+            with self.subTest(setting=setting):
+                self.configure_env(setting)
+                result = self.run_script(self.deploy / "deploy.sh", "--type", "k8s",
+                                         "--build-image", "api,orchestrator", check=False)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("不支持构建 orchestrator 容器镜像", result.stdout)
                 self.assertEqual(self.commands.read_text(), "")
 
     def test_install_and_worker_entries_reject_removed_mode(self):
@@ -215,16 +226,20 @@ class HostOrchestratorDeploymentTests(unittest.TestCase):
             "deploy_webhook", "init_database", "deploy_k8s", "deploy_nomad",
         ))
         for mode in ("k8s", "nomad"):
-            for args, handler in (
-                (("--build-image", "api"), "build_and_push_dockerfiles false api"),
-                (("createapikey",), "init_database"),
-                (("deploy-webhook",), "deploy_webhook"),
-            ):
-                with self.subTest(mode=mode, args=args):
-                    self.configure_env("systemd", static_nodes="")
-                    self.commands.write_text("")
-                    self.run_script(self.deploy / "deploy.sh", "--type", mode, *args)
-                    self.assertIn(handler, self.commands.read_text())
+            for setting in (None, "systemd", "k8s", "unknown"):
+                for args, handler in (
+                    (("--build-image", "api"), "build_and_push_dockerfiles false api"),
+                    (("createapikey",), "init_database"),
+                    (("deploy-webhook",), "deploy_webhook"),
+                ):
+                    with self.subTest(mode=mode, setting=setting, args=args):
+                        self.configure_env(setting, static_nodes="")
+                        self.commands.write_text("")
+                        self.run_script(self.deploy / "deploy.sh", "--type", mode, *args)
+                        log = self.commands.read_text()
+                        self.assertIn(handler, log)
+                        self.assertNotIn("deploy_k8s", log)
+                        self.assertNotIn("deploy_nomad", log)
 
         self.configure_env("systemd", static_nodes="", enable_api=False)
         self.commands.write_text("")
@@ -270,6 +285,28 @@ class HostOrchestratorDeploymentTests(unittest.TestCase):
         self.assertIn("e2b-orchestrator.service", log)
         self.assertNotIn("label node", log)
         self.assertNotIn("IMAGE=", log)
+
+    @unittest.skipUnless(shutil.which("helm") and shutil.which("envsubst"), "needs helm and envsubst")
+    def test_chart_requires_static_nodes_only_when_api_enabled(self):
+        self.configure_env("systemd")
+        library = self.deploy / "deploy-functions.sh"
+        library.write_text((self.deploy / "deploy.sh").read_text().rsplit('\nmain "$@"', 1)[0])
+        self.run_script("-c", 'source "$1"; load_env; render_helm_values', "test", library)
+        for nodes in (None, "", " \t "):
+            with self.subTest(nodes=nodes):
+                # JSON is valid YAML and preserves null, empty, and whitespace values.
+                override = self.work / "override.yaml"
+                override.write_text(json.dumps({"orchestratorStaticNodes": nodes}))
+                command = ["helm", "template", "e2b", str(self.deploy / "helm"),
+                           "--namespace", "e2b", "-f", str(override)]
+                result = subprocess.run(command, capture_output=True, text=True, timeout=30)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("ORCHESTRATOR_STATIC_NODES", result.stderr)
+                self.assertIn("node1=192.0.2.1", result.stderr)
+                result = subprocess.run(command + ["--set", "apiEnabled=false"],
+                                        capture_output=True, text=True, timeout=30)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertNotIn("# Source: e2b/templates/api.yaml", result.stdout)
 
     @unittest.skipUnless(shutil.which("helm") and shutil.which("envsubst"), "needs helm and envsubst")
     def test_chart_renders_only_host_discovery_even_with_legacy_override(self):

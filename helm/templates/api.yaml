@@ -1,4 +1,5 @@
 {{- if .Values.apiEnabled }}
+{{- $orchestratorStaticNodes := required "ORCHESTRATOR_STATIC_NODES (orchestratorStaticNodes) 不能为空：API 使用 systemd 模式，请配置 node1=192.0.2.1,node2=192.0.2.2" (.Values.orchestratorStaticNodes | default "" | trim) }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -127,10 +128,8 @@ spec:
           valueFrom: { fieldRef: { fieldPath: spec.nodeName } }
         - name: ORCHESTRATOR_TYPE
           value: "systemd"
-        {{- if .Values.orchestratorStaticNodes }}
         - name: ORCHESTRATOR_STATIC_NODES
-          value: "{{ .Values.orchestratorStaticNodes }}"
-        {{- end }}
+          value: {{ $orchestratorStaticNodes | quote }}
         - name: ORCHESTRATOR_PORT
           value: "{{ .Values.orchestratorPort }}"
         - name: API_GRPC_PORT

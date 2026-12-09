@@ -110,7 +110,6 @@ load_env() {
     set +a
     REGISTRY_URL="$SERVER_IP:$HARBOR_HTTPS_PORT/$REGISTRY_PROJECT"
     export REGISTRY_URL
-    configure_orchestrator_type "$DEPLOY_TYPE"
     if [[ ",${BUILD_IMAGES}," == *,orchestrator,* ]]; then
         error "不支持构建 orchestrator 容器镜像，请使用宿主机二进制"
     fi
@@ -146,10 +145,8 @@ load_env() {
         ENABLE_API="true"
     fi
     export ENABLE_API
-    # systemd 模式静态清单：k8s/nomad 均向 API 注入；在实际部署前校验。
-    if [ "$ORCHESTRATOR_TYPE" = "systemd" ]; then
-        export ORCHESTRATOR_STATIC_NODES=${ORCHESTRATOR_STATIC_NODES:-}
-    fi
+    # 静态清单供 systemd 模式 API 使用；在实际部署前校验。
+    export ORCHESTRATOR_STATIC_NODES="${ORCHESTRATOR_STATIC_NODES:-}"
 }
 
 # ===================== 容器运行时 =====================
@@ -706,9 +703,10 @@ init_database() {
 main() {
     parse_args "$@"
     load_env
-    # 构建镜像、初始化数据库和独立 webhook 部署不消费 API 节点清单。
+    # 构建镜像、初始化数据库和独立 webhook 部署不消费 Orchestrator 配置。
     if [ "$DEPLOY_WEBHOOK_MODE" != true ] && [ "$BUILD_ONLY_MODE" != true ] && \
        [ "$CREATE_API_KEY_MODE" != true ]; then
+        configure_orchestrator_type "$DEPLOY_TYPE"
         validate_orchestrator_static_nodes "$DEPLOY_TYPE"
     fi
     set_container_runtime "$CONTAINER_RUNTIME"
