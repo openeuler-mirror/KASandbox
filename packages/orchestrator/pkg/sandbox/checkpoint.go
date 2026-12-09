@@ -177,16 +177,46 @@ func (s *Sandbox) newCowPath() string {
 	)
 }
 
-// RevertMaterializer builds the two files an in-place rollback needs, given
-// the live dirty bitmap Firecracker just exported: the revert bitmap and a
-// sparse memory file holding the target-moment content of exactly those
-// pages. cleanup removes them and runs however the rollback ends.
-type RevertMaterializer func(liveBitmapPath string) (memPath string, revertBitmapPath string, cleanup func(), err error)
+// RevertMaterializer builds what an in-place rollback needs, given the
+// context the rollback runs under (past the pause, no longer cancellable
+// by the request — see the rollback body), the Firecracker process being
+// rolled back, and the live dirty bitmap Firecracker just exported: the
+// revert bitmap and a sparse memory file holding the target-moment
+// content of exactly those pages. cleanup removes them and runs however
+// the rollback ends.
+//
+// A direct-write materializer instead writes the revert set straight into
+// the process's guest memory and returns empty paths: the rollback request
+// is then sent without a memory file and Firecracker skips the memory
+// write-back.
+type RevertMaterializer func(ctx context.Context, fcProc *fc.Process, liveBitmapPath string) (memPath string, revertBitmapPath string, cleanup func(), err error)
+
+// RevertDirectTornError marks a direct-write revert materialization that
+// failed after writing into guest memory. The paused VM then holds a mix of
+// the current and the target moment — there is no pre-commit state to fall
+// back to, so the rollback must be treated exactly like one that failed
+// past Firecracker's commit point: the sandbox cannot continue and must be
+// recreated.
+type RevertDirectTornError struct{ Err error }
+
+func (e RevertDirectTornError) Error() string {
+	return fmt.Sprintf("direct revert left guest memory torn: %s", e.Err)
+}
+
+func (e RevertDirectTornError) Unwrap() error { return e.Err }
 
 // RollbackTornError marks a rollback that failed after guest state had
 // already moved: memory is (partly) at the target but the disk view or the
 // resume is not. The sandbox cannot continue and must be recreated.
 type RollbackTornError struct{ Err error }
+
+// flushResult is one overlapped conntrack flush: how long the flush took
+// and how it ended. The duration is measured inside the goroutine because
+// PhaseTimings is not thread-safe; the join records it.
+type flushResult struct {
+	dur time.Duration
+	err error
+}
 
 func (e RollbackTornError) Error() string {
 	return fmt.Sprintf("rollback left the sandbox torn between two moments: %s", e.Err)
@@ -237,13 +267,40 @@ func (s *Sandbox) RollbackInPlace(
 
 	rollbackPausedAt := time.Now()
 
+	// From this point to the resume the rollback runs to completion on its
+	// own merits: a client that times out or disconnects mid-way must not
+	// decide a sandbox's fate. Cancelled mid-materialize, the direct-write
+	// half would tear a healthy sandbox — half the revert set already in
+	// guest memory; cancelled mid-pause, it could strand the VM paused. Real
+	// failures still fail; only the request's cancellation stops counting
+	// as one. Everything the request could interrupt safely — resolving
+	// the disk view, opening the start memory source, waiting out a
+	// memory seal — happened before the pause, with the VM still running.
+	ctx = context.WithoutCancel(ctx)
+
 	if err := timings.Timed("pause", func() error { return process.Pause(ctx) }); err != nil {
 		return fmt.Errorf("failed to pause VM: %w", err)
 	}
 
+	// flushDone carries the overlapped conntrack flush's result once it has
+	// been started (nil before that — see where it is set below).
+	var flushDone chan flushResult
+
 	// resumeOnError puts the VM back as it was, for failures that have not
-	// touched guest state yet.
+	// touched guest state yet. A flush already started is waited out first:
+	// a flush still running under resumed traffic would go on deleting
+	// entries the resumed moment's flows create — neither the flush's
+	// intent nor a state anything can reason about. Every path that
+	// resumes the VM joins the flush before it; this is one of them.
 	resumeOnError := func(err error) error {
+		if flushDone != nil {
+			if res := <-flushDone; res.err != nil {
+				logger.L().Warn(ctx, "failed to flush conntrack during in-place rollback",
+					logger.WithSandboxID(s.Runtime.SandboxID),
+					zap.Error(res.err))
+			}
+		}
+
 		if resumeErr := process.ResumeVM(context.WithoutCancel(ctx)); resumeErr != nil {
 			err = errors.Join(err, fmt.Errorf("failed to resume VM: %w", resumeErr))
 		}
@@ -269,7 +326,7 @@ func (s *Sandbox) RollbackInPlace(
 	selfBefore, selfOK := diskReadBytes(os.Getpid())
 
 	materializeStart := time.Now()
-	memfilePath, revertBitmapPath, cleanup, err := materialize(liveBitmapPath)
+	memfilePath, revertBitmapPath, cleanup, err := materialize(ctx, fcProcess, liveBitmapPath)
 	timings.Mark("materialize", materializeStart)
 
 	if mb, ok := diskReadSince(os.Getpid(), selfBefore, selfOK); ok {
@@ -277,9 +334,37 @@ func (s *Sandbox) RollbackInPlace(
 	}
 
 	if err != nil {
+		// Direct-write mode touched guest memory before failing: resuming
+		// would run a VM that is half at the target. Treat it as torn.
+		var torn RevertDirectTornError
+		if errors.As(err, &torn) {
+			return RollbackTornError{Err: fmt.Errorf("failed to materialize revert: %w", err)}
+		}
+
 		return resumeOnError(fmt.Errorf("failed to materialize revert files: %w", err))
 	}
 	defer cleanup()
+
+	// The conntrack flush needs the VM paused but nothing else — neither
+	// guest memory nor Firecracker, only netlink tables — and it drops the
+	// tracked state of the sandbox's live connections. A path that still
+	// resumes the sandbox at its current state must therefore not have
+	// flushed: the resumed flows would re-enter conntrack from zero with
+	// their NAT state gone. The start sits past the bitmap and materialize
+	// halves, whose failures resume an untouched VM, and the flush runs
+	// under Firecracker's rollback instead of serially. The one resume
+	// left below it — a pre-commit Firecracker failure in file mode —
+	// waits the flush out in resumeOnError before resuming, so no flush
+	// ever runs under live traffic; what that path costs the sandbox's
+	// connections is their conntrack state, on a sandbox that was failing
+	// anyway.
+	flushDone = make(chan flushResult, 1)
+	go func() {
+		// ctx here is already past the rollback's no-cancellation switch.
+		start := time.Now()
+		err := s.Slot.FlushConntrack(ctx)
+		flushDone <- flushResult{dur: time.Since(start), err: err}
+	}()
 
 	// Firecracker is a separate process, so its reads of the materialized
 	// file are charged to its own pid, not ours. This file was written
@@ -307,6 +392,14 @@ func (s *Sandbox) RollbackInPlace(
 	}
 
 	if err != nil {
+		if memfilePath == "" {
+			// Direct-write mode: the revert set is already in guest memory, so
+			// even a "resumable" Firecracker failure leaves the VM between two
+			// moments. There is no pre-commit state to fall back to; only
+			// tearing the sandbox down remains honest.
+			return RollbackTornError{Err: fmt.Errorf("in-place rollback failed: %w", err)}
+		}
+
 		var faulted fc.RollbackFaultedError
 		if errors.As(err, &faulted) {
 			return RollbackTornError{Err: fmt.Errorf("in-place rollback failed: %w", err)}
@@ -347,11 +440,22 @@ func (s *Sandbox) RollbackInPlace(
 	}
 
 	// The quiescent moment for connection tracking: VM paused, no traffic
-	// can re-create an entry the rollback invalidates.
-	if err := timings.Timed("conntrack", func() error { return s.Slot.FlushConntrack(ctx) }); err != nil {
+	// can re-create an entry the rollback invalidates. The flush only
+	// touches netlink tables — neither guest memory nor Firecracker — so
+	// it was started past the materialize half and ran under
+	// Firecracker's rollback instead of serially; every path that
+	// resumes the VM joins it first — this one for the happy path, the
+	// one inside resumeOnError for the failures — so a flush never runs
+	// under live traffic. The map behind PhaseTimings is not
+	// thread-safe, so the goroutine measures and the join records.
+	waitStart := time.Now()
+	res := <-flushDone
+	timings.SetUs("conntrack", uint64(res.dur.Microseconds()))
+	timings.SetUs("conntrack_wait", uint64(time.Since(waitStart).Microseconds()))
+	if res.err != nil {
 		logger.L().Warn(ctx, "failed to flush conntrack during in-place rollback",
 			logger.WithSandboxID(s.Runtime.SandboxID),
-			zap.Error(err))
+			zap.Error(res.err))
 	}
 
 	if err := timings.Timed("resume", func() error { return process.ResumeVM(ctx) }); err != nil {

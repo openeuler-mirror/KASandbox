@@ -32,6 +32,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/fc"
 )
 
 const (
@@ -567,65 +570,17 @@ func entryBitmap(e *Entry, pageSize uint64, numPages uint64) (*dirtyBitmap, erro
 //
 // The returned cleanup removes both files and is safe to call no matter how
 // the rollback went.
-func (s *Store) MaterializeRevert(ctx context.Context, sandboxID string, targetID string, liveBitmapPath string, baseDev StartMemSource) (memPath string, bitmapPath string, cleanup func(), err error) {
-	s.mu.Lock()
+func (s *Store) MaterializeRevert(ctx context.Context, sandboxID string, targetID string, liveBitmapPath string, baseDev StartMemSource, timings sandbox.PhaseTimings) (memPath string, bitmapPath string, cleanup func(), err error) {
+	var st matStats
 
-	entries := s.bySandbox[sandboxID]
-	target, ok := entries[targetID]
-	if !ok || target.State != StateCommitted {
-		s.mu.Unlock()
-
-		return "", "", nil, fmt.Errorf("checkpoint %s not found", targetID)
-	}
-
-	base := s.bases[sandboxID]
-	if base.invalid {
-		s.mu.Unlock()
-
-		return "", "", nil, fmt.Errorf("the incremental chain is broken (an epoch was lost); take a new checkpoint before restoring")
-	}
-
-	chain, err := ancestorChainLocked(entries, target)
+	planStart := time.Now()
+	plan, err := s.planRevert(sandboxID, targetID, liveBitmapPath)
+	st.plan = time.Since(planStart)
 	if err != nil {
-		s.mu.Unlock()
-
 		return "", "", nil, err
 	}
 
-	pathEntries, err := revertPathLocked(entries, base.entryID, chain)
-	if err != nil {
-		s.mu.Unlock()
-
-		return "", "", nil, err
-	}
-	s.mu.Unlock()
-
-	live, err := readDirtyBitmap(liveBitmapPath)
-	if err != nil {
-		return "", "", nil, fmt.Errorf("failed to read live dirty bitmap: %w", err)
-	}
-
-	revert := live.clone()
-	for _, e := range pathEntries {
-		epoch, err := entryBitmap(e, revert.pageSize, revert.numPages)
-		if err != nil {
-			return "", "", nil, err
-		}
-
-		if err := revert.merge(epoch); err != nil {
-			return "", "", nil, err
-		}
-	}
-
-	chainBitmaps := make([]*dirtyBitmap, len(chain))
-	for i, e := range chain {
-		bm, err := entryContentBitmap(e, revert.pageSize, revert.numPages)
-		if err != nil {
-			return "", "", nil, err
-		}
-
-		chainBitmaps[i] = bm
-	}
+	revert, target := plan.revert, plan.target
 
 	memPath = filepath.Join(target.Dir, revertMemFileName+tempSuffix)
 	bitmapPath = filepath.Join(target.Dir, revertBitmapFileName+tempSuffix)
@@ -634,11 +589,13 @@ func (s *Store) MaterializeRevert(ctx context.Context, sandboxID string, targetI
 		os.Remove(bitmapPath)
 	}
 
-	if err := writeRevertMem(ctx, memPath, revert, chain, chainBitmaps, baseDev); err != nil {
+	copyStart := time.Now()
+	if err := writeRevertMemFile(ctx, memPath, revert, plan.chain, plan.chainBitmaps, baseDev, &st); err != nil {
 		cleanup()
 
 		return "", "", nil, err
 	}
+	st.report(timings, time.Since(copyStart))
 
 	if err := revert.writeTo(bitmapPath); err != nil {
 		cleanup()
@@ -649,9 +606,189 @@ func (s *Store) MaterializeRevert(ctx context.Context, sandboxID string, targetI
 	return memPath, bitmapPath, cleanup, nil
 }
 
-// revertExtentPages caps how many pages one read/write covers, so a huge
-// revert run does not demand a huge buffer.
-const revertExtentPages = 1024
+// MaterializeRevertDirect resolves the same revert set MaterializeRevert
+// does, but writes the target-moment content straight into the live
+// Firecracker process's guest memory instead of staging a file for
+// Firecracker to read back. The caller sends the rollback request without a
+// memory file and Firecracker skips the memory write-back.
+//
+// Nothing is written to disk, so the returned cleanup is a no-op and the
+// paths are empty. A failure once a write into guest memory has been
+// attempted comes back as RevertDirectTornError: the paused VM then holds
+// a mix of the current and the target moment and must never be resumed.
+// Failures before that — the plan, the chain's diff files, the buffers —
+// leave the VM untouched and come back plain, for the caller to resume.
+func (s *Store) MaterializeRevertDirect(ctx context.Context, sandboxID string, targetID string, liveBitmapPath string, baseDev StartMemSource, fcProc *fc.Process, timings sandbox.PhaseTimings) (memPath string, bitmapPath string, cleanup func(), err error) {
+	var st matStats
+
+	// Failures up to this point leave the VM untouched and the rollback
+	// resumable; failures past it do not.
+	mapStart := time.Now()
+	writer, err := fcProc.NewGuestMemWriter(ctx)
+	st.mappings = time.Since(mapStart)
+	if err != nil {
+		return "", "", nil, err
+	}
+
+	planStart := time.Now()
+	plan, err := s.planRevert(sandboxID, targetID, liveBitmapPath)
+	st.plan = time.Since(planStart)
+	if err != nil {
+		return "", "", nil, err
+	}
+
+	copyStart := time.Now()
+	err = writeRevertMem(ctx, writer, plan.revert, plan.chain, plan.chainBitmaps, baseDev, &st)
+	st.report(timings, time.Since(copyStart))
+	if err != nil {
+		// Torn only once guest memory was actually touched. The writer
+		// marks itself touched on entry to its first write — a syscall
+		// that failed mid-flight may still have landed bytes — so a
+		// failure before any write attempt (a missing diff file, a
+		// failed buffer) stays what it is: a resumable error with the
+		// VM still at its current state.
+		if writer.Touched() {
+			return "", "", nil, sandbox.RevertDirectTornError{Err: fmt.Errorf("failed to write revert set into guest memory: %w", err)}
+		}
+
+		return "", "", nil, err
+	}
+
+	return "", "", func() {}, nil
+}
+
+// revertPlan is a rollback's resolved page set together with the sources
+// its content comes from: the target's ancestor chain (newest at or before
+// the target first) and per-entry bitmaps of the pages each chain member
+// holds content for.
+type revertPlan struct {
+	target       *Entry
+	revert       *dirtyBitmap
+	chain        []*Entry
+	chainBitmaps []*dirtyBitmap
+}
+
+// matStats is where the time inside the materialize half of a rollback
+// went. It splits what used to be one opaque "materialize" number — the
+// mapping query, the revert-set plan, and the copy broken into its scan,
+// read and write halves — so the timings breakdown can name the next
+// target instead of guessing at it. Counts are syscalls, bytes are split
+// by source: diff files of the chain versus the start memory source.
+type matStats struct {
+	mappings time.Duration
+	plan     time.Duration
+
+	read  time.Duration
+	write time.Duration
+
+	readCalls  uint64
+	writeCalls uint64
+	diffBytes  uint64
+	baseBytes  uint64
+}
+
+// report folds the stats into the phase timings as mat_* keys, with scan
+// derived as the copy total minus its read and write halves. Parallel
+// workers overlap their reads and writes, so those halves are aggregate
+// busy time and can exceed the wall — the derived scan is clamped, and the
+// copy total measured around the whole call is the wall to trust.
+// copyTotal is the caller's measurement around the whole writeRevertMem
+// call.
+func (st *matStats) report(t sandbox.PhaseTimings, copyTotal time.Duration) {
+	if t == nil || st == nil {
+		return
+	}
+
+	scan := copyTotal - st.read - st.write
+	if scan < 0 {
+		scan = 0
+	}
+
+	t.SetUs("mat_mappings", uint64(st.mappings.Microseconds()))
+	t.SetUs("mat_plan", uint64(st.plan.Microseconds()))
+	t.SetUs("mat_copy", uint64(copyTotal.Microseconds()))
+	t.SetUs("mat_read", uint64(st.read.Microseconds()))
+	t.SetUs("mat_write", uint64(st.write.Microseconds()))
+	t.SetUs("mat_scan", uint64(scan.Microseconds()))
+
+	t["mat_reads"] = float64(st.readCalls)
+	t["mat_writes"] = float64(st.writeCalls)
+	t.SetMB("mat_diff_mb", float64(st.diffBytes)/(1024*1024))
+	t.SetMB("mat_base_mb", float64(st.baseBytes)/(1024*1024))
+}
+
+// planRevert resolves a rollback's page set: the live dirty set exported at
+// pause time unioned with the pages dirtied in every epoch since the target
+// checkpoint. Both halves are needed: the live set covers what the VM dirtied
+// since its last save, and the epoch bitmaps cover what moved between the
+// target and that save.
+func (s *Store) planRevert(sandboxID string, targetID string, liveBitmapPath string) (*revertPlan, error) {
+	s.mu.Lock()
+
+	entries := s.bySandbox[sandboxID]
+	target, ok := entries[targetID]
+	if !ok || target.State != StateCommitted {
+		s.mu.Unlock()
+
+		return nil, fmt.Errorf("checkpoint %s not found", targetID)
+	}
+
+	base := s.bases[sandboxID]
+	if base.invalid {
+		s.mu.Unlock()
+
+		return nil, fmt.Errorf("the incremental chain is broken (an epoch was lost); take a new checkpoint before restoring")
+	}
+
+	chain, err := ancestorChainLocked(entries, target)
+	if err != nil {
+		s.mu.Unlock()
+
+		return nil, err
+	}
+
+	pathEntries, err := revertPathLocked(entries, base.entryID, chain)
+	if err != nil {
+		s.mu.Unlock()
+
+		return nil, err
+	}
+	s.mu.Unlock()
+
+	live, err := readDirtyBitmap(liveBitmapPath)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read live dirty bitmap: %w", err)
+	}
+
+	revert := live.clone()
+	for _, e := range pathEntries {
+		epoch, err := entryBitmap(e, revert.pageSize, revert.numPages)
+		if err != nil {
+			return nil, err
+		}
+
+		if err := revert.merge(epoch); err != nil {
+			return nil, err
+		}
+	}
+
+	chainBitmaps := make([]*dirtyBitmap, len(chain))
+	for i, e := range chain {
+		bm, err := entryContentBitmap(e, revert.pageSize, revert.numPages)
+		if err != nil {
+			return nil, err
+		}
+
+		chainBitmaps[i] = bm
+	}
+
+	return &revertPlan{
+		target:       target,
+		revert:       revert,
+		chain:        chain,
+		chainBitmaps: chainBitmaps,
+	}, nil
+}
 
 // readAlignedFromBase fills b from the start memory source, whose ReadAt
 // contract is block-aligned offsets and lengths: the covering aligned window
@@ -680,11 +817,28 @@ func readAlignedFromBase(ctx context.Context, dev StartMemSource, b []byte, off 
 	return copy(b, scratch[off-lo:]), nil
 }
 
-// writeRevertMem writes the target-moment content of every page set in
-// revert into a sparse file at path, sized to the full guest memory (the
-// rollback endpoint validates the length). Runs of consecutive pages
-// resolved from the same source move as single extents.
-func writeRevertMem(ctx context.Context, path string, revert *dirtyBitmap, chain []*Entry, chainBitmaps []*dirtyBitmap, baseDev StartMemSource) (e error) {
+// revertSink receives the target-moment content of the revert set at the
+// flat memory-file offsets the dirty bitmaps are indexed in.
+type revertSink interface {
+	WriteAt(b []byte, off int64) error
+}
+
+// fileSink writes revert content into the sparse memory file Firecracker
+// reads back during the rollback.
+type fileSink struct{ f *os.File }
+
+func (s *fileSink) WriteAt(b []byte, off int64) error {
+	if _, err := s.f.WriteAt(b, off); err != nil {
+		return fmt.Errorf("failed to write revert content at offset %d: %w", off, err)
+	}
+
+	return nil
+}
+
+// writeRevertMemFile writes the revert set into a sparse file at path,
+// sized to the full guest memory (the rollback endpoint validates the
+// length).
+func writeRevertMemFile(ctx context.Context, path string, revert *dirtyBitmap, chain []*Entry, chainBitmaps []*dirtyBitmap, baseDev StartMemSource, st *matStats) (e error) {
 	out, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o644)
 	if err != nil {
 		return fmt.Errorf("failed to create revert memory file: %w", err)
@@ -700,15 +854,80 @@ func writeRevertMem(ctx context.Context, path string, revert *dirtyBitmap, chain
 		return fmt.Errorf("failed to size revert memory file: %w", err)
 	}
 
-	diffFiles := make(map[int]*os.File)
-	defer func() {
-		for _, f := range diffFiles {
-			f.Close()
-		}
-	}()
+	return writeRevertMem(ctx, &fileSink{f: out}, revert, chain, chainBitmaps, baseDev, st)
+}
 
-	// resolve returns the chain index providing a page's target-moment
-	// content, or -1 for the start memory source.
+// writeRevertMem writes the target-moment content of every page set in
+// revert through the sink: the set is scanned into copy units a word at a
+// time, the sources those units read are opened once, and the copy itself
+// runs on one goroutine — or spread over revertWorkers when the set is
+// large. Workers always join before it returns: a caller deciding whether
+// guest memory was torn must know that nothing is still in flight.
+func writeRevertMem(ctx context.Context, sink revertSink, revert *dirtyBitmap, chain []*Entry, chainBitmaps []*dirtyBitmap, baseDev StartMemSource, st *matStats) error {
+	units := scanCopyPlan(revert, chainBitmaps)
+
+	srcs, err := openCopySources(units, chain, baseDev)
+	if err != nil {
+		return err
+	}
+	defer srcs.Close()
+
+	c := revertCopier{
+		srcs:     srcs,
+		sink:     sink,
+		pageSize: revert.pageSize,
+		memSize:  int64(revert.numPages * revert.pageSize),
+	}
+
+	totalPages := 0
+	for _, u := range units {
+		totalPages += int(u.pages)
+	}
+
+	if len(units) > 1 && uint64(totalPages)*revert.pageSize >= revertParallelBytes {
+		return c.moveParallel(ctx, units, st)
+	}
+
+	c.buf = make([]byte, int(revertExtentPages)*int(revert.pageSize))
+
+	return c.moveUnits(ctx, units, st)
+}
+
+// revertExtentPages caps how many pages one copy unit holds: units are the
+// granularity of batching and of parallelism, and a worker's buffer is one
+// unit's worst case.
+const revertExtentPages = 1024
+
+// revertBatchPieces caps how many units one batched write carries. A real
+// revert set's scattered half — page tables, daemon pages, slab — arrives
+// as thousands of single pages; a vectorized sink moves a batch in one
+// syscall where a page-at-a-time writer would pay two.
+const revertBatchPieces = 64
+
+// revertWorkers is how many goroutines a large revert set spreads over.
+// The copy is memory-bandwidth work and the units have no ordering among
+// them, so parallel workers translate almost directly into wall time.
+const revertWorkers = 4
+
+// revertParallelBytes is the copy size above which workers pay for their
+// own buffers; below it one goroutine moves the whole plan.
+const revertParallelBytes = 8 << 20
+
+// copyUnit is one piece of the copy plan: a run of consecutive revert
+// pages, resolved from one source, small enough for one read and one
+// write. src is a chain index, or -1 for the start memory source.
+type copyUnit struct {
+	startPage uint64
+	pages     uint64
+	src       int
+}
+
+// scanCopyPlan resolves the revert set into copy units, walking the bitmap
+// a word at a time — a clear word skips sixty-four pages at a stride, which
+// matters when the set is a few thousand scattered pages in half a million.
+// Runs break where the set does or the source changes; long runs split at
+// revertExtentPages so one unit stays one read and one write.
+func scanCopyPlan(revert *dirtyBitmap, chainBitmaps []*dirtyBitmap) []copyUnit {
 	resolve := func(page uint64) int {
 		for i, bm := range chainBitmaps {
 			if bm.contains(page) {
@@ -719,84 +938,284 @@ func writeRevertMem(ctx context.Context, path string, revert *dirtyBitmap, chain
 		return -1
 	}
 
-	buf := make([]byte, revertExtentPages*pageSize)
+	var units []copyUnit
 
-	memSize := int64(revert.numPages * pageSize)
-
-	copyExtent := func(startPage uint64, endPage uint64, src int) error {
-		var readAt func(b []byte, off int64) (int, error)
-		if src < 0 {
-			readAt = func(b []byte, off int64) (int, error) {
-				return readAlignedFromBase(ctx, baseDev, b, off, memSize)
-			}
-		} else {
-			f, ok := diffFiles[src]
-			if !ok {
-				var err error
-				f, err = os.Open(chain[src].MemDiff)
-				if err != nil {
-					return fmt.Errorf("failed to open diff of checkpoint %s: %w", chain[src].ID, err)
-				}
-				diffFiles[src] = f
-			}
-			readAt = f.ReadAt
-		}
-
-		for page := startPage; page < endPage; page += revertExtentPages {
-			pages := min(endPage-page, revertExtentPages)
-			b := buf[:pages*pageSize]
-			off := int64(page * pageSize)
-
-			// A diff file's data at these offsets is present by construction
-			// (the page is in its bitmap). A short read can only mean the
-			// file ends early; the bytes past it are zeros, and the buffer
-			// is reused, so its tail must be cleared explicitly.
-			n, err := readAt(b, off)
-			if err != nil && err != io.EOF {
-				return fmt.Errorf("failed to read revert content at offset %d: %w", off, err)
-			}
-			clear(b[n:])
-
-			if _, err := out.WriteAt(b, off); err != nil {
-				return fmt.Errorf("failed to write revert content at offset %d: %w", off, err)
-			}
-		}
-
-		return nil
-	}
-
-	var runStart uint64
-	runSrc := 0
+	runStart, runPages, runSrc := uint64(0), uint64(0), 0
 	inRun := false
 
-	for page := uint64(0); page < revert.numPages; page++ {
-		if !revert.contains(page) {
+	closeRun := func() {
+		units = append(units, copyUnit{startPage: runStart, pages: runPages, src: runSrc})
+		inRun = false
+	}
+
+	for w, word := range revert.words {
+		if word == 0 {
 			if inRun {
-				if err := copyExtent(runStart, page, runSrc); err != nil {
-					return err
+				closeRun()
+			}
+
+			continue
+		}
+
+		base := uint64(w) * 64
+		limit := min(uint64(64), revert.numPages-base)
+		for i := uint64(0); i < limit; i++ {
+			if word&(1<<i) == 0 {
+				if inRun {
+					closeRun()
 				}
-				inRun = false
+
+				continue
 			}
 
-			continue
-		}
-
-		src := resolve(page)
-		if inRun && src == runSrc {
-			continue
-		}
-
-		if inRun {
-			if err := copyExtent(runStart, page, runSrc); err != nil {
-				return err
+			page := base + i
+			src := resolve(page)
+			switch {
+			case !inRun:
+				runStart, runPages, runSrc, inRun = page, 1, src, true
+			case src != runSrc || runPages >= revertExtentPages:
+				closeRun()
+				runStart, runPages, runSrc, inRun = page, 1, src, true
+			default:
+				runPages++
 			}
 		}
-
-		runStart, runSrc, inRun = page, src, true
 	}
 
 	if inRun {
-		if err := copyExtent(runStart, revert.numPages, runSrc); err != nil {
+		closeRun()
+	}
+
+	return units
+}
+
+// copySources is the read side of a copy plan: the chain's diff files,
+// opened once for the sources the plan actually reads, plus the start
+// memory source. os.File.ReadAt is pread and the start source is
+// lock-guarded on its side, so any number of workers can share one.
+type copySources struct {
+	diffFiles map[int]*os.File
+	baseDev   StartMemSource
+}
+
+func openCopySources(units []copyUnit, chain []*Entry, baseDev StartMemSource) (*copySources, error) {
+	srcs := map[int]bool{}
+	for _, u := range units {
+		if u.src >= 0 {
+			srcs[u.src] = true
+		}
+	}
+
+	cs := &copySources{diffFiles: make(map[int]*os.File, len(srcs)), baseDev: baseDev}
+	for src := range srcs {
+		f, err := os.Open(chain[src].MemDiff)
+		if err != nil {
+			for _, opened := range cs.diffFiles {
+				opened.Close()
+			}
+
+			return nil, fmt.Errorf("failed to open diff of checkpoint %s: %w", chain[src].ID, err)
+		}
+
+		cs.diffFiles[src] = f
+	}
+
+	return cs, nil
+}
+
+func (cs *copySources) Close() {
+	for _, f := range cs.diffFiles {
+		f.Close()
+	}
+}
+
+// revertCopier moves copy units into a sink. One instance belongs to one
+// goroutine: the buffer and the batch slices are not shared. The sources
+// and the sink are, and both are safe for that (positional pread, pwrite,
+// process_vm_writev).
+type revertCopier struct {
+	srcs     *copySources
+	sink     revertSink
+	buf      []byte
+	pageSize uint64
+	memSize  int64
+}
+
+// vecSink is a sink that can move many scattered pieces in one syscall.
+type vecSink interface {
+	WriteVec(pieces [][]byte, offs []int64) error
+}
+
+// moveUnits reads each unit's pages from its source and writes them,
+// batching the writes: pieces accumulate in the buffer until the batch is
+// full or the buffer is, then go out together — one WriteVec for sinks
+// that vectorize, one WriteAt per piece otherwise.
+func (c *revertCopier) moveUnits(ctx context.Context, units []copyUnit, st *matStats) error {
+	pieces := make([][]byte, 0, revertBatchPieces)
+	offs := make([]int64, 0, revertBatchPieces)
+
+	flush := func() error {
+		if len(pieces) == 0 {
+			return nil
+		}
+
+		writeStart := time.Now()
+
+		var err error
+		if vs, ok := c.sink.(vecSink); ok {
+			err = vs.WriteVec(pieces, offs)
+			if st != nil {
+				st.writeCalls++
+			}
+		} else {
+			for i := range pieces {
+				if st != nil {
+					st.writeCalls++
+				}
+				if err = c.sink.WriteAt(pieces[i], offs[i]); err != nil {
+					break
+				}
+			}
+		}
+
+		if st != nil {
+			st.write += time.Since(writeStart)
+		}
+
+		pieces = pieces[:0]
+		offs = offs[:0]
+
+		return err
+	}
+
+	pos := 0
+	for _, u := range units {
+		n := int(u.pages) * int(c.pageSize)
+		off := int64(u.startPage * c.pageSize)
+
+		if pos+n > len(c.buf) {
+			if err := flush(); err != nil {
+				return err
+			}
+
+			pos = 0
+		}
+
+		b := c.buf[pos : pos+n]
+		pos += n
+
+		// A diff file's data at these offsets is present by construction
+		// (the page is in its bitmap). A short read can only mean the file
+		// ends early; the bytes past it are zeros, and the buffer is
+		// reused, so the tail must be cleared explicitly.
+		readStart := time.Now()
+
+		var (
+			nread int
+			err   error
+		)
+		if u.src < 0 {
+			nread, err = readAlignedFromBase(ctx, c.srcs.baseDev, b, off, c.memSize)
+		} else {
+			nread, err = c.srcs.diffFiles[u.src].ReadAt(b, off)
+		}
+
+		if st != nil {
+			st.read += time.Since(readStart)
+			st.readCalls++
+			if u.src < 0 {
+				st.baseBytes += uint64(n)
+			} else {
+				st.diffBytes += uint64(n)
+			}
+		}
+
+		if err != nil && err != io.EOF {
+			return fmt.Errorf("failed to read revert content at offset %d: %w", off, err)
+		}
+		clear(b[nread:])
+
+		pieces = append(pieces, b)
+		offs = append(offs, off)
+
+		if len(pieces) == revertBatchPieces {
+			if err := flush(); err != nil {
+				return err
+			}
+
+			pos = 0
+		}
+	}
+
+	return flush()
+}
+
+// moveParallel spreads the units over revertWorkers goroutines, split by
+// pages so equal unit counts are not mistaken for equal work, and
+// contiguously so units reading adjacent file offsets stay together. Every
+// worker joins before the first error is returned: with writes possibly in
+// flight, "failed" must still mean "finished failing".
+func (c *revertCopier) moveParallel(ctx context.Context, units []copyUnit, st *matStats) error {
+	total := 0
+	for _, u := range units {
+		total += int(u.pages)
+	}
+
+	workers := min(revertWorkers, len(units))
+
+	var slices [][]copyUnit
+	i, acc := 0, 0
+	for w := 1; w <= workers; w++ {
+		bound := total * w / workers
+		start := i
+
+		for i < len(units) && (acc < bound || w == workers) {
+			acc += int(units[i].pages)
+			i++
+		}
+
+		slices = append(slices, units[start:i])
+	}
+
+	errs := make([]error, len(slices))
+	stats := make([]matStats, len(slices))
+
+	var wg sync.WaitGroup
+	for w := range slices {
+		if len(slices[w]) == 0 {
+			continue
+		}
+
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+
+			// Per-worker copy of the copier: everything shared is
+			// concurrency-safe, everything private gets its own.
+			cp := *c
+			cp.buf = make([]byte, int(revertExtentPages)*int(c.pageSize))
+
+			errs[w] = cp.moveUnits(ctx, slices[w], &stats[w])
+		}(w)
+	}
+	wg.Wait()
+
+	// Parallel reads and writes overlap, so their summed durations say
+	// aggregate busy time, not wall time; the copy total measured around
+	// this call is the wall.
+	for w := range stats {
+		if st != nil {
+			st.read += stats[w].read
+			st.write += stats[w].write
+			st.readCalls += stats[w].readCalls
+			st.writeCalls += stats[w].writeCalls
+			st.diffBytes += stats[w].diffBytes
+			st.baseBytes += stats[w].baseBytes
+		}
+	}
+
+	for _, err := range errs {
+		if err != nil {
 			return err
 		}
 	}

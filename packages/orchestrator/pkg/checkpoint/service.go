@@ -19,6 +19,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/fc"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 )
 
@@ -397,6 +398,26 @@ func (s *Service) failCreate(ctx context.Context, entry *Entry, memMode string, 
 // scenarios a rebuild would serve (a dead process, a torn VM) are explicitly
 // outside what checkpoint restore promises and belong to e2b's own snapshot
 // machinery.
+// directRevertMem switches the rollback's memory half to direct writes: the
+// orchestrator writes the revert set straight into the live Firecracker
+// process's guest memory (process_vm_writev over /memory/mappings) instead
+// of staging a memory file Firecracker reads back, and asks Firecracker to
+// roll back without a memory file. Requires the paired Firecracker — one
+// that accepts a rollback request without mem_file_path; with an older
+// binary every restore fails loudly rather than degrading.
+//
+// directRevertMemEnabled takes the repo's boolean spellings ("1", "true"),
+// like fullRootEnabled takes CHECKPOINT_FULL_ROOT's. Unlike that one it
+// defaults off: the paired Firecracker is a requirement, not a default.
+func directRevertMemEnabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("E2B_DIRECT_REVERT_MEM"))) {
+	case "1", "true":
+		return true
+	}
+
+	return false
+}
+
 func (s *Service) restore(w http.ResponseWriter, r *http.Request, sbx *sandbox.Sandbox, stats *callStats) error {
 	// Same as create: a restore must not be abandoned mid-flight because the
 	// client gave up.
@@ -436,8 +457,15 @@ func (s *Service) restore(w http.ResponseWriter, r *http.Request, sbx *sandbox.S
 	}
 
 	rollbackStart := time.Now()
-	err = sbx.RollbackInPlace(ctx, entry.Snapfile, func(liveBitmapPath string) (string, string, func(), error) {
-		return s.store.MaterializeRevert(ctx, sandboxID, entry.ID, liveBitmapPath, baseDev)
+	err = sbx.RollbackInPlace(ctx, entry.Snapfile, func(ctx context.Context, fcProc *fc.Process, liveBitmapPath string) (string, string, func(), error) {
+		// The ctx here is the rollback's own: past the pause, decoupled
+		// from the request's cancellation, so a client timeout cannot
+		// abort a guest-memory write mid-flight.
+		if directRevertMemEnabled() {
+			return s.store.MaterializeRevertDirect(ctx, sandboxID, entry.ID, liveBitmapPath, baseDev, fcProc, timings)
+		}
+
+		return s.store.MaterializeRevert(ctx, sandboxID, entry.ID, liveBitmapPath, baseDev, timings)
 	}, layers, timings)
 	timings.Mark("rollback_in_place", rollbackStart)
 	if err != nil {

@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -131,6 +132,13 @@ type Process struct {
 	startOutput outputTail
 
 	client *apiClient
+
+	// memMappings caches the process's guest-memory layout for
+	// NewGuestMemWriter: Firecracker maps guest memory at boot and never
+	// remaps it while the process lives, so the first answer stays the
+	// answer and rollback need not spend a round trip re-asking for it.
+	memMappingsMu sync.Mutex
+	memMappings   []GuestRegionUffdMapping
 
 	// balloonAccum is the cumulative virtio-balloon snapshot summed by the
 	// metrics-reader goroutine (FC's SharedIncMetric resets per flush).
