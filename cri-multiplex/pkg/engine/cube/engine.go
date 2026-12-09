@@ -611,9 +611,9 @@ func (e *Engine) dropExpiredStopped() {
 }
 
 func coldSpecFromAnnotations(annotations map[string]string) (coldSpec, error) {
-	templateID := strings.TrimSpace(annotations[annTemplateID])
+	templateID := firstAnnotation(annotations, annTemplateID, "sandbox.cri/template")
 	if templateID == "" {
-		return coldSpec{}, status.Error(codes.InvalidArgument, "cube.dev/template-id is required")
+		return coldSpec{}, status.Error(codes.InvalidArgument, "cube.dev/template-id or sandbox.cri/template is required")
 	}
 	if strings.HasPrefix(templateID, "csnap-") {
 		return coldSpec{}, status.Errorf(codes.InvalidArgument,
@@ -622,17 +622,28 @@ func coldSpecFromAnnotations(annotations map[string]string) (coldSpec, error) {
 	if !strings.HasPrefix(templateID, "tpl-") && !strings.HasPrefix(templateID, "snap-") {
 		return coldSpec{}, status.Errorf(codes.InvalidArgument, "template id %q must start with tpl- or snap-", templateID)
 	}
-	cpu := strings.TrimSpace(annotations[annVCPU])
+	cpu := firstAnnotation(annotations, annVCPU, "sandbox.cri/vcpu")
 	if cpu == "" {
-		return coldSpec{}, status.Error(codes.InvalidArgument, "cube.dev/vcpu is required")
+		return coldSpec{}, status.Error(codes.InvalidArgument, "cube.dev/vcpu or sandbox.cri/vcpu is required")
 	}
-	mem, err := memoryQuantity(annotations[annRAMMB], "cube.dev/ram-mb")
+	memKey := annRAMMB
+	memRaw := strings.TrimSpace(annotations[annRAMMB])
+	if memRaw == "" {
+		memKey = "sandbox.cri/memory-mb"
+		memRaw = strings.TrimSpace(annotations[memKey])
+	}
+	mem, err := memoryQuantity(memRaw, memKey)
 	if err != nil {
 		return coldSpec{}, err
 	}
 	disk := defaultDiskLimit
-	if raw := strings.TrimSpace(annotations[annDiskMB]); raw != "" {
-		disk, err = memoryQuantity(raw, "cube.dev/disk-mb")
+	diskRaw := firstAnnotation(annotations, annDiskMB, "sandbox.cri/disk-mb")
+	if diskRaw != "" {
+		diskKey := annDiskMB
+		if strings.TrimSpace(annotations[annDiskMB]) == "" {
+			diskKey = "sandbox.cri/disk-mb"
+		}
+		disk, err = memoryQuantity(diskRaw, diskKey)
 		if err != nil {
 			return coldSpec{}, err
 		}
@@ -695,6 +706,15 @@ func memoryQuantity(raw, key string) (string, error) {
 		return raw + "Mi", nil
 	}
 	return raw, nil
+}
+
+func firstAnnotation(annotations map[string]string, keys ...string) string {
+	for _, key := range keys {
+		if value := strings.TrimSpace(annotations[key]); value != "" {
+			return value
+		}
+	}
+	return ""
 }
 
 func (e *Engine) begin(id string) (*CubePodState, error) {

@@ -448,7 +448,7 @@ func TestAdmitPod_AndroidRuntimeClassInjectsNothing(t *testing.T) {
 	}
 }
 
-func TestAdmitPod_AnnotationsNeverSelectProvider(t *testing.T) {
+func TestAdmitPod_UnrelatedAnnotationsStillDefaultToE2B(t *testing.T) {
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "pod-1", Namespace: "default",
@@ -457,7 +457,7 @@ func TestAdmitPod_AnnotationsNeverSelectProvider(t *testing.T) {
 	}
 	resp := admitPod(newPodReview(admissionv1.Create, pod), newFakeMatcher(t, "e2b", "cube"))
 	patches := decodePatches(t, resp)
-	// 注解不参与选路：没有 runtimeClass 时回落到默认 e2b。
+	// 无关注解不参与选路：没有 runtimeClass / sandbox.cri/backend 时回落到默认 e2b。
 	if !patchExists(patches, podRuntimeClassNamePath) {
 		t.Fatalf("runtimeClass patch missing: %+v", patches)
 	}
@@ -469,6 +469,35 @@ func TestAdmitPod_AnnotationsNeverSelectProvider(t *testing.T) {
 	annotations := patchedAnnotations(t, podAnnotationsPath, patches)
 	if annotations["e2b.dev/template-id"] != "provider-template" {
 		t.Fatalf("annotations = %v, want e2b provider template injected", annotations)
+	}
+}
+
+func TestAdmitPod_BackendAnnotationSelectsProvider(t *testing.T) {
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "pod-1", Namespace: "default",
+			Annotations: map[string]string{provider.AnnBackend: "cube"},
+		},
+	}
+	resp := admitPod(newPodReview(admissionv1.Create, pod), newFakeMatcher(t, "e2b", "cube"))
+	patches := decodePatches(t, resp)
+	for _, p := range patches {
+		if p.Path == podRuntimeClassNamePath && p.Value != "cube" {
+			t.Fatalf("runtimeClass value = %v, want cube from sandbox.cri/backend", p.Value)
+		}
+	}
+}
+
+func TestAdmitPod_UnmatchedBackendPassesThrough(t *testing.T) {
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "pod-1", Namespace: "default",
+			Annotations: map[string]string{provider.AnnBackend: "Cube"},
+		},
+	}
+	resp := admitPod(newPodReview(admissionv1.Create, pod), newFakeMatcher(t, "e2b", "cube"))
+	if !resp.Allowed || len(resp.Patch) != 0 {
+		t.Fatalf("Allowed=%v patch=%s, want pass-through without e2b default", resp.Allowed, resp.Patch)
 	}
 }
 

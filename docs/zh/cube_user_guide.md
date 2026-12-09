@@ -788,7 +788,7 @@ metadata:
     cube.dev/disk-mb: "1G"
     # 另须附录 C：image、command/args、rootfs、spec_fingerprint …
 spec:
-  runtimeClassName: cube   # 勿省略，否则 webhook 可能默认选 e2b
+  runtimeClassName: cube   # 也可只写 sandbox.cri/backend: cube；都没有时 webhook 才默认 e2b
   containers:
     - name: pause
       image: registry.k8s.io/pause:3.9
@@ -1073,15 +1073,17 @@ sudo /opt/e2b-infra/k8s-deploy.sh cri-multiplex-uninstall
 | `cube.dev/template-id` | 模板 ID（`tpl-…`） |
 | `cube.dev/vcpu` | vCPU |
 | `cube.dev/ram-mb` | 内存 MB |
-| `cube.dev/disk-mb` | 可写层大小。webhook 缺省时从模板 `writable_layer_size` 或 volume `size_limit` 补齐，须与模板一致 |
-| `cube.dev/image` | 镜像引用 |
+| `cube.dev/disk-mb` | 可写层大小。webhook 缺省时从模板补齐；**须与模板完全相等**，不能按 Pod 调大/调小 |
+| `cube.dev/ram-mb` / `cube.dev/vcpu` | 同 disk，须与模板完全相等；webhook 在准入阶段校验 |
+| `cube.dev/image` | 镜像引用（附录 C，用户必填；缺省时 webhook 拒绝） |
 | `cube.dev/image-storage-media` | 存储介质字段 |
 | `cube.dev/container-name` | 容器名 |
 | `cube.dev/volume-name` | 卷名 |
-| `cube.dev/command` / `cube.dev/args` | JSON 数组字符串 |
-| `cube.master.rootfs.*` | rootfs / writable layer 等 |
+| `cube.dev/command` / `cube.dev/args` | JSON 数组字符串（至少填其一） |
+| `cube.master.rootfs.*` | rootfs / writable layer 等（附录 C，至少一项） |
 | `cube.master.template.spec_fingerprint` | 规格指纹 |
 | `cube.master.appsnapshot.version` | 引擎 Create 时固定写入 `v2` |
-| `sandbox.cri/backend` | CubeProvider 不注入此注解 |
+| `sandbox.cri/backend` | Provider 会注入 `cube`；无 runtimeClass 时可用于选路 |
+| `sandbox.cri/template` | 公共模板键；Engine 在缺少 `cube.dev/template-id` 时回退读取 |
 
 `e2b.dev/template-id`、`e2b.dev/build-id` 仍是 agent 占位。`e2b.dev/team-id` 由 webhook 写成 UUID，供 pause 使用，不是随意占位。路由仍靠 `RuntimeHandler=cube` 与 `cube.dev/*`。

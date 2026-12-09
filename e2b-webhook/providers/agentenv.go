@@ -66,7 +66,11 @@ func (p *AgentENVProvider) Resolve(ctx context.Context, req provider.Request) (*
 		return nil, fmt.Errorf("resolved template ID must be 1..%d bytes", agentENVTemplateRefMaxLen)
 	}
 
-	result := &provider.Result{RuntimeClass: agentENVProviderName}
+	result := &provider.Result{
+		RuntimeClass: agentENVProviderName,
+		Annotations:  provider.Unified(agentENVProviderName, "", canonicalID),
+	}
+	result.Annotations[agentENVAdmittedTemplate] = canonicalID
 	if req.PodSpec == nil {
 		return result, nil
 	}
@@ -78,7 +82,6 @@ func (p *AgentENVProvider) Resolve(ctx context.Context, req provider.Request) (*
 		return nil, err
 	}
 	result.PodResources = resources
-	result.Annotations = map[string]string{agentENVAdmittedTemplate: canonicalID}
 	return result, nil
 }
 

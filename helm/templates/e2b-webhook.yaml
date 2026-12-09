@@ -163,15 +163,21 @@ webhooks:
         - key: kubernetes.io/metadata.name
           operator: NotIn
           values: ["kube-system", "kube-public", "kube-node-lease", "e2b"]
-    # spotbox label（E2B）或显式 runtimeClass（cube / 可选 agentenv）；避免拦截普通 Pod
+    # spotbox label（E2B）、显式 runtimeClass，或 sandbox.cri/backend（cube / 可选 agentenv）
     matchConditions:
       - name: sandbox-pod
         expression: >-
           (has(object.metadata.labels) &&
            'batch-sandbox.sandbox.opensandbox.io/pod-index' in object.metadata.labels) ||
-          (has(object.spec.runtimeClassName) && object.spec.runtimeClassName == 'cube')
+          (has(object.spec.runtimeClassName) && object.spec.runtimeClassName == 'cube') ||
+          (has(object.metadata.annotations) &&
+           'sandbox.cri/backend' in object.metadata.annotations &&
+           object.metadata.annotations['sandbox.cri/backend'] == 'cube')
           {{- if $agentenvApiURL }} ||
-          (has(object.spec.runtimeClassName) && object.spec.runtimeClassName == 'agentenv')
+          (has(object.spec.runtimeClassName) && object.spec.runtimeClassName == 'agentenv') ||
+          (has(object.metadata.annotations) &&
+           'sandbox.cri/backend' in object.metadata.annotations &&
+           object.metadata.annotations['sandbox.cri/backend'] == 'agentenv')
           {{- end }}
   - name: batchsandbox.e2b-webhook.e2b.dev
     admissionReviewVersions: ["v1"]
