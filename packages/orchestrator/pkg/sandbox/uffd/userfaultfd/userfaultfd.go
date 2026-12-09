@@ -248,21 +248,13 @@ const (
 )
 
 // NewUserfaultfdFromFd creates a new userfaultfd instance. Page size is
-// taken from the FC-registered regions; all regions must agree. generation is
+// taken from the VMM-registered regions; all regions must agree. generation is
 // the snapshot's pause/resume cycle count (Metadata.Generation), used only to
 // tag this instance's metrics.
 func NewUserfaultfdFromFd(fd uintptr, src PageReader, m *memory.Mapping, generation uint64, logger logger.Logger) (*Userfaultfd, error) {
-	if len(m.Regions) == 0 {
-		return nil, errors.New("memory mapping has no regions")
-	}
-	pageSize := m.Regions[0].PageSize
-	if pageSize != header.PageSize && pageSize != header.HugepageSize {
-		return nil, fmt.Errorf("unsupported page size: %d", pageSize)
-	}
-	for _, r := range m.Regions[1:] {
-		if r.PageSize != pageSize {
-			return nil, fmt.Errorf("region page size mismatch: %d != %d for region %d", r.PageSize, pageSize, r.BaseHostVirtAddr)
-		}
+	pageSize, err := mappingPageSize(src, m, uintptr(block.PAGE_SIZE))
+	if err != nil {
+		return nil, err
 	}
 
 	var wakeupPipe [2]int
@@ -285,6 +277,33 @@ func NewUserfaultfdFromFd(fd uintptr, src PageReader, m *memory.Mapping, generat
 	u.wgWP.SetLimit(maxWPResolvesInProgress)
 
 	return u, nil
+}
+
+func mappingPageSize(src PageReader, m *memory.Mapping, hostPageSize uintptr) (uintptr, error) {
+	if len(m.Regions) == 0 {
+		return 0, errors.New("memory mapping has no regions")
+	}
+
+	pageSize := m.Regions[0].PageSize
+	isHostPage := pageSize == hostPageSize && pageSize != header.PageSize && pageSize != header.HugepageSize
+	if pageSize != header.PageSize && pageSize != header.HugepageSize && !isHostPage {
+		return 0, fmt.Errorf("unsupported page size: %d", pageSize)
+	}
+	if isHostPage {
+		if snapshot, ok := src.(interface{ BlockSize() int64 }); !ok || snapshot.BlockSize() != int64(pageSize) {
+			return 0, fmt.Errorf("host page size %d UFFD mappings require matching snapshot blocks", pageSize)
+		}
+	}
+	for _, r := range m.Regions {
+		if r.PageSize != pageSize {
+			return 0, fmt.Errorf("region page size mismatch: %d != %d for region %d", r.PageSize, pageSize, r.BaseHostVirtAddr)
+		}
+		if isHostPage && (r.BaseHostVirtAddr%pageSize != 0 || r.Offset%pageSize != 0 || r.Size%pageSize != 0) {
+			return 0, fmt.Errorf("memory region at %#x with size %d and offset %d is not aligned to page size %d", r.BaseHostVirtAddr, r.Size, r.Offset, pageSize)
+		}
+	}
+
+	return pageSize, nil
 }
 
 // Logger returns this handler's logger, already tagged with the sandbox ID.
