@@ -41,12 +41,12 @@ func TestWaitChecksExistingFileRightAway(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	start := time.Now()
-	if err := Wait(context.Background(), path); err != nil {
+	// An existing socket is found before any wait, even with the context
+	// already done.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := Wait(ctx, path); err != nil {
 		t.Fatalf("Wait() = %v, want nil", err)
-	}
-	if elapsed := time.Since(start); elapsed >= waitInterval {
-		t.Fatalf("Wait() took %v for an existing file, want less than %v", elapsed, waitInterval)
 	}
 }
 

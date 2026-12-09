@@ -1,6 +1,8 @@
 package network
 
 import (
+	"errors"
+	"fmt"
 	"net"
 	"os"
 	"runtime"
@@ -131,8 +133,7 @@ func TestExternalNetNSRulesNft(t *testing.T) {
 	require.NoError(t, err)
 	defer origin.Close()
 
-	testNS, err := netns.New()
-	require.NoError(t, err)
+	testNS := newTestNetNS(t)
 	defer func() {
 		require.NoError(t, netns.Set(origin))
 		testNS.Close()
@@ -189,6 +190,103 @@ func TestExternalNetNSRulesNft(t *testing.T) {
 	}
 }
 
+// newTestNetNS moves the locked thread into a new network namespace. Root in a
+// container without CAP_SYS_ADMIN cannot create one, so the test is skipped.
+func newTestNetNS(t *testing.T) netns.NsHandle {
+	t.Helper()
+
+	ns, err := netns.New()
+	if errors.Is(err, os.ErrPermission) {
+		t.Skipf("cannot create a network namespace here: %v", err)
+	}
+	require.NoError(t, err)
+
+	return ns
+}
+
+// TestExternalNetNSRulesForwardDrop covers a netns whose iptables FORWARD
+// chain has a DROP policy: an accept in the slot's own forward base chain would
+// not let the packets through, so the forward accepts go into that FORWARD
+// chain, the NAT rules stay in nftables, and removing the network deletes both.
+func TestExternalNetNSRulesForwardDrop(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("needs root")
+	}
+
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	origin, err := netns.Get()
+	require.NoError(t, err)
+	defer origin.Close()
+
+	testNS := newTestNetNS(t)
+	defer func() {
+		require.NoError(t, netns.Set(origin))
+		testNS.Close()
+	}()
+
+	tables, err := iptables.New()
+	if err != nil {
+		t.Skipf("iptables unavailable: %v", err)
+	}
+	require.NoError(t, tables.ChangePolicy("filter", "FORWARD", "DROP"))
+
+	slot, err := NewExternalNetNSSlot("fwd", &orchestrator.SandboxRuntimeNetworkConfig{
+		Mode:      orchestrator.SandboxRuntimeNetworkConfig_CNI_EXTERNAL_NETNS,
+		NetnsPath: "/proc/thread-self/ns/net",
+		IfName:    "eth0",
+		PodIp:     "10.233.71.161",
+	}, Config{OrchestratorInSandboxIPAddress: "192.0.2.1"})
+	require.NoError(t, err)
+	require.NoError(t, slot.InitializeFirewall())
+
+	require.NoError(t, slot.applyExternalNetNSRulesNft())
+	assert.True(t, slot.extNetNSRulesNft)
+	assert.True(t, slot.extNetNSForwardIptables)
+
+	conn, err := nftables.New()
+	require.NoError(t, err)
+	chains, err := conn.ListChainsOfTableFamily(nftables.TableFamilyIPv4)
+	require.NoError(t, err)
+	var natChains []string
+	for _, c := range chains {
+		if c.Table.Name == externalNetNSNftTable {
+			natChains = append(natChains, c.Name)
+		}
+	}
+	assert.ElementsMatch(t, []string{"prerouting", "postrouting"}, natChains)
+
+	accepts := func() []string {
+		rules, err := tables.List("filter", "FORWARD")
+		require.NoError(t, err)
+		var out []string
+		for _, r := range rules {
+			if strings.HasSuffix(r, "-j ACCEPT") {
+				out = append(out, r)
+			}
+		}
+
+		return out
+	}
+	var want []string
+	for _, p := range slot.externalNetNSForwardPairs() {
+		want = append(want, fmt.Sprintf("-A FORWARD -i %s -o %s -j ACCEPT", p[0], p[1]))
+	}
+	assert.ElementsMatch(t, want, accepts())
+
+	// No taps were created here; only the rules are removed.
+	slot.extNetNSPrepared = true
+	require.NoError(t, slot.RemoveExternalNetNSNetwork())
+	assert.False(t, slot.extNetNSForwardIptables)
+	assert.Empty(t, accepts())
+	nftTables, err := conn.ListTablesOfFamily(nftables.TableFamilyIPv4)
+	require.NoError(t, err)
+	for _, tb := range nftTables {
+		assert.NotEqual(t, externalNetNSNftTable, tb.Name)
+	}
+}
+
 // TestExternalNetNSPrepared checks the detection of a netns prepared by the
 // CRI netns pool in a throwaway network namespace.
 func TestExternalNetNSPrepared(t *testing.T) {
@@ -203,8 +301,7 @@ func TestExternalNetNSPrepared(t *testing.T) {
 	require.NoError(t, err)
 	defer origin.Close()
 
-	testNS, err := netns.New()
-	require.NoError(t, err)
+	testNS := newTestNetNS(t)
 	defer func() {
 		require.NoError(t, netns.Set(origin))
 		testNS.Close()

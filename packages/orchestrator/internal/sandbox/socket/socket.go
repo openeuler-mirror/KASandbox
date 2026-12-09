@@ -29,8 +29,12 @@ func Wait(ctx context.Context, socketPath string) error {
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSeconds)*time.Second)
 	defer cancel()
 
+	if _, err := os.Stat(socketPath); err == nil {
+		return nil
+	}
+
 	start := time.Now()
-	timer := time.NewTimer(0)
+	timer := time.NewTimer(fastWaitInterval)
 	defer timer.Stop()
 
 	for {

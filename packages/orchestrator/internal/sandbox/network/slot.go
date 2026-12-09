@@ -86,6 +86,11 @@ type Slot struct {
 	// (applyExternalNetNSRulesNft) rather than iptables-restore.
 	extNetNSRulesNft bool
 
+	// extNetNSForwardIptables records that, next to the nftables NAT rules,
+	// the forward accepts went into the iptables FORWARD chain because the
+	// netns has another forward base chain (applyExternalNetNSRulesNft).
+	extNetNSForwardIptables bool
+
 	// extNetNSPrepared records that the external netns came prepared by the
 	// CRI netns pool (taps, routes, ip_forward), so the taps are left to it.
 	extNetNSPrepared bool
