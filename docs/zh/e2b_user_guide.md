@@ -31,6 +31,7 @@
   - [4.6 组件开关（可选）](#46-组件开关可选)
   - [4.7 Orchestrator 承载方式（可选）](#47-orchestrator-承载方式可选)
   - [4.8 模板存储压缩配置（可选）](#48-模板存储压缩配置可选)
+  - [4.9 关闭大页内存（可选）](#49-关闭大页内存可选)
 - [5. 部署：Nomad 模式（单机）](#5-部署nomad-模式单机)
   - [5.1 下载组件](#51-下载组件)
   - [5.2 安装](#52-安装)
@@ -810,6 +811,117 @@ tr '\0' '\n' < "/proc/${pid}/environ" | grep '^COMPRESS_'
 - 开启压缩并写入压缩对象后，不可将服务回退到不支持压缩的旧版本。
 - 全 0 区域在原始格式下本身不占用存储空间，随机或已压缩数据的压缩率有限，评估压缩效果以常规系统或业务镜像为准。
 - 多节点部署时，`template-manager` 与各 `orchestrator` 节点的压缩配置应保持一致。
+
+### 4.9 关闭大页内存（可选）
+
+宿主机未预留 HugeTLB 大页，或希望使用普通内存页构建模板和运行沙箱时，应在构建模板前关闭大页。本节中的大页指 Firecracker 的 2 MiB HugeTLB 内存，不是透明大页（THP）；关闭 THP 不能代替本节配置。
+
+API 与构建端的编排二进制均需支持 `E2B_USE_HUGE_PAGES`。
+
+#### 4.9.1 配置位置与优先级
+
+| 配置位置 | 作用 | 关闭大页时的处理 |
+|----------|------|----------------|
+| `/opt/e2b-infra/.env` | 部署配置来源 | 将 `E2B_USE_HUGE_PAGES` 明确设为 `false` |
+| API 进程环境 | 决定模板构建请求、沙箱创建请求及 `/sandboxes/transform` 返回的大页参数 | 确认实际注入 `E2B_USE_HUGE_PAGES=false`，重新部署 API |
+| Template Manager 构建进程环境 | 决定构建 VM 和模板内存文件的页大小 | 在所有构建节点同步注入 `E2B_USE_HUGE_PAGES=false`，按承载方式重启或重新部署 |
+| 宿主机大页池 | 预留物理内存，与 VM 是否使用大页分别配置 | 仅关闭 VM 大页时可以保留；如需释放预留内存，按 [4.9.4](#494-可选释放宿主机预留大页) 单独处理 |
+
+优先级与生效范围：
+
+- **进程环境中的有效布尔值优先于 Firecracker 版本判断**：`false` 强制关闭，`true` 强制开启；未设置、留空或非法值则退回版本判断，支持大页的版本（通常为 1.7 及以上）仍可能开启。关闭时使用字面值 `false`，不要写 `off`、`no` 或留空。
+- `.env` 中是固定赋值。部署脚本或 systemd wrapper 加载它时会覆盖同名外部环境变量，因此应直接修改 `.env` 中原有的配置行，而不是只在当前终端执行 `export`。
+- 修改文件不会改变已运行进程的环境；API 和构建端需分别使配置生效。**只修改 API 或只修改构建端都不足以保持模板与沙箱配置一致**。
+- 已运行沙箱、已有模板和内存快照不会自动转换为普通页。切换之后需重新构建模板，不能仅修改请求参数来转换旧模板；直接调用 orchestrator/CRI 接口的客户端也需使用与新模板一致的大页参数。
+
+#### 4.9.2 修改配置并使服务生效
+
+已有部署先停止提交新构建，等待现有构建、运行中的沙箱及后台快照上传完成，再重启相关服务。在部署机器及每个构建节点的 `/opt/e2b-infra/.env` 中修改原有配置行：
+
+```bash
+export E2B_USE_HUGE_PAGES=false
+```
+
+**Kubernetes 部署 API**：随包 `helm/values-template.yaml` 的 `useHugePages` 会传入 API Pod。修改 `.env` 后重新部署，并等待 API 就绪：
+
+```bash
+cd /opt/e2b-infra
+bash deploy.sh --type k8s
+kubectl -n e2b rollout status deployment/api
+```
+
+若直接用 Helm 管理 Chart，也可在持久化的 values 文件中设置 `useHugePages: "false"`，升级同一 release；随后用部署脚本重新生成 values 时仍以 `.env` 为准。关闭内置 API（`ENABLE_API=false`）的部署，需在外部 API 的启动配置中设置同名环境变量。
+
+**systemd 承载构建端（Kubernetes / Nomad 均适用）**：`orchestrator-run.sh` 启动时读取本机 `.env`，在每个构建节点执行：
+
+```bash
+systemctl restart e2b-orchestrator
+systemctl is-active e2b-orchestrator
+```
+
+只重启 API 不会重启此宿主机服务；只重启宿主机服务也不会更新 API 容器的环境。
+
+**Nomad 部署 API 或 raw_exec 构建端**：`deploy.sh` 的渲染变量列表已包含 `E2B_USE_HUGE_PAGES`，`nomad/api.hcl` 和 `nomad/template-manager.hcl` 会将它注入各自的 `task "start"`。修改 `.env` 后重新渲染并提交 Job：
+
+```bash
+cd /opt/e2b-infra
+bash deploy.sh --type nomad
+nomad job status api
+# 仅 ORCHESTRATOR_TYPE=nomad 时检查此 Job
+nomad job status template-manager
+```
+
+`ORCHESTRATOR_TYPE=nomad` 时构建端由 raw_exec Job 承载，重新提交 Job 会更新其环境；`ORCHESTRATOR_TYPE=systemd` 时不提交该 Job，构建端仍需按上文修改本机 `.env` 并重启服务。
+
+在 `rendered/api.hcl` 以及适用时的 `rendered/template-manager.hcl` 中，确认最终为 `E2B_USE_HUGE_PAGES = "false"`，而不是未替换的 `${E2B_USE_HUGE_PAGES}`。不要只编辑 `rendered/` 文件，下次部署会覆盖它们。
+
+#### 4.9.3 重新构建模板
+
+API 与构建端都确认生效后，按 [7.3 构建模板](#73-构建模板) 从原始镜像重新构建模板，并使用新 build 创建沙箱。不要以旧的大页模板为父模板，也不要用旧内存快照恢复来验证普通页模式；旧模板和快照中的内存页布局不会被环境变量重写。
+
+修改配置后发起的 API 沙箱创建和 transform 请求会重新计算大页参数，因此也不能在切换期间继续混用旧大页模板。需要继续运行旧模板的环境应保留原配置，待模板迁移完成后再切换使用入口。
+
+#### 4.9.4 可选：释放宿主机预留大页
+
+`E2B_USE_HUGE_PAGES=false` 只控制 VM 用页方式，**不会释放已经预留的 HugeTLB 大页池**。`init-client.sh` 还会分配大页、生成 `setup-hugepages.sh` 并启用 `e2b-hugepages.service`，`start-client.sh` 也包含独立的大页分配逻辑。
+
+仅当节点上所有使用大页的工作负载都已退出、且不再需要大页池时，在每个节点处理：
+
+1. 停用开机配置服务，并将 `init-client.sh`、适用时的 `start-client.sh` 中大页分配和服务生成段从实际初始化流程中移除或跳过，保留其他初始化步骤。当前这些段不读取 `E2B_USE_HUGE_PAGES`；`build.sh --start` 会调用 `init-client.sh`，重新运行可能再次预留大页或启用服务。
+
+   ```bash
+   systemctl disable --now e2b-hugepages.service
+   ```
+
+2. 检查 `/etc/sysctl.conf`、`/etc/sysctl.d/`、启动参数和节点初始化配置，移除为 E2B 设置的非零大页预留；若配置了多个页大小或 NUMA 节点池，需分别检查。修改内核启动参数中的预留配置后，还需更新引导配置并在维护窗口重启节点，再检查实际值。不要改动其他工作负载需要的配置。
+3. 对默认页大小的大页池，先关闭超额分配，再释放空闲预留页：
+
+   ```bash
+   sysctl -w vm.nr_overcommit_hugepages=0
+   sysctl -w vm.nr_hugepages=0
+   grep -E 'HugePages_(Total|Free|Rsvd|Surp)|Hugepagesize|Hugetlb' /proc/meminfo
+   ```
+
+   以上 `sysctl -w` 只修改当前运行值，持久化取决于前两步；使用中的大页不会被强制释放，`HugePages_Total` 仍非零时需先检查占用。若曾为 E2B 在 `/etc/fstab` 中增加 hugetlbfs 挂载，且已无使用者，可另行取消该挂载；hugetlbfs 挂载本身并不等于预留了大页。
+
+#### 4.9.5 验证
+
+**检查进程环境**，不能只查看 `.env`：
+
+```bash
+# Kubernetes API：应输出 false
+kubectl -n e2b exec deployment/api -c api -- printenv E2B_USE_HUGE_PAGES
+
+# systemd 构建端：应输出 E2B_USE_HUGE_PAGES=false；每个构建节点都需检查
+builder_pid=$(systemctl show -p MainPID --value e2b-orchestrator)
+tr '\0' '\n' < "/proc/${builder_pid}/environ" | grep '^E2B_USE_HUGE_PAGES='
+```
+
+Nomad API 可使用 `nomad alloc exec -task start API_ALLOC_ID printenv E2B_USE_HUGE_PAGES` 检查，`API_ALLOC_ID` 替换为当前运行的 API allocation ID。raw_exec 构建端需在对应节点检查实际进程的 `/proc/PID/environ`。
+
+**验证新模板**：启用了链路追踪时，构建 span 的 `env.huge_pages` 应为 `false`；支持 `/sandboxes/transform` 的 API 可用新模板调用该接口，确认返回的 `sandbox.hugePages` 为 `false`。该接口只反映 API 计算出的参数，还需从新模板实际创建沙箱，确认成功且没有大页分配错误。
+
+若没有释放宿主机大页池，`HugePages_Total` 非零并不代表 VM 仍使用大页；反过来，池为空也不代表 API 或构建端已关闭大页。以进程配置、新模板构建结果和实际创建结果共同确认。
 
 ---
 
@@ -2541,6 +2653,12 @@ kubectl get svc ingress-nginx-controller -n ingress-nginx
 | `COMPRESS_ENABLED` | 是否开启模板与快照存储压缩（`true` / `false`） | `false` |
 | `COMPRESS_TYPE` | 压缩算法（`lz4` / `zstd`，区分大小写） | `lz4` |
 | `COMPRESS_LEVEL` | 压缩档位（整数；仅 `zstd` 生效，必须显式设为 `1`–`4`） | `2`（`.env` 预置） |
+
+**大页内存**（见 [4.9 关闭大页内存（可选）](#49-关闭大页内存可选)）
+
+| 变量 | 说明 | 默认值 |
+|------|------|--------|
+| `E2B_USE_HUGE_PAGES` | 有效布尔值覆盖 Firecracker 版本判断；关闭时在 API 与构建进程均设置 `false`，旧模板需重建 | 空（按版本判断） |
 
 **组件开关**（见 [4.6 组件开关（可选）](#46-组件开关可选)）
 
