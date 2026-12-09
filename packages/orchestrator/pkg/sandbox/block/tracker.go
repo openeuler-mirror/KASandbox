@@ -109,18 +109,23 @@ func (t *Tracker) MarkInstalled(start, end uint32, state State) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	// Single-page fast path: every fault-path caller passes one page, and
-	// the mask algebra below costs several bitmap allocations per call
-	// under the tracker mutex.
-	if end-start == 1 {
-		switch t.stateOf(start) {
-		case Removed:
-			t.removed.Remove(start)
-			t.bitmapFor(state).Add(start)
-		case NotPresent:
-			t.bitmapFor(state).Add(start)
-		case Dirty, Zero, Clean, numStates:
-			// Installed states are never downgraded.
+	// Small-span fast path: fault and prefault callers pass one host page (1
+	// block on 4 KiB hosts, 16 blocks on 64 KiB hosts with 4 KiB memfile
+	// blocks), and the mask algebra below allocates a fresh roaring.Bitmap per
+	// call under the tracker mutex.
+	const smallInstallSpan = 64
+	if end-start <= smallInstallSpan {
+		target := t.bitmapFor(state)
+		for idx := start; idx < end; idx++ {
+			switch t.stateOf(idx) {
+			case Removed:
+				t.removed.Remove(idx)
+				target.Add(idx)
+			case NotPresent:
+				target.Add(idx)
+			case Dirty, Zero, Clean, numStates:
+				// Installed states are never downgraded.
+			}
 		}
 
 		return

@@ -5,6 +5,7 @@ package userfaultfd
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"sync"
@@ -66,6 +67,13 @@ type testConfig struct {
 	operations    []operation
 	// alwaysWP forces UFFDIO_COPY_MODE_WP on every fault.
 	alwaysWP bool
+	// copySize, when non-zero, overrides the handler's copy unit to emulate
+	// a host page larger than pagesize (e.g. 64 KiB over 4 KiB blocks). The
+	// test mapping is then aligned to copySize, as host pages are.
+	copySize uint64
+	// missingOnly negotiates no write-protect feature and registers MISSING
+	// only, like Firecracker 1.8 on kernels without uffd-wp (4.19, arm64 6.6).
+	missingOnly bool
 	// removeEnabled toggles UFFD_FEATURE_EVENT_REMOVE in configureApi.
 	removeEnabled bool
 	// syncWP registers the uffd WITHOUT WP_ASYNC: writes to armed pages
@@ -334,6 +342,45 @@ func (h *testHandler) executeOperation(ctx context.Context, op operation) error 
 	default:
 		return fmt.Errorf("invalid operation mode: %d", op.mode)
 	}
+}
+
+// faultRead returns a copy of buf, faulting its pages in with pwrite(2), and
+// faultWrite fills buf with data, faulting them in with pread(2). Unlike
+// madvise(MADV_POPULATE_*) this works at any offset within a host page and on
+// Linux 4.19. The goroutine waits in a syscall, so a stop-the-world of the GC
+// does not deadlock with the handler of the fault.
+func faultRead(buf []byte) ([]byte, error) {
+	got := make([]byte, len(buf))
+
+	return got, copyThroughFile(got, buf)
+}
+
+func faultWrite(buf, data []byte) error { return copyThroughFile(buf, data) }
+
+func copyThroughFile(dst, src []byte) error {
+	fd, err := unix.MemfdCreate("fault", unix.MFD_CLOEXEC)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(fd)
+
+	if err := fullIO(unix.Pwrite, fd, src); err != nil {
+		return err
+	}
+
+	return fullIO(unix.Pread, fd, dst)
+}
+
+func fullIO(call func(fd int, p []byte, offset int64) (int, error), fd int, p []byte) error {
+	n, err := call(fd, p, 0)
+	for errors.Is(err, unix.EINTR) {
+		n, err = call(fd, p, 0)
+	}
+	if err == nil && n != len(p) {
+		return fmt.Errorf("short copy: %d of %d bytes", n, len(p))
+	}
+
+	return err
 }
 
 func (h *testHandler) executeRemove(op operation) error {

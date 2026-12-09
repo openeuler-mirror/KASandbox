@@ -116,6 +116,30 @@ func TestTracker(t *testing.T) {
 		assert.Equal(t, NotPresent, s.Get(8), "empty range is a no-op")
 	})
 
+	t.Run("MarkInstalled 64K host page and large span mask path", func(t *testing.T) {
+		t.Parallel()
+
+		// 16-block span (one 64 KiB host page of 4 KiB blocks) hits smallInstallSpan fast path.
+		s16 := NewTracker()
+		s16.SetRange(0, 2, Dirty)
+		s16.SetRange(2, 4, Zero)
+		s16.SetRange(4, 6, Removed)
+		s16.MarkInstalled(0, 16, Clean)
+		assert.True(t, s16.HasRange(0, 2, Dirty))
+		assert.True(t, s16.HasRange(2, 4, Zero))
+		assert.True(t, s16.HasRange(4, 16, Clean))
+
+		// >64-block span exercises the roaring bitmap mask path.
+		sLarge := NewTracker()
+		sLarge.SetRange(0, 10, Dirty)
+		sLarge.SetRange(10, 20, Zero)
+		sLarge.SetRange(20, 30, Removed)
+		sLarge.MarkInstalled(0, 100, Clean)
+		assert.True(t, sLarge.HasRange(0, 10, Dirty))
+		assert.True(t, sLarge.HasRange(10, 20, Zero))
+		assert.True(t, sLarge.HasRange(20, 100, Clean))
+	})
+
 	t.Run("MarkWritten promotion matrix", func(t *testing.T) {
 		t.Parallel()
 
@@ -282,4 +306,15 @@ func TestTracker(t *testing.T) {
 		bmDirty.Add(42)
 		assert.Equal(t, NotPresent, s.Get(42), "mutating export must not leak into tracker")
 	})
+}
+
+//nolint:paralleltest // testing.AllocsPerRun panics if any parallel test is active
+func TestTrackerMarkInstalledNoAllocs(t *testing.T) {
+	s := NewTracker()
+	s.MarkInstalled(0, 16, Clean)
+
+	allocs := testing.AllocsPerRun(100, func() {
+		s.MarkInstalled(16, 32, Clean)
+	})
+	assert.Zero(t, allocs, "16-block MarkInstalled fast path must not allocate")
 }

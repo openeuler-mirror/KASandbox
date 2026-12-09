@@ -92,6 +92,10 @@ func coalesceWPRuns(pages *roaring.Bitmap, ma hostVirtTranslator, pageSize uintp
 // write, so no readout↔arm window exists. No wake flag is involved — there
 // are no waiters to wake.
 func (u *Userfaultfd) ArmWriteProtect(pages *roaring.Bitmap) error {
+	if u.copySize != u.pageSize {
+		return fmt.Errorf("arm write-protect: %w", errWPLargerHostPage)
+	}
+
 	runs, err := coalesceWPRuns(pages, u.ma, u.pageSize)
 	if err != nil {
 		return fmt.Errorf("arm write-protect: %w", err)

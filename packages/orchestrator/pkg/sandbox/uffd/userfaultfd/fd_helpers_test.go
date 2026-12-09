@@ -41,6 +41,26 @@ func configureApi(f Fd, pagesize uint64, removeEnabled, syncWP bool) error {
 		features |= UFFD_FEATURE_EVENT_REMOVE
 	}
 
+	return setApiFeatures(f, features)
+}
+
+// configureApiMissingOnly negotiates the API without any write-protect
+// feature, the way Firecracker 1.8 does on kernels without uffd-wp (Linux
+// 4.19, and openEuler 6.6 on arm64). Pair it with a MISSING-only register.
+func configureApiMissingOnly(f Fd, pagesize uint64, removeEnabled bool) error {
+	var features CULong
+
+	if pagesize == header.HugepageSize {
+		features |= UFFD_FEATURE_MISSING_HUGETLBFS
+	}
+	if removeEnabled {
+		features |= UFFD_FEATURE_EVENT_REMOVE
+	}
+
+	return setApiFeatures(f, features)
+}
+
+func setApiFeatures(f Fd, features CULong) error {
 	api := newUffdioAPI(UFFD_API, features)
 	ret, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uintptr(f), UFFDIO_API, uintptr(unsafe.Pointer(&api)))
 	if errno != 0 {

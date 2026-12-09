@@ -85,15 +85,33 @@ func configureCrossProcessTest(ctx context.Context, t *testing.T, tt testConfig)
 	size, err := data.Size()
 	require.NoError(t, err)
 
-	memoryArea, memoryStart, err := testutils.NewPageMmap(t, uint64(size), tt.pagesize)
-	require.NoError(t, err)
+	var memoryArea []byte
+	var memoryStart uintptr
+	if tt.copySize > tt.pagesize {
+		// Over-allocate and use the copySize-aligned part, so copy units
+		// start on the same boundaries real host pages would.
+		padded, paddedStart, err := testutils.NewPageMmap(t, uint64(size)+tt.copySize, tt.pagesize)
+		require.NoError(t, err)
+
+		memoryStart = (paddedStart + uintptr(tt.copySize) - 1) &^ (uintptr(tt.copySize) - 1)
+		skip := memoryStart - paddedStart
+		memoryArea = padded[skip : skip+uintptr(size)]
+	} else {
+		memoryArea, memoryStart, err = testutils.NewPageMmap(t, uint64(size), tt.pagesize)
+		require.NoError(t, err)
+	}
 
 	uffdFd, err := newFd(syscall.O_CLOEXEC | syscall.O_NONBLOCK)
 	require.NoError(t, err)
 	t.Cleanup(func() { uffdFd.close() })
 
-	require.NoError(t, configureApi(uffdFd, tt.pagesize, tt.removeEnabled, tt.syncWP))
-	require.NoError(t, register(uffdFd, memoryStart, uint64(size), UFFDIO_REGISTER_MODE_MISSING|UFFDIO_REGISTER_MODE_WP))
+	if tt.missingOnly {
+		require.NoError(t, configureApiMissingOnly(uffdFd, tt.pagesize, tt.removeEnabled))
+		require.NoError(t, register(uffdFd, memoryStart, uint64(size), UFFDIO_REGISTER_MODE_MISSING))
+	} else {
+		require.NoError(t, configureApi(uffdFd, tt.pagesize, tt.removeEnabled, tt.syncWP))
+		require.NoError(t, register(uffdFd, memoryStart, uint64(size), UFFDIO_REGISTER_MODE_MISSING|UFFDIO_REGISTER_MODE_WP))
+	}
 	t.Cleanup(func() {
 		// Unregister before close (LIFO): a future test enabling
 		// UFFD_FEATURE_EVENT_REMOVE would otherwise see munmap block on
@@ -164,6 +182,7 @@ func configureCrossProcessTest(ctx context.Context, t *testing.T, tt testConfig)
 		Pagesize:  int64(tt.pagesize),
 		TotalSize: size,
 		AlwaysWP:  tt.alwaysWP,
+		CopySize:  int64(tt.copySize),
 		Barriers:  tt.barriers,
 		Content:   data.Content(),
 	}); err != nil {
