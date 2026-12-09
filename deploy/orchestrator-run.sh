@@ -1,8 +1,8 @@
 #!/bin/bash
 # e2b-orchestrator / template-manager systemd wrapper
-# 职责：解析节点标识与本机 IP → 加载 /opt/e2b-infra/.env → 映射兼容环境变量 → 启动进程
+# 职责：加载 /opt/e2b-infra/.env → 解析节点标识与本机 IP → 映射兼容环境变量 → 启动进程
 # 双模式：DEPLOY_MODE=nomad|k8s（由 .env 提供，默认 nomad）
-#   - nomad：NODE_ID 通过 Consul agent 反查（对齐 nomad 插值 ${node.unique.name}）
+#   - nomad：NODE_ID 通过 Nomad agent 查询（对齐 nomad 插值 ${node.unique.name}）
 #   - k8s  ：NODE_ID = 主机名（对齐 Downward API spec.nodeName；
 #            kubelet --hostname-override 场景须在 .env 显式配置 NODE_ID）
 set -euo pipefail
@@ -48,8 +48,12 @@ resolve_node_id() {
     if [ -n "${NOMAD_ACL_TOKEN:-}" ]; then
         args=(-H "X-Nomad-Token: ${NOMAD_ACL_TOKEN}" "${args[@]}")
     fi
-    node_name=$(curl "${args[@]}" 2>/dev/null | jq -r '.config.Name // empty' 2>/dev/null || true)
-    echo "${node_name:-$(hostname -s)}"
+    node_name=$(curl "${args[@]}" 2>/dev/null | jq -r '.config.NodeName // empty' 2>/dev/null || true)
+    if [ -z "$node_name" ]; then
+        node_name=$(hostname -s)
+        printf 'WARN: 无法从 Nomad agent 获取 config.NodeName，NODE_ID 回退为 %s；请确认 ORCHESTRATOR_STATIC_NODES 的节点名一致，或在 .env 显式设置 NODE_ID。\n' "$node_name" >&2
+    fi
+    echo "$node_name"
 }
 
 LOCAL_IP="$(resolve_local_ip)"

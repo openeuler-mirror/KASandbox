@@ -238,8 +238,10 @@ vi .env
 # 6. 启动
 ./build.sh --start
 
-# 7. 制作并上传沙箱镜像到 Harbor（必须，详见 7.1/7.2）
-./build.sh --make ubuntu:22.04
+# 7. 按 7.1 手动准备 ubuntu:22.04-custom，再上传 Harbor（详见 7.2）
+docker login <SERVER_IP>:2900 -u admin
+docker tag ubuntu:22.04-custom <SERVER_IP>:2900/e2b-orchestration/ubuntu:22.04-custom
+docker push <SERVER_IP>:2900/e2b-orchestration/ubuntu:22.04-custom
 
 # 8. 构建模板（--server-ip / --harbor-ip 与 .env 中 SERVER_IP 保持一致，
 #    默认基于镜像 ubuntu:22.04-custom 构建，产出模板别名 ubuntu-22-04-custom-1）
@@ -277,8 +279,10 @@ vi .env
 # 5. 按 6.5 准备 Ingress Controller 后，配置 *.e2b.app 域名访问
 ./k8s-deploy.sh configure-domain
 
-# 6. 制作并上传沙箱镜像到 Harbor（必须，详见 7.1/7.2；K8S 模式使用 HTTPS 端口 30443）
-./build.sh --make ubuntu:22.04
+# 6. 按 7.1 手动准备 ubuntu:22.04-custom，再上传 Harbor（详见 7.2）
+docker login <SERVER_IP>:30443 -u admin
+docker tag ubuntu:22.04-custom <SERVER_IP>:30443/e2b-orchestration/ubuntu:22.04-custom
+docker push <SERVER_IP>:30443/e2b-orchestration/ubuntu:22.04-custom
 
 # 7. 构建模板（--server-ip / --harbor-ip 与 .env 中 SERVER_IP 保持一致，
 #    默认基于镜像 ubuntu:22.04-custom 构建，产出模板别名 ubuntu-22-04-custom-1）
@@ -747,8 +751,19 @@ Orchestrator（与 Template Manager 同一二进制）仅支持宿主机进程�
 # .env 示例：启用 systemd 承载
 export ORCHESTRATOR_TYPE=systemd
 # API 静态发现清单（systemd 模式必填）：
-# 格式 "nodeName1=InternalIP1,nodeName2=InternalIP2"，nodeName 必须与节点名一致
+# 格式 "nodeName1=InternalIP1,nodeName2=InternalIP2"，key 必须与 orchestrator 的 NODE_ID 一致
 export ORCHESTRATOR_STATIC_NODES="node1=10.0.0.11,node2=10.0.0.12"
+```
+
+单机部署时同样需要填写清单，例如 `export ORCHESTRATOR_STATIC_NODES="nomad-node1=$SERVER_IP"`；先设置实际 `SERVER_IP`，并将 `nomad-node1` 替换为该节点的 `NODE_ID`：
+
+- Nomad 模式：未显式设置 `NODE_ID` 时，wrapper 查询本机 Nomad agent `/v1/agent/self` 的 `.config.NodeName`（不是 `.config.Name`），并携带配置的 `NOMAD_ACL_TOKEN`。可用下面的命令确认节点名。查询失败时回退到 `hostname -s` 并在服务日志中告警；此时清单 key 也须与回退值一致。
+- K8s 模式：使用 K8s Node 名。wrapper 默认使用 `hostname`；若 kubelet 配置了 `--hostname-override` 等导致两者不同，须在该节点 `.env` 中显式设置 `NODE_ID`。
+- 两种模式均以节点 `.env` 中显式配置的 `NODE_ID` 为最高优先级，静态清单 key 应使用这个值。
+
+```bash
+curl -fsS -H "X-Nomad-Token: ${NOMAD_ACL_TOKEN:-}" \
+  "${NOMAD_ADDR:-http://127.0.0.1:4646}/v1/agent/self" | jq -r '.config.NodeName'
 ```
 
 要点：
@@ -756,7 +771,7 @@ export ORCHESTRATOR_STATIC_NODES="node1=10.0.0.11,node2=10.0.0.12"
 - 仓库 `.env` 预置 `systemd`。未设置该变量时，K8S 默认 `systemd`，Nomad 默认 `nomad`（raw_exec）；旧值 `k8s` 已移除，部署启动即校验并报错。
 - `DEPLOY_MODE` 与 `ORCHESTRATOR_TYPE` 组合仅支持 `k8s:systemd`、`nomad:nomad`、`nomad:systemd`。
 - systemd 模式由 `build.sh` 在节点安装并启动 `e2b-orchestrator.service`（崩溃自动拉起、SIGTERM 后 10 分钟排空沙箱、日志进 journald）；Nomad 不提交 template-manager job。K8S Chart 不再包含 orchestrator 工作负载。
-- systemd 模式必须配置 `ORCHESTRATOR_STATIC_NODES`，清单即节点真相；新增/下线节点后需手动更新该项并重跑 `./build.sh --deploy`。StaticDiscovery 默认周期 gRPC 探活（连续 2 次失败摘除、1 次成功加回，周期可通过 API 侧 `E2B_STATIC_DISCOVERY_INTERVAL` 调整；`E2B_STATIC_DISCOVERY_HEALTHCHECK=false` 时退化为纯静态模式不探活）。
+- systemd 模式部署 API 前必须配置 `ORCHESTRATOR_STATIC_NODES`，空值或仅空白会在构建、推送镜像及提交部署资源前报错退出。仅构建镜像、生成 API Key 或独立部署 webhook 不要求清单；K8s 的 `ENABLE_API=false` 不部署内置 API，也不要求填写（Nomad 的 API 不受此开关控制）。清单即节点真相，新增/下线节点后需手动更新该项并重跑 `./build.sh --deploy`。StaticDiscovery 默认周期 gRPC 探活（连续 2 次失败摘除、1 次成功加回，周期可通过 API 侧 `E2B_STATIC_DISCOVERY_INTERVAL` 调整；`E2B_STATIC_DISCOVERY_HEALTHCHECK=false` 时退化为纯静态模式不探活）。
 
 ### 4.8 模板存储压缩配置（可选）
 
@@ -1011,13 +1026,15 @@ Worker 部署依赖 Master 节点生成的安装包与证书，执行前请确�
 ./deploy-worker.sh --parallel worker1 worker2 worker3
 ```
 
+脚本会检查 Master `.env` 的 `ORCHESTRATOR_STATIC_NODES`，目标节点缺失时输出告警，仍允许完成节点安装。请将新节点以 `nodeName=InternalIP` 加入 Master 清单（保留已有节点），并确认 key 与该节点实际 `NODE_ID` 一致，然后执行 `./build.sh --deploy` 更新 API 配置。只启动 worker 上的服务不会让 API 自动发现新节点；详见 [4.7 Orchestrator 承载方式](#47-orchestrator-承载方式可选)。
+
 Worker 节点部署内容：
 
 - 分发两个 RPM 安装包与 firecracker
 - 复制 containerd/Harbor 证书
 - 复制 E2B API Token
-- 远程执行安装和初始化
-- 设置节点标签
+- 分发 Orchestrator systemd 文件
+- 远程执行安装、初始化和 cri-multiplex 配置
 
 ### 6.5 配置域名访问
 
@@ -1379,30 +1396,11 @@ kubectl -n e2b get secret e2b-webhook-tls e2b-api-key
 - 已执行 `docker login` 或 containerd 已配置 Harbor 证书
 - 本地或镜像仓库中已有基础镜像（如 `ubuntu:22.04`）
 
-#### 7.1.1 方式一：脚本制作（推荐）
+如果已有安装好必要组件的镜像，可直接进入 [7.2 上传镜像到 Harbor](#72-上传镜像到-harbor)。需要自定义镜像时，请按以下手动流程准备。
 
-如果已有安装好必要组件的镜像，可跳过本步，直接进入 [7.2 上传镜像到 Harbor](#72-上传镜像到-harbor)。
+#### 7.1.1 方式一：手动制作
 
-沙箱镜像需包含以下组件：systemd、openssh-server、websocat、socat、curl 等。以下以 `ubuntu:22.04` 为例。
-
-```bash
-# 自动完成安装组件、导出、推送全流程
-./build.sh --make ubuntu:22.04
-```
-
-> **执行前准备 websocat**：本工具不提供 websocat 的下载。请自行获取与镜像架构（x86_64 或 aarch64）相符的 websocat 静态可执行文件（musl 版本），放置于 `build.sh` 所在目录下的 `dep/websocat`，或通过环境变量 `WEBSOCAT_BIN` 指定其路径。未准备该文件时，脚本将终止并给出提示。
-
-脚本内部流程：
-
-1. 保存原镜像的 ENTRYPOINT 和 CMD
-2. 启动临时容器，安装 systemd、openssh-server、websocat 等组件
-3. 导出容器并恢复原始 ENTRYPOINT/CMD
-4. 推送到 Harbor：`<HARBOR_URL>/e2b-orchestration/ubuntu:22.04`
-5. 验证并清理临时容器
-
-#### 7.1.2 方式二：手动制作
-
-手动流程与脚本一致（保存 ENTRYPOINT/CMD → 启动临时容器 → 安装组件 → websocat → 导出恢复 → 清理），仅安装命令因发行版而异。以下给出 Ubuntu 与 openEuler 两个示例。
+沙箱镜像需包含 systemd、openssh-server、websocat、socat、curl 等组件。请自行准备与镜像架构相符的 websocat 静态可执行文件（musl 版本）。以下给出 Ubuntu 与 openEuler 两个示例。
 
 **Ubuntu 示例**
 
@@ -1499,7 +1497,7 @@ docker rm -f temp-images
 
 > **提示**：除安装命令外，两示例其余步骤完全一致，仅替换基础镜像名与最终镜像标签即可。
 
-#### 7.1.3 方式三：直接使用测试镜像
+#### 7.1.2 方式二：直接使用测试镜像
 
 如果仅用于测试，可直接使用基础镜像跳过制作步骤。`--download` 阶段已拉取 `ubuntu:22.04`，可直接上传到 Harbor 使用：
 
@@ -1541,8 +1539,6 @@ docker push <SERVER_IP>:30443/e2b-orchestration/ubuntu:22.04-custom
 docker tag ubuntu:22.04-custom <SERVER_IP>:2900/e2b-orchestration/ubuntu:22.04-custom
 docker push <SERVER_IP>:2900/e2b-orchestration/ubuntu:22.04-custom
 ```
-
-> `--make` 脚本已自动完成登录和推送，无需手动执行。
 
 **验证镜像已上传**
 
@@ -1713,7 +1709,7 @@ sbx.kill()
 
 通过 websocat 代理连接沙箱的 SSH 服务。
 
-**前提**：沙箱镜像包含 openssh-server 且镜像内已设置用户密码（[7.1.2 手动制作](#712-方式二手动制作) 示例已安装 openssh-server 与 passwd，构建镜像时可通过 `passwd <user>` 设置密码）；使用 [7.1.3 测试镜像](#713-方式三直接使用测试镜像) 的沙箱无法 SSH 连接。
+**前提**：沙箱镜像包含 openssh-server 且镜像内已设置用户密码（[7.1.1 手动制作](#711-方式一手动制作) 示例已安装 openssh-server 与 passwd，构建镜像时可通过 `passwd <user>` 设置密码）；使用 [7.1.2 测试镜像](#712-方式二直接使用测试镜像) 的沙箱无法 SSH 连接。
 
 ```bash
 # 设置沙箱 ID
@@ -2299,8 +2295,11 @@ journalctl -u e2b-orchestrator.service -f              # 查看日志
 模板与沙箱镜像更新通过 Harbor + create_template.py 完成，不影响控制面组件：
 
 ```bash
-# 1. 制作并上传新沙箱镜像
-./build.sh --make ubuntu:22.04
+# 1. 按 7.1 手动准备新沙箱镜像，再按 7.2 上传 Harbor
+#    以下为 K8S 模式；Nomad 模式将端口改为 2900
+docker login <SERVER_IP>:30443 -u admin
+docker tag ubuntu:22.04-custom <SERVER_IP>:30443/e2b-orchestration/ubuntu:22.04-custom
+docker push <SERVER_IP>:30443/e2b-orchestration/ubuntu:22.04-custom
 
 # 2. 构建新模板（模板别名递增，不覆盖旧模板）
 python3 create_template.py --server-ip <SERVER_IP> --harbor-ip <SERVER_IP>
@@ -2476,7 +2475,6 @@ kubectl get svc ingress-nginx-controller -n ingress-nginx
 | 启动 | `./build.sh --start` | `./build.sh --k8s <node> --start` |
 | 停止 | `./build.sh --stop` | `./build.sh --stop` |
 | 部署 Worker | - | `./deploy-worker.sh worker1` |
-| 制作沙箱镜像 | `./build.sh --make <image>` | `./build.sh --make <image>` |
 | 上传镜像到 Harbor | `docker push <IP>:2900/...` | `docker push <IP>:30443/...` |
 | 构建模板 | `python3 create_template.py` | `python3 create_template.py` |
 | 创建沙箱（SDK） | `python3 create_sandbox.py --server-ip <IP>` | `python3 create_sandbox.py --server-ip <IP>` |

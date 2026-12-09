@@ -62,7 +62,7 @@ func TestAdminCreateSandboxRequiresTeamID(t *testing.T) {
 func TestAdminPauseSandboxResolvesSingleSidedRef(t *testing.T) {
 	client := &fakeSandboxServiceClient{}
 	e := newTestEngine(client)
-	e.tracker.Add("cri-1", &podInfo{sandboxID: "cri-1", e2bSandboxID: "e2b-1", state: stateRunning, teamID: "team-1"})
+	e.tracker.Add("cri-1", &podInfo{sandboxID: "cri-1", e2bSandboxID: "e2b-1", state: stateRunning, teamID: "team-1", buildID: "build-1"})
 
 	result, err := e.AdminPauseSandbox(context.Background(),
 		engine.SandboxRef{CRISandboxID: "cri-1"},
@@ -73,9 +73,96 @@ func TestAdminPauseSandboxResolvesSingleSidedRef(t *testing.T) {
 	if !result.SnapshotPersisted || client.lastPause.GetSandboxId() != "e2b-1" {
 		t.Fatalf("result = %+v, request = %+v", result, client.lastPause)
 	}
+	if client.lastPause.GetBuildId() != "b" || client.lastPause.GetTemplateId() != "snap" {
+		t.Fatalf("pause request must carry preallocated metadata: %+v", client.lastPause)
+	}
 }
 
-// 产品 ID 反查、team_id 缺省沿用 pod、timeout 转秒。
+func TestAdminPauseSandboxRejectsSourceBuild(t *testing.T) {
+	client := &fakeSandboxServiceClient{}
+	e := newTestEngine(client)
+	e.tracker.Add("cri-src", &podInfo{sandboxID: "cri-src", e2bSandboxID: "e2b-src", state: stateRunning,
+		teamID: "team-1", templateID: "tmpl-src", buildID: "build-src"})
+
+	_, err := e.AdminPauseSandbox(context.Background(),
+		engine.SandboxRef{CRISandboxID: "cri-src"},
+		engine.AdminOpOptions{OperationID: "op-src", Metadata: map[string]string{
+			"team_id": "team-1", "template_id": "tmpl-snap", "build_id": "build-src",
+		}})
+	if status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("code = %v, want FailedPrecondition", status.Code(err))
+	}
+	if client.pauseCalls != 0 {
+		t.Fatalf("pause calls = %d, want 0", client.pauseCalls)
+	}
+}
+
+func TestAdminPauseSandboxRequiresSnapshotMetadata(t *testing.T) {
+	tests := []struct {
+		name     string
+		metadata map[string]string
+	}{
+		{name: "missing build", metadata: map[string]string{"team_id": "team-1", "template_id": "tmpl-snap"}},
+		{name: "missing template", metadata: map[string]string{"team_id": "team-1", "build_id": "build-snap"}},
+		{name: "blank template", metadata: map[string]string{"team_id": "team-1", "template_id": "  ", "build_id": "build-snap"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &fakeSandboxServiceClient{}
+			e := newTestEngine(client)
+			e.tracker.Add("cri-meta", &podInfo{sandboxID: "cri-meta", e2bSandboxID: "e2b-meta", state: stateRunning,
+				teamID: "team-1", templateID: "tmpl-src", buildID: "build-src"})
+
+			_, err := e.AdminPauseSandbox(context.Background(),
+				engine.SandboxRef{CRISandboxID: "cri-meta"},
+				engine.AdminOpOptions{OperationID: "op-meta", Metadata: tc.metadata})
+			if status.Code(err) != codes.InvalidArgument {
+				t.Fatalf("code = %v, want InvalidArgument", status.Code(err))
+			}
+			if client.pauseCalls != 0 {
+				t.Fatalf("pause calls = %d, want 0", client.pauseCalls)
+			}
+		})
+	}
+}
+
+func TestAdminCheckpointSandboxRejectsSourceBuild(t *testing.T) {
+	client := &fakeSandboxServiceClient{}
+	e := newTestEngine(client)
+	e.tracker.Add("cri-ckpt-src", &podInfo{sandboxID: "cri-ckpt-src", e2bSandboxID: "e2b-ckpt-src", state: stateRunning,
+		teamID: "team-1", templateID: "tmpl-src", buildID: "build-src"})
+
+	_, err := e.AdminCheckpointSandbox(context.Background(),
+		engine.SandboxRef{CRISandboxID: "cri-ckpt-src"},
+		engine.AdminOpOptions{OperationID: "op-ckpt-src", Metadata: map[string]string{
+			"team_id": "team-1", "build_id": "build-src",
+		}})
+	if status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("code = %v, want FailedPrecondition", status.Code(err))
+	}
+	if client.checkpointCalls != 0 {
+		t.Fatalf("checkpoint calls = %d, want 0", client.checkpointCalls)
+	}
+}
+
+func TestAdminCheckpointSandboxRequiresBuildMetadata(t *testing.T) {
+	client := &fakeSandboxServiceClient{}
+	e := newTestEngine(client)
+	e.tracker.Add("cri-ckpt-meta", &podInfo{sandboxID: "cri-ckpt-meta", e2bSandboxID: "e2b-ckpt-meta", state: stateRunning,
+		teamID: "team-1", templateID: "tmpl-src", buildID: "build-src"})
+
+	_, err := e.AdminCheckpointSandbox(context.Background(),
+		engine.SandboxRef{CRISandboxID: "cri-ckpt-meta"},
+		engine.AdminOpOptions{OperationID: "op-ckpt-meta"})
+	if status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("code = %v, want InvalidArgument", status.Code(err))
+	}
+	if client.checkpointCalls != 0 {
+		t.Fatalf("checkpoint calls = %d, want 0", client.checkpointCalls)
+	}
+}
+
+// 产品 ID 反查、team_id 缺省沿用 pod、timeout 转秒；checkpoint 必须显式传预分配 build。
 func TestAdminCheckpointSandboxResolvesProductRef(t *testing.T) {
 	client := &fakeSandboxServiceClient{}
 	e := newTestEngine(client)
@@ -84,14 +171,18 @@ func TestAdminCheckpointSandboxResolvesProductRef(t *testing.T) {
 
 	result, err := e.AdminCheckpointSandbox(context.Background(),
 		engine.SandboxRef{SandboxID: "e2b-2"},
-		engine.AdminOpOptions{OperationID: "op-2", Timeout: 90 * time.Second})
+		engine.AdminOpOptions{
+			OperationID: "op-2",
+			Timeout:     90 * time.Second,
+			Metadata:    map[string]string{"build_id": "build-snap"},
+		})
 	if err != nil {
 		t.Fatalf("AdminCheckpointSandbox: %v", err)
 	}
 	if !result.VMResumed || !result.SnapshotPersisted {
 		t.Fatalf("result = %+v", result)
 	}
-	if client.lastCheckpoint.GetSandboxId() != "e2b-2" || client.lastCheckpoint.GetBuildId() != "build-2" {
+	if client.lastCheckpoint.GetSandboxId() != "e2b-2" || client.lastCheckpoint.GetBuildId() != "build-snap" {
 		t.Fatalf("checkpoint request = %+v", client.lastCheckpoint)
 	}
 }

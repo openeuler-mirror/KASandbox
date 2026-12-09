@@ -150,7 +150,7 @@ class HostOrchestratorDeploymentTests(unittest.TestCase):
     def test_legacy_config_allows_cleanup_and_unrelated_build_actions(self):
         self.stub_handlers("build.sh", "# ===================== 执行逻辑阶段", (
             "set_container_runtime", "stop", "uninstall", "undeploy_component",
-            "download_packages", "make_images", "deploy_component",
+            "download_packages", "deploy_component",
             "nomad_job_stop", "nomad_job_delete", "nomad_job_list",
         ))
         for setting in ("k8s", "unknown"):
@@ -159,7 +159,6 @@ class HostOrchestratorDeploymentTests(unittest.TestCase):
                 (("--stop",), "stop"), (("--uninstall",), "uninstall"),
                 (("--remove", "harbor"), "undeploy_component harbor"),
                 (("--download", "harbor"), "download_packages harbor"),
-                (("--make", "api"), "make_images api"),
                 (("--deploy", "harbor"), "deploy_component harbor"),
                 (("--nomad-job", "stop", "all"), "nomad_job_stop all"),
                 (("--nomad-job", "delete", "api"), "nomad_job_delete api"),
@@ -259,6 +258,66 @@ class HostOrchestratorDeploymentTests(unittest.TestCase):
                 self.commands.write_text("")
                 self.run_script(self.deploy / "build.sh", "--k8s", "node1", *args)
                 self.assertIn(handler, self.commands.read_text())
+
+    def test_worker_warns_for_each_unregistered_node(self):
+        self.env["E2B_ENV_FILE"] = str(self.deploy / ".env")
+        self.stub_handlers("deploy-worker.sh", '\nmain "$@"', (
+            "preflight_check", "prepare_ssh_keys", "deploy_node",
+        ))
+        for nodes, missing in (
+            ("", ("worker1", "worker2")),
+            ("worker10=192.0.2.10", ("worker1", "worker2")),
+            ("worker1=192.0.2.1,worker2=192.0.2.2", ()),
+            (" other=192.0.2.3, worker1 = 192.0.2.1 ", ("worker2",)),
+            ("worker1=", ("worker1", "worker2")),
+        ):
+            with self.subTest(nodes=nodes):
+                self.configure_env("systemd", static_nodes=nodes)
+                before = (self.deploy / ".env").read_bytes()
+                self.commands.write_text("")
+                result = self.run_script(self.deploy / "deploy-worker.sh", "worker1", "worker2")
+                for node in ("worker1", "worker2"):
+                    self.assertIn(f"deploy_node {node}", self.commands.read_text())
+                    self.assertEqual(f"{node} 未登记到 ORCHESTRATOR_STATIC_NODES" in result.stdout,
+                                     node in missing, result.stdout)
+                if missing:
+                    self.assertIn("无法发现或调度", result.stdout)
+                    self.assertIn(f"{missing[0]}=InternalIP", result.stdout)
+                    self.assertIn("NODE_ID", result.stdout)
+                    self.assertIn("./build.sh --deploy", result.stdout)
+                self.assertEqual((self.deploy / ".env").read_bytes(), before)
+
+    @unittest.skipUnless(shutil.which("helm") and shutil.which("envsubst"), "needs helm and envsubst")
+    def test_standalone_webhook_renders_without_api_static_nodes(self):
+        self.stub_handlers("deploy.sh", '\nmain "$@"', (
+            "set_container_runtime", "build_and_push_dockerfiles", "setup_webhook_certificates",
+        ))
+        applied = self.work / "applied-webhook.yaml"
+        self.env["APPLIED_MANIFEST"] = str(applied)
+        for name, body in (
+            ("kubectl", 'printf "kubectl %s\\n" "$*" >> "$COMMAND_LOG"\n'
+                        'if [ "${1:-}" = apply ]; then cp "$3" "$APPLIED_MANIFEST"; fi\n'),
+            # The test must not read credentials from the host's /root/.e2b/config.json.
+            ("python3", 'exit 0\n'),
+        ):
+            mock = self.work / "mocks" / name
+            mock.write_text("#!/bin/bash\n" + body)
+            mock.chmod(0o755)
+        for setting in (None, "systemd", "k8s"):
+            with self.subTest(setting=setting):
+                self.configure_env(setting, static_nodes="", enable_api=True)
+                with (self.deploy / ".env").open("a") as config:
+                    config.write("export ENABLE_WEBHOOK=true\n")
+                self.commands.write_text("")
+                self.run_script(self.deploy / "deploy.sh", "--type", "k8s", "deploy-webhook")
+                manifest = applied.read_text()
+                self.assertIn("kind: MutatingWebhookConfiguration", manifest)
+                self.assertIn("name: e2b-webhook", manifest)
+                self.assertNotIn("# Source: e2b/templates/api.yaml", manifest)
+                self.assertIn("kubectl apply -f", self.commands.read_text())
+                self.assertIn("kubectl rollout status deployment/e2b-webhook", self.commands.read_text())
+                # This command-local override must not disable API for the next full deployment.
+                self.assertIn("apiEnabled: true", (self.deploy / "helm/values.yaml").read_text())
 
     def test_worker_distributes_systemd_files_without_container_mode(self):
         self.configure_env()

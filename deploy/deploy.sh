@@ -422,10 +422,12 @@ deploy_webhook() {
     # 2. 渲染 helm values（供 helm template 渲染模板使用）
     render_helm_values
 
-    # 3. 仅渲染 e2b-webhook.yaml 模板并直接应用，不执行 helm install/upgrade
+    # 3. Helm 在 --show-only 过滤前会执行所有模板；本次渲染禁用 API，
+    # 避免独立 webhook 部署依赖静态节点清单。values.yaml 仍保留原 API 开关。
     local manifest="$SCRIPT_DIR/rendered-e2b-webhook.yaml"
     helm template e2b-api "$SCRIPT_DIR/helm" \
         --show-only templates/e2b-webhook.yaml \
+        --set apiEnabled=false \
         > "$manifest"
     info "applying e2b-webhook manifest ..."
     kubectl apply -f "$manifest"

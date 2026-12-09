@@ -150,6 +150,30 @@ preflight_check() {
     log_info "前置检查通过"
 }
 
+# 只检查 Master 本地清单并提示登记；不修改配置或自动重部署 API。
+warn_worker_static_nodes() {
+    local node entry registered
+    local entries=() missing=()
+    IFS=',' read -r -a entries <<< "${ORCHESTRATOR_STATIC_NODES:-}"
+    for node in "$@"; do
+        registered=false
+        for entry in "${entries[@]}"; do
+            entry="${entry//[[:space:]]/}"
+            if [[ "$entry" == *=* ]] && [ "${entry%%=*}" = "$node" ] && [ -n "${entry#*=}" ]; then
+                registered=true
+                break
+            fi
+        done
+        if [ "$registered" = false ]; then
+            missing+=("$node")
+            log_warn "$node 未登记到 ORCHESTRATOR_STATIC_NODES；若实际 NODE_ID 使用此节点名，API 无法发现或调度该节点。"
+        fi
+    done
+    if [ "${#missing[@]}" -gt 0 ]; then
+        log_warn "请在 Master 的 $ENV_FILE 中补充 nodeName=InternalIP（例如 ${missing[0]}=InternalIP），key 须与节点实际 NODE_ID 一致，然后执行 ./build.sh --deploy 更新 API 配置。"
+    fi
+}
+
 # ========== 函数：在单个节点上执行部署 ==========
 deploy_node() {
     local node="$1"
@@ -354,6 +378,7 @@ main() {
     fi
 
     configure_orchestrator_type k8s
+    warn_worker_static_nodes "${nodes[@]}"
 
     local start_time
     start_time=$(date +%s)
