@@ -9,6 +9,7 @@
 - [用户指南](../docs/zh/e2b_user_guide.md)
 - [Python SDK 源码安装](../docs/zh/e2b_user_guide.md#445-python-sdk-源码安装)
 - [SDK 常用接口](../docs/zh/e2b_user_guide.md#815-sdk-常用接口)
+- [关闭大页内存](../docs/zh/e2b_user_guide.md#49-关闭大页内存可选)（配置位置、优先级、生效步骤及宿主机大页池处理）
 
 开始使用前：
 
