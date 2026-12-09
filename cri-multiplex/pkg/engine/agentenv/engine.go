@@ -28,6 +28,7 @@ type adminAPI interface {
 	Pause(context.Context, *v1.SandboxPauseRequest, ...grpc.CallOption) (*v1.SandboxPauseResponse, error)
 	Checkpoint(context.Context, *v1.SandboxCheckpointRequest, ...grpc.CallOption) (*v1.CheckpointResult, error)
 	GetRuntime(context.Context, *v1.SandboxGetRuntimeRequest, ...grpc.CallOption) (*v1.SandboxRuntimeInfo, error)
+	GetOperation(context.Context, *v1.SandboxOperationGetRequest, ...grpc.CallOption) (*v1.OperationStatus, error)
 	Capabilities(context.Context, *emptypb.Empty, ...grpc.CallOption) (*v1.SandboxCapabilities, error)
 }
 

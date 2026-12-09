@@ -271,11 +271,11 @@ func TestRunPodSandboxIsIdempotentForSamePodUID(t *testing.T) {
 
 func TestRunPodSandboxRollsBackReservationOnCreateFailure(t *testing.T) {
 	lifecycle := &fakeLifecycle{create: func(context.Context, *runtimeapi.SandboxCreateRequest) (*runtimeapi.SandboxCreateResponse, error) {
-		return nil, status.Error(codes.Unavailable, "runtime unavailable")
+		return nil, status.Error(codes.InvalidArgument, "runtime rejected the request")
 	}}
 	instance, _ := newCRITestEngine(t, lifecycle)
 	_, err := instance.RunPodSandbox(context.Background(), criRunRequest(map[string]string{annTemplate: "template-1"}))
-	if status.Code(err) != codes.Unavailable {
+	if status.Code(err) != codes.InvalidArgument {
 		t.Fatalf("create error code = %v", status.Code(err))
 	}
 	if _, ok := instance.getPod("cri-1"); ok {
