@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -13,8 +14,8 @@ import (
 	"github.com/vishvananda/netns"
 )
 
-// TestPrepareSandboxNetNS prepares a throwaway named netns and checks the taps,
-// the default route and the sysctls inside it.
+// TestPrepareSandboxNetNS prepares a throwaway named netns twice and checks lo,
+// the taps, the default route and the sysctls inside it.
 func TestPrepareSandboxNetNS(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("needs root")
@@ -31,6 +32,9 @@ func TestPrepareSandboxNetNS(t *testing.T) {
 
 	name := fmt.Sprintf("e2b-preptest-%d", os.Getpid())
 	ns, err := netns.NewNamed(name)
+	if errors.Is(err, os.ErrPermission) {
+		t.Skipf("cannot create a netns here: %v", err)
+	}
 	if err != nil {
 		t.Fatalf("new netns: %v", err)
 	}
@@ -59,12 +63,21 @@ func TestPrepareSandboxNetNS(t *testing.T) {
 		t.Fatalf("back to host netns: %v", err)
 	}
 
-	if err = prepareSandboxNetNS("/var/run/netns/"+name, "10.98.0.1"); err != nil {
-		t.Fatalf("prepareSandboxNetNS: %v", err)
+	// The handle's fd path does not depend on where netns mounts named netns.
+	// A second prepare of the same netns (a retry after a partial prepare)
+	// succeeds too.
+	nsPath := "/proc/self/fd/" + strconv.Itoa(int(ns))
+	for run := 1; run <= 2; run++ {
+		if err = prepareSandboxNetNS(nsPath, "10.98.0.1"); err != nil {
+			t.Fatalf("prepareSandboxNetNS (run %d): %v", run, err)
+		}
 	}
 
 	if err = netns.Set(ns); err != nil {
 		t.Fatalf("enter netns: %v", err)
+	}
+	if lo, err := netlink.LinkByName("lo"); err != nil || lo.Attrs().Flags&net.FlagUp == 0 {
+		t.Errorf("lo is not up (%v)", err)
 	}
 	for _, tap := range []struct{ name, cidr string }{
 		{sandboxTapName, sandboxTapCIDR},

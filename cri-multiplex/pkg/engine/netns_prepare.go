@@ -34,8 +34,8 @@ var sandboxNetNSSysctls = []struct{ path, value string }{
 }
 
 // prepareSandboxNetNS does, ahead of sandbox creation, the per-netns setup the
-// orchestrator would otherwise do on the creation path: the default route via
-// the CNI gateway, both taps addressed and up, and the sysctls above. Every
+// orchestrator would otherwise do on the creation path: lo up, the default
+// route via the CNI gateway, both taps addressed and up, and the sysctls above. Every
 // device step takes the host-wide rtnl lock, and a creation burst that did them
 // for each sandbox queued on it. The orchestrator finds the taps up and skips
 // these steps.
@@ -80,6 +80,15 @@ func prepareInNetNS(netnsPath, gateway string) (restored bool, err error) {
 		}
 	}()
 
+	// The orchestrator brings lo up in every netns it sets up itself, and CNI
+	// configs without the loopback plugin leave it down.
+	lo, err := netlink.LinkByName("lo")
+	if err != nil {
+		return true, fmt.Errorf("find lo: %w", err)
+	}
+	if err = netlink.LinkSetUp(lo); err != nil {
+		return true, fmt.Errorf("set lo up: %w", err)
+	}
 	if gw := net.ParseIP(gateway); gw != nil {
 		if err = netlink.RouteAdd(&netlink.Route{Scope: netlink.SCOPE_UNIVERSE, Gw: gw}); err != nil && !errors.Is(err, syscall.EEXIST) {
 			return true, fmt.Errorf("add default route via %s: %w", gw, err)
@@ -109,19 +118,27 @@ func addSandboxTap(name, cidr string, vnetHdr bool) error {
 		return fmt.Errorf("parse %s address %s: %w", name, cidr, err)
 	}
 
-	err = linkAddSandboxTap(name, vnetHdr)
-	if err != nil && vnetHdr {
-		err = linkAddSandboxTap(name, false)
-	}
-	if err != nil {
-		return fmt.Errorf("create tap %s: %w", name, err)
-	}
-
+	// A tap or address that already exists comes from an earlier prepare of the
+	// same netns, so preparing it again succeeds. TUNSETIFF on the name of an
+	// existing persistent tap fails with EBUSY, so look the tap up first.
 	link, err := netlink.LinkByName(name)
 	if err != nil {
-		return fmt.Errorf("find tap %s: %w", name, err)
+		var notFound netlink.LinkNotFoundError
+		if !errors.As(err, &notFound) {
+			return fmt.Errorf("find tap %s: %w", name, err)
+		}
+		err = linkAddSandboxTap(name, vnetHdr)
+		if err != nil && vnetHdr {
+			err = linkAddSandboxTap(name, false)
+		}
+		if err != nil {
+			return fmt.Errorf("create tap %s: %w", name, err)
+		}
+		if link, err = netlink.LinkByName(name); err != nil {
+			return fmt.Errorf("find tap %s: %w", name, err)
+		}
 	}
-	if err = netlink.AddrAdd(link, addr); err != nil {
+	if err = netlink.AddrAdd(link, addr); err != nil && !errors.Is(err, syscall.EEXIST) {
 		return fmt.Errorf("add address to tap %s: %w", name, err)
 	}
 	if err = netlink.LinkSetUp(link); err != nil {

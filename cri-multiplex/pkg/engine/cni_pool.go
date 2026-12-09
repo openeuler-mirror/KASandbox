@@ -72,9 +72,13 @@ func (e *grpcE2BEngine) cniPoolWarmSuppressed() bool {
 	return last != 0 && time.Since(time.Unix(0, last)) < cniPoolWarmCooldown
 }
 
+// cniPoolWarmRetryMax caps the wait between warm attempts that keep failing.
+const cniPoolWarmRetryMax = time.Minute
+
 func (e *grpcE2BEngine) cniPoolWarmLoop(size int) {
 	defer e.cniPoolWG.Done()
 	paused := false
+	warmRetry := time.Second
 	for {
 		select {
 		case <-e.cniPoolStop:
@@ -110,14 +114,20 @@ func (e *grpcE2BEngine) cniPoolWarmLoop(size int) {
 		}
 		rec, err := e.warmCNIPoolEntry()
 		if err != nil {
-			log.Printf("[GrpcE2BEngine] WARNING: CNI pool warm failed: %v", err)
+			log.Printf("[GrpcE2BEngine] WARNING: CNI pool warm failed (next try in %s): %v", warmRetry, err)
 			select {
 			case <-e.cniPoolStop:
 				return
-			case <-time.After(time.Second):
-				continue
+			case <-time.After(warmRetry):
 			}
+			// A failure that keeps coming back (e.g. the sandbox network prepare)
+			// would otherwise add and delete a CNI netns every second.
+			if warmRetry *= 2; warmRetry > cniPoolWarmRetryMax {
+				warmRetry = cniPoolWarmRetryMax
+			}
+			continue
 		}
+		warmRetry = time.Second
 		select {
 		case e.cniPoolReady <- rec:
 			log.Printf("[GrpcE2BEngine] CNI pool warm: netns=%s podIP=%s ready=%d/%d",
