@@ -43,7 +43,7 @@ func (m *Matcher) Resolve(handler string) (Provider, bool) {
 	return p, ok
 }
 
-// Select 只按 runtimeClass 返回命中的 Provider；未命中时返回 false，
+// Select 先按 runtimeClass，再按 sandbox.cri/backend；都未命中时返回 false，
 // 由调用方决定走旧版默认选路还是放行。
 func (m *Matcher) Select(req Request) (*Selection, bool) {
 	if m == nil {
@@ -52,6 +52,15 @@ func (m *Matcher) Select(req Request) (*Selection, bool) {
 	runtimeClass := strings.TrimSpace(req.RuntimeClass)
 	if p, ok := m.byHandler[runtimeClass]; ok {
 		return &Selection{Provider: p, Source: "runtimeClass"}, true
+	}
+	backend := ""
+	if req.Annotations != nil {
+		backend = strings.TrimSpace(req.Annotations[AnnBackend])
+	}
+	if backend != "" {
+		if p, ok := m.byHandler[backend]; ok {
+			return &Selection{Provider: p, Source: "backend"}, true
+		}
 	}
 	return nil, false
 }

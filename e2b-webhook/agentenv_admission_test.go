@@ -77,11 +77,11 @@ func TestAgentENVAdmissionWithTemplateAPI(t *testing.T) {
 			}
 			if tc.denial == "" && tc.runtimeClass == "agentenv" {
 				var operations []patchOperation
-				if err := json.Unmarshal(response.Patch, &operations); err != nil || len(operations) != 2 {
+				if err := json.Unmarshal(response.Patch, &operations); err != nil || len(operations) < 2 {
 					t.Fatalf("应补齐资源并固定模板: %s %v", response.Patch, err)
 				}
 				patch := string(response.Patch)
-				for _, want := range []string{`"cpu":"2"`, `"memory":"1Gi"`, `aenv.dev~1admitted-template`, `"value":"canonical"`} {
+				for _, want := range []string{`"cpu":"2"`, `"memory":"1Gi"`, `aenv.dev~1admitted-template`, `"value":"canonical"`, `sandbox.cri~1backend`} {
 					if !strings.Contains(patch, want) {
 						t.Fatalf("缺少 %q: %s", want, patch)
 					}
@@ -124,8 +124,14 @@ func TestAgentENVAdmissionWithTemplateAPI(t *testing.T) {
 		if !response.Allowed {
 			t.Fatalf("准入失败: %+v", response)
 		}
-		if len(response.Patch) != 0 {
-			t.Fatalf("不应修改 BatchSandbox: %s", response.Patch)
+		patch := string(response.Patch)
+		for _, want := range []string{`sandbox.cri~1backend`, `aenv.dev~1admitted-template`, `"value":"canonical"`} {
+			if !strings.Contains(patch, want) {
+				t.Fatalf("缺少 %q: %s", want, patch)
+			}
+		}
+		if strings.Contains(patch, "sandbox.cri~1template") {
+			t.Fatalf("不应覆盖用户的模板注解: %s", patch)
 		}
 	})
 }

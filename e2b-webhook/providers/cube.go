@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -19,6 +20,9 @@ const (
 	annCubeVCPU     = "cube.dev/vcpu"
 	annCubeRAM      = "cube.dev/ram-mb"
 	annCubeDisk     = "cube.dev/disk-mb"
+	annCubeImage    = "cube.dev/image"
+	annCubeCommand  = "cube.dev/command"
+	annCubeArgs     = "cube.dev/args"
 	annE2BTeamID    = "e2b.dev/team-id"
 
 	// nilTeamID is a real UUID meaning "no team". Cube templates are not
@@ -47,61 +51,166 @@ func NewCubeProvider(apiURL string) *CubeProvider {
 func (p *CubeProvider) Name() string    { return "cube" }
 func (p *CubeProvider) Handler() string { return "cube" }
 
-// Resolve 只产出 cube.dev/*（与 engine coldCreate 一致，不双写 sandbox.cri/*）。
-// 没有模板时只建议 runtimeClass。
+// Resolve 产出 cube.dev/*，并写入 sandbox.cri/backend 与 sandbox.cri/template。
+// 用户仍须手填附录 C（image/command|args/rootfs）；本 Provider 只补 vcpu/ram/disk/team。
 //
-// disk-mb 必须与模板可写层一致，否则 cubelet 对快照 rootfs 做 resize 会
-// invalid_argument: '...-rootfs-gen0' is a snapshot; cannot resize。
+// disk-mb / ram-mb / vcpu 必须与模板完全相等，否则 cubelet 会 resize 失败或晚失败。
 // resolve 当前只回 id/vcpu/ram；缺 disk 时再 GET /templates/{id} 从
 // createRequest.annotations["cube.master.rootfs.writable_layer_size"]（或 volume size_limit）补齐。
 func (p *CubeProvider) Resolve(ctx context.Context, req provider.Request) (*provider.Result, error) {
-	annotatedID := annotation(req, annCubeTemplate)
-	vcpu := annotation(req, annCubeVCPU)
-	ram := annotation(req, annCubeRAM)
-	disk := annotation(req, annCubeDisk)
+	// Private cube.dev/template-id wins. Public/env template is only a fallback.
+	privateID := annotation(req, annCubeTemplate)
+	fallbackID := firstNonEmpty(annotation(req, provider.AnnTemplate), strings.TrimSpace(req.Template))
+	if privateID != "" && fallbackID != "" && privateID != fallbackID {
+		return nil, fmt.Errorf("cube.dev/template-id %q conflicts with sandbox.cri/template or TEMPLATE_NAME %q", privateID, fallbackID)
+	}
+	annotatedID := firstNonEmpty(privateID, fallbackID)
+	userVCPU := annotation(req, annCubeVCPU)
+	userRAM := annotation(req, annCubeRAM)
+	userDisk := annotation(req, annCubeDisk)
+	if userVCPU == "" {
+		userVCPU = annotation(req, provider.AnnVCPU)
+	}
+	if userRAM == "" {
+		userRAM = annotation(req, provider.AnnMemoryMB)
+	}
+	if userDisk == "" {
+		userDisk = annotation(req, provider.AnnDiskMB)
+	}
+	vcpu, ram, disk := userVCPU, userRAM, userDisk
 	templateID := annotatedID
-	needSpec := annotatedID == "" || vcpu == "" || ram == ""
-	needDisk := disk == ""
+	template := annotatedID
+	needSpec := templateID == "" || vcpu == "" || ram == ""
+	needValidate := template != "" && p.apiURL != "" && (userVCPU != "" || userRAM != "" || userDisk != "")
 
-	if needSpec || needDisk {
-		template := firstNonEmpty(req.Template, annotatedID)
-		if template == "" {
-			return &provider.Result{RuntimeClass: p.Handler()}, nil
+	if template == "" {
+		annotations := provider.Unified(p.Handler(), "", "")
+		annotations[annE2BTeamID] = cubeTeamID(annotation(req, annE2BTeamID), p.teamID)
+		return &provider.Result{Annotations: annotations, RuntimeClass: p.Handler()}, nil
+	}
+
+	var resolved resolveResponse
+	if needSpec || needValidate {
+		var err error
+		resolved, err = p.resolveTemplate(ctx, template)
+		if err != nil {
+			return nil, err
 		}
-		if annotatedID == "" {
-			templateID = template
-		}
-		if needSpec {
-			resolved, err := p.resolveTemplate(ctx, template)
-			if err != nil {
-				return nil, err
-			}
+		// Only fill template-id when the caller did not already set the private key.
+		if privateID == "" {
 			templateID = resolved.TemplateID
-			vcpu = fmt.Sprintf("%d", resolved.VCPU)
-			ram = fmt.Sprintf("%d", resolved.RAMMB)
-			if disk == "" && resolved.DiskMB != "" {
-				disk = resolved.DiskMB
-			}
 		}
-		if disk == "" {
+		if vcpu == "" {
+			vcpu = fmt.Sprintf("%d", resolved.VCPU)
+		}
+		if ram == "" {
+			ram = fmt.Sprintf("%d", resolved.RAMMB)
+		}
+		if disk == "" && resolved.DiskMB != "" {
+			disk = resolved.DiskMB
+		}
+	}
+	if disk == "" {
+		got, err := p.diskFromTemplate(ctx, firstNonEmpty(templateID, template))
+		if err != nil {
+			return nil, err
+		}
+		disk = got
+	}
+	if needValidate || needSpec {
+		if err := matchTemplateQuantity("cube.dev/vcpu", userVCPU, fmt.Sprintf("%d", resolved.VCPU)); err != nil {
+			return nil, err
+		}
+		if err := matchTemplateQuantity("cube.dev/ram-mb", userRAM, fmt.Sprintf("%d", resolved.RAMMB)); err != nil {
+			return nil, err
+		}
+	}
+	if userDisk != "" {
+		wantDisk := disk
+		if resolved.DiskMB != "" {
+			wantDisk = resolved.DiskMB
+		} else if p.apiURL != "" {
 			got, err := p.diskFromTemplate(ctx, firstNonEmpty(templateID, template))
 			if err != nil {
 				return nil, err
 			}
-			disk = got
+			wantDisk = got
+		}
+		if err := matchTemplateQuantity("cube.dev/disk-mb", userDisk, wantDisk); err != nil {
+			return nil, err
 		}
 	}
-
-	annotations := map[string]string{
-		annCubeTemplate: templateID,
-		annCubeVCPU:     vcpu,
-		annCubeRAM:      ram,
-		annE2BTeamID:    cubeTeamID(annotation(req, annE2BTeamID), p.teamID),
+	if err := requireCubeCreateAnnotations(req.Annotations); err != nil {
+		return nil, err
 	}
+
+	annotations := provider.Unified(p.Handler(), "", templateID)
+	annotations[annCubeTemplate] = templateID
+	annotations[annCubeVCPU] = vcpu
+	annotations[annCubeRAM] = ram
+	annotations[annE2BTeamID] = cubeTeamID(annotation(req, annE2BTeamID), p.teamID)
 	if disk != "" {
 		annotations[annCubeDisk] = disk
 	}
 	return &provider.Result{Annotations: annotations, RuntimeClass: p.Handler()}, nil
+}
+
+func requireCubeCreateAnnotations(annotations map[string]string) error {
+	missing := make([]string, 0, 3)
+	if annotation(provider.Request{Annotations: annotations}, annCubeImage) == "" {
+		missing = append(missing, annCubeImage)
+	}
+	hasCommand := annotation(provider.Request{Annotations: annotations}, annCubeCommand) != ""
+	hasArgs := annotation(provider.Request{Annotations: annotations}, annCubeArgs) != ""
+	if !hasCommand && !hasArgs {
+		missing = append(missing, annCubeCommand+"|"+annCubeArgs)
+	}
+	hasRootfs := false
+	for key := range annotations {
+		if strings.HasPrefix(key, "cube.master.rootfs.") {
+			hasRootfs = true
+			break
+		}
+	}
+	if !hasRootfs {
+		missing = append(missing, "cube.master.rootfs.*")
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	return fmt.Errorf("cube create annotations incomplete; fill appendix C keys: %s", strings.Join(missing, ", "))
+}
+
+func matchTemplateQuantity(key, got, want string) error {
+	got = strings.TrimSpace(got)
+	want = strings.TrimSpace(want)
+	if got == "" || want == "" {
+		return nil
+	}
+	if equalMemoryQuantity(got, want) {
+		return nil
+	}
+	return fmt.Errorf("%s %q must equal the template value %q", key, got, want)
+}
+
+func equalMemoryQuantity(a, b string) bool {
+	if a == b {
+		return true
+	}
+	na, okA := normalizeQuantity(a)
+	nb, okB := normalizeQuantity(b)
+	return okA && okB && na == nb
+}
+
+func normalizeQuantity(raw string) (string, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", false
+	}
+	if _, err := strconv.Atoi(raw); err == nil {
+		return raw + "Mi", true
+	}
+	return raw, true
 }
 
 type resolveResponse struct {
