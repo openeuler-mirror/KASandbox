@@ -107,14 +107,27 @@ type Config struct {
 	PersistentVolumeMounts     map[string]string `env:"PERSISTENT_VOLUME_MOUNTS"`
 }
 
+func (c *BuilderConfig) validateDurations() error {
+	if c.AndroidFinalSnapshotWait < 0 {
+		return fmt.Errorf("ANDROID_FINAL_SNAPSHOT_WAIT must not be negative")
+	}
+	if c.EnvdTimeout <= 0 {
+		return fmt.Errorf("ENVD_TIMEOUT must be greater than zero, got %s", c.EnvdTimeout)
+	}
+	if c.ReadyCheckTimeout <= 0 {
+		return fmt.Errorf("READY_CHECK_TIMEOUT must be greater than zero, got %s", c.ReadyCheckTimeout)
+	}
+	return nil
+}
+
 func Parse() (Config, error) {
 	config, err := env.ParseAs[Config]()
 	if err != nil {
 		return config, err
 	}
 
-	if config.AndroidFinalSnapshotWait < 0 {
-		return config, fmt.Errorf("ANDROID_FINAL_SNAPSHOT_WAIT must not be negative")
+	if err = config.validateDurations(); err != nil {
+		return config, err
 	}
 
 	// The daemon parses the embedded network.Config through env.ParseAs, which
@@ -156,8 +169,8 @@ func ParseBuilder() (BuilderConfig, error) {
 		return BuilderConfig{}, err
 	}
 
-	if model.AndroidFinalSnapshotWait < 0 {
-		return BuilderConfig{}, fmt.Errorf("ANDROID_FINAL_SNAPSHOT_WAIT must not be negative")
+	if err = model.validateDurations(); err != nil {
+		return BuilderConfig{}, err
 	}
 
 	if err = makePathsAbsolute(&model); err != nil {
