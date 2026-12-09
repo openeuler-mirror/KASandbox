@@ -2,6 +2,7 @@ package cube
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -734,5 +735,204 @@ func TestHideSandboxLabelIgnoresNonMatching(t *testing.T) {
 	}
 	if len(listed.Items) != 1 {
 		t.Fatalf("non-direct sandbox must stay visible, got %+v", listed.Items)
+	}
+}
+
+func TestReconcileMarksMissingNativeNotReady(t *testing.T) {
+	fake := &fakeClient{}
+	eng := newTestEngine(t, fake)
+	if _, err := eng.RunPodSandbox(context.Background(), podRequest()); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.Reconcile(context.Background(), engine.ReconcileOptions{GracePeriod: time.Hour}); err != nil {
+		t.Fatal(err)
+	}
+	st, err := eng.PodSandboxStatus(context.Background(), &runtime.PodSandboxStatusRequest{PodSandboxId: "uid-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Status.State != runtime.PodSandboxState_SANDBOX_READY {
+		t.Fatalf("within grace state = %s", st.Status.State)
+	}
+	eng.orphanMu.Lock()
+	eng.missingSince["uid-1"] = missingWatch{sandbox: "sbx-1", at: time.Now().Add(-2 * time.Hour)}
+	eng.orphanMu.Unlock()
+	if err := eng.Reconcile(context.Background(), engine.ReconcileOptions{GracePeriod: time.Hour}); err != nil {
+		t.Fatal(err)
+	}
+	st, err = eng.PodSandboxStatus(context.Background(), &runtime.PodSandboxStatusRequest{PodSandboxId: "uid-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Status.State != runtime.PodSandboxState_SANDBOX_NOTREADY || st.Status.Network.GetIp() != "" {
+		t.Fatalf("missing native status = %+v", st.Status)
+	}
+	if len(fake.destroys) != 0 {
+		t.Fatalf("missing native must not Destroy, destroys=%+v", fake.destroys)
+	}
+	if _, err := eng.RunPodSandbox(context.Background(), podRequest()); err != nil {
+		t.Fatal(err)
+	}
+	if len(fake.creates) != 2 {
+		t.Fatalf("cold create after missing native = %d, want 2", len(fake.creates))
+	}
+	st, err = eng.PodSandboxStatus(context.Background(), &runtime.PodSandboxStatusRequest{PodSandboxId: "uid-1"})
+	if err != nil || st.Status.State != runtime.PodSandboxState_SANDBOX_READY {
+		t.Fatalf("recreated status = %+v err=%v", st.GetStatus(), err)
+	}
+}
+
+func TestReconcileIgnoresCubeletListFailure(t *testing.T) {
+	fake := &fakeClient{}
+	eng := newTestEngine(t, fake)
+	if _, err := eng.RunPodSandbox(context.Background(), podRequest()); err != nil {
+		t.Fatal(err)
+	}
+	fake.listErr = errors.New("connection refused")
+	if err := eng.Reconcile(context.Background(), engine.ReconcileOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	st, err := eng.PodSandboxStatus(context.Background(), &runtime.PodSandboxStatusRequest{PodSandboxId: "uid-1"})
+	if err != nil || st.Status.State != runtime.PodSandboxState_SANDBOX_READY {
+		t.Fatalf("list failure must keep READY, status=%+v err=%v", st.GetStatus(), err)
+	}
+}
+
+func TestReconcileDoesNotStopPausedSandboxMissingFromList(t *testing.T) {
+	fake := &fakeClient{}
+	eng := newTestEngine(t, fake)
+	if _, err := eng.RunPodSandbox(context.Background(), podRequest()); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := eng.Pause(context.Background(), "uid-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fake.list = []listedSandbox{}
+	if err := eng.Reconcile(context.Background(), engine.ReconcileOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	again, err := eng.Pause(context.Background(), "uid-1")
+	if err != nil || again != snap {
+		t.Fatalf("paused sandbox changed: snap=%s again=%s err=%v", snap, again, err)
+	}
+}
+
+func TestReconcileKeepsReadyWhileNativeListed(t *testing.T) {
+	fake := &fakeClient{list: []listedSandbox{{ID: "sbx-1"}}}
+	eng := newTestEngine(t, fake)
+	if _, err := eng.RunPodSandbox(context.Background(), podRequest()); err != nil {
+		t.Fatal(err)
+	}
+	eng.orphanMu.Lock()
+	eng.missingSince["uid-1"] = missingWatch{sandbox: "sbx-1", at: time.Now().Add(-2 * time.Hour)}
+	eng.orphanMu.Unlock()
+	if err := eng.Reconcile(context.Background(), engine.ReconcileOptions{GracePeriod: time.Hour}); err != nil {
+		t.Fatal(err)
+	}
+	st, err := eng.PodSandboxStatus(context.Background(), &runtime.PodSandboxStatusRequest{PodSandboxId: "uid-1"})
+	if err != nil || st.Status.State != runtime.PodSandboxState_SANDBOX_READY {
+		t.Fatalf("listed native must stay READY, status=%+v err=%v", st.GetStatus(), err)
+	}
+	eng.orphanMu.Lock()
+	_, kept := eng.missingSince["uid-1"]
+	eng.orphanMu.Unlock()
+	if kept {
+		t.Fatal("listed native must clear the missing timer")
+	}
+	if len(fake.destroys) != 0 {
+		t.Fatalf("listed native must not Destroy, destroys=%+v", fake.destroys)
+	}
+}
+
+func TestReconcileZeroGraceWaitsOneRound(t *testing.T) {
+	fake := &fakeClient{}
+	eng := newTestEngine(t, fake)
+	if _, err := eng.RunPodSandbox(context.Background(), podRequest()); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.Reconcile(context.Background(), engine.ReconcileOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	st, err := eng.PodSandboxStatus(context.Background(), &runtime.PodSandboxStatusRequest{PodSandboxId: "uid-1"})
+	if err != nil || st.Status.State != runtime.PodSandboxState_SANDBOX_READY {
+		t.Fatalf("first miss with zero grace must stay READY, status=%+v err=%v", st.GetStatus(), err)
+	}
+	if err := eng.Reconcile(context.Background(), engine.ReconcileOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	st, err = eng.PodSandboxStatus(context.Background(), &runtime.PodSandboxStatusRequest{PodSandboxId: "uid-1"})
+	if err != nil || st.Status.State != runtime.PodSandboxState_SANDBOX_NOTREADY {
+		t.Fatalf("second miss with zero grace = %+v err=%v", st.GetStatus(), err)
+	}
+}
+
+func TestReconcileRestartsGraceWhenSandboxIDChanges(t *testing.T) {
+	fake := &fakeClient{}
+	eng := newTestEngine(t, fake)
+	if _, err := eng.RunPodSandbox(context.Background(), podRequest()); err != nil {
+		t.Fatal(err)
+	}
+	eng.orphanMu.Lock()
+	eng.missingSince["uid-1"] = missingWatch{sandbox: "sbx-old", at: time.Now().Add(-2 * time.Hour)}
+	eng.orphanMu.Unlock()
+	if err := eng.Reconcile(context.Background(), engine.ReconcileOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	st, err := eng.PodSandboxStatus(context.Background(), &runtime.PodSandboxStatusRequest{PodSandboxId: "uid-1"})
+	if err != nil || st.Status.State != runtime.PodSandboxState_SANDBOX_READY {
+		t.Fatalf("replaced sandbox must not inherit the previous grace, status=%+v err=%v", st.GetStatus(), err)
+	}
+	eng.orphanMu.Lock()
+	mark := eng.missingSince["uid-1"]
+	eng.orphanMu.Unlock()
+	if mark.sandbox != "sbx-1" || time.Since(mark.at) > time.Minute {
+		t.Fatalf("grace mark = %+v, want a fresh sbx-1 watch", mark)
+	}
+}
+
+func TestReconcileMarksPausedNative(t *testing.T) {
+	fake := &fakeClient{list: []listedSandbox{{ID: "sbx-1", Paused: true}}}
+	eng := newTestEngine(t, fake)
+	if _, err := eng.RunPodSandbox(context.Background(), podRequest()); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.Reconcile(context.Background(), engine.ReconcileOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	eng.mu.Lock()
+	state := ""
+	if pod := eng.pods["uid-1"]; pod != nil {
+		state = pod.State
+	}
+	eng.mu.Unlock()
+	if state != podPaused {
+		t.Fatalf("paused native state = %q, want %s", state, podPaused)
+	}
+	if len(fake.destroys) != 0 {
+		t.Fatalf("paused native must not Destroy, destroys=%+v", fake.destroys)
+	}
+}
+
+func TestPruneRouteIfAbsentSkipsInflightAndDropsMissing(t *testing.T) {
+	eng := newTestEngine(t, &fakeClient{})
+	if _, err := eng.begin("uid-1"); err != nil {
+		t.Fatal(err)
+	}
+	dropped := false
+	pruned, err := eng.PruneRouteIfAbsent("uid-1", func() error {
+		dropped = true
+		return nil
+	})
+	if err != nil || pruned || dropped {
+		t.Fatalf("inflight prune pruned=%v dropped=%v err=%v", pruned, dropped, err)
+	}
+	eng.end("uid-1")
+	pruned, err = eng.PruneRouteIfAbsent("uid-1", func() error {
+		dropped = true
+		return nil
+	})
+	if err != nil || !pruned || !dropped {
+		t.Fatalf("absent prune pruned=%v dropped=%v err=%v", pruned, dropped, err)
 	}
 }
