@@ -738,20 +738,31 @@ export ENABLE_API=true
 
 ### 4.7 Orchestrator 承载方式（可选）
 
-Orchestrator（与 Template Manager 同一二进制）默认容器化承载，也可改由节点 systemd 直接管理，通过 `.env` 的 `ORCHESTRATOR_TYPE` 控制：
+Orchestrator（与 Template Manager 同一二进制）的承载方式由 `.env` 的 `ORCHESTRATOR_TYPE` 控制；仓库模板默认使用节点 systemd：
 
 | 取值 | 承载方式 | API 节点发现 |
 |------|----------|--------------|
-| `nomad`（Nomad 模式默认） | Nomad system job（raw_exec） | Nomad Nodes API |
-| `k8s`（K8S 模式默认） | DaemonSet hostNetwork 容器 | K8S API 按 `app=template-manager` 列 Pod |
+| `nomad` | Nomad system job（raw_exec） | Nomad Nodes API |
+| `k8s` | DaemonSet hostNetwork 容器 | K8S API 按 `app=template-manager` 列 Pod |
 | `systemd` | 节点 `e2b-orchestrator.service` 直跑二进制 | StaticDiscovery（静态清单 + gRPC 探活） |
 
 ```bash
 # .env 示例：启用 systemd 承载
 export ORCHESTRATOR_TYPE=systemd
 # API 静态发现清单（systemd 模式必填）：
-# 格式 "nodeName1=InternalIP1,nodeName2=InternalIP2"，nodeName 必须与节点名一致
+# 格式 "nodeName1=InternalIP1,nodeName2=InternalIP2"，key 必须与 orchestrator 的 NODE_ID 一致
 export ORCHESTRATOR_STATIC_NODES="node1=10.0.0.11,node2=10.0.0.12"
+```
+
+单机部署时同样需要填写清单，例如 `export ORCHESTRATOR_STATIC_NODES="nomad-node1=$SERVER_IP"`；先设置实际 `SERVER_IP`，并将 `nomad-node1` 替换为该节点的 `NODE_ID`：
+
+- Nomad 模式：未显式设置 `NODE_ID` 时，wrapper 查询本机 Nomad agent `/v1/agent/self` 的 `.config.NodeName`（不是 `.config.Name`），并携带配置的 `NOMAD_ACL_TOKEN`。可用下面的命令确认节点名。查询失败时回退到 `hostname -s` 并在服务日志中告警；此时清单 key 也须与回退值一致。
+- K8s 模式：使用 K8s Node 名。wrapper 默认使用 `hostname`；若 kubelet 配置了 `--hostname-override` 等导致两者不同，须在该节点 `.env` 中显式设置 `NODE_ID`。
+- 两种模式均以节点 `.env` 中显式配置的 `NODE_ID` 为最高优先级，静态清单 key 应使用这个值。
+
+```bash
+curl -fsS -H "X-Nomad-Token: ${NOMAD_ACL_TOKEN:-}" \
+  "${NOMAD_ADDR:-http://127.0.0.1:4646}/v1/agent/self" | jq -r '.config.NodeName'
 ```
 
 要点：
@@ -759,7 +770,7 @@ export ORCHESTRATOR_STATIC_NODES="node1=10.0.0.11,node2=10.0.0.12"
 - 未设置 `ORCHESTRATOR_TYPE` 时按部署模式取默认值（`nomad` / `k8s`）；合法取值仅 `systemd` / `k8s` / `nomad`，部署启动即校验，非法值直接报错退出。
 - `DEPLOY_MODE` 与 `ORCHESTRATOR_TYPE` 组合受白名单约束：`k8s:systemd`、`k8s:k8s`、`nomad:nomad`、`nomad:systemd`，其余组合报错退出。
 - systemd 模式下 K8S 不渲染 template-manager DaemonSet、Nomad 不提交 template-manager job，改由 `build.sh` 在节点安装并启动 `e2b-orchestrator.service`（崩溃自动拉起、SIGTERM 后 10 分钟排空沙箱、日志进 journald）。
-- systemd 模式必须配置 `ORCHESTRATOR_STATIC_NODES`，清单即节点真相；新增/下线节点后需手动更新该项并重跑 `./build.sh --deploy`。StaticDiscovery 默认周期 gRPC 探活（连续 2 次失败摘除、1 次成功加回，周期可通过 API 侧 `E2B_STATIC_DISCOVERY_INTERVAL` 调整；`E2B_STATIC_DISCOVERY_HEALTHCHECK=false` 时退化为纯静态模式不探活）。
+- systemd 模式部署 API 前必须配置 `ORCHESTRATOR_STATIC_NODES`，空值或仅空白会在构建、推送镜像及提交部署资源前报错退出。仅构建镜像、生成 API Key 或独立部署 webhook 不要求清单；K8s 的 `ENABLE_API=false` 不部署内置 API，也不要求填写（Nomad 的 API 不受此开关控制）。清单即节点真相，新增/下线节点后需手动更新该项并重跑 `./build.sh --deploy`。StaticDiscovery 默认周期 gRPC 探活（连续 2 次失败摘除、1 次成功加回，周期可通过 API 侧 `E2B_STATIC_DISCOVERY_INTERVAL` 调整；`E2B_STATIC_DISCOVERY_HEALTHCHECK=false` 时退化为纯静态模式不探活）。
 
 ### 4.8 模板存储压缩配置（可选）
 
