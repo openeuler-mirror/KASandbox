@@ -142,32 +142,24 @@ func (e *Engine) ContainerStatus(ctx context.Context, req *runtime.ContainerStat
 }
 
 func (e *Engine) ContainerStats(ctx context.Context, req *runtime.ContainerStatsRequest) (*runtime.ContainerStatsResponse, error) {
-	pod, ok := e.podByContainer(req.GetContainerId())
-	if !ok {
+	if _, ok := e.podByContainer(req.GetContainerId()); !ok {
 		return nil, status.Errorf(codes.NotFound, "container %s not found", req.GetContainerId())
 	}
-	return &runtime.ContainerStatsResponse{Stats: zeroStats(pod)}, nil
+	// Cube does not expose real cpu/memory metrics. Return an empty result
+	// rather than identity-only stats that look like zeros to consumers.
+	return &runtime.ContainerStatsResponse{}, nil
 }
 
 func (e *Engine) ListContainerStats(ctx context.Context, req *runtime.ListContainerStatsRequest) (*runtime.ListContainerStatsResponse, error) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	stats := make([]*runtime.ContainerStats, 0, len(e.pods))
-	for _, pod := range e.pods {
-		if pod.ContainerID == "" {
-			continue
-		}
-		stats = append(stats, zeroStats(*pod))
-	}
-	return &runtime.ListContainerStatsResponse{Stats: stats}, nil
+	return &runtime.ListContainerStatsResponse{}, nil
 }
 
 func (e *Engine) UpdateContainerResources(ctx context.Context, req *runtime.UpdateContainerResourcesRequest) (*runtime.UpdateContainerResourcesResponse, error) {
-	return &runtime.UpdateContainerResourcesResponse{}, nil
+	return nil, status.Error(codes.Unimplemented, "cube UpdateContainerResources is not implemented")
 }
 
 func (e *Engine) ReopenContainerLog(ctx context.Context, req *runtime.ReopenContainerLogRequest) (*runtime.ReopenContainerLogResponse, error) {
-	return &runtime.ReopenContainerLogResponse{}, nil
+	return nil, status.Error(codes.Unimplemented, "cube ReopenContainerLog is not implemented")
 }
 
 func (e *Engine) ExecSync(ctx context.Context, req *runtime.ExecSyncRequest) (*runtime.ExecSyncResponse, error) {
@@ -294,20 +286,6 @@ func containerStatus(pod CubePodState) *runtime.ContainerStatus {
 		Labels:      copyMap(pod.ContainerLabels),
 		Annotations: copyMap(pod.ContainerAnnotations),
 		LogPath:     pod.ContainerLogPath,
-	}
-}
-
-func zeroStats(pod CubePodState) *runtime.ContainerStats {
-	return &runtime.ContainerStats{
-		Attributes: &runtime.ContainerAttributes{
-			Id: pod.ContainerID,
-			Metadata: &runtime.ContainerMetadata{
-				Name:    pod.ContainerName,
-				Attempt: pod.ContainerAttempt,
-			},
-			Labels:      copyMap(pod.ContainerLabels),
-			Annotations: copyMap(pod.ContainerAnnotations),
-		},
 	}
 }
 

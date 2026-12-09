@@ -677,7 +677,8 @@ cd cri-multiplex/cube-verify
 | 动作 | 协议 |
 |------|------|
 | Create / Resume | CRI `RunPodSandbox`（同 uid 且本地 paused/parked → Resume，用引擎自己的 `snap-<24 hex>`，不用目录号 `csnap-`） |
-| Pause / Checkpoint / GetRuntime | Admin v2 |
+| Pause / Checkpoint / GetRuntime | Admin v2（Cube 只实现这三个窄接口） |
+| Admin Create / Update / List / Delete / ListCachedBuilds | 不实现（`Unimplemented`）。创建与删除走 CRI / CubeAPI，不是第二条 Admin 生命周期 |
 | Remove | 运行中：Cubelet Destroy，列表里留 NOTREADY。刚暂停：只把快照留在本机，供同 uid Resume；过几秒再 Remove 才 Destroy |
 
 ### 7.3 压测脚本
@@ -984,7 +985,7 @@ sudo ./down.sh && sudo ./install.sh
 | Docker 过旧 / snap | §4.2.3 |
 | 同 Version 仅升 Release 后建沙箱失败 | guest inventory 按版本键跳过刷新；处理见 [§5.2](#52-rpm-安装src-openeulercubesandbox) |
 
-引擎限制：`ExecSync` 已走 guest envd；流式 Exec/Attach 未实现；Resume 未完整回放 network/expose ports。
+引擎限制：`ExecSync` 已走 guest envd（有 stdout/stderr/exit）；流式 Exec/Attach/PortForward、`UpdateContainerResources`、`ReopenContainerLog`、`GetContainerEvents` 返回 `Unimplemented`；`ContainerStats` / `ListContainerStats` 无真实指标时返回空结果；`crictl pull` 不带 runtime 时会回退默认 containerd，不适用于 Cube 模板镜像；Resume 未完整回放 network/expose ports。
 
 ---
 
