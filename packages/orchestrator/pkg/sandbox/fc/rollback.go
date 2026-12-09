@@ -59,13 +59,22 @@ func (c *apiClient) rollbackSnapshot(
 ) (*RollbackResult, error) {
 	body := map[string]any{
 		"snapshot_path": snapfilePath,
-		"mem_file_path": memFilePath,
 		// The VM is resumed by the orchestrator after the disk view has been
 		// switched, not by Firecracker.
 		"resume_vm": false,
 	}
-	if revertBitmapPath != "" {
-		body["revert_bitmap_path"] = revertBitmapPath
+
+	// An empty memFilePath means direct-write mode: the orchestrator already
+	// wrote the revert set straight into Firecracker's guest memory, so no
+	// memory file is sent and Firecracker skips the memory write-back,
+	// restoring only vCPU/GIC/device state. The revert bitmap is only
+	// consumed by that write-back, so it is not sent either.
+	if memFilePath != "" {
+		body["mem_file_path"] = memFilePath
+
+		if revertBitmapPath != "" {
+			body["revert_bitmap_path"] = revertBitmapPath
+		}
 	}
 
 	payload, err := json.Marshal(body)
