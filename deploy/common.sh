@@ -54,3 +54,17 @@ detect_default_arch() {
         *)             echo "unknown" ;;
     esac
 }
+
+# 统一的 Harbor registry 键（host:port）：build.sh 的证书目录/镜像前缀/harbor_get_url 与
+# deploy-worker.sh 的 CERT_SRC 共用，避免证书落点与镜像引用的 key 不一致。
+# HARBOR_HOST 优先（.env 默认已含端口）；未带端口时补 HTTPS 端口；
+# 未设置时回退 $1:${HARBOR_HTTPS_PORT:-30443}（$1 缺省为 HOST_IP，build.sh 场景；
+# deploy-worker.sh 显式传 SERVER_IP）。
+harbor_registry_key() {
+    local registry="${HARBOR_HOST:-${1:-${HOST_IP:-}}:${HARBOR_HTTPS_PORT:-30443}}"
+    case "$registry" in
+        *:*) ;;
+        *) registry="$registry:${HARBOR_HTTPS_PORT:-30443}" ;;
+    esac
+    printf '%s\n' "$registry"
+}

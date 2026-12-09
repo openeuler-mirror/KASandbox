@@ -500,16 +500,18 @@ install_orchestrator_systemd() {
     fi
     info "安装 e2b-orchestrator systemd 服务..."
     local src_unit="$E2B_DIR/e2b-orchestrator.service"
-    local src_wrapper="$E2B_DIR/orchestrator-run.sh"
-    # install_client 场景（K8S worker）：文件由 deploy-worker.sh 分发到 $E2B_DIR，或随 RPM 落盘
+    local src_wrapper="$WORK_DIR/orchestrator-run.sh"
+    # wrapper 与 build.sh 同版本；worker 在 RPM 安装后分发这组脚本。
     [ -f "$src_unit" ] || src_unit="$WORK_DIR/e2b-orchestrator.service"
-    [ -f "$src_wrapper" ] || src_wrapper="$WORK_DIR/orchestrator-run.sh"
+    [ -f "$src_wrapper" ] || src_wrapper="$E2B_DIR/bin/orchestrator-run.sh"
     [ -f "$src_unit" ] || error "缺少 unit 文件：$E2B_DIR/e2b-orchestrator.service"
     [ -f "$src_wrapper" ] || error "缺少 wrapper 脚本：$E2B_DIR/orchestrator-run.sh"
 
     mkdir -p "$E2B_DIR/bin"
-    cp -fv "$src_wrapper" "$E2B_DIR/bin/orchestrator-run.sh"
-    chmod +x "$E2B_DIR/bin/orchestrator-run.sh"
+    if [ "$src_wrapper" != "$E2B_DIR/bin/orchestrator-run.sh" ]; then
+        cp -fv "$src_wrapper" "$E2B_DIR/bin/orchestrator-run.sh" || error "安装 orchestrator wrapper 失败"
+    fi
+    chmod +x "$E2B_DIR/bin/orchestrator-run.sh" || error "设置 orchestrator wrapper 权限失败"
 
     if [ "$DEPLOY_MODE" = "k8s" ]; then
         sed '/^After=/s/ nomad\.service//' "$src_unit" > /etc/systemd/system/e2b-orchestrator.service
@@ -525,13 +527,14 @@ install_orchestrator_systemd() {
     success "e2b-orchestrator systemd 服务安装完成"
 }
 
-# 启动（幂等）：K8S 集群节点/单机部署完成后调用
+# 安装/升级后重启，确保新二进制和配置生效。
 start_orchestrator_systemd() {
     if [ "$ORCHESTRATOR_TYPE" != "systemd" ]; then
         return 0
     fi
     systemctl daemon-reload
-    systemctl enable --now e2b-orchestrator || error "启动 e2b-orchestrator 服务失败"
+    systemctl enable e2b-orchestrator || error "启用 e2b-orchestrator 服务失败"
+    systemctl restart e2b-orchestrator || error "重启 e2b-orchestrator 服务失败"
 }
 
 uninstall_orchestrator_systemd() {
@@ -669,10 +672,12 @@ uninstall_harbor() {
     info "删除 Harbor 安装目录: $WORK_DIR/harbor"
     rm -rf "$WORK_DIR/harbor" 2>/dev/null || true
 
-    # 清理 Harbor 相关的容器运行时证书配置
-    info "清理 Docker/Containerd 证书配置: /etc/docker/certs.d/$HOST_IP:$HARBOR_HTTPS_PORT 及 /etc/containerd/certs.d/$HOST_IP:$HARBOR_HTTPS_PORT"
-    rm -rf /etc/docker/certs.d/${HOST_IP}:$HARBOR_HTTPS_PORT 2>/dev/null || true
-    rm -rf /etc/containerd/certs.d/${HOST_IP}:*$HARBOR_HTTPS_PORT 2>/dev/null || true
+    # 清理 Harbor 相关的容器运行时证书配置（与安装时同一 registry 键）
+    local harbor_registry
+    harbor_registry="$(harbor_registry_key)"
+    info "清理 Docker/Containerd 证书配置: /etc/docker/certs.d/$harbor_registry 及 /etc/containerd/certs.d/$harbor_registry"
+    rm -rf "/etc/docker/certs.d/$harbor_registry" 2>/dev/null || true
+    rm -rf "/etc/containerd/certs.d/$harbor_registry" 2>/dev/null || true
     info "删除 Harbor 证书目录: $HARBOR_CERTS_DIR"
     rm -rf $HARBOR_CERTS_DIR 2>/dev/null || true
     # 删除 Harbor 数据目录（带安全校验，拒绝 /data 等宽路径）
@@ -756,19 +761,24 @@ install() {
 }
 
 # 在k8s其他节点部署template-manager
-install_client() {
+install_client() (
+    set -e
     info "===== 开始批量安装客户端组件（本机IP：$HOST_IP）====="
     install_base_packages
-    command -v setenforce >/dev/null 2>&1 && setenforce 0
+    if command -v setenforce >/dev/null 2>&1; then
+        setenforce 0 || true
+    fi
     # 配置harbor证书
     configure_harbor_cert_trust
-    cp -fv "$WORK_DIR/init-client.sh" "$E2B_DIR/init-client.sh"
-    bash $E2B_DIR/init-client.sh || error "初始化客户端组件失败"
+    if [ "$WORK_DIR" != "$E2B_DIR" ]; then
+        cp -fv "$WORK_DIR/init-client.sh" "$E2B_DIR/init-client.sh" || error "安装 init-client.sh 失败"
+    fi
+    bash "$E2B_DIR/init-client.sh" || error "初始化客户端组件失败"
     # orchestrator systemd 化：worker 节点安装后立即启用（新部署无 DaemonSet，无 5008 端口冲突）
     install_orchestrator_systemd
     start_orchestrator_systemd
     success "===== 所有客户端组件安装完成 ====="
-}
+)
 
 start_client() {
     info "===== 开始启动客户端组件（本机IP：$HOST_IP）====="
@@ -903,7 +913,9 @@ uninstall_docker_resources() {
     done
     
     # 清理推送到 Harbor 的 orchestration 镜像（如 193.12.7.2:30443/e2b-orchestration/o*）
-    local registry_prefix="${SERVER_IP}:${HARBOR_HTTPS_PORT}/${REGISTRY_PROJECT}"
+    # 与 configure_harbor_cert_trust / harbor_get_url 共用同一 registry 键
+    local registry_prefix
+    registry_prefix="$(harbor_registry_key)/${REGISTRY_PROJECT}"
     info "清理 Harbor 镜像: ${registry_prefix}/..."
     local harbor_images
     harbor_images=$($DOCKER_CMD images --format "{{.Repository}}:{{.Tag}}" | grep "^${registry_prefix}/" || true)
@@ -1248,28 +1260,31 @@ EOF
     fi
 }
 
+# harbor_registry_key() 已上移 common.sh（build.sh 与 deploy-worker.sh 共用，见 common.sh 顶部加载）
 # 根据容器运行时配置 Harbor HTTPS 证书信任
 # nerdctl（通常为 k8s 节点）直接配置 containerd；docker 则配置 Docker daemon
 configure_harbor_cert_trust() {
+    local harbor_registry
+    harbor_registry="$(harbor_registry_key)"
     if [ "$DEPLOY_MODE" = "k8s" ]; then
         # 1. 准备 certs.d 目录与 hosts.toml（containerd 现代配置方式）
-        mkdir -p "/etc/containerd/certs.d/$HOST_IP:$HARBOR_HTTPS_PORT"
+        mkdir -p "/etc/containerd/certs.d/$harbor_registry"
         # 幂等：证书内容一致则跳过拷贝
-        local ctr_crt="/etc/containerd/certs.d/$HOST_IP:$HARBOR_HTTPS_PORT/harbor.crt"
+        local ctr_crt="/etc/containerd/certs.d/$harbor_registry/harbor.crt"
         if [ -f "$ctr_crt" ] && cmp -s "$HARBOR_CERTS_DIR/harbor.crt" "$ctr_crt"; then
             info "containerd harbor.crt 已存在且内容一致，跳过"
         else
             cp -f "$HARBOR_CERTS_DIR/harbor.crt" "$ctr_crt" || error "复制 harbor.crt 失败"
         fi
         # 幂等：hosts.toml 内容一致则跳过重写
-        local hosts_toml="/etc/containerd/certs.d/$HOST_IP:$HARBOR_HTTPS_PORT/hosts.toml"
+        local hosts_toml="/etc/containerd/certs.d/$harbor_registry/hosts.toml"
         local tmp_hosts_toml
         tmp_hosts_toml="$(mktemp)"
         cat > "$tmp_hosts_toml" << EOF
-server = "https://$HOST_IP:$HARBOR_HTTPS_PORT"
-[host."https://$HOST_IP:$HARBOR_HTTPS_PORT"]
+server = "https://$harbor_registry"
+[host."https://$harbor_registry"]
   capabilities = ["pull", "resolve", "push"]
-  ca = "/etc/containerd/certs.d/$HOST_IP:$HARBOR_HTTPS_PORT/harbor.crt"
+  ca = "/etc/containerd/certs.d/$harbor_registry/harbor.crt"
   skip_verify = false
 EOF
         if [ -f "$hosts_toml" ] && cmp -s "$tmp_hosts_toml" "$hosts_toml"; then
@@ -1347,9 +1362,9 @@ EOF
     if [ "$DOCKER_CMD" = "docker" ]; then
         # Docker 模式：配置 Docker 信任 Harbor HTTPS 证书
         info "配置 Docker 信任 Harbor HTTPS 证书..."
-        mkdir -p "/etc/docker/certs.d/$HOST_IP:$HARBOR_HTTPS_PORT"
+        mkdir -p "/etc/docker/certs.d/$harbor_registry"
         # 幂等：证书内容一致则跳过拷贝与运行时重启
-        local docker_crt="/etc/docker/certs.d/$HOST_IP:$HARBOR_HTTPS_PORT/ca.crt"
+        local docker_crt="/etc/docker/certs.d/$harbor_registry/ca.crt"
         if [ -f "$docker_crt" ] && cmp -s "$HARBOR_CERTS_DIR/harbor.crt" "$docker_crt"; then
             info "Docker ca.crt 已存在且内容一致，跳过（不重启运行时）"
         else
@@ -1361,8 +1376,8 @@ EOF
 }
 
 harbor_get_url() {
-    # Harbor 固定 HTTPS-only
-    echo "https://$HOST_IP:$HARBOR_HTTPS_PORT"
+    # Harbor 固定 HTTPS-only；与证书目录、镜像前缀共用同一 registry 键
+    echo "https://$(harbor_registry_key)"
 }
 
 harbor_wait_healthy() {
@@ -2201,6 +2216,8 @@ fi
 if [ "$ACTION_INSTALL_CLIENT" = true ]; then
     echo "[Action] 执行安装客户端逻辑..."
     install_client
+    client_status=$?
+    [ "$client_status" -eq 0 ] || exit "$client_status"
 fi
 
 # 执行卸载

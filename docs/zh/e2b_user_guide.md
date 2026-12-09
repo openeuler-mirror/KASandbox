@@ -274,6 +274,7 @@ vi .env
 ./build.sh --k8s <节点名> --install --start
 
 # 4. 在已加入集群的 Worker 节点上部署 KASandbox 组件（可多个）
+#    未指定 CNI 选项时沿用 Master .env 的 CNI 设置；需要时按 6.4 添加 --cni-subnets 参数
 ./deploy-worker.sh worker1 worker2
 
 # 5. 按 6.5 准备 Ingress Controller 后，配置 *.e2b.app 域名访问
@@ -1002,39 +1003,67 @@ kubectl get pods -n kube-system -o wide
 
 **前置条件确认**
 
-目标 Worker 节点需由用户预先加入 Kubernetes 集群并处于 `Ready` 状态。以下脚本在已有节点上配置 KASandbox 组件。
+在 Master 执行 `deploy-worker.sh`。目标节点须由用户预先加入 Kubernetes 集群并处于 `Ready` 状态，具备 containerd、kubelet、crictl 和可用的 RPM 软件源；脚本负责部署已有节点上的 orchestrator 与 cri-multiplex，不负责节点入群。worker 上的 `curl`、`jq` 用于部署后健康与 CRI 校验（`verify_worker`），脚本会在安装依赖阶段通过 dnf/yum 自动安装。Master 需具备 kubectl 集群管理权限以及 root SSH 访问权限。worker 无需管理员 kubeconfig。
 
-Worker 部署依赖 Master 节点生成的安装包与证书，执行前请确认以下产物已就绪。脚本启动时会自动执行预检（`preflight_check`），任一缺失即报错退出：
+部署行为通过命令行参数控制，不读取旧的部署环境变量；Master `.env` 仅提供存储、Harbor、Redis 等服务运行配置。执行 `bash ./deploy-worker.sh --help` 查看全部选项。执行前请确认以下安装包、证书和工具已就绪；脚本启动时会自动执行预检（`preflight_check`），任一缺失即报错退出：
 
 | 项目 | 默认路径 | 说明 |
 |------|----------|------|
-| 安装包与 firecracker | `/home/e2b`（`E2B_INFRA_SRC` 可覆盖） | 待分发的 `KASandbox-*.rpm`、`e2b-infra-*.rpm` 与 `firecracker` 二进制。远端会先 `rpm -ivh /home/e2b/*.rpm --force` 装齐两个包，再执行 `build.sh --install-client` 与 `init-client.sh`，因此两个 RPM 缺一不可 |
-| containerd 证书 | `/etc/containerd/certs.d/<SERVER_IP>:30443` | containerd 拉取 Harbor 私有仓库所需，由 [6.3 Master 节点部署](#63-master-节点部署) 步骤三生成 |
-| Harbor 证书 | `/etc/harbor/certs/harbor.crt` | Harbor SSL 证书，由 [6.3 Master 节点部署](#63-master-节点部署) 步骤三生成 |
-| E2B API Token | `/root/.e2b/config.json` | E2B API 访问令牌，由 [6.3 Master 节点部署](#63-master-节点部署) 步骤三生成 |
-| SSH 私钥 | `~/.ssh/id_rsa` | 免密登录目标节点（不存在时脚本自动生成） |
-| 本地工具 | `kubectl` / `ssh` / `scp` | 本地环境依赖 |
+| Master 运行配置 | `/opt/e2b-infra/.env`（`--env-file` 可覆盖） | 必须配置 `SERVER_IP`；继承存储、Harbor、Mooncake、组件开关等设置 |
+| 安装包 | `/home/e2b`（`--infra-src` 可覆盖） | 仅保留一个 `KASandbox` RPM 与一个 `e2b-infra` RPM（或 android 变体）；可同时放入依赖 RPM。两种运行栈变体不能同时提供，整批节点须匹配安装包架构 |
+| containerd 仓库证书 | `/etc/containerd/certs.d/<HARBOR_HOST>` | `--cert-src` 可覆盖；默认 Harbor 地址为 `<SERVER_IP>:30443` |
+| Harbor CA | `/etc/harbor/certs/harbor.crt` | `--harbor-cert` 可覆盖 |
+| E2B API Token | `/root/.e2b/config.json` | `--api-token` 可覆盖 |
+| 本地工具 | `kubectl`、`ssh`、`scp`、`rpm`、`timeout`、`jq` | 同步 Local 模板时另需 `rsync` |
 
 ```bash
-# 单节点部署
-./deploy-worker.sh worker1
+# 不指定 CNI 参数：worker 沿用 Master .env 的 CNI 设置（.env 未设置则默认不启用）
+bash ./deploy-worker.sh worker1
+bash ./deploy-worker.sh --parallel worker1 worker2
 
-# 多节点部署
-./deploy-worker.sh worker1 worker2 worker3
+# 单节点显式启用 CNI；默认保留 kubelet 当前 endpoint
+bash ./deploy-worker.sh --cni-subnet 10.240.4.0/22 worker1
 
-# 并行部署
-./deploy-worker.sh --parallel worker1 worker2 worker3
+# 同时将 kubelet 接入 cri-multiplex
+bash ./deploy-worker.sh --switch-kubelet --cni-subnet 10.240.4.0/22 worker1
+
+# 多节点并行部署
+bash ./deploy-worker.sh --parallel \
+  --cni-subnets 'worker1=10.240.4.0/22,worker2=10.240.8.0/22' worker1 worker2
+
+# 节点已手工配置 CNI（见 6.7）：已有配置保留；配置目录为空则回落默认子网并告警
+bash ./deploy-worker.sh --cni-enabled true worker1
 ```
 
 脚本会检查 Master `.env` 的 `ORCHESTRATOR_STATIC_NODES`，目标节点缺失时输出告警，仍允许完成节点安装。请将新节点以 `nodeName=InternalIP` 加入 Master 清单（保留已有节点），并确认 key 与该节点实际 `NODE_ID` 一致，然后执行 `./build.sh --deploy` 更新 API 配置。只启动 worker 上的服务不会让 API 自动发现新节点；详见 [4.7 Orchestrator 承载方式](#47-orchestrator-承载方式可选)。
 
-Worker 节点部署内容：
+`--cni-subnet` 和 `--cni-subnets` 均为可选参数，两者互斥。未通过命令行指定任何 CNI 选项时，worker 沿用 Master `.env` 的 `CRI_MULTIPLEX_CNI_ENABLED` / `E2B_CNI_SUBNET`；`.env` 未设置时 worker 默认不启用 cri-multiplex CNI（不安装 CNI 插件、不生成配置，已有配置保留但不启用）。需要 CNI 时，单节点使用 `--cni-subnet` 或映射，多节点使用 `--cni-subnets` 为所有目标节点指定不同子网。显式提供参数后，脚本检查映射完整性、CIDR 格式、节点子网之间及与 E2B 原生网段的重叠，错误时仍会报错。映射仅用于首次生成配置，已有配置保留；更改已有节点子网须手动迁移，见 [6.7](#67-可选组件cri-multiplex)。Pod/Service CIDR 与宿主网段仍需按实际集群规划。
 
-- 分发两个 RPM 安装包与 firecracker
-- 复制 containerd/Harbor 证书
-- 复制 E2B API Token
-- 分发 Orchestrator systemd 文件
-- 远程执行安装、初始化和 cri-multiplex 配置
+已在节点上手工配置 CNI（见 [6.7](#67-可选组件cri-multiplex)）时，使用 `--cni-enabled true` 启用而不指定子网：已有 conflist 原样保留（不生成、不改写），仅安装/校验 CNI 插件并以 `-cni-enabled=true` 启动 cri-multiplex；若节点 CNI 配置目录为空，脚本会回落生成默认子网 `10.240.0.0/22` 并输出告警，多节点请改用 `--cni-subnets` 为各节点显式规划互不重叠的子网。`--cni-enabled false` 可强制禁用（不可与子网参数同时使用）。
+
+部署按以下顺序执行：
+
+1. Master 校验包和配置、解析 Redis Endpoints，并创建 RuntimeClass。
+2. 使用节点独立暂存目录传输 RPM、当前部署脚本、证书和专用配置。`SERVER_IP` 保留控制面地址，`NODE_ID` 使用 Kubernetes 节点名，`NODE_LOCAL_IP` 与 Mooncake 本机地址使用节点 InternalIP。
+3. worker 备份原 `.env`，安装 RPM，再写入当前脚本和专用配置，防止 RPM 覆盖它们；android 变体自动桥接运行栈目录。缺少必需二进制、内核或 OC 动态库时报错退出。
+4. 执行一次初始化，保留已挂载的 snapshot-cache/hugepages；systemd 模式安装并重启 OC，确保升级生效。启用 CNI（`.env` 中启用、显式指定子网或 `--cni-enabled true`）时安装插件并生成缺失配置，已有配置保留；未启用时跳过 CNI，随后启动 cri-multiplex。
+5. 按需切换 kubelet endpoint，随后检查 OC `/health`、cri-multiplex CRI 接口及节点 Ready；任一步失败，该节点计为失败。
+
+`--ready-timeout` 控制单项就绪等待，默认 180 秒。K8S worker 仅支持宿主机 systemd 承载 OC，旧的 `ORCHESTRATOR_TYPE=k8s` 配置会被拒绝；worker 脚本不会创建整套控制面或构建 OC 镜像。
+
+**Local 存储与沙箱验收**
+
+Local 模板数据需在目标 worker 可访问。可以预先挂载共享目录，也可以明确指定 Master 上的模板和构建缓存目录进行一次同步：
+
+```bash
+# 以实际存储配置为准；默认目录通常为 /tmp/templates、/tmp/build-cache
+# 同步在 worker 安装依赖之后、沙箱冒烟检查之前执行，不删除远端文件。
+bash ./deploy-worker.sh --cni-subnet 10.240.4.0/22 \
+  --local-storage-dirs '/tmp/templates,/tmp/build-cache' \
+  --smoke-pod-config /root/e2b-pod.json worker1
+```
+
+`--smoke-pod-config` 指定可用于 `crictl runp --runtime e2b` 的 PodSandbox JSON，须包含实际模板、build ID 等注解。脚本为每个 worker 生成独立 UID，创建沙箱、检查 Ready，再停止并删除；检查失败时也执行清理。未提供该文件时只检查服务和节点就绪，并明确提示未执行沙箱创建测试。Local 同步是部署时的数据副本，之后新构建的模板仍需再次同步或使用共享存储。
 
 ### 6.5 配置域名访问
 
@@ -1169,21 +1198,26 @@ Kubelet ──Unix socket──▶ cri-multiplex
 
 **前置条件**：K8S 集群已就绪、kubelet 通过 kubeadm 初始化、containerd 运行中、orchestrator 可达（默认 `localhost:5008`）、二进制已随 RPM 安装至 `/opt/e2b-infra/bin/cri-multiplex`。
 
-**部署流程**（拆分为两步，每个节点依次执行）：
+**部署流程**（拆分为三步，每个节点依次执行）：
 
-**步骤一：部署 cri-multiplex 服务**（检查二进制、创建 systemd 服务、创建 RuntimeClass）：
+**步骤一：安装 CNI 插件并规划子网**：执行 `./k8s-deploy.sh download-cni`（已通过 `prep` 安装则可跳过），按节点规划不重叠的子网及跨节点路由。部署时会自动生成缺失的 CNI 配置，无需手动创建配置文件。
+
+**步骤二：部署 cri-multiplex 服务**（检查二进制、创建 systemd 服务、创建 RuntimeClass）：
 
 ```bash
 ./k8s-deploy.sh cri-multiplex
+# 多节点时为每个节点指定各自的子网，例如：
+# E2B_CNI_SUBNET=10.240.4.0/22 ./k8s-deploy.sh cri-multiplex
 ```
 
 | 步骤 | 操作 |
 |------|------|
-| 1 | 检查二进制 `/opt/e2b-infra/bin/cri-multiplex`，不存在则跳过 |
-| 2 | 创建 systemd 服务：开机自启 + 崩溃自动重启，等待 `/run/cri-multiplex.sock` 就绪 |
-| 3 | 创建 RuntimeClass：`android`、`e2b`，Pod 通过 `runtimeClassName` 选择后端 |
+| 1 | 检查二进制 `/opt/e2b-infra/bin/cri-multiplex` 与 CNI 插件，缺少则报错 |
+| 2 | 缺少 CNI 配置时原子生成 `e2b-bridge.conflist`（临时文件写入后 `mv`，中断不会留下半截文件）；默认 `10.240.0.0/22`，可通过 `E2B_CNI_SUBNET` 指定。未指定子网时输出告警：多节点逐机部署须各节点显式指定互不重叠的子网。已有非空 `.conflist` / `.conf` / `.json` 配置保留；空文件视为写入中断残留，报错要求删除后重跑 |
+| 3 | 创建 systemd 服务：开机自启 + 崩溃自动重启，等待 `/run/cri-multiplex.sock` 就绪 |
+| 4 | 创建 RuntimeClass：`android`、`e2b`、`cube`，Pod 通过 `runtimeClassName` 选择后端 |
 
-**步骤二：切换 kubelet endpoint**（把 kubelet 从 `containerd.sock` 切到 `cri-multiplex.sock` 并重启，使调度走 cri-multiplex）：
+**步骤三：切换 kubelet endpoint**（确认服务及 socket 就绪后，把 kubelet 从 `containerd.sock` 切到 `cri-multiplex.sock` 并重启，使调度走 cri-multiplex）：
 
 ```bash
 ./k8s-deploy.sh kubelet-endpoint
@@ -1199,15 +1233,24 @@ Kubelet ──Unix socket──▶ cri-multiplex
 > 1. kubelet 启动方式不同，配置位置/参数形式可能不同——kubeadm 初始化的一般是 `/var/lib/kubelet/kubeadm-flags.env`（默认路径）；若是自定义 systemd unit 或其它方式启动，runtime-endpoint 可能写在启动参数或独立配置文件中。脚本默认处理 kubeadm 方式，其它场景需按实际启动方式调整，也可用 `KUBELET_FLAGS_FILE` 指定配置文件路径。
 > 2. `cri-multiplex` 只负责部署服务，不切换 endpoint；`kubelet-endpoint` 幂等，若已指向 `cri-multiplex.sock` 则跳过修改。两者配合使用即为完整的 cri-multiplex 接入。也可通过 SSH 将 `kubelet-endpoint` 单独分发给其它节点执行。
 
-**CNI 网络配置（bridge）**
+**CNI 网络配置（bridge，自动生成）**
 
-cri-multiplex 的 systemd 单元已内置 `-cni-enabled`，沙箱 Pod 网络由 CNI 插件链配置，与集群 CNI（calico 等）相互独立：
+单独运行 `k8s-deploy.sh cri-multiplex` 时默认启用 `-cni-enabled=true`；`deploy-worker.sh` 默认沿用 Master `.env` 的 CNI 设置（`.env` 未设置则 worker 不启用），显式指定 CNI 子网参数或 `--cni-enabled true`（用于已手工配置 CNI 的节点）时启用。启用时沙箱 Pod 网络由 CNI 插件链配置，与集群 CNI（calico 等）相互独立：
 
 - 启动时从 `-cni-conf-dir` 加载**文件名排序第一个**的 CNI 配置（优先 `.conflist`，无则退化 `.conf`/`.json`）；配置仅在启动时加载一次，修改后须 `systemctl restart cri-multiplex` 生效。
-- 配置目录使用 e2b 专有路径 `/etc/cni/net-e2b.d`（systemd 单元内置），与集群 CNI 的 `/etc/cni/net.d`（calico 等）隔离，不会误用集群 CNI 插件链；`./k8s-deploy.sh cri-multiplex` 部署时自动生成默认配置 `e2b-bridge.conflist`（bridge + host-local，子网 `10.12.0.0/22`，可用环境变量 `E2B_CNI_SUBNET` 覆盖；文件已存在则跳过，不覆盖自定义配置）。
+- 配置目录使用 e2b 专有路径 `/etc/cni/net-e2b.d`（systemd 单元内置），与集群 CNI 的 `/etc/cni/net.d`（calico 等）隔离。部署脚本仅在目录内没有 `.conflist` / `.conf` / `.json` 配置时创建目录并生成 `e2b-bridge.conflist`；自定义文件名的配置也会保留。
 - 沙箱创建时执行配置中的插件链，已验证的组合为 `bridge` + `host-local`（IPAM）；插件二进制通过 `./k8s-deploy.sh download-cni` 安装到 `/opt/cni/bin`（版本由 `CNI_PLUGINS_VERSION` 控制，默认 v1.9.1）。
 
-默认生成的 `/etc/cni/net-e2b.d/e2b-bridge.conflist` 内容如下（多节点时按下文修改各节点子网）：
+在每个节点上，以 root 身份执行；默认子网为 `10.240.0.0/22`，下面以另一节点的子网为例：
+
+```bash
+./k8s-deploy.sh download-cni
+E2B_CNI_SUBNET=10.240.4.0/22 ./k8s-deploy.sh cri-multiplex
+```
+
+默认生成的配置如下。脚本在生成前校验 IPv4 CIDR，并拒绝与 E2B 原生网络重叠的子网；原生网络默认占用 `10.11.0.0/16`（Host）和 `10.12.0.0/16`（VRT）。若 orchestrator 调整过 `SANDBOXES_HOST_NETWORK_CIDR` 或 `SANDBOXES_VRT_NETWORK_CIDR`，运行部署脚本时也须传入实际值。Pod/Service CIDR 和主机网段需按实际网络规划自行避让，多节点子网须互不重叠（见下文）。
+
+**升级已有节点**：旧版本生成的 `10.12.0.0/22` 配置会原样保留，升级脚本或设置 `E2B_CNI_SUBNET` 不会自动修正。迁移前先停止并删除使用旧 CNI 网络的沙箱，确认对应 netns/IPAM 分配已释放，再备份、编辑 conflist 的子网，并按实际情况调整旧 `e2b0` 网桥地址及跨节点路由，最后重启 cri-multiplex 并重新创建沙箱。不要在仍有沙箱使用该网桥时直接替换子网。
 
 ```json
 {
@@ -1223,7 +1266,7 @@ cri-multiplex 的 systemd 单元已内置 `-cni-enabled`，沙箱 Pod 网络由 
       "ipam": {
         "type": "host-local",
         "ranges": [
-          [ { "subnet": "10.12.0.0/22" } ]
+          [ { "subnet": "10.240.0.0/22" } ]
         ],
         "routes": [
           { "dst": "0.0.0.0/0" }
@@ -1241,25 +1284,25 @@ cri-multiplex 的 systemd 单元已内置 `-cni-enabled`，沙箱 Pod 网络由 
 | `isGateway` | 网桥配置子网网关 IP，作为沙箱默认网关 |
 | `ipMasq` | 沙箱出网流量 SNAT 为节点 IP（访问节点外网络必需） |
 | `hairpinMode` | 允许沙箱经网桥回环访问映射到自身的端口/服务 |
-| `ipam.ranges` | 沙箱 IP 池。**须与已有集群实际使用的 Pod CIDR 及主机网段错开**；host-local 为节点本地分配，多节点时各节点划分不重叠子段（见下文多节点配置） |
+| `ipam.ranges` | 沙箱 IP 池。**须与 E2B 原生网络（默认 `10.11.0.0/16`、`10.12.0.0/16`）、已有集群实际使用的 Pod CIDR、Service CIDR 及主机网段错开**；host-local 为节点本地分配，多节点时各节点划分不重叠子段（见下文多节点配置） |
 | `ipam.routes` | 注入沙箱网络命名空间的路由，默认路由指向网桥网关 |
 | `ipam.dataDir` | host-local 分配记录目录（按网络名分目录）；示例显式设为 e2b 专有路径，与集群 CNI 的默认 `/var/lib/cni/networks` 隔离 |
 
 **多节点配置**
 
-`bridge + host-local` 无跨节点协调机制：每个节点独立一份 conflist，**仅 `ipam.ranges` 子网不同**，节点间子网必须互不重叠。部署脚本默认每节点生成相同的 `10.12.0.0/22`，多节点部署时须在各节点部署前指定各自子网（如 `E2B_CNI_SUBNET=10.12.4.0/22 ./k8s-deploy.sh cri-multiplex`），或部署后编辑 conflist 并 `systemctl restart cri-multiplex`。以 3 节点（主机网段 192.168.1.0/24）为例：
+`bridge + host-local` 无跨节点协调机制：每个节点独立一份 conflist，**仅 `ipam.ranges` 子网不同**，节点间子网必须互不重叠。逐节点运行时通过 `E2B_CNI_SUBNET` 指定；使用 `deploy-worker.sh` 批量部署时通过 `--cni-subnets` 指定各节点映射（见 6.4）。以 3 节点（主机网段 192.168.1.0/24）为例：
 
 | 节点 | 节点 IP | e2b 子网（ranges） | 网桥网关 IP |
 |------|---------|--------------------|-------------|
-| node1 | 192.168.1.11 | `10.12.0.0/22` | 10.12.0.1 |
-| node2 | 192.168.1.12 | `10.12.4.0/22` | 10.12.4.1 |
-| node3 | 192.168.1.13 | `10.12.8.0/22` | 10.12.8.1 |
+| node1 | 192.168.1.11 | `10.240.0.0/22` | 10.240.0.1 |
+| node2 | 192.168.1.12 | `10.240.4.0/22` | 10.240.4.1 |
+| node3 | 192.168.1.13 | `10.240.8.0/22` | 10.240.8.1 |
 
 各节点 conflist 与上文单节点示例一致，仅替换 ranges（以 node2 为例）：
 
 ```json
         "ranges": [
-          [ { "subnet": "10.12.4.0/22" } ]
+          [ { "subnet": "10.240.4.0/22" } ]
         ],
 ```
 
@@ -1270,8 +1313,8 @@ cri-multiplex 的 systemd 单元已内置 `-cni-enabled`，沙箱 Pod 网络由 
 
 ```bash
 # node1 上（添加到 node2 / node3 子网的路由，网关为对端节点 IP）
-ip route add 10.12.4.0/22 via 192.168.1.12
-ip route add 10.12.8.0/22 via 192.168.1.13
+ip route add 10.240.4.0/22 via 192.168.1.12
+ip route add 10.240.8.0/22 via 192.168.1.13
 # node2 / node3 上同理，指向其余两个节点的子网
 ```
 
@@ -1294,7 +1337,7 @@ sysctl -w net.ipv4.ip_forward=1
 | CNI 子网可用 IP 数 | ≈ 2^(32-前缀) − 3（减网络地址、广播地址、网桥网关）；`/22` = 1021、`/20` = 4093、`/18` = 16381 | 创建报 CNI ADD `no IP addresses available` |
 | 节点 CPU / 内存 | 按沙箱模板规格实测 | 沙箱启动失败或节点资源告警 |
 
-按上文 `/22` 规划时 IP 容量（1021）先到达，即**单节点默认最多约 1021 个沙箱**；需更多时扩大子网即可（`/20` = 4093、`/18` = 16381），当子网容量超过 10000 后软件上限重新成为瓶颈。注意 `max-sandboxes-per-node` 走 LaunchDarkly feature flag，离线部署下固定为默认值，无环境变量可调——需超过 10000 时须修改源码 `packages/shared/pkg/feature-flags/flags.go` 中的 fallback 并重新编译。另外 `MAX_STARTING_INSTANCES_PER_NODE`（默认 30，环境变量可调）只限制**同时启动中**的沙箱并发数，不影响总容量。
+按上文示例 `/22` 规划时 IP 容量（1021）先到达，即**每节点最多约 1021 个沙箱**；需更多时扩大子网即可（`/20` = 4093、`/18` = 16381），当子网容量超过 10000 后软件上限重新成为瓶颈。注意 `max-sandboxes-per-node` 走 LaunchDarkly feature flag，离线部署下固定为默认值，无环境变量可调——需超过 10000 时须修改源码 `packages/shared/pkg/feature-flags/flags.go` 中的 fallback 并重新编译。另外 `MAX_STARTING_INSTANCES_PER_NODE`（默认 30，环境变量可调）只限制**同时启动中**的沙箱并发数，不影响总容量。
 
 已分配 IP 数量可查 host-local 记录：`ls /var/lib/e2b/cni/networks/e2b-bridge/ | wc -l`。
 
@@ -1308,7 +1351,7 @@ ls /var/lib/e2b/cni/networks/e2b-bridge/  # host-local 已分配 IP 记录
 journalctl -u cri-multiplex | grep -i cni # 配置加载与插件执行日志
 ```
 
-> **注意**：`/etc/cni/net-e2b.d` 下无任何 CNI 配置时 cri-multiplex 启动即失败（`NoConfigsFoundError`），沙箱无法创建；普通 Pod 的 containerd/calico 链路独立，不受影响。
+> **注意**：服务和 socket 就绪不代表 CNI 可用。master 中 E2B 初始化 CNI 失败只打印告警，创建 E2B 沙箱时报 `cni manager is not initialized`；Android 在创建时加载 CNI，缺失或无效配置会使创建失败。自定义配置须保证有效，修改后重启 cri-multiplex；Cube 的 TAP 网络由 Cubelet 管理，不依赖 E2B CNI。
 
 **验证**：
 

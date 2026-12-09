@@ -24,8 +24,8 @@ class HostOrchestratorDeploymentTests(unittest.TestCase):
         self.work = Path(self.temp.name)
         self.deploy = self.work / "deploy"
         self.deploy.mkdir()
-        for name in ("common.sh", "build.sh", "deploy.sh", "deploy-worker.sh", "remote-worker-setup.sh"):
-            shutil.copy2(ROOT / "deploy" / name, self.deploy / name)
+        for path in (ROOT / "deploy").glob("*.sh"):
+            shutil.copy2(path, self.deploy / path.name)
         shutil.copytree(ROOT / "deploy/nomad", self.deploy / "nomad")
         shutil.copytree(ROOT / "helm", self.deploy / "helm")
         self.bin = self.deploy / "bin"
@@ -140,7 +140,7 @@ class HostOrchestratorDeploymentTests(unittest.TestCase):
         self.configure_env("k8s")
         self.env["E2B_ENV_FILE"] = str(self.deploy / ".env")
         for name, args in (("build.sh", ("--k8s", "node1", "--start")),
-                           ("deploy-worker.sh", ("worker1",))):
+                           ("deploy-worker.sh", ("--env-file", str(self.deploy / ".env"), "worker1"))):
             with self.subTest(name=name):
                 result = self.run_script(self.deploy / name, *args, check=False)
                 self.assertNotEqual(result.returncode, 0)
@@ -262,8 +262,9 @@ class HostOrchestratorDeploymentTests(unittest.TestCase):
     def test_worker_warns_for_each_unregistered_node(self):
         self.env["E2B_ENV_FILE"] = str(self.deploy / ".env")
         self.stub_handlers("deploy-worker.sh", '\nmain "$@"', (
-            "preflight_check", "prepare_ssh_keys", "deploy_node",
+            "preflight_check", "prepare_ssh_keys", "deploy_node", "resolve_worker_endpoints",
         ))
+        (self.deploy / "k8s-deploy.sh").write_text("#!/bin/bash\nexit 0\n")
         for nodes, missing in (
             ("", ("worker1", "worker2")),
             ("worker10=192.0.2.10", ("worker1", "worker2")),
@@ -275,7 +276,8 @@ class HostOrchestratorDeploymentTests(unittest.TestCase):
                 self.configure_env("systemd", static_nodes=nodes)
                 before = (self.deploy / ".env").read_bytes()
                 self.commands.write_text("")
-                result = self.run_script(self.deploy / "deploy-worker.sh", "worker1", "worker2")
+                result = self.run_script(self.deploy / "deploy-worker.sh", "--env-file",
+                                         str(self.deploy / ".env"), "worker1", "worker2")
                 for node in ("worker1", "worker2"):
                     self.assertIn(f"deploy_node {node}", self.commands.read_text())
                     self.assertEqual(f"{node} 未登记到 ORCHESTRATOR_STATIC_NODES" in result.stdout,
@@ -324,17 +326,26 @@ class HostOrchestratorDeploymentTests(unittest.TestCase):
         self.env["E2B_ENV_FILE"] = str(self.deploy / ".env")
         library = self.deploy / "worker-functions.sh"
         library.write_text((self.deploy / "deploy-worker.sh").read_text().rsplit('\nmain "$@"', 1)[0])
+        kubectl = self.work / "mocks/kubectl"
+        kubectl.write_text('#!/bin/bash\nprintf "kubectl %s\\n" "$*" >> "$COMMAND_LOG"\n')
+        kubectl.chmod(0o755)
         for path in (self.bin / "orchestrator-run.sh", self.deploy / "e2b-orchestrator.service"):
             path.touch()
         self.run_script("-c", '''
             source "$1"
+            parse_args --env-file "$2/.env"
+            load_worker_config
+            resolve_worker_endpoints
             DEPLOY_DIR="$2"
             INFRA_SRC="$2"
             get_node_ip() { echo 192.0.2.2; }
             ssh() { return 0; }
             ssh_open() { :; }
             ssh_close() { :; }
-            ssh_run() { printf 'ssh %s\\n' "$*" >> "$COMMAND_LOG"; }
+            ssh_run() {
+                printf 'ssh %s\\n' "$*" >> "$COMMAND_LOG"
+                if [[ "$2" == *mktemp* ]]; then echo /tmp/e2b-worker.HOSTTEST; fi
+            }
             scp_to() { printf 'scp %s\\n' "$*" >> "$COMMAND_LOG"; }
             configure_orchestrator_type k8s
             deploy_node worker1
