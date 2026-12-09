@@ -2,8 +2,8 @@
 # 在 worker 节点上远程执行的部署脚本（由 deploy-worker.sh 通过 ssh + bash -s 调用）
 # 所需配置通过环境变量注入：
 #   HTTP_PROXY SERVER_IP DEPLOY_DIR REMOTE_INFRA_DIR
-#   CRI_MULTIPLEX_BIN CRI_MULTIPLEX_ORCHESTRATOR KUBELET_FLAGS_FILE REGISTRY IMAGE
-#   ORCHESTRATOR_TYPE（可选，默认 k8s 容器化；置 systemd 时由节点 e2b-orchestrator.service 承载）
+#   CRI_MULTIPLEX_BIN CRI_MULTIPLEX_ORCHESTRATOR KUBELET_FLAGS_FILE
+# orchestrator 由节点 e2b-orchestrator.service 承载。
 set -euo pipefail
 : "${SERVER_IP:?SERVER_IP 未设置}"
 : "${DEPLOY_DIR:?DEPLOY_DIR 未设置}"
@@ -35,6 +35,9 @@ cd ${DEPLOY_DIR}
 cp .env ".env.bak.$(date +%Y%m%d%H%M%S)"
 sed -i "s/^export SERVER_IP=.*/export SERVER_IP=${SERVER_IP}/" .env
 sed -i 's/^export DEPLOY_MODE=.*/export DEPLOY_MODE=k8s/' .env
+# 本脚本仅初始化 K8S worker，不使用 Nomad Job 或容器承载 orchestrator。
+sed -i '/^export ORCHESTRATOR_TYPE=/d' .env
+echo 'export ORCHESTRATOR_TYPE=systemd' >> .env
 echo "  .env 已更新:"
 grep -E "^export SERVER_IP|^export DEPLOY_MODE" .env
 
@@ -61,14 +64,6 @@ if [ -x "${CRI_MULTIPLEX_BIN}" ]; then
     bash "${DEPLOY_DIR}/k8s-deploy.sh" cri-multiplex
 else
     echo "  WARN: 未找到 cri-multiplex 可执行文件: ${CRI_MULTIPLEX_BIN}，跳过部署"
-fi
-
-if [ "${ORCHESTRATOR_TYPE:-k8s}" != "systemd" ]; then
-    echo "  测试镜像拉取 ${REGISTRY}/${IMAGE} ..."
-    crictl pull ${REGISTRY}/${IMAGE}
-    echo "  镜像拉取成功"
-else
-    echo "  ORCHESTRATOR_TYPE=systemd，跳过镜像拉取测试"
 fi
 
 exit 0

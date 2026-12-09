@@ -70,13 +70,18 @@ class StaticNodeDeploymentTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertIn(f"deploy_{mode}", self.calls.read_text())
 
-    def test_dynamic_discovery_modes_do_not_require_static_nodes(self):
-        for mode in ("nomad", "k8s"):
-            with self.subTest(mode=mode):
-                self.configure(mode=mode)
-                result = self.run_deploy(mode)
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                self.assertIn(f"deploy_{mode}", self.calls.read_text())
+    def test_nomad_dynamic_discovery_does_not_require_static_nodes(self):
+        self.configure(mode="nomad")
+        result = self.run_deploy("nomad")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("deploy_nomad", self.calls.read_text())
+
+    def test_removed_k8s_container_mode_fails_before_deployment(self):
+        self.configure(mode="k8s")
+        result = self.run_deploy("k8s")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("不支持容器化 orchestrator", result.stdout)
+        self.assertEqual(self.calls.read_text(), "")
 
     def test_unrelated_actions_do_not_require_static_nodes(self):
         for mode in ("nomad", "k8s"):

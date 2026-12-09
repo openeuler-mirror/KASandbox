@@ -148,9 +148,9 @@ client-proxy / migrator / seed-db / fc-netns-exec）已迁至 e2b-infra 包，�
 Mooncake 的编译已不在本仓进行：
 
 - 运行时库（`mooncake`、`spdiag`、`spdiag-devel` 等）由 KASandbox RPM 的独立子包提供，源码与预编译产物随打包仓库分发；
-- 带 Mooncake 存储后端的 `orchestrator` 由 e2b-infra 包在 aarch64 上以 `-tags mooncake` 重编，镜像配方随包安装为 `/opt/e2b-infra/bin/orchestrator.Dockerfile`。
+- 带 Mooncake 存储后端的 `orchestrator` 由 e2b-infra 包在 aarch64 上以 `-tags mooncake` 重编，直接运行在宿主机。
 
-因此本仓的 `./build.sh -m` 仅为历史兼容保留，**不再影响产物**（脚本会打印提示）。仍需在 K8S 模式使用 Mooncake 时，按 [4.5.1](#451-k8s-模式orchestrator-镜像构建前置复制-rpm-包) 把 `umdk-urma-*.rpm` 放到 `/opt/e2b-infra/bin/`，供 orchestrator 镜像构建时安装。
+因此本仓的 `./build.sh -m` 仅为历史兼容保留，**不再影响产物**（脚本会打印提示）。使用 Mooncake 时，按 [4.5.1](#451-orchestrator-宿主机运行依赖) 在每个 orchestrator 节点安装运行时依赖。
 
 ### 1.5 构建 RPM 安装包
 
@@ -180,7 +180,7 @@ rpm -ivh e2b-infra-*.aarch64.rpm
 
 ### 1.6 构建 Docker 镜像（可选）
 
-本仓只产出 e2b-webhook 镜像；api / orchestrator / client-proxy / db-migrator 的镜像由 e2b-infra 包提供 `bin/*.Dockerfile`，在部署阶段由 `deploy.sh` 统一构建并推送到 Harbor。
+本仓只产出 e2b-webhook 镜像；api / client-proxy / db-migrator 的镜像由 e2b-infra 包提供 `bin/*.Dockerfile`，在部署阶段由 `deploy.sh` 统一构建并推送到 Harbor。Orchestrator 直接运行宿主机二进制，不构建或推送容器镜像。
 
 ```bash
 ./build.sh -i            # 仅构建 e2b-webhook 镜像
@@ -529,7 +529,7 @@ K8S 模式包含 Nomad 模式的全部组件（除 Docker / Docker Compose 外�
 
 ```bash
 ./build.sh       # 编译 bin/e2b-webhook（含其他组件二进制）
-./build.sh -i    # 构建 api / orchestrator / client-proxy / e2b-webhook 镜像
+./build.sh -i    # 构建 e2b-webhook 镜像
 ```
 
 > **说明**：
@@ -642,12 +642,12 @@ export STORAGE_PROVIDER=MooncakeBucket
 
 **自动获取（无需手动配置）**
 
-以下变量由调度平台自动获取节点 IP，**无需在 `.env` 中设置**：
+以下变量自动获取节点 IP；systemd 多网卡场景可通过 `.env` 中的 `NODE_LOCAL_IP` 指定地址：
 
-| 变量 | Nomad 模式 | K8S 模式 |
+| 变量 | Nomad raw_exec | systemd（K8S / Nomad） |
 |------|-----------|----------|
-| `MOONCAKE_LOCAL_HOSTNAME` | `$${attr.unique.network.ip-address}` | `status.hostIP`（Downward API） |
-| `MC_TCP_BIND_ADDRESS` | `$${attr.unique.network.ip-address}` | `status.hostIP`（Downward API） |
+| `MOONCAKE_LOCAL_HOSTNAME` | `$${attr.unique.network.ip-address}` | `orchestrator-run.sh` 解析本机 IP |
+| `MC_TCP_BIND_ADDRESS` | `$${attr.unique.network.ip-address}` | `orchestrator-run.sh` 解析本机 IP |
 
 **可选配置**
 
@@ -685,26 +685,28 @@ export MOONCAKE_METADATA_SERVER="http://10.10.10.10:8015"   # 改为元数据服
 export MOONCAKE_UPLOAD_PUBLIC_ENDPOINT="http://$SERVER_IP:5008"  # 须为客户端可达的 template-manager 地址，端口同 TEMPLATE_MANAGER_PORT
 ```
 
-> **注意**：`MOONCAKE_LOCAL_HOSTNAME` 和 `MC_TCP_BIND_ADDRESS` 在 Nomad 模式下通过 Nomad 属性自动获取节点 IP，在 K8S 模式下通过 Downward API 获取 `status.hostIP`，均无需手动配置。
+> **注意**：`MOONCAKE_LOCAL_HOSTNAME` 和 `MC_TCP_BIND_ADDRESS` 在 Nomad raw_exec 下通过 Nomad 属性获取节点 IP；systemd 下由 wrapper 获取本机 IP，并允许 `.env` 显式覆盖。
 
 > **注意**：层文件上传 URL 由 `MOONCAKE_LOCAL_HOSTNAME`（节点 IP）与 `GRPC_PORT`（template-manager 端口）自动拼接后返回给 `e2b` CLI，由 CLI 直接请求，因此该节点地址必须是 CLI 所在机器可达的。构建节点池为多节点时，每个节点会签出各自可达的地址，无需额外配置；仅当多节点共用同一入口时才需显式配置各节点一致的 `MOONCAKE_UPLOAD_SIGNING_SECRET`。
 
-#### 4.5.1 K8S 模式：orchestrator 镜像构建前置（复制 RPM 包）
+#### 4.5.1 Orchestrator 宿主机运行依赖
 
-K8S 模式启用 Mooncake 时，orchestrator 镜像使用 `deploy/dockerfiles/orchestrator-mooncake.Dockerfile` 构建。该 Dockerfile 会将构建上下文（`/opt/e2b-infra/bin`）下的 `*.rpm` 复制进镜像并 `rpm -ivh` 安装，因此**构建镜像前**需先把 Mooncake 与 spdiag 的 RPM 包复制到 `/opt/e2b-infra/bin/`：
+Orchestrator 仅支持宿主机运行。启用 Mooncake 时，每个运行 orchestrator 的节点都需安装与编排二进制匹配的 Mooncake、spdiag 及 UMDK/URMA 依赖，不能仅把 RPM 复制到 `bin/` 目录。
 
 ```bash
 # RPM 包下载地址（KASandbox 及 mooncake / spdiag 依赖包均在 Releases 页面发布）：
 #   https://gitcode.com/src-openeuler/KASandbox/releases
 
 # 示例：包名与版本以实际获取的为准（aarch64 / x86_64 与部署架构一致）
-cp mooncake-*.rpm spdiag-*.rpm /opt/e2b-infra/bin/
+dnf install ./mooncake-*.rpm ./spdiag-*.rpm
+ldconfig
+ldd /opt/e2b-infra/bin/orchestrator | grep 'not found' # 正常时无输出
 
 ```
 
 > **注意**：
-> - RPM 包版本需与编排二进制编译时链接的库一致（`build.sh -m` 链接 `-lmooncake_store -lmooncake_common -lspdiag`，见 [4.5 Mooncake 配置（可选）](#45-mooncake-配置可选)）；版本不匹配会导致容器内 orchestrator 启动失败。
-> - 若 `/opt/e2b-infra/bin` 下没有任何 `.rpm`，构建 orchestrator 镜像时会报错退出，并提示按本节复制 RPM 包。orchestrator 运行依赖其中的 `libmooncake_store.so`、`libspdiag.so.1` 等库，缺少时无法启动，因此构建镜像前务必确认 RPM 包已就位。
+> - RPM 的架构、系统版本和库版本需与 e2b-infra 编排二进制编译时链接的 Mooncake/spdiag 库匹配，UMDK/URMA 版本以对应发布包依赖为准；缺少库或版本不匹配会导致宿主机上的 orchestrator 启动失败。
+> - 启动服务前确认 `ldd` 没有缺失库，尤其是 `libmooncake_store.so` 与 `libspdiag.so`；systemd 日志可通过 `journalctl -u e2b-orchestrator` 查看。
 
 ### 4.6 组件开关（可选）
 
@@ -738,12 +740,11 @@ export ENABLE_API=true
 
 ### 4.7 Orchestrator 承载方式（可选）
 
-Orchestrator（与 Template Manager 同一二进制）的承载方式由 `.env` 的 `ORCHESTRATOR_TYPE` 控制；仓库模板默认使用节点 systemd：
+Orchestrator（与 Template Manager 同一二进制）仅支持宿主机进程，通过 `.env` 的 `ORCHESTRATOR_TYPE` 选择管理方式。K8S 模式只支持 systemd，Nomad 模式也可使用 raw_exec Job：
 
 | 取值 | 承载方式 | API 节点发现 |
 |------|----------|--------------|
-| `nomad` | Nomad system job（raw_exec） | Nomad Nodes API |
-| `k8s` | DaemonSet hostNetwork 容器 | K8S API 按 `app=template-manager` 列 Pod |
+| `nomad`（Nomad 模式默认） | Nomad system job（raw_exec） | Nomad Nodes API |
 | `systemd` | 节点 `e2b-orchestrator.service` 直跑二进制 | StaticDiscovery（静态清单 + gRPC 探活） |
 
 ```bash
@@ -767,9 +768,9 @@ curl -fsS -H "X-Nomad-Token: ${NOMAD_ACL_TOKEN:-}" \
 
 要点：
 
-- 未设置 `ORCHESTRATOR_TYPE` 时按部署模式取默认值（`nomad` / `k8s`）；合法取值仅 `systemd` / `k8s` / `nomad`，部署启动即校验，非法值直接报错退出。
-- `DEPLOY_MODE` 与 `ORCHESTRATOR_TYPE` 组合受白名单约束：`k8s:systemd`、`k8s:k8s`、`nomad:nomad`、`nomad:systemd`，其余组合报错退出。
-- systemd 模式下 K8S 不渲染 template-manager DaemonSet、Nomad 不提交 template-manager job，改由 `build.sh` 在节点安装并启动 `e2b-orchestrator.service`（崩溃自动拉起、SIGTERM 后 10 分钟排空沙箱、日志进 journald）。
+- 仓库 `.env` 预置 `systemd`。未设置该变量时，K8S 默认 `systemd`，Nomad 默认 `nomad`（raw_exec）；旧值 `k8s` 已移除，部署启动即校验并报错。
+- `DEPLOY_MODE` 与 `ORCHESTRATOR_TYPE` 组合仅支持 `k8s:systemd`、`nomad:nomad`、`nomad:systemd`。
+- systemd 模式由 `build.sh` 在节点安装并启动 `e2b-orchestrator.service`（崩溃自动拉起、SIGTERM 后 10 分钟排空沙箱、日志进 journald）；Nomad 不提交 template-manager job。K8S Chart 不再包含 orchestrator 工作负载。
 - systemd 模式部署 API 前必须配置 `ORCHESTRATOR_STATIC_NODES`，空值或仅空白会在构建、推送镜像及提交部署资源前报错退出。仅构建镜像、生成 API Key 或独立部署 webhook 不要求清单；K8s 的 `ENABLE_API=false` 不部署内置 API，也不要求填写（Nomad 的 API 不受此开关控制）。清单即节点真相，新增/下线节点后需手动更新该项并重跑 `./build.sh --deploy`。StaticDiscovery 默认周期 gRPC 探活（连续 2 次失败摘除、1 次成功加回，周期可通过 API 侧 `E2B_STATIC_DISCOVERY_INTERVAL` 调整；`E2B_STATIC_DISCOVERY_HEALTHCHECK=false` 时退化为纯静态模式不探活）。
 
 ### 4.8 模板存储压缩配置（可选）
@@ -806,7 +807,6 @@ pgrep -c firecracker        # 输出应为 0
 | 部署与承载方式 | 生效命令（在 `/opt/e2b-infra` 下执行） |
 |----------------|----------------------------------------|
 | `ORCHESTRATOR_TYPE=systemd`（K8S / Nomad 均适用） | `systemctl restart e2b-orchestrator`（`orchestrator-run.sh` 启动时自动重读本机 `.env`，无需重跑部署脚本；多节点部署需在每个运行该服务的节点同步修改 `.env` 并重启） |
-| K8S + DaemonSet（`ORCHESTRATOR_TYPE=k8s`） | `bash deploy.sh --type k8s`，再执行 `kubectl rollout status ds/template-manager -n e2b` 等待滚动重建完成；若集群启用了 `ENABLE_WEBHOOK=true`，执行后再补跑 `kubectl -n e2b rollout restart deployment e2b-webhook`（重跑 `deploy.sh` 会轮换 webhook 证书） |
 | Nomad（`ORCHESTRATOR_TYPE=nomad`） | `bash deploy.sh --type nomad` |
 
 3. 服务重启就绪后（约等待 1–2 分钟待 API 重新发现节点），可在运行 `orchestrator` / `template-manager` 的节点上确认进程已读取新配置：
@@ -946,7 +946,7 @@ curl -sk http://<SERVER_IP>:2900/api/v2.0/health | jq .
 - 用户已自行安装 Kubernetes 集群，目标节点已加入集群且处于 `Ready` 状态
 - 节点的 containerd、集群 CNI 与 DNS 已配置并正常运行
 - 部署机器已安装 kubectl、配置 kubeconfig，当前上下文指向目标集群，并具有部署所需权限
-- 启用 Mooncake（`STORAGE_PROVIDER=MooncakeBucket`）时：构建 orchestrator 镜像前需将 Mooncake / spdiag 的 RPM 包复制到 `/opt/e2b-infra/bin/`，见 [4.5.1 K8S 模式：orchestrator 镜像构建前置（复制 RPM 包）](#451-k8s-模式orchestrator-镜像构建前置复制-rpm-包)
+- 配置 `ORCHESTRATOR_TYPE=systemd` 和 `ORCHESTRATOR_STATIC_NODES`（见 [4.7](#47-orchestrator-承载方式可选)）；启用 Mooncake 时，在每个 orchestrator 节点安装[宿主机运行依赖](#451-orchestrator-宿主机运行依赖)。
 
 ### 6.2 已有集群检查
 
@@ -994,9 +994,9 @@ kubectl get pods -n kube-system -o wide
 - Harbor 根据 `HARBOR_PROTOCOL` 配置协议（默认 both）
 - HTTPS 启用时配置 containerd 证书和仓库
 - Kubelet 重启应用大页配置
-- 节点标签设置（如 `sandbox=true`；`ORCHESTRATOR_TYPE=systemd` 时跳过 sandbox/build 标签，节点池改走静态清单；`ENABLE_POSTGRES=false` 时不打 postgres 标签）
+- 为 API 和内置 PostgreSQL 设置节点调度标签（`ENABLE_POSTGRES=false` 时不打 postgres 标签）；orchestrator 节点通过静态清单发现
 - K8S Deployment 部署
-- `ORCHESTRATOR_TYPE=systemd` 时：不渲染 template-manager DaemonSet，改为安装并启动 `e2b-orchestrator.service`（见 [4.7 Orchestrator 承载方式](#47-orchestrator-承载方式可选)）
+- 安装并启动宿主机 `e2b-orchestrator.service`（见 [4.7 Orchestrator 承载方式](#47-orchestrator-承载方式可选)）
 
 ### 6.4 Worker 节点部署
 
@@ -1026,13 +1026,15 @@ Worker 部署依赖 Master 节点生成的安装包与证书，执行前请确�
 ./deploy-worker.sh --parallel worker1 worker2 worker3
 ```
 
+脚本会检查 Master `.env` 的 `ORCHESTRATOR_STATIC_NODES`，目标节点缺失时输出告警，仍允许完成节点安装。请将新节点以 `nodeName=InternalIP` 加入 Master 清单（保留已有节点），并确认 key 与该节点实际 `NODE_ID` 一致，然后执行 `./build.sh --deploy` 更新 API 配置。只启动 worker 上的服务不会让 API 自动发现新节点；详见 [4.7 Orchestrator 承载方式](#47-orchestrator-承载方式可选)。
+
 Worker 节点部署内容：
 
 - 分发两个 RPM 安装包与 firecracker
 - 复制 containerd/Harbor 证书
 - 复制 E2B API Token
-- 远程执行安装和初始化
-- 设置节点标签
+- 分发 Orchestrator systemd 文件
+- 远程执行安装、初始化和 cri-multiplex 配置
 
 ### 6.5 配置域名访问
 
@@ -1142,9 +1144,8 @@ kubectl get pods -n e2b -o wide
 | `redis-*` | 缓存 / 会话存储；`ENABLE_REDIS=false` 时不部署，见 [4.6 组件开关（可选）](#46-组件开关可选) |
 | `api-*` | API 服务（端口 3000），运行在控制节点池 |
 | `edge-*` | 客户端代理（端口 3002），运行在控制节点池；`ENABLE_EDGE=false` 时不部署 |
-| `template-manager-*` | 模板构建（gRPC 5008），DaemonSet，运行在构建节点池（`.env` 中 `BUILD_NODE_POOL` 指定的节点池）；`ORCHESTRATOR_TYPE=systemd` 时不渲染 |
 
-> `ORCHESTRATOR_TYPE=systemd` 时 template-manager/orchestrator 由节点 systemd 承载，验证命令：`systemctl status e2b-orchestrator`、`journalctl -u e2b-orchestrator -f`（见 [4.7 Orchestrator 承载方式（可选）](#47-orchestrator-承载方式可选)）。
+> Template Manager / Orchestrator 由每个沙箱节点上的 systemd 承载，验证命令：`systemctl status e2b-orchestrator`、`journalctl -u e2b-orchestrator -f`（见 [4.7 Orchestrator 承载方式（可选）](#47-orchestrator-承载方式可选)）。
 
 
 **可选组件（按需启用/部署）**
@@ -2274,7 +2275,7 @@ curl --unix-socket /run/cri-multiplex.sock http://localhost/version
 **更新 Orchestrator（仅 systemd 承载模式，`ORCHESTRATOR_TYPE=systemd`）**
 
 ```bash
-# 推荐直接用新包升级（e2b-infra 提供 bin/orchestrator 与 bin/orchestrator.Dockerfile）
+# 推荐直接用新包升级（e2b-infra 提供 bin/orchestrator）
 rpm -Uvh e2b-infra-*.aarch64.rpm
 systemctl daemon-reload
 systemctl restart e2b-orchestrator.service
@@ -2551,7 +2552,7 @@ kubectl get svc ingress-nginx-controller -n ingress-nginx
 
 | 变量 | 说明 | 默认值 |
 |------|------|--------|
-| `ORCHESTRATOR_TYPE` | Orchestrator 承载方式（`systemd` / `k8s` / `nomad`），与 `DEPLOY_MODE` 组合受白名单约束 | 按部署模式：Nomad 模式为 `nomad`，K8S 模式为 `k8s` |
+| `ORCHESTRATOR_TYPE` | 宿主机 Orchestrator 的管理方式（`systemd` / `nomad` raw_exec）；K8S 仅支持 `systemd` | `.env` 预置 `systemd`；未设置时 K8S 为 `systemd`，Nomad 为 `nomad` |
 | `ORCHESTRATOR_STATIC_NODES` | systemd 模式静态发现清单，格式 `node1=ip1,node2=ip2` | 空（systemd 模式必填） |
 
 **Mooncake（仅 `STORAGE_PROVIDER=MooncakeBucket` 时需要）**
@@ -2560,7 +2561,7 @@ kubectl get svc ingress-nginx-controller -n ingress-nginx
 |------|------|--------|
 | `MOONCAKE_MASTER_ADDR` | 集群 Master 地址（固定节点） | 无（必填） |
 | `MOONCAKE_METADATA_SERVER` | 元数据服务地址（固定节点） | 无（必填） |
-| `MOONCAKE_LOCAL_HOSTNAME` | 本地节点 IP（自动获取，无需设置） | Nomad：`$${attr.unique.network.ip-address}`；K8S：`status.hostIP` |
+| `MOONCAKE_LOCAL_HOSTNAME` | 本地节点 IP（自动获取，可显式覆盖） | Nomad raw_exec：`$${attr.unique.network.ip-address}`；systemd：wrapper 解析本机 IP |
 | `MC_TCP_BIND_ADDRESS` | 本地绑定地址（自动获取，无需设置） | 同上 |
 | `MOONCAKE_LOCAL_BUFFER_SIZE` | 本地缓冲区大小 | `536870912`（512MB） |
 | `MOONCAKE_GLOBAL_SEGMENT_SIZE` | 全局段大小 | `0` |
@@ -2654,8 +2655,6 @@ deploy/
 ├── e2b-orchestrator.service  # Orchestrator systemd unit（ORCHESTRATOR_TYPE=systemd 时安装）
 ├── orchestrator-run.sh       # Orchestrator systemd wrapper 脚本
 ├── common.sh                 # 公共函数（日志输出等）
-├── dockerfiles/              # 扩展 Dockerfile
-│   └── orchestrator-mooncake.Dockerfile  # Mooncake 版 orchestrator 镜像配方
 ├── dep/                      # 部署依赖资源
 │   ├── harbor.cnf            # Harbor SSL 证书配置模板
 │   ├── ingress-nginx.yaml    # Nginx Ingress Controller 离线部署清单
@@ -2704,7 +2703,6 @@ deploy/
 ├── bin/                      # 二进制与 Dockerfile（根 build.sh 打包）
 │   ├── api.Dockerfile        # API 服务镜像构建文件
 │   ├── client-proxy.Dockerfile
-│   ├── orchestrator.Dockerfile
 │   ├── e2b-webhook.Dockerfile
 │   ├── db-migrator.Dockerfile
 │   ├── migrations/           # PostgreSQL 迁移 SQL 文件
@@ -2732,9 +2730,7 @@ deploy/
 │       ├── api.yaml          # API 服务 Deployment
 │       ├── edge.yaml         # Edge/Client-Proxy Deployment
 │       ├── postgres.yaml     # PostgreSQL Deployment
-│       ├── redis.yaml        # Redis Deployment
-│       ├── template-manager.yaml  # Template Manager DaemonSet
-│       └── rbac-orchestrator.yaml # Orchestrator RBAC
+│       └── redis.yaml        # Redis Deployment
 └── nomad/                    # Nomad 任务定义
     ├── api.hcl / edge.hcl / redis.hcl / template-manager.hcl
 ```

@@ -93,7 +93,6 @@ IMAGES_FILTER=""   # 逗号分隔的镜像名（空 = 全部），由 -i/--image
 
 # 镜像构建配置
 readonly API_IMAGE_NAME="api"
-readonly ORCHESTRATOR_IMAGE_NAME="orchestrator"
 readonly CLIENT_PROXY_IMAGE_NAME="client-proxy"
 readonly WEBHOOK_IMAGE_NAME="e2b-webhook"
 
@@ -395,7 +394,7 @@ build_docker_images() {
     fi
     
     # 定义镜像构建任务：镜像名|Dockerfile|构建上下文|需要的二进制
-    # （api/orchestrator/client-proxy 镜像已由 e2b-infra 包提供，此处只留 webhook）
+    # （api/client-proxy 镜像已由 e2b-infra 包提供，此处只留 webhook）
     local image_tasks=(
         "${WEBHOOK_IMAGE_NAME}|e2b-webhook/webhook.Dockerfile|e2b-webhook|e2b-webhook"
     )

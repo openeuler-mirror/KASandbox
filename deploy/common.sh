@@ -15,6 +15,24 @@ warn() {
     echo -e "\033[33m⚠️ $*\033[0m"
 }
 
+# orchestrator 直接运行在宿主机：K8S 使用 systemd，Nomad 可使用 raw_exec Job。
+# 必须在部署模式确定后调用，避免旧配置重新启用已移除的容器化链路。
+configure_orchestrator_type() {
+    local deploy_mode="$1"
+    ORCHESTRATOR_TYPE="${ORCHESTRATOR_TYPE:-}"
+    if [ -z "${ORCHESTRATOR_TYPE:-}" ]; then
+        case "$deploy_mode" in
+            k8s) ORCHESTRATOR_TYPE=systemd ;;
+            nomad) ORCHESTRATOR_TYPE=nomad ;;
+        esac
+    fi
+    case "$deploy_mode:$ORCHESTRATOR_TYPE" in
+        k8s:systemd|nomad:systemd|nomad:nomad) ;;
+        *) error "不支持 DEPLOY_MODE=${deploy_mode} / ORCHESTRATOR_TYPE=${ORCHESTRATOR_TYPE}：K8S 仅支持 systemd，Nomad 支持 nomad（raw_exec）或 systemd；不支持容器化 orchestrator" ;;
+    esac
+    export ORCHESTRATOR_TYPE
+}
+
 # 仅在部署或启动 API 前调用；Nomad 始终部署 API，ENABLE_API 仅控制 K8S chart。
 validate_orchestrator_static_nodes() {
     local deploy_mode="$1"

@@ -240,55 +240,23 @@ oras push --insecure "$REGISTRY/$PROJECT/android-os:${ANDROID_VERSION}" --disabl
 
 ## 6. 配置 template-manager
 
-编辑 template-manager DaemonSet：
+K8S 模式下 Template Manager 与 Orchestrator 在宿主机由 systemd 管理。在每个运行该服务的节点修改 `/opt/e2b-infra/.env`：
 
 ```bash
-kubectl edit daemonset template-manager -ne2b
+export ENVD_TIMEOUT=300s
+export CVD_HOST_PACKAGE_DIR=/cvd-host-packages
+export FIRMWARE_DIR=/firmware
 ```
 
-在 spec.template.spec.containers 中名为 template-manager 的容器下补充以下环境变量和挂载；在 spec.template.spec.volumes 下补充对应卷。CVD_HOST_PACKAGE_DIR 与 FIRMWARE_DIR 的值应分别与挂载路径一致。
+将上述配置写入 `.env`，并确认宿主机的 `/stratovirt-versions`、`/cvd-host-packages`、`/firmware` 及 libpixman 运行库已按前文安装。进程直接访问宿主机路径，无需配置 Pod 卷挂载。
 
-```yaml
-spec:
-  template:
-    spec:
-      containers:
-        - name: template-manager
-          env:
-            - name: ENVD_TIMEOUT
-              value: 300s
-            - name: CVD_HOST_PACKAGE_DIR
-              value: /cvd-host-packages
-          volumeMounts:
-            - name: stratovirt-versions
-              mountPath: /stratovirt-versions
-            - name: cvd-host-package
-              mountPath: /cvd-host-packages
-            - name: firmware
-              mountPath: /firmware
-            - name: lib-pixman
-              mountPath: /usr/lib/aarch64-linux-gnu/libpixman-1.so.0
-              readOnly: true
-      volumes:
-        - name: stratovirt-versions
-          hostPath:
-            path: /stratovirt-versions
-            type: DirectoryOrCreate
-        - name: cvd-host-package
-          hostPath:
-            path: /cvd-host-packages
-            type: Directory
-        - name: firmware
-          hostPath:
-            path: /firmware
-            type: Directory
-        - name: lib-pixman
-          hostPath:
-            path: /usr/lib64/libpixman-1.so.0.42.2
-            type: File
+```bash
+systemctl restart e2b-orchestrator
+systemctl status e2b-orchestrator --no-pager
+journalctl -u e2b-orchestrator -f
 ```
 
-保存后pod会自动重启，等待 DaemonSet 就绪
+重启前确认节点上的沙箱已排空，配置会在 wrapper 启动时重新加载。
 
 ## 7. 使用 E2B SDK 构建并验证 Android 模板
 

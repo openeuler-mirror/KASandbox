@@ -180,7 +180,7 @@ E2B_API_KEY=<team-api-key>
 
 ### 3.5 配置 E2B_E2E_BASE_IMAGE
 
-`E2B_E2E_BASE_IMAGE` 是 Template 构建阶段使用的基础镜像，不是 `api`、`orchestrator` 或 `client-proxy` 服务镜像。镜像必须满足以下条件：
+`E2B_E2E_BASE_IMAGE` 是 Template 构建阶段使用的基础镜像，与 `api`、`client-proxy` 的服务镜像分别配置。镜像必须满足以下条件：
 
 - 已推送到当前部署使用的 Harbor 或其他 Registry；
 - `template-manager` 所在节点能够拉取；

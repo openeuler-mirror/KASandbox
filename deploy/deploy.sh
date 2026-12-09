@@ -8,7 +8,7 @@ set -euo pipefail
 #   ./deploy.sh --type nomad --db-mode k8s      # Nomad 部署但使用 k8s pod 模式初始化数据库
 #   ./deploy.sh createapikey --type k8s # 仅执行数据库初始化（跳过 build/push/deploy）
 #   ./deploy.sh deploy-webhook          # 仅部署 e2b-webhook（构建镜像 + 渲染模板 + kubectl apply，不经 helm）
-#   ./deploy.sh --build-image api,orchestrator  # 仅构建指定镜像（默认 nomad，可加 --type k8s）
+#   ./deploy.sh --build-image api,client-proxy # 仅构建指定镜像（默认 nomad，可加 --type k8s）
 #   ./deploy.sh --build-image ""                # 构建所有镜像
 
 # ===================== 基础配置 =====================
@@ -51,7 +51,7 @@ Examples:
   ./deploy.sh --type nomad --runtime nerdctl
   ./deploy.sh createapikey --type k8s
   ./deploy.sh deploy-webhook
-  ./deploy.sh --build-image api,orchestrator
+  ./deploy.sh --build-image api,client-proxy
   ./deploy.sh --build-image ""
 EOF
 }
@@ -110,28 +110,9 @@ load_env() {
     set +a
     REGISTRY_URL="$SERVER_IP:$HARBOR_HTTPS_PORT/$REGISTRY_PROJECT"
     export REGISTRY_URL
-    # orchestrator 启动方式：默认容器化（nomad 模式=nomad job / k8s 模式=DaemonSet）
-    # 显式置 systemd 时由节点 e2b-orchestrator.service 承载
-    if [ -z "${ORCHESTRATOR_TYPE:-}" ]; then
-        if [ "$DEPLOY_TYPE" = "k8s" ]; then
-            ORCHESTRATOR_TYPE="k8s"
-        else
-            ORCHESTRATOR_TYPE="nomad"
-        fi
+    if [[ ",${BUILD_IMAGES}," == *,orchestrator,* ]]; then
+        error "不支持构建 orchestrator 容器镜像，请使用宿主机二进制"
     fi
-    export ORCHESTRATOR_TYPE
-    # launcher 值域校验：非法值会让 API 发现实现落入 nomad 兜底（client=nil），
-    # 运行时 GetNodes 必 panic——提前在部署期报错
-    case "$ORCHESTRATOR_TYPE" in
-        systemd|k8s|nomad) ;;
-        *) error "未知 ORCHESTRATOR_TYPE：${ORCHESTRATOR_TYPE}（支持 systemd/k8s/nomad）" ;;
-    esac
-    # 组合校验：k8s 部署下 nomad 发现会让 API 落入 nil Nomad 客户端且 template-manager 不渲染；
-    # nomad 部署下 k8s 发现无 in-cluster 环境（systemd 则由 api job 注入 ORCHESTRATOR_STATIC_NODES，合法）
-    case "$DEPLOY_TYPE:$ORCHESTRATOR_TYPE" in
-        k8s:systemd|k8s:k8s|nomad:nomad|nomad:systemd) ;;
-        *) error "DEPLOY_TYPE=${DEPLOY_TYPE} 与 ORCHESTRATOR_TYPE=${ORCHESTRATOR_TYPE} 组合无效（k8s 部署支持 systemd/k8s，nomad 部署支持 nomad/systemd）" ;;
-    esac
     # PostgreSQL 组件开关：默认部署内置 postgres；显式置 false 时使用外部实例（POSTGRES_CONNECTION_STRING 指向外部地址）
     if [ -z "${ENABLE_POSTGRES:-}" ]; then
         ENABLE_POSTGRES="true"
@@ -164,10 +145,8 @@ load_env() {
         ENABLE_API="true"
     fi
     export ENABLE_API
-    # systemd 模式静态清单：k8s/nomad 均向 API 注入；在实际部署前校验。
-    if [ "$ORCHESTRATOR_TYPE" = "systemd" ]; then
-        export ORCHESTRATOR_STATIC_NODES=${ORCHESTRATOR_STATIC_NODES:-}
-    fi
+    # 静态清单供 systemd 模式 API 使用；在实际部署前校验。
+    export ORCHESTRATOR_STATIC_NODES="${ORCHESTRATOR_STATIC_NODES:-}"
 }
 
 # ===================== 容器运行时 =====================
@@ -228,9 +207,9 @@ build_and_push_dockerfiles() {
         if [ -n "$filter" ] && [[ ",${filter}," != *,${name},* ]]; then
             continue
         fi
-        # K8S 模式下 orchestrator 由节点 systemd 服务承载，不再需要容器镜像
-        if [ "$DEPLOY_TYPE" = "k8s" ] && [ "${ORCHESTRATOR_TYPE:-k8s}" = "systemd" ] && [ "$name" = "orchestrator" ]; then
-            step "orchestrator 由 systemd 承载，跳过镜像构建"
+        # 兼容旧 RPM 仍携带该 Dockerfile 的情况；所有部署模式均在宿主机运行 orchestrator。
+        if [ "$name" = "orchestrator" ]; then
+            step "orchestrator 直接运行宿主机二进制，跳过镜像构建与推送"
             continue
         fi
         tag="${REGISTRY_URL}/${name,,}"
@@ -295,11 +274,14 @@ push_prebuilt_images() {
 render_helm_values() {
     info "rendering helm values.yaml ..."
     envsubst < "$SCRIPT_DIR/helm/values-template.yaml" > "$SCRIPT_DIR/helm/values.yaml"
-    # 删除未启用的可选组件模板
+    # 清理旧安装包遗留的 orchestrator 容器模板，以及未启用的可选组件模板。
     rm -f "$SCRIPT_DIR/helm/templates/clickhouse.yaml" \
           "$SCRIPT_DIR/helm/templates/logs-collector.yaml" \
           "$SCRIPT_DIR/helm/templates/otel-collector.yaml" \
-          "$SCRIPT_DIR/helm/templates/loki.yaml"
+          "$SCRIPT_DIR/helm/templates/loki.yaml" \
+          "$SCRIPT_DIR/helm/templates/orchestrator.yaml" \
+          "$SCRIPT_DIR/helm/templates/template-manager.yaml" \
+          "$SCRIPT_DIR/helm/templates/rbac-orchestrator.yaml"
 }
 
 install_helm_chart() {
@@ -440,10 +422,12 @@ deploy_webhook() {
     # 2. 渲染 helm values（供 helm template 渲染模板使用）
     render_helm_values
 
-    # 3. 仅渲染 e2b-webhook.yaml 模板并直接应用，不执行 helm install/upgrade
+    # 3. Helm 在 --show-only 过滤前会执行所有模板；本次渲染禁用 API，
+    # 避免独立 webhook 部署依赖静态节点清单。values.yaml 仍保留原 API 开关。
     local manifest="$SCRIPT_DIR/rendered-e2b-webhook.yaml"
     helm template e2b-api "$SCRIPT_DIR/helm" \
         --show-only templates/e2b-webhook.yaml \
+        --set apiEnabled=false \
         > "$manifest"
     info "applying e2b-webhook manifest ..."
     kubectl apply -f "$manifest"
@@ -721,9 +705,10 @@ init_database() {
 main() {
     parse_args "$@"
     load_env
-    # 构建镜像、初始化数据库和独立 webhook 部署不消费 API 节点清单。
+    # 构建镜像、初始化数据库和独立 webhook 部署不消费 Orchestrator 配置。
     if [ "$DEPLOY_WEBHOOK_MODE" != true ] && [ "$BUILD_ONLY_MODE" != true ] && \
        [ "$CREATE_API_KEY_MODE" != true ]; then
+        configure_orchestrator_type "$DEPLOY_TYPE"
         validate_orchestrator_static_nodes "$DEPLOY_TYPE"
     fi
     set_container_runtime "$CONTAINER_RUNTIME"

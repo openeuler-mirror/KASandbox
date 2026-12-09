@@ -13,7 +13,7 @@ source "$WORK_DIR/.env" || { echo "❌ .env 加载失败：$WORK_DIR/.env" >&2; 
 HARBOR_USER="${HARBOR_USERNAME:-admin}"
 # PG_PORT 派生自 .env 的 POSTGRES_PORT，保持单一数据源（须在 source .env 之后）
 PG_PORT="${POSTGRES_PORT:-5432}"
-# orchestrator 启动方式：默认容器化（nomad job / DaemonSet）；显式置 systemd 时由节点 e2b-orchestrator.service 承载
+# orchestrator 直接运行宿主机二进制：K8S 使用 systemd，Nomad 支持 raw_exec 或 systemd。
 ORCHESTRATOR_TYPE="${ORCHESTRATOR_TYPE:-}"
 # PostgreSQL 组件开关：默认安装内置 postgres；显式置 false 时跳过（使用外部实例，POSTGRES_CONNECTION_STRING 指向外部地址）
 ENABLE_POSTGRES="${ENABLE_POSTGRES:-true}"
@@ -1563,12 +1563,7 @@ start() {
             error "节点 $node_name 不存在，请检查节点名是否正确"
         fi
 
-        # sandbox 标签仅 k8s/nomad 模式被 API 节点发现（k8sDiscovery）消费；
-        # systemd 模式节点池改走 ORCHESTRATOR_STATIC_NODES 静态清单，跳过打标
-        if [ "$ORCHESTRATOR_TYPE" != "systemd" ]; then
-            kubectl label node "$node_name" node-role.kubernetes.io/sandbox=true --overwrite || error "设置 sandbox 节点标签失败"
-            kubectl label node "$node_name" node-role.kubernetes.io/$BUILD_NODE_POOL= --overwrite || error "设置 build 节点池标签失败"
-        fi
+        # orchestrator 节点通过 ORCHESTRATOR_STATIC_NODES 发现；仅为应用 Pod 设置调度标签。
         kubectl label node "$node_name" node-role.kubernetes.io/$API_NODE_POOL= --overwrite || error "设置 API 节点池标签失败"
         # ENABLE_POSTGRES=false 时无需 postgres 节点池标签（helm postgres.yaml 不渲染）
         if [ "$ENABLE_POSTGRES" = "true" ]; then
@@ -1601,8 +1596,6 @@ start() {
         systemctl restart nomad || error "重启 Nomad 服务失败"
 
         wait_for_port "$NOMAD_PORT" tcp 1 0
-        # 删掉服务
-        rm -fv "$E2B_DIR/bin/orchestrator.Dockerfile"
         # orchestrator 须在 API（deploy.sh nomad job）之前启动，原因同 k8s 分支
         install_orchestrator_systemd
         start_orchestrator_systemd
@@ -2159,6 +2152,21 @@ echo "------------------------------$DEPLOY_MODE--------------------------------
 if [ "${ACTION_HELP:-false}" = true ]; then
     show_help
     exit 0
+fi
+
+# 清理与下载等操作允许读取旧配置；仅部署、启动时校验承载方式。
+if [ "$ACTION_INSTALL" = true ] || [ "$ACTION_INSTALL_CLIENT" = true ] || \
+   [ "$ACTION_START" = true ] || [ "$DEPLOY_COMPONENT" = "services" ] || \
+   { [ "$NOMAD_JOB" = true ] && [[ "${NOMAD_JOB_ARGS[0]:-}" = deploy || "${NOMAD_JOB_ARGS[0]:-}" = start ]]; }; then
+    configure_orchestrator_type "$DEPLOY_MODE"
+fi
+
+# 安装 worker 不需要 API 节点清单；启动/部署 API 时须在任何运行时操作前检查。
+if [ "$ACTION_START" = true ] || [ "$DEPLOY_COMPONENT" = "services" ] || \
+   { [ "$NOMAD_JOB" = true ] && \
+     [[ "${NOMAD_JOB_ARGS[0]:-}" = deploy || "${NOMAD_JOB_ARGS[0]:-}" = start ]] && \
+     [[ "${NOMAD_JOB_ARGS[1]:-all}" = api || "${NOMAD_JOB_ARGS[1]:-all}" = all ]]; }; then
+    validate_orchestrator_static_nodes "$DEPLOY_MODE"
 fi
 
 # 仅在需要容器运行时的操作前初始化
