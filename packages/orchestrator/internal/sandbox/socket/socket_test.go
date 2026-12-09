@@ -34,3 +34,29 @@ func TestWaitStopsWhenContextIsCancelled(t *testing.T) {
 		t.Fatalf("Wait() returned after %v, want it to stop right after cancellation", elapsed)
 	}
 }
+
+func TestWaitChecksExistingFileRightAway(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "ready.sock")
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// An existing socket is found before any wait, even with the context
+	// already done.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := Wait(ctx, path); err != nil {
+		t.Fatalf("Wait() = %v, want nil", err)
+	}
+}
+
+func TestWaitNoticesLateFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "late.sock")
+	time.AfterFunc(5*time.Millisecond, func() { _ = os.WriteFile(path, nil, 0o600) })
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := Wait(ctx, path); err != nil {
+		t.Fatalf("Wait() = %v, want nil", err)
+	}
+}

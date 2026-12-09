@@ -81,6 +81,20 @@ type Slot struct {
 
 	Firewall *Firewall
 
+	// extNetNSRulesNft records that the external netns NAT and forward rules
+	// were installed through the firewall's nftables connection
+	// (applyExternalNetNSRulesNft) rather than iptables-restore.
+	extNetNSRulesNft bool
+
+	// extNetNSForwardIptables records that, next to the nftables NAT rules,
+	// the forward accepts went into the iptables FORWARD chain because the
+	// netns has another forward base chain (applyExternalNetNSRulesNft).
+	extNetNSForwardIptables bool
+
+	// extNetNSPrepared records that the external netns came prepared by the
+	// CRI netns pool (taps, routes, ip_forward), so the taps are left to it.
+	extNetNSPrepared bool
+
 	// firewallCustomRules is used to track if custom firewall rules are set for the slot and need a cleanup.
 	firewallCustomRules atomic.Bool
 
