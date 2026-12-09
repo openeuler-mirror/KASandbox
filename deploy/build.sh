@@ -876,24 +876,7 @@ download_packages() {
 }
 
 uninstall_docker_resources() {
-    info "清理脚本创建的 Docker 容器和镜像..."
-    
-    # 定义脚本创建的容器名称列表
-    local script_containers=(
-        "temp-images"
-    )
-    
-    # 停止并删除脚本创建的容器
-    for container in "${script_containers[@]}"; do
-        if $DOCKER_CMD ps -a --format "{{.Names}}" | grep -q "^${container}$"; then
-            info "停止并删除容器: $container"
-            $DOCKER_CMD stop "$container" 2>/dev/null || true
-            $DOCKER_CMD rm -f "$container" 2>/dev/null || true
-            success "容器 $container 已清理"
-        else
-            info "容器 $container 不存在，跳过"
-        fi
-    done
+    info "清理脚本创建的 Docker 镜像..."
     
     # 定义脚本拉取的镜像列表（根据 pull_docker_images 函数中的定义）
     local script_images=(
@@ -1853,83 +1836,6 @@ stop() {
     success "e2b-infra 服务停止完成！"
 }
 
-make_images() {
-    # 1. 保存原镜像的 Entrypoint 和 Cmd 配置
-    # 注意: join 输出的是空格分隔的参数串，可直接用于 --change "ENTRYPOINT ..."
-    local image_name="$1"
-    # websocat is prepared by the user beforehand, see the E2B user guide
-    local websocat_bin="${WEBSOCAT_BIN:-$DEP_DIR/websocat}"
-    if [ ! -f "$websocat_bin" ]; then
-        error "未找到 websocat 可执行文件：${websocat_bin}。请参考《E2B 使用文档》准备 websocat，或通过环境变量 WEBSOCAT_BIN 指定其路径后重新执行。"
-    fi
-    local orig_entry orig_cmd
-    orig_entry=$($DOCKER_CMD inspect "$image_name" --format='{{join .Config.Entrypoint " "}}')
-    orig_cmd=$($DOCKER_CMD inspect "$image_name" --format='{{join .Config.Cmd " "}}')
-
-    echo "原 ENTRYPOINT: $orig_entry"
-    echo "原 CMD: $orig_cmd"
-
-    local temp_image="temp-images"
-    # 2. 清理并启动临时容器（用 tail 保持运行，覆盖原 entrypoint）
-    $DOCKER_CMD rm -f "$temp_image" 2>/dev/null
-    $DOCKER_CMD run -d --name "$temp_image" --privileged --network host --entrypoint tail \
-        "$image_name" \
-        -f /dev/null
-
-    # 3. 进入容器安装组件（自动识别 yum / apt 包管理器）
-    $DOCKER_CMD exec "$temp_image" bash -c '
-    if command -v yum >/dev/null 2>&1; then
-        PKG_MGR="yum"
-        PKGS="systemd systemd-sysv openssh-server sudo chrony linuxptp socat curl wget iputils bind-utils iproute nc tcpdump passwd"
-        INSTALL_CMD="yum install -y ${PKGS} && yum clean all && rm -rf /var/cache/yum /var/tmp/* /tmp/*"
-    elif command -v apt-get >/dev/null 2>&1; then
-        PKG_MGR="apt"
-        PKGS="systemd systemd-sysv openssh-server sudo chrony linuxptp socat curl wget iputils-ping bind9-utils iproute2 netcat-openbsd tcpdump passwd"
-        INSTALL_CMD="apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y ${PKGS} && apt-get clean && rm -rf /var/lib/apt/lists/* /var/tmp/* /tmp/*"
-    else
-        echo "不支持的包管理器，仅支持 yum / apt" >&2
-        exit 1
-    fi
-    echo "使用包管理器: ${PKG_MGR}"
-    eval "${INSTALL_CMD}"
-    '
-
-    # Install the websocat provided by the user (checked at the top of this function)
-    $DOCKER_CMD cp "$websocat_bin" "$temp_image:/usr/local/bin/websocat" &&
-        $DOCKER_CMD exec "$temp_image" bash -c 'chmod a+x /usr/local/bin/websocat && websocat --version' || {
-        $DOCKER_CMD rm -f "$temp_image" >/dev/null 2>&1
-        error "websocat 无法在镜像内运行：${websocat_bin}。请确认该文件为静态可执行文件，且其架构与镜像一致。"
-    }
-
-    # 4. 停止容器并导出导入（关键：恢复原来的 Entrypoint 和 Cmd）
-    # 原镜像无 ENTRYPOINT/CMD 时（join 输出为空或 <no value>）跳过对应 --change，
-    # 避免 docker import 把 "null"/"<no value>" 写成字面量入口
-    local harbor_url
-    harbor_url=$(harbor_get_url)
-    local registry_addr="${harbor_url#*://}"
-    local change_args=()
-    if [ -n "$orig_entry" ] && [ "$orig_entry" != "<no value>" ]; then
-        change_args+=(--change "ENTRYPOINT $orig_entry")
-    fi
-    if [ -n "$orig_cmd" ] && [ "$orig_cmd" != "<no value>" ]; then
-        change_args+=(--change "CMD $orig_cmd")
-    fi
-    $DOCKER_CMD stop "$temp_image"
-    $DOCKER_CMD export "$temp_image" | $DOCKER_CMD import \
-        "${change_args[@]}" \
-        - "${registry_addr}/e2b-orchestration/${image_name}"
-
-    # 5. 推送新镜像
-    $DOCKER_CMD push "${registry_addr}/e2b-orchestration/${image_name}"
-
-    # 6. 验证配置是否与原镜像一致
-    $DOCKER_CMD inspect "${registry_addr}/e2b-orchestration/${image_name}" \
-        --format='Entrypoint: {{.Config.Entrypoint}} Cmd: {{.Config.Cmd}}'
-
-    # 7. 清理临时容器
-    $DOCKER_CMD rm -f "$temp_image"
-}
-
 # =============================================================================
 # 单独部署组件函数
 # =============================================================================
@@ -2026,7 +1932,7 @@ undeploy_component() {
 
 # =============================================================================
 # E2B Infra 管理脚本
-# 支持长参数: --install, --uninstall, --start, --stop, --deploy, --make <target>
+# 支持长参数: --install, --uninstall, --start, --stop, --deploy
 # =============================================================================
 show_help() {
     echo -e "${GREEN}E2B Infra 管理工具 v1.0 (ARM64 Support)${NC}"
@@ -2047,7 +1953,6 @@ show_help() {
     echo -e "    <template>: 模板名 (默认: base)"
     echo -e "    <selector>: K8s 选择器 (默认: app=openclaw-deploy-for-local-exec)"
     echo -e "    <namespace>: K8s 命名空间 (默认: default)"
-    echo -e "  ${GREEN}--make <target>${NC}  在当前环境下制作镜像"
     echo -e "  ${GREEN}--nomad-job <操作> [任务名]${NC}  管理 Nomad 任务"
     echo -e "    操作: deploy(部署) | stop(停止) | start(启动) | delete(删除) | list(列表)"
     echo -e "    任务名: redis | template-manager | edge | api | all (默认: all)"
@@ -2105,7 +2010,7 @@ show_help() {
 # 注意：deploy-plugin 不带冒号，因为它需要处理多个可选参数
 PARSED_ARGUMENTS=$(getopt \
   --options "h" \
-  --longoptions "help,download,install,install-client,uninstall,remove:,start,stop,deploy:,deploy-plugin,nomad-job,make:,k8s:,create-harbor-project:,runtime:" \
+  --longoptions "help,download,install,install-client,uninstall,remove:,start,stop,deploy:,deploy-plugin,nomad-job,k8s:,create-harbor-project:,runtime:" \
   --name "$0" \
   -- "$@")
 
@@ -2133,7 +2038,6 @@ DEPLOY_PLUGIN=false
 DEPLOY_PLUGIN_ARGS=()
 NOMAD_JOB=false
 NOMAD_JOB_ARGS=()
-MAKE_TARGET=""
 K8S_NODE_NAME=""
 CREATE_PROJECT=""
 
@@ -2203,10 +2107,6 @@ while true; do
             done
             continue
             ;;
-        --make)
-            MAKE_TARGET="$2"
-            shift
-            ;;
         --k8s)
             export DEPLOY_MODE="k8s"
             # getopt 带 : 会将参数设为空字符串（--k8s ''）或实际值（--k8s worker1）
@@ -2270,7 +2170,6 @@ if [ "$ACTION_INSTALL" = true ] || \
    [ "$ACTION_STOP" = true ] || \
    [ "$DEPLOY_PLUGIN" = true ] || \
    [ "$NOMAD_JOB" = true ] || \
-   [ -n "$MAKE_TARGET" ] || \
    [ -n "$CREATE_PROJECT" ] || \
    [ -n "$REMOVE_COMPONENT" ] || \
    ( [ -n "$DEPLOY_COMPONENT" ] && [ "$DEPLOY_COMPONENT" != "docker" ] ); then
@@ -2368,12 +2267,6 @@ if [ "$NOMAD_JOB" = true ]; then
     esac
 fi
 
-# 执行镜像制作
-if [ -n "$MAKE_TARGET" ]; then
-    echo "[Action] 镜像制作，目标: $MAKE_TARGET"
-    make_images "$MAKE_TARGET"
-fi
-
 # 执行创建 Harbor 项目
 if [ -n "$CREATE_PROJECT" ]; then
     echo "[Action] 创建 Harbor 项目: $CREATE_PROJECT"
@@ -2393,7 +2286,6 @@ if [ "$ACTION_DOWNLOAD" = false ] && \
    [ -z "$DEPLOY_COMPONENT" ] && \
    [ "$DEPLOY_PLUGIN" = false ] && \
    [ "$NOMAD_JOB" = false ] && \
-   [ -z "$MAKE_TARGET" ] && \
    [ -z "$CREATE_PROJECT" ] && \
    [ -z "${ACTION_HELP:-}" ]; then
     show_help
