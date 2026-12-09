@@ -549,7 +549,7 @@ func (s *MuxServer) UpdateRuntimeConfig(ctx context.Context, req *runtime.Update
 }
 
 func (s *MuxServer) GetContainerEvents(req *runtime.GetEventsRequest, srv runtime.RuntimeService_GetContainerEventsServer) error {
-	return fmt.Errorf("GetContainerEvents not supported by multiplexer")
+	return status.Error(codes.Unimplemented, "GetContainerEvents not supported by multiplexer")
 }
 
 // ========== ImageService：按注册的前缀路由 ==========

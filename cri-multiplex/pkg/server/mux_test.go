@@ -562,8 +562,8 @@ func TestMuxLocalStatusVersionAndEvents(t *testing.T) {
 	if versionResp.RuntimeName != "e2b-cri-shim" {
 		t.Fatalf("runtime name = %q", versionResp.RuntimeName)
 	}
-	if err := s.GetContainerEvents(&runtime.GetEventsRequest{}, nil); err == nil {
-		t.Fatal("GetContainerEvents should return unsupported error")
+	if err := s.GetContainerEvents(&runtime.GetEventsRequest{}, nil); status.Code(err) != codes.Unimplemented {
+		t.Fatalf("GetContainerEvents code = %v, want Unimplemented", status.Code(err))
 	}
 	if _, err := s.UpdateRuntimeConfig(context.Background(), &runtime.UpdateRuntimeConfigRequest{}); err != nil {
 		t.Fatalf("UpdateRuntimeConfig: %v", err)
