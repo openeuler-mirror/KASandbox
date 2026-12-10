@@ -1135,7 +1135,7 @@ start_postgres() {
     local pg_container="postgres"
     local pg_user="postgres"
     local pg_db="mydatabase"
-    $DOCKER_CMD exec -it "$pg_container" psql -U "$pg_user" -d "$pg_db" -c "\q" > /dev/null 2>&1
+    $DOCKER_CMD exec "$pg_container" psql -U "$pg_user" -d "$pg_db" -c "\q" > /dev/null 2>&1
     if [ $? -eq 0 ]; then
         success "PostgreSQL 启动成功！可正常连接和使用"
     else
