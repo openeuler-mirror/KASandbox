@@ -400,6 +400,22 @@ systemctl restart e2b-orchestrator cri-multiplex
 | 内存 | ≥ 16GB（推荐 32GB） |
 | 磁盘 | ≥ 100GB |
 | 网络 | 可访问外网（下载依赖包时） |
+| 网络后端 | 必须使用 `iptables-nft`（nf_tables 后端），禁用 `iptables-legacy` |
+
+> **⚠️ 网络后端要求（iptables-nft）**：Firecracker 微VM 与 cri-multiplex 会通过 `iptables` 下发 DNAT / MASQUERADE / FORWARD 等转发规则；cri-multiplex 的孤儿规则清理则是用 `nft list ruleset` 读取并删除。如果主机 `iptables` 落在 legacy（xtables）后端，这些规则与 K8s 网络栈 / nftables 不互通，会导致 HostPort 端口转发、沙箱外网访问失败。因此**必须让 `iptables` 使用 nf_tables 后端（iptables-nft）**。
+>
+> 检查当前后端：
+> ```bash
+> iptables -V                 # 应显示 ... (nf_tables)；若显示 (legacy) 则是 legacy 后端
+> alternatives --display iptables
+> ```
+>
+> 切换为 nft 后端（openEuler / RHEL 系）：
+> ```bash
+> alternatives --set iptables  /usr/sbin/iptables-nft
+> alternatives --set ip6tables /usr/sbin/ip6tables-nft
+> # 同时确保 iptables-save / iptables-restore / ip6tables-save / ip6tables-restore 也指向 -nft 变体
+> ```
 
 > **提示**：安装前建议先运行 `./check-env.sh` 检查前置条件（支持 `--install` / `--start` 分别检查），任何 FAIL 项均会给出修复提示。
 
