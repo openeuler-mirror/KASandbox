@@ -130,7 +130,6 @@ check_install() {
                     "docker-compose-linux-x86_64|Docker Compose"
                     "nomad_1.10.4_linux_amd64.zip|Nomad"
                     "consul_1.21.4_linux_amd64.zip|Consul"
-                    "firecracker-v1.13.1-x86_64.tgz|Firecracker"
                     "openEuler-docker.x86_64.tar.xz|openEuler 镜像"
                     "harbor-offline-installer-v2.13.0.tgz|Harbor"
                 )
@@ -141,7 +140,6 @@ check_install() {
                     "docker-compose-linux-aarch64|Docker Compose"
                     "nomad_1.10.4_linux_arm64.zip|Nomad"
                     "consul_1.21.4_linux_arm64.zip|Consul"
-                    "firecracker-v1.13.1-aarch64.tgz|Firecracker"
                     "openEuler-docker.aarch64.tar.xz|openEuler 镜像"
                     "harbor-offline-installer-aarch64-v2.13.0.tgz|Harbor"
                 )
