@@ -95,7 +95,7 @@ install -D -m 0644 helm/Chart.yaml \
 install -D -m 0644 helm/values-template.yaml \
     %{buildroot}/opt/e2b-infra/helm/values-template.yaml
 install -d %{buildroot}/opt/e2b-infra/helm/templates
-for template in api edge postgres redis template-manager rbac-orchestrator e2b-webhook; do
+for template in api edge postgres redis e2b-webhook; do
     install -D -m 0644 "helm/templates/${template}.yaml" \
         %{buildroot}/opt/e2b-infra/helm/templates/${template}.yaml
 done
