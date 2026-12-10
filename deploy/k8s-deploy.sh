@@ -445,14 +445,9 @@ deploy_cri_multiplex() {
     local containerd_socket="/run/containerd/containerd.sock"
     local orchestrator_addr="${CRI_MULTIPLEX_ORCHESTRATOR:-localhost:5008}"
     local cni_enabled="${CRI_MULTIPLEX_CNI_ENABLED:-true}"
-    # Cube CRI backend. Defaults keep android/e2b-only behavior;
-    # export CRI_MULTIPLEX_CUBE_ENABLED=true to open Cube.
-    local cube_enabled="${CRI_MULTIPLEX_CUBE_ENABLED:-false}"
-    local cubelet_address="${CRI_MULTIPLEX_CUBELET:-127.0.0.1:9999}"
     local unit_file="/etc/systemd/system/cri-multiplex.service"
 
     info "部署 cri-multiplex ..."
-    info "cube-enabled=${cube_enabled} cubelet-address=${cubelet_address}"
 
     # ① 检查二进制
     if [ ! -x "$bin" ]; then
@@ -491,9 +486,7 @@ ExecStart=${bin} -socket ${mux_socket} -containerd-socket ${containerd_socket} -
   -cni-bin-dir /opt/cni/bin \
   -cni-ifname eth0 \
   -cni-netns-dir /var/run/netns \
-  -hide-sandbox-label flux-sandbox.io/direct=true \
-  -cube-enabled=${cube_enabled} \
-  -cubelet-address ${cubelet_address}
+  -hide-sandbox-label flux-sandbox.io/direct=true
 Restart=always
 RestartSec=3
 # 运行时 socket 目录
