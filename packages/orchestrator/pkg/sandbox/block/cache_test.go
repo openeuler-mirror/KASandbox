@@ -1351,3 +1351,21 @@ func TestCacheCloseReservesTheRangeOfItsViews(t *testing.T) {
 	require.Eventually(t, func() bool { return mapsLine(t, addr) == "" || !strings.Contains(mapsLine(t, addr), " ---p ") },
 		5*time.Second, 10*time.Millisecond, "the reservation is unmapped after viewGrace")
 }
+
+func TestAllocateFile(t *testing.T) {
+	t.Parallel()
+
+	const size = 8 << 20
+	path := filepath.Join(t.TempDir(), "memfile")
+	f, err := os.Create(path)
+	require.NoError(t, err)
+	require.NoError(t, f.Truncate(size))
+	require.NoError(t, f.Close())
+
+	require.NoError(t, allocateFile(path, size))
+
+	var st unix.Stat_t
+	require.NoError(t, unix.Stat(path, &st))
+	require.GreaterOrEqual(t, st.Blocks*512, int64(size))
+	require.Equal(t, int64(size), st.Size)
+}
