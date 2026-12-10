@@ -13,7 +13,7 @@ source "$WORK_DIR/.env" || { echo "❌ .env 加载失败：$WORK_DIR/.env" >&2; 
 HARBOR_USER="${HARBOR_USERNAME:-admin}"
 # PG_PORT 派生自 .env 的 POSTGRES_PORT，保持单一数据源（须在 source .env 之后）
 PG_PORT="${POSTGRES_PORT:-5432}"
-# orchestrator 启动方式：默认容器化（nomad job / DaemonSet）；显式置 systemd 时由节点 e2b-orchestrator.service 承载
+# orchestrator 直接运行宿主机二进制：K8S 使用 systemd，Nomad 支持 raw_exec 或 systemd。
 ORCHESTRATOR_TYPE="${ORCHESTRATOR_TYPE:-}"
 # PostgreSQL 组件开关：默认安装内置 postgres；显式置 false 时跳过（使用外部实例，POSTGRES_CONNECTION_STRING 指向外部地址）
 ENABLE_POSTGRES="${ENABLE_POSTGRES:-true}"
@@ -94,53 +94,6 @@ source "$WORK_DIR/common.sh"
 ARCH="$(detect_default_arch)"
 
 # ===================== 安装函数 =====================
-configure_selinux() {
-    local config="/etc/selinux/config" state boot_mode
-    if ! command -v getenforce >/dev/null 2>&1; then
-        info "未安装 SELinux 工具，跳过 SELinux 配置"
-        return
-    fi
-    state=$(getenforce) || error "无法读取 SELinux 运行状态"
-    case "$state" in
-        Enforcing|Permissive|Disabled) ;;
-        *) error "无法识别 SELinux 运行状态: $state" ;;
-    esac
-
-    if [ -f "$config" ]; then
-        boot_mode=$(awk -F= '
-            /^[[:space:]]*SELINUX[[:space:]]*=/ {
-                mode=$2
-                sub(/#.*/, "", mode)
-                gsub(/[[:space:]"\047]/, "", mode)
-            }
-            END { print mode }
-        ' "$config") || error "无法读取 $config"
-        # 保留管理员已有的 Disabled 配置；其他节点持久化为 Permissive。
-        if [ "$boot_mode" != "disabled" ] && [ "$boot_mode" != "permissive" ]; then
-            if [ ! -e "${config}.e2b.bak" ]; then
-                cp -p "$config" "${config}.e2b.bak" || error "备份 SELinux 配置失败"
-            fi
-            if grep -qE '^[[:space:]]*SELINUX[[:space:]]*=' "$config"; then
-                sed -i --follow-symlinks -E 's/^[[:space:]]*SELINUX[[:space:]]*=.*/SELINUX=permissive/' "$config" \
-                    || error "持久化 SELinux Permissive 配置失败"
-            else
-                printf '\nSELINUX=permissive\n' >> "$config" \
-                    || error "写入 SELinux Permissive 配置失败"
-            fi
-            boot_mode=permissive
-            info "SELinux 已持久化为 Permissive；原配置备份: ${config}.e2b.bak"
-        fi
-    elif [ "$state" != "Disabled" ]; then
-        error "SELinux 已启用但缺少 $config，无法持久化配置"
-    fi
-
-    if [ "$state" = "Enforcing" ]; then
-        setenforce 0 || error "切换 SELinux 到 Permissive 失败"
-        state=Permissive
-    fi
-    info "SELinux 当前: $state；开机配置: ${boot_mode:-未配置}"
-}
-
 install_base_packages() {
     # 自动识别包管理器，兼容 yum/apt
     if command -v apt-get >/dev/null 2>&1; then
@@ -252,35 +205,6 @@ install_nomad() {
 }
 
 install_docker() {
-    local docker_version="25.0.5" docker_min_version="20.10.10"
-    local installed_version="" install_reply=""
-    # 检查本机守护进程版本，避免将客户端版本当作 Docker 服务版本。
-    # 不依赖服务运行状态，已安装但未启动时也可跳过重复安装。
-    if [ "$(systemctl show --property=LoadState --value docker.service 2>/dev/null)" = "loaded" ]; then
-        installed_version=$(dockerd --version 2>/dev/null | awk '
-            $1 == "Docker" && $2 == "version" { sub(/,$/, "", $3); print $3 }
-        ')
-        if [[ "$installed_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] &&
-            [ "$(printf '%s\n' "$docker_min_version" "$installed_version" | sort -V | head -n 1)" = "$docker_min_version" ]; then
-            info "Docker 服务已存在，版本 $installed_version 满足最低版本 $docker_min_version，跳过 Docker 和 Docker Compose 安装。"
-            return 0
-        fi
-        info "Docker 服务已存在，当前版本：${installed_version:-无法读取}，最低版本：$docker_min_version。"
-    fi
-
-    warn "安装 Docker $docker_version 和 Docker Compose 将覆盖 /usr/bin 下 Docker、containerd、runc 等同名文件，完成后会重启 Docker 服务。"
-    printf '是否安装 Docker 和 Docker Compose？[y/N] '
-    read -r install_reply || install_reply=""
-    case "$install_reply" in
-        y|Y|[Yy][Ee][Ss]) ;;
-        *)
-            info "已跳过 Docker 和 Docker Compose 安装。"
-            warn "如需升级，请使用系统包管理器或官方安装包手动升级 Docker、Docker Compose 及相关运行时，并确认与现有容器/Kubernetes 兼容。"
-            info "继续部署前，请确认 docker info 和 docker-compose --version 均可正常执行。"
-            return 0
-            ;;
-    esac
-
     info "开始安装 Docker..."
     # 本机可能尚无任何容器运行时（--deploy docker 场景），docker 由本函数自行安装
     DOCKER_CMD="${DOCKER_CMD:-docker}"
@@ -304,7 +228,7 @@ install_docker() {
     esac
 
     # 3. 校验依赖文件齐全
-    if [ ! -f "$DEP_DIR/$compose_file" ] || [ ! -f "$DEP_DIR/docker-$docker_version.tgz" ]; then
+    if [ ! -f "$DEP_DIR/$compose_file" ] || [ ! -f "$DEP_DIR/docker-25.0.5.tgz" ]; then
         error "Docker 依赖文件缺失，请检查 $DEP_DIR 目录"
     fi
 
@@ -313,7 +237,7 @@ install_docker() {
     chmod +x /usr/local/bin/docker-compose || error "添加 docker-compose 执行权限失败"
 
     # 5. 解压并安装 docker 二进制
-    tar -xzf "$DEP_DIR/docker-$docker_version.tgz" -C "$DEP_DIR" || error "解压 docker 包失败"
+    tar -xzf "$DEP_DIR/docker-25.0.5.tgz" -C "$DEP_DIR" || error "解压 docker 包失败"
     cp -f "$DEP_DIR/docker/"* /usr/bin/ || error "复制 docker 二进制文件失败"
     rm -rf "$DEP_DIR/docker" || true  # 清理解压残留
 
@@ -426,29 +350,78 @@ install_harbor() {
     cd "$WORK_DIR/harbor" || error "进入 Harbor 目录失败"
 }
 
+# Harbor nginx 实际挂载的是 $HARBOR_DATA_DIR/secret/cert/server.{crt,key}（不是 /etc/harbor/certs）
+harbor_sync_runtime_certs() {
+    local secret_dir="${HARBOR_DATA_DIR%/}/secret/cert"
+    if [ -z "${HARBOR_DATA_DIR:-}" ]; then
+        warn "HARBOR_DATA_DIR 未设置，跳过同步 runtime 证书"
+        return 0
+    fi
+    if [ ! -f "$HARBOR_CERTS_DIR/harbor.crt" ] || [ ! -f "$HARBOR_CERTS_DIR/harbor.key" ]; then
+        warn "缺少 $HARBOR_CERTS_DIR/harbor.crt|key，跳过同步 runtime 证书"
+        return 0
+    fi
+    mkdir -p "$secret_dir" || error "创建 $secret_dir 失败"
+    cp -f "$HARBOR_CERTS_DIR/harbor.crt" "$secret_dir/server.crt" || error "同步 server.crt 失败"
+    cp -f "$HARBOR_CERTS_DIR/harbor.key" "$secret_dir/server.key" || error "同步 server.key 失败"
+    # Harbor 容器内证书属主多为 uid 10000
+    chown 10000:10000 "$secret_dir/server.crt" "$secret_dir/server.key" 2>/dev/null || true
+    chmod 644 "$secret_dir/server.crt" 2>/dev/null || true
+    chmod 600 "$secret_dir/server.key" 2>/dev/null || true
+    info "已同步 Harbor 运行时证书到 $secret_dir"
+    local runtime="${DOCKER_CMD:-docker}"
+    if command -v "$runtime" >/dev/null 2>&1 && \
+       $runtime ps --format '{{.Names}}' 2>/dev/null | grep -qx 'nginx'; then
+        info "重启 Harbor nginx 以加载新证书..."
+        $runtime restart nginx >/dev/null 2>&1 || warn "重启 nginx 失败，请手动 docker restart nginx"
+    fi
+}
+
+harbor_cert_is_ca_true() {
+    local crt="$1"
+    [ -f "$crt" ] || return 1
+    openssl x509 -in "$crt" -noout -ext basicConstraints 2>/dev/null | grep -q 'CA:TRUE'
+}
+
 install_harbor_certs() {
     info "生成 Harbor SSL 证书..."
     mkdir -p "$HARBOR_CERTS_DIR" || error "创建 Harbor 证书目录失败"
 
-    # 幂等：证书已存在则跳过重签（重签后新证书与各节点 containerd/docker 已信任的旧证书不一致，Harbor 拉取会 x509 失败）
+    local need_gen=true
+    # 幂等：已有且带 CA:TRUE 则跳过；旧版 CA:FALSE 自签叶子证会导致 containerd unknown authority，强制重签
     if [ -f "$HARBOR_CERTS_DIR/harbor.crt" ] && [ -f "$HARBOR_CERTS_DIR/harbor.key" ]; then
-        info "Harbor 证书已存在（$HARBOR_CERTS_DIR），跳过生成；如需重签请先删除 crt/key，并向各节点重新分发信任"
-    else
+        if harbor_cert_is_ca_true "$HARBOR_CERTS_DIR/harbor.crt"; then
+            info "Harbor 证书已存在且 CA:TRUE（$HARBOR_CERTS_DIR），跳过生成；如需重签请先删除 crt/key 并重新分发信任"
+            need_gen=false
+        else
+            warn "检测到旧证书 basicConstraints 非 CA:TRUE（containerd 无法作信任根），将重签"
+            mv -f "$HARBOR_CERTS_DIR/harbor.crt" "$HARBOR_CERTS_DIR/harbor.crt.bak.$(date +%s)" 2>/dev/null || true
+            mv -f "$HARBOR_CERTS_DIR/harbor.key" "$HARBOR_CERTS_DIR/harbor.key.bak.$(date +%s)" 2>/dev/null || true
+        fi
+    fi
+
+    if [ "$need_gen" = true ]; then
         if [ ! -f "$DEP_DIR/harbor.cnf" ]; then
             error "证书配置文件缺失，请检查 $DEP_DIR/harbor.cnf"
         fi
         cp -f "$DEP_DIR/harbor.cnf" "$HARBOR_CERTS_DIR/" || error "复制 harbor.cnf 失败"
-        sed -i "s/{ip}/$HOST_IP/" "$HARBOR_CERTS_DIR/harbor.cnf" || error "修改 harbor.cnf 中的 IP 地址失败"
+        # 只替换占位符 {ip}（勿用裸 s/ip/，会误伤 keyEncipherment）
+        sed -i "s/{ip}/$HOST_IP/g" "$HARBOR_CERTS_DIR/harbor.cnf" || error "修改 harbor.cnf 中的 IP 地址失败"
 
-        # 生成 SSL 证书
         openssl req -x509 -nodes -days 3650 -newkey rsa:2048 \
             -keyout "$HARBOR_CERTS_DIR/harbor.key" \
             -out "$HARBOR_CERTS_DIR/harbor.crt" \
             -config "$HARBOR_CERTS_DIR/harbor.cnf" \
             -extensions v3_req || error "生成 SSL 证书失败"
 
-        success "Harbor SSL 证书生成完成: $HARBOR_CERTS_DIR/"
+        if ! harbor_cert_is_ca_true "$HARBOR_CERTS_DIR/harbor.crt"; then
+            error "新证书仍无 CA:TRUE，请检查 $DEP_DIR/harbor.cnf 的 [v3_req]"
+        fi
+        success "Harbor SSL 证书生成完成（CA:TRUE）: $HARBOR_CERTS_DIR/"
     fi
+
+    # 同步到 Harbor 实际挂载路径，并刷新 docker/containerd 信任材料的调用方见 configure_harbor_cert_trust
+    harbor_sync_runtime_certs
 
     if [ "$DEPLOY_MODE" = "k8s" ]; then
         # configmap 创建依赖集群，前置可达性检查避免抛出 kubectl 原始连接错误
@@ -527,16 +500,18 @@ install_orchestrator_systemd() {
     fi
     info "安装 e2b-orchestrator systemd 服务..."
     local src_unit="$E2B_DIR/e2b-orchestrator.service"
-    local src_wrapper="$E2B_DIR/orchestrator-run.sh"
-    # install_client 场景（K8S worker）：文件由 deploy-worker.sh 分发到 $E2B_DIR，或随 RPM 落盘
+    local src_wrapper="$WORK_DIR/orchestrator-run.sh"
+    # wrapper 与 build.sh 同版本；worker 在 RPM 安装后分发这组脚本。
     [ -f "$src_unit" ] || src_unit="$WORK_DIR/e2b-orchestrator.service"
-    [ -f "$src_wrapper" ] || src_wrapper="$WORK_DIR/orchestrator-run.sh"
+    [ -f "$src_wrapper" ] || src_wrapper="$E2B_DIR/bin/orchestrator-run.sh"
     [ -f "$src_unit" ] || error "缺少 unit 文件：$E2B_DIR/e2b-orchestrator.service"
     [ -f "$src_wrapper" ] || error "缺少 wrapper 脚本：$E2B_DIR/orchestrator-run.sh"
 
     mkdir -p "$E2B_DIR/bin"
-    cp -fv "$src_wrapper" "$E2B_DIR/bin/orchestrator-run.sh"
-    chmod +x "$E2B_DIR/bin/orchestrator-run.sh"
+    if [ "$src_wrapper" != "$E2B_DIR/bin/orchestrator-run.sh" ]; then
+        cp -fv "$src_wrapper" "$E2B_DIR/bin/orchestrator-run.sh" || error "安装 orchestrator wrapper 失败"
+    fi
+    chmod +x "$E2B_DIR/bin/orchestrator-run.sh" || error "设置 orchestrator wrapper 权限失败"
 
     if [ "$DEPLOY_MODE" = "k8s" ]; then
         sed '/^After=/s/ nomad\.service//' "$src_unit" > /etc/systemd/system/e2b-orchestrator.service
@@ -552,13 +527,14 @@ install_orchestrator_systemd() {
     success "e2b-orchestrator systemd 服务安装完成"
 }
 
-# 启动（幂等）：K8S 集群节点/单机部署完成后调用
+# 安装/升级后重启，确保新二进制和配置生效。
 start_orchestrator_systemd() {
     if [ "$ORCHESTRATOR_TYPE" != "systemd" ]; then
         return 0
     fi
     systemctl daemon-reload
-    systemctl enable --now e2b-orchestrator || error "启动 e2b-orchestrator 服务失败"
+    systemctl enable e2b-orchestrator || error "启用 e2b-orchestrator 服务失败"
+    systemctl restart e2b-orchestrator || error "重启 e2b-orchestrator 服务失败"
 }
 
 uninstall_orchestrator_systemd() {
@@ -603,6 +579,69 @@ uninstall_minio() {
     success "MinIO 卸载完成"
 }
 
+# Harbor 数据目录安全校验：拒绝 /、/data 等宽路径，避免 rm -rf 误伤 cubesandbox
+harbor_assert_safe_data_dir() {
+    local d="${HARBOR_DATA_DIR:-}"
+    local op="${1:-use}"
+    if [ -z "$d" ]; then
+        error "HARBOR_DATA_DIR 未设置；请在 .env 设为独立目录（推荐 /data/harbor）"
+    fi
+    # 去掉末尾 /
+    d="${d%/}"
+    case "$d" in
+        /|/data|/var|/usr|/home|/root|/opt|/etc|/tmp|/boot|/srv)
+            error "HARBOR_DATA_DIR=$HARBOR_DATA_DIR 过于宽泛，拒绝${op}。请改为独立目录如 /data/harbor"
+            ;;
+    esac
+    if [ "$op" = "delete" ]; then
+        if command -v mountpoint >/dev/null 2>&1 && mountpoint -q "$d" 2>/dev/null; then
+            error "HARBOR_DATA_DIR=$d 是挂载点，拒绝 rm -rf"
+        fi
+        # 无 Harbor 特征时不删，防止误指到其它业务目录
+        if [ -d "$d" ] && \
+           [ ! -d "$d/registry" ] && [ ! -d "$d/database" ] && \
+           [ ! -d "$d/redis" ] && [ ! -f "$d/secret/keys" ]; then
+            warn "HARBOR_DATA_DIR=$d 不像 Harbor 数据目录（无 registry/database 等），跳过删除"
+            return 1
+        fi
+    fi
+    return 0
+}
+
+harbor_port_in_use() {
+    local port="$1"
+    ss -lnt 2>/dev/null | grep -qE ":${port}[[:space:]]" && return 0
+    return 1
+}
+
+harbor_precheck_host_ports() {
+    local http_port="${HARBOR_HTTP_PORT:-2900}"
+    local https_port="${HARBOR_HTTPS_PORT:-30443}"
+    info "Harbor 端口预检: HTTP ${http_port} / HTTPS ${https_port}"
+    if harbor_port_in_use 80; then
+        warn "宿主 :80 已被占用（常见为 cube-proxy）。将使用 HARBOR_HTTP_PORT=${http_port}，不再映射 80"
+    fi
+    if harbor_port_in_use "$http_port"; then
+        error "HARBOR_HTTP_PORT=${http_port} 已被占用，请修改 .env 后重试"
+    fi
+    if harbor_port_in_use "$https_port"; then
+        error "HARBOR_HTTPS_PORT=${https_port} 已被占用，请修改 .env 后重试"
+    fi
+}
+
+# prepare/install 生成的 compose 常仍写死 80:8080；按 .env 改宿主映射
+harbor_patch_compose_ports() {
+    local compose="${1:-$WORK_DIR/harbor/docker-compose.yml}"
+    local http_port="${HARBOR_HTTP_PORT:-2900}"
+    local https_port="${HARBOR_HTTPS_PORT:-30443}"
+    [ -f "$compose" ] || return 0
+    # HTTP: 任意宿主口:8080 → HARBOR_HTTP_PORT:8080（含默认 80）
+    sed -i -E "s/([[:space:]-]+)\"?[0-9]+:8080\"?/\1${http_port}:8080/g" "$compose"
+    # HTTPS: 任意宿主口:8443 → HARBOR_HTTPS_PORT:8443
+    sed -i -E "s/([[:space:]-]+)\"?[0-9]+:8443\"?/\1${https_port}:8443/g" "$compose"
+    info "已将 compose 端口映射调整为 ${http_port}:8080 / ${https_port}:8443（$compose）"
+}
+
 uninstall_harbor() {
     info "开始卸载 Harbor..."
 
@@ -633,15 +672,19 @@ uninstall_harbor() {
     info "删除 Harbor 安装目录: $WORK_DIR/harbor"
     rm -rf "$WORK_DIR/harbor" 2>/dev/null || true
 
-    # 清理 Harbor 相关的容器运行时证书配置
-    info "清理 Docker/Containerd 证书配置: /etc/docker/certs.d/$HOST_IP:$HARBOR_HTTPS_PORT 及 /etc/containerd/certs.d/$HOST_IP:$HARBOR_HTTPS_PORT"
-    rm -rf /etc/docker/certs.d/${HOST_IP}:$HARBOR_HTTPS_PORT 2>/dev/null || true
-    rm -rf /etc/containerd/certs.d/${HOST_IP}:*$HARBOR_HTTPS_PORT 2>/dev/null || true
+    # 清理 Harbor 相关的容器运行时证书配置（与安装时同一 registry 键）
+    local harbor_registry
+    harbor_registry="$(harbor_registry_key)"
+    info "清理 Docker/Containerd 证书配置: /etc/docker/certs.d/$harbor_registry 及 /etc/containerd/certs.d/$harbor_registry"
+    rm -rf "/etc/docker/certs.d/$harbor_registry" 2>/dev/null || true
+    rm -rf "/etc/containerd/certs.d/$harbor_registry" 2>/dev/null || true
     info "删除 Harbor 证书目录: $HARBOR_CERTS_DIR"
     rm -rf $HARBOR_CERTS_DIR 2>/dev/null || true
-    # 删除 Harbor 数据目录
-    info "删除 Harbor 数据目录: $HARBOR_DATA_DIR"
-    rm -rf "$HARBOR_DATA_DIR" 2>/dev/null || true
+    # 删除 Harbor 数据目录（带安全校验，拒绝 /data 等宽路径）
+    if harbor_assert_safe_data_dir delete; then
+        info "删除 Harbor 数据目录: $HARBOR_DATA_DIR"
+        rm -rf "$HARBOR_DATA_DIR" 2>/dev/null || true
+    fi
 
     success "Harbor 卸载完成"
 }
@@ -696,7 +739,7 @@ uninstall_fc_directories() {
 install() {
     info "===== 开始批量安装组件（本机IP：$HOST_IP）====="
     install_base_packages
-    configure_selinux
+    command -v setenforce >/dev/null 2>&1 && setenforce 0
     install_e2b
     install_orchestrator_systemd
     if [ "$DEPLOY_MODE" = "nomad" ]; then
@@ -718,19 +761,24 @@ install() {
 }
 
 # 在k8s其他节点部署template-manager
-install_client() {
+install_client() (
+    set -e
     info "===== 开始批量安装客户端组件（本机IP：$HOST_IP）====="
     install_base_packages
-    configure_selinux
+    if command -v setenforce >/dev/null 2>&1; then
+        setenforce 0 || true
+    fi
     # 配置harbor证书
     configure_harbor_cert_trust
-    cp -fv "$WORK_DIR/init-client.sh" "$E2B_DIR/init-client.sh"
-    bash $E2B_DIR/init-client.sh || error "初始化客户端组件失败"
+    if [ "$WORK_DIR" != "$E2B_DIR" ]; then
+        cp -fv "$WORK_DIR/init-client.sh" "$E2B_DIR/init-client.sh" || error "安装 init-client.sh 失败"
+    fi
+    bash "$E2B_DIR/init-client.sh" || error "初始化客户端组件失败"
     # orchestrator systemd 化：worker 节点安装后立即启用（新部署无 DaemonSet，无 5008 端口冲突）
     install_orchestrator_systemd
     start_orchestrator_systemd
     success "===== 所有客户端组件安装完成 ====="
-}
+)
 
 start_client() {
     info "===== 开始启动客户端组件（本机IP：$HOST_IP）====="
@@ -740,7 +788,10 @@ start_client() {
 }
 
 
+# 下载离线依赖。可选组件：all（默认）| harbor | docker | compose | nomad | consul | firecracker | openeuler
+# 与 --deploy 对称：./build.sh --download harbor 只拉 Harbor 离线包到 dep/
 download_packages() {
+    local filter="${1:-all}"
     local pkg_dir="$DEP_DIR"
     # 架构相关变量映射
     local docker_arch nomad_arch consul_arch fc_arch oe_arch harbor_pkg
@@ -766,10 +817,18 @@ download_packages() {
             ;;
     esac
 
-    echo "开始下载 $ARCH 架构软件包..."
+    case "$filter" in
+        all|harbor|docker|compose|nomad|consul|firecracker|openeuler) ;;
+        *)
+            error "未知 --download 组件: $filter（支持: all harbor docker compose nomad consul firecracker openeuler）"
+            ;;
+    esac
+
+    echo "开始下载 $ARCH 架构软件包（组件: $filter）..."
 
     # 国内网络不可达源使用镜像: docker 用华为云镜像, github 用 ghfast.top 代理
     local gh_proxy="https://ghfast.top"
+    local docker_mirror harbor_url
     case "$ARCH" in
         x86_64)
             docker_mirror="https://mirrors.huaweicloud.com/docker-ce/linux/static/stable/x86_64"
@@ -777,61 +836,57 @@ download_packages() {
             ;;
         arm64)
             docker_mirror="https://mirrors.huaweicloud.com/docker-ce/linux/static/stable/aarch64"
+            # aarch64 官方包不完整，用第三方构建仓（与 e2b_user_guide §4.4.2 一致）
             harbor_url="${gh_proxy}/https://github.com/wise2c-devops/build-harbor-aarch64/releases/download/v2.13.0"
             ;;
     esac
 
-    # 定义下载列表: URL|目标文件名|描述
+    # 定义下载列表: URL|目标文件名|组件名
     local downloads=(
         "${docker_mirror}/docker-25.0.5.tgz|docker-25.0.5.tgz|docker"
-        "${gh_proxy}/https://github.com/docker/compose/releases/download/v2.40.2/docker-compose-linux-${docker_arch}|docker-compose-linux-${docker_arch}|docker-compose"
+        "${gh_proxy}/https://github.com/docker/compose/releases/download/v2.40.2/docker-compose-linux-${docker_arch}|docker-compose-linux-${docker_arch}|compose"
         "https://releases.hashicorp.com/nomad/1.10.4/nomad_1.10.4_linux_${nomad_arch}.zip|nomad_1.10.4_linux_${nomad_arch}.zip|nomad"
         "https://releases.hashicorp.com/consul/1.21.4/consul_1.21.4_linux_${consul_arch}.zip|consul_1.21.4_linux_${consul_arch}.zip|consul"
         "${gh_proxy}/https://github.com/firecracker-microvm/firecracker/releases/download/v1.13.1/firecracker-v1.13.1-${fc_arch}.tgz|firecracker-v1.13.1-${fc_arch}.tgz|firecracker"
-        "https://dl-cdn.openeuler.openatom.cn/openEuler-24.03-LTS-SP3/docker_img/${oe_arch}/openEuler-docker.${oe_arch}.tar.xz|openEuler-docker.${oe_arch}.tar.xz|docker"
+        "https://dl-cdn.openeuler.openatom.cn/openEuler-24.03-LTS-SP3/docker_img/${oe_arch}/openEuler-docker.${oe_arch}.tar.xz|openEuler-docker.${oe_arch}.tar.xz|openeuler"
         "${harbor_url}/${harbor_pkg}|${harbor_pkg}|harbor"
     )
 
-    local entry url filename desc
+    local entry url filename comp matched=0
     for entry in "${downloads[@]}"; do
         url="${entry%%|*}"
         local rest="${entry#*|}"
         filename="${rest%%|*}"
-        desc="${rest##*|}"
-        # 幂等：已存在且非空则跳过
-        if [ -s "$pkg_dir/$filename" ]; then
-            echo "已存在，跳过 $desc: $pkg_dir/$filename"
+        comp="${rest##*|}"
+        if [ "$filter" != "all" ] && [ "$comp" != "$filter" ]; then
             continue
         fi
-        echo "正在下载 $desc: $url"
+        matched=1
+        # 幂等：已存在且非空则跳过
+        if [ -s "$pkg_dir/$filename" ]; then
+            echo "已存在，跳过 $comp: $pkg_dir/$filename"
+            continue
+        fi
+        echo "正在下载 $comp: $url"
+        echo "目标文件: $pkg_dir/$filename"
         # --timeout/--tries 防止不可达源无限挂起; 失败时删除残缺文件，避免下次误判为完整
         wget -q --show-progress --no-check-certificate --timeout=60 --tries=3 "$url" -O "$pkg_dir/$filename" \
-            || { rm -f "$pkg_dir/$filename"; error "$desc 下载失败"; }
+            || { rm -f "$pkg_dir/$filename"; error "$comp 下载失败（可手工下载到 $pkg_dir/$filename 后重试）"; }
     done
 
-    echo "所有软件包下载完成，保存路径：$pkg_dir"
+    if [ "$matched" -eq 0 ]; then
+        error "未匹配到可下载组件: $filter"
+    fi
+
+    echo "软件包下载完成（组件: $filter），保存路径：$pkg_dir"
+    if [ "$filter" = "harbor" ] || [ "$filter" = "all" ]; then
+        echo "Harbor 离线包文件名: $harbor_pkg"
+    fi
     return 0
 }
 
 uninstall_docker_resources() {
-    info "清理脚本创建的 Docker 容器和镜像..."
-    
-    # 定义脚本创建的容器名称列表
-    local script_containers=(
-        "temp-images"
-    )
-    
-    # 停止并删除脚本创建的容器
-    for container in "${script_containers[@]}"; do
-        if $DOCKER_CMD ps -a --format "{{.Names}}" | grep -q "^${container}$"; then
-            info "停止并删除容器: $container"
-            $DOCKER_CMD stop "$container" 2>/dev/null || true
-            $DOCKER_CMD rm -f "$container" 2>/dev/null || true
-            success "容器 $container 已清理"
-        else
-            info "容器 $container 不存在，跳过"
-        fi
-    done
+    info "清理脚本创建的 Docker 镜像..."
     
     # 定义脚本拉取的镜像列表（根据 pull_docker_images 函数中的定义）
     local script_images=(
@@ -858,7 +913,9 @@ uninstall_docker_resources() {
     done
     
     # 清理推送到 Harbor 的 orchestration 镜像（如 193.12.7.2:30443/e2b-orchestration/o*）
-    local registry_prefix="${SERVER_IP}:${HARBOR_HTTPS_PORT}/${REGISTRY_PROJECT}"
+    # 与 configure_harbor_cert_trust / harbor_get_url 共用同一 registry 键
+    local registry_prefix
+    registry_prefix="$(harbor_registry_key)/${REGISTRY_PROJECT}"
     info "清理 Harbor 镜像: ${registry_prefix}/..."
     local harbor_images
     harbor_images=$($DOCKER_CMD images --format "{{.Repository}}:{{.Tag}}" | grep "^${registry_prefix}/" || true)
@@ -1091,12 +1148,16 @@ start_postgres() {
 start_harbor() {
     cd "$WORK_DIR/harbor" || error "进入 Harbor 目录失败"
 
+    HARBOR_HTTP_PORT="${HARBOR_HTTP_PORT:-2900}"
+    HARBOR_HTTPS_PORT="${HARBOR_HTTPS_PORT:-30443}"
+    harbor_assert_safe_data_dir deploy
+
     # 检查 Harbor 是否已经启动，若已启动且健康则跳过重启
     if [ -n "$($DOCKER_COMPOSE_CMD ps -q 2>/dev/null)" ]; then
         local harbor_url
         harbor_url=$(harbor_get_url)
         local health_json
-        health_json=$(set +e; curl -sk "${harbor_url}/api/v2.0/health" 2>/dev/null)
+        health_json=$(set +e; curl -sk --connect-timeout 3 --max-time 10 "${harbor_url}/api/v2.0/health" 2>/dev/null)
         if echo "$health_json" | grep -q '"status":"healthy"'; then
             success "Harbor 已启动且状态健康，跳过重启"
             return 0
@@ -1115,6 +1176,8 @@ start_harbor() {
     sed -i "s/^hostname: .*/hostname: $HOST_IP/" "$harbor_config" || error "修改 hostname 失败"
     mkdir -p "$HARBOR_DATA_DIR" || error "创建 Harbor 数据目录失败"
     sed -i "s|^#*data_volume: .*|data_volume: $HARBOR_DATA_DIR|" "$harbor_config" || error "修改 data_volume 失败"
+    # 确保运行时挂载证书与 /etc/harbor/certs 一致（含 CA:TRUE 重签后）
+    harbor_sync_runtime_certs
     # 根据当前使用的容器运行时修改 harbor/install.sh 和 prepare
     # 若使用 nerdctl（通常为 k8s 节点），则需跳过 install.sh 自带的 docker 检查
     sed -i "s|^DOCKER_COMPOSE=.*$|DOCKER_COMPOSE='$DOCKER_COMPOSE_CMD'|" install.sh
@@ -1127,14 +1190,31 @@ start_harbor() {
         sed -i "/check_dockercompose/d" install.sh
     fi
 
-    # Harbor 固定 HTTPS-only：http 块整体注释（https 启用时 http 仅 301 跳转，直接关闭不再监听）
-    # 注意顺序：先注释 http 块（port 行变为行首 #），再做 https 替换，避免误改 http 端口
-    sed -i '/^http:/,/^$/ s/^/#/' "$harbor_config"
+    # HTTP：写入 HARBOR_HTTP_PORT（默认可避开 cube-proxy :80）；取消旧版「整段注释 http」做法
+    # 若上次运行把 http 块注释掉了，先恢复 http: 行
+    sed -i 's/^#http:/http:/' "$harbor_config"
+    info "配置 Harbor HTTP (宿主端口: $HARBOR_HTTP_PORT)"
+    # 仅改 http: 段内的 port（到下一空行或顶格键）
+    awk -v p="$HARBOR_HTTP_PORT" '
+      /^http:/ {inhttp=1; print; next}
+      inhttp && /^[[:space:]]*(#)?port:[[:space:]]*[0-9]+/ {
+        sub(/^([[:space:]]*#?)port:[[:space:]]*[0-9]+/, "  port: " p); print; next
+      }
+      inhttp && (/^[^#[:space:]]/ || /^$/) {inhttp=0}
+      {print}
+    ' "$harbor_config" > "${harbor_config}.tmp" && mv "${harbor_config}.tmp" "$harbor_config"
 
-    # --- 配置 HTTPS（端口/证书路径；模式兼容 # 前缀与任意旧端口号，重复执行幂等） ---
+    # HTTPS：启用并限定只改 https: 段内 port / 证书路径
     info "配置 Harbor HTTPS (端口: $HARBOR_HTTPS_PORT)"
     sed -i 's/^#\(https:\)/\1/' "$harbor_config"
-    sed -i "s/^  #*port: [0-9][0-9]*/  port: $HARBOR_HTTPS_PORT/" "$harbor_config"
+    awk -v p="$HARBOR_HTTPS_PORT" '
+      /^https:/ {inhttps=1; print; next}
+      inhttps && /^[[:space:]]*(#)?port:[[:space:]]*[0-9]+/ {
+        sub(/^([[:space:]]*#?)port:[[:space:]]*[0-9]+/, "  port: " p); print; next
+      }
+      inhttps && (/^[^#[:space:]]/ || /^$/) {inhttps=0}
+      {print}
+    ' "$harbor_config" > "${harbor_config}.tmp" && mv "${harbor_config}.tmp" "$harbor_config"
     sed -i "s|^  #*certificate: .*|  certificate: /etc/harbor/certs/harbor.crt|" "$harbor_config"
     sed -i "s|^  #*private_key: .*|  private_key: /etc/harbor/certs/harbor.key|" "$harbor_config"
 
@@ -1150,31 +1230,61 @@ start_harbor() {
         echo "[SKIP] harbor 已存在于 /etc/hosts"
     fi
 
-    bash install.sh || error "Harbor 安装脚本执行失败"
+    harbor_precheck_host_ports
+
+    # install.sh 在 compose up 时才会绑端口；用包装器在 up 前强制改写 80:8080
+    local compose_wrap="$WORK_DIR/harbor/.kasandbox-compose-wrap.sh"
+    cat > "$compose_wrap" <<EOF
+#!/bin/bash
+set -e
+REAL_COMPOSE="$DOCKER_COMPOSE_CMD"
+COMPOSE_FILE="$WORK_DIR/harbor/docker-compose.yml"
+if echo "\$*" | grep -qE '(^|[ ])up([ ]|\$)'; then
+  if [ -f "\$COMPOSE_FILE" ]; then
+    sed -i -E "s/([[:space:]-]+)\\"?[0-9]+:8080\\"?/\\1${HARBOR_HTTP_PORT}:8080/g" "\$COMPOSE_FILE"
+    sed -i -E "s/([[:space:]-]+)\\"?[0-9]+:8443\\"?/\\1${HARBOR_HTTPS_PORT}:8443/g" "\$COMPOSE_FILE"
+  fi
+fi
+exec \$REAL_COMPOSE "\$@"
+EOF
+    chmod +x "$compose_wrap"
+    sed -i "s|^DOCKER_COMPOSE=.*$|DOCKER_COMPOSE='$compose_wrap'|" install.sh
+
+    if ! bash install.sh; then
+        warn "Harbor install.sh 失败，尝试修正 compose 端口后重新 up..."
+        harbor_patch_compose_ports "$WORK_DIR/harbor/docker-compose.yml"
+        $DOCKER_COMPOSE_CMD up -d || error "Harbor 安装/启动失败（已尝试修正端口）"
+    else
+        # 成功路径再核对映射（防止某些版本 prepare 写死后 wrap 未命中）
+        harbor_patch_compose_ports "$WORK_DIR/harbor/docker-compose.yml"
+    fi
 }
 
+# harbor_registry_key() 已上移 common.sh（build.sh 与 deploy-worker.sh 共用，见 common.sh 顶部加载）
 # 根据容器运行时配置 Harbor HTTPS 证书信任
 # nerdctl（通常为 k8s 节点）直接配置 containerd；docker 则配置 Docker daemon
 configure_harbor_cert_trust() {
+    local harbor_registry
+    harbor_registry="$(harbor_registry_key)"
     if [ "$DEPLOY_MODE" = "k8s" ]; then
         # 1. 准备 certs.d 目录与 hosts.toml（containerd 现代配置方式）
-        mkdir -p "/etc/containerd/certs.d/$HOST_IP:$HARBOR_HTTPS_PORT"
+        mkdir -p "/etc/containerd/certs.d/$harbor_registry"
         # 幂等：证书内容一致则跳过拷贝
-        local ctr_crt="/etc/containerd/certs.d/$HOST_IP:$HARBOR_HTTPS_PORT/harbor.crt"
+        local ctr_crt="/etc/containerd/certs.d/$harbor_registry/harbor.crt"
         if [ -f "$ctr_crt" ] && cmp -s "$HARBOR_CERTS_DIR/harbor.crt" "$ctr_crt"; then
             info "containerd harbor.crt 已存在且内容一致，跳过"
         else
             cp -f "$HARBOR_CERTS_DIR/harbor.crt" "$ctr_crt" || error "复制 harbor.crt 失败"
         fi
         # 幂等：hosts.toml 内容一致则跳过重写
-        local hosts_toml="/etc/containerd/certs.d/$HOST_IP:$HARBOR_HTTPS_PORT/hosts.toml"
+        local hosts_toml="/etc/containerd/certs.d/$harbor_registry/hosts.toml"
         local tmp_hosts_toml
         tmp_hosts_toml="$(mktemp)"
         cat > "$tmp_hosts_toml" << EOF
-server = "https://$HOST_IP:$HARBOR_HTTPS_PORT"
-[host."https://$HOST_IP:$HARBOR_HTTPS_PORT"]
+server = "https://$harbor_registry"
+[host."https://$harbor_registry"]
   capabilities = ["pull", "resolve", "push"]
-  ca = "/etc/containerd/certs.d/$HOST_IP:$HARBOR_HTTPS_PORT/harbor.crt"
+  ca = "/etc/containerd/certs.d/$harbor_registry/harbor.crt"
   skip_verify = false
 EOF
         if [ -f "$hosts_toml" ] && cmp -s "$tmp_hosts_toml" "$hosts_toml"; then
@@ -1252,9 +1362,9 @@ EOF
     if [ "$DOCKER_CMD" = "docker" ]; then
         # Docker 模式：配置 Docker 信任 Harbor HTTPS 证书
         info "配置 Docker 信任 Harbor HTTPS 证书..."
-        mkdir -p "/etc/docker/certs.d/$HOST_IP:$HARBOR_HTTPS_PORT"
+        mkdir -p "/etc/docker/certs.d/$harbor_registry"
         # 幂等：证书内容一致则跳过拷贝与运行时重启
-        local docker_crt="/etc/docker/certs.d/$HOST_IP:$HARBOR_HTTPS_PORT/ca.crt"
+        local docker_crt="/etc/docker/certs.d/$harbor_registry/ca.crt"
         if [ -f "$docker_crt" ] && cmp -s "$HARBOR_CERTS_DIR/harbor.crt" "$docker_crt"; then
             info "Docker ca.crt 已存在且内容一致，跳过（不重启运行时）"
         else
@@ -1266,30 +1376,45 @@ EOF
 }
 
 harbor_get_url() {
-    # Harbor 固定 HTTPS-only
-    echo "https://$HOST_IP:$HARBOR_HTTPS_PORT"
+    # Harbor 固定 HTTPS-only；与证书目录、镜像前缀共用同一 registry 键
+    echo "https://$(harbor_registry_key)"
 }
 
 harbor_wait_healthy() {
     local harbor_url
     harbor_url=$(harbor_get_url)
-    info "等待 Harbor 就绪: $harbor_url ..."
-    while true; do
-        local health_json
-        health_json=$(set +e; curl -sk "${harbor_url}/api/v2.0/health" 2>/dev/null)
+    # 同机 Harbor 冷启动可超过 60s；超时可用 HARBOR_HEALTH_TIMEOUT 覆盖（默认 600s）
+    local timeout_s="${HARBOR_HEALTH_TIMEOUT:-600}"
+    local interval=10
+    local elapsed=0
+    if [ -z "$HOST_IP" ] || [ -z "$HARBOR_HTTPS_PORT" ]; then
+        error "Harbor URL 无效（HOST_IP/HARBOR_HTTPS_PORT 为空）: $harbor_url"
+    fi
+    info "等待 Harbor 就绪: $harbor_url （超时 ${timeout_s}s）..."
+    while [ "$elapsed" -lt "$timeout_s" ]; do
+        local health_json http_code
+        http_code=$(set +e; curl -sk --connect-timeout 3 --max-time 10 \
+            -o /tmp/harbor-health.json -w "%{http_code}" \
+            "${harbor_url}/api/v2.0/health" 2>/dev/null)
+        health_json=$(set +e; cat /tmp/harbor-health.json 2>/dev/null)
         if echo "$health_json" | grep -q '"status":"healthy"'; then
-            info "Harbor 已就绪"
+            info "Harbor 已就绪（${elapsed}s）"
             local comp
             for comp in core database jobservice portal redis registry registryctl; do
                 if ! echo "$health_json" | grep -q "\"name\":\"$comp\",\"status\":\"healthy\""; then
                     warn "Harbor 组件 $comp 未就绪（不影响整体状态）"
                 fi
             done
-            break
+            return 0
         fi
-        warn "Harbor 未就绪，等待 10 秒后重试..."
-        sleep 10
+        warn "Harbor 未就绪（${elapsed}s/${timeout_s}s）http=${http_code:-000} body=$(echo "$health_json" | tr '\n' ' ' | cut -c1-160)"
+        if [ -d "$WORK_DIR/harbor" ]; then
+            (cd "$WORK_DIR/harbor" && $DOCKER_COMPOSE_CMD ps 2>/dev/null | head -n 20) || true
+        fi
+        sleep "$interval"
+        elapsed=$((elapsed + interval))
     done
+    error "Harbor 在 ${timeout_s}s 内未 healthy。url=$harbor_url；请检查 compose/ps、磁盘与 ${HARBOR_DATA_DIR}"
 }
 
 harbor_login() {
@@ -1453,12 +1578,7 @@ start() {
             error "节点 $node_name 不存在，请检查节点名是否正确"
         fi
 
-        # sandbox 标签仅 k8s/nomad 模式被 API 节点发现（k8sDiscovery）消费；
-        # systemd 模式节点池改走 ORCHESTRATOR_STATIC_NODES 静态清单，跳过打标
-        if [ "$ORCHESTRATOR_TYPE" != "systemd" ]; then
-            kubectl label node "$node_name" node-role.kubernetes.io/sandbox=true --overwrite || error "设置 sandbox 节点标签失败"
-            kubectl label node "$node_name" node-role.kubernetes.io/$BUILD_NODE_POOL= --overwrite || error "设置 build 节点池标签失败"
-        fi
+        # orchestrator 节点通过 ORCHESTRATOR_STATIC_NODES 发现；仅为应用 Pod 设置调度标签。
         kubectl label node "$node_name" node-role.kubernetes.io/$API_NODE_POOL= --overwrite || error "设置 API 节点池标签失败"
         # ENABLE_POSTGRES=false 时无需 postgres 节点池标签（helm postgres.yaml 不渲染）
         if [ "$ENABLE_POSTGRES" = "true" ]; then
@@ -1491,8 +1611,6 @@ start() {
         systemctl restart nomad || error "重启 Nomad 服务失败"
 
         wait_for_port "$NOMAD_PORT" tcp 1 0
-        # 删掉服务
-        rm -fv "$E2B_DIR/bin/orchestrator.Dockerfile"
         # orchestrator 须在 API（deploy.sh nomad job）之前启动，原因同 k8s 分支
         install_orchestrator_systemd
         start_orchestrator_systemd
@@ -1726,83 +1844,6 @@ stop() {
     success "e2b-infra 服务停止完成！"
 }
 
-make_images() {
-    # 1. 保存原镜像的 Entrypoint 和 Cmd 配置
-    # 注意: join 输出的是空格分隔的参数串，可直接用于 --change "ENTRYPOINT ..."
-    local image_name="$1"
-    # websocat is prepared by the user beforehand, see the E2B user guide
-    local websocat_bin="${WEBSOCAT_BIN:-$DEP_DIR/websocat}"
-    if [ ! -f "$websocat_bin" ]; then
-        error "未找到 websocat 可执行文件：${websocat_bin}。请参考《E2B 使用文档》准备 websocat，或通过环境变量 WEBSOCAT_BIN 指定其路径后重新执行。"
-    fi
-    local orig_entry orig_cmd
-    orig_entry=$($DOCKER_CMD inspect "$image_name" --format='{{join .Config.Entrypoint " "}}')
-    orig_cmd=$($DOCKER_CMD inspect "$image_name" --format='{{join .Config.Cmd " "}}')
-
-    echo "原 ENTRYPOINT: $orig_entry"
-    echo "原 CMD: $orig_cmd"
-
-    local temp_image="temp-images"
-    # 2. 清理并启动临时容器（用 tail 保持运行，覆盖原 entrypoint）
-    $DOCKER_CMD rm -f "$temp_image" 2>/dev/null
-    $DOCKER_CMD run -d --name "$temp_image" --privileged --network host --entrypoint tail \
-        "$image_name" \
-        -f /dev/null
-
-    # 3. 进入容器安装组件（自动识别 yum / apt 包管理器）
-    $DOCKER_CMD exec "$temp_image" bash -c '
-    if command -v yum >/dev/null 2>&1; then
-        PKG_MGR="yum"
-        PKGS="systemd systemd-sysv openssh-server sudo chrony linuxptp socat curl wget iputils bind-utils iproute nc tcpdump passwd"
-        INSTALL_CMD="yum install -y ${PKGS} && yum clean all && rm -rf /var/cache/yum /var/tmp/* /tmp/*"
-    elif command -v apt-get >/dev/null 2>&1; then
-        PKG_MGR="apt"
-        PKGS="systemd systemd-sysv openssh-server sudo chrony linuxptp socat curl wget iputils-ping bind9-utils iproute2 netcat-openbsd tcpdump passwd"
-        INSTALL_CMD="apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y ${PKGS} && apt-get clean && rm -rf /var/lib/apt/lists/* /var/tmp/* /tmp/*"
-    else
-        echo "不支持的包管理器，仅支持 yum / apt" >&2
-        exit 1
-    fi
-    echo "使用包管理器: ${PKG_MGR}"
-    eval "${INSTALL_CMD}"
-    '
-
-    # Install the websocat provided by the user (checked at the top of this function)
-    $DOCKER_CMD cp "$websocat_bin" "$temp_image:/usr/local/bin/websocat" &&
-        $DOCKER_CMD exec "$temp_image" bash -c 'chmod a+x /usr/local/bin/websocat && websocat --version' || {
-        $DOCKER_CMD rm -f "$temp_image" >/dev/null 2>&1
-        error "websocat 无法在镜像内运行：${websocat_bin}。请确认该文件为静态可执行文件，且其架构与镜像一致。"
-    }
-
-    # 4. 停止容器并导出导入（关键：恢复原来的 Entrypoint 和 Cmd）
-    # 原镜像无 ENTRYPOINT/CMD 时（join 输出为空或 <no value>）跳过对应 --change，
-    # 避免 docker import 把 "null"/"<no value>" 写成字面量入口
-    local harbor_url
-    harbor_url=$(harbor_get_url)
-    local registry_addr="${harbor_url#*://}"
-    local change_args=()
-    if [ -n "$orig_entry" ] && [ "$orig_entry" != "<no value>" ]; then
-        change_args+=(--change "ENTRYPOINT $orig_entry")
-    fi
-    if [ -n "$orig_cmd" ] && [ "$orig_cmd" != "<no value>" ]; then
-        change_args+=(--change "CMD $orig_cmd")
-    fi
-    $DOCKER_CMD stop "$temp_image"
-    $DOCKER_CMD export "$temp_image" | $DOCKER_CMD import \
-        "${change_args[@]}" \
-        - "${registry_addr}/e2b-orchestration/${image_name}"
-
-    # 5. 推送新镜像
-    $DOCKER_CMD push "${registry_addr}/e2b-orchestration/${image_name}"
-
-    # 6. 验证配置是否与原镜像一致
-    $DOCKER_CMD inspect "${registry_addr}/e2b-orchestration/${image_name}" \
-        --format='Entrypoint: {{.Config.Entrypoint}} Cmd: {{.Config.Cmd}}'
-
-    # 7. 清理临时容器
-    $DOCKER_CMD rm -f "$temp_image"
-}
-
 # =============================================================================
 # 单独部署组件函数
 # =============================================================================
@@ -1845,6 +1886,7 @@ deploy_component() {
         docker)
             info "单独部署 Docker & Docker Compose..."
             install_docker
+            success "Docker & Docker Compose 部署完成"
             ;;
         harbor)
             info "单独部署 Harbor..."
@@ -1898,7 +1940,7 @@ undeploy_component() {
 
 # =============================================================================
 # E2B Infra 管理脚本
-# 支持长参数: --install, --uninstall, --start, --stop, --deploy, --make <target>
+# 支持长参数: --install, --uninstall, --start, --stop, --deploy
 # =============================================================================
 show_help() {
     echo -e "${GREEN}E2B Infra 管理工具 v1.0 (ARM64 Support)${NC}"
@@ -1906,7 +1948,7 @@ show_help() {
     echo -e "  $0 [选项]"
     echo ""
     echo -e "${YELLOW}核心选项:${NC}"
-    echo -e "  ${GREEN}--download${NC}      下载并准备离线依赖包 (Docker images, Binaries)"
+    echo -e "  ${GREEN}--download${NC} [组件] 下载离线依赖到 dep/（默认 all；可: harbor docker compose nomad consul firecracker openeuler）"
     echo -e "  ${GREEN}--install${NC}       安装 Consul, Nomad, DNS 引导及环境初始化"
     echo -e "  ${GREEN}--install-client${NC}  安装客户端组件"
     echo -e "  ${GREEN}--uninstall${NC}     卸载所有组件"
@@ -1919,7 +1961,6 @@ show_help() {
     echo -e "    <template>: 模板名 (默认: base)"
     echo -e "    <selector>: K8s 选择器 (默认: app=openclaw-deploy-for-local-exec)"
     echo -e "    <namespace>: K8s 命名空间 (默认: default)"
-    echo -e "  ${GREEN}--make <target>${NC}  在当前环境下制作镜像"
     echo -e "  ${GREEN}--nomad-job <操作> [任务名]${NC}  管理 Nomad 任务"
     echo -e "    操作: deploy(部署) | stop(停止) | start(启动) | delete(删除) | list(列表)"
     echo -e "    任务名: redis | template-manager | edge | api | all (默认: all)"
@@ -1935,10 +1976,11 @@ show_help() {
     echo -e "  ${GREEN}# 快速重启环境:${NC}"
     echo -e "  $0 --stop --start"
     echo ""
-    echo -e "  ${GREEN}# 单独部署组件:${NC}"
+    echo -e "  ${GREEN}# 单独下载 / 部署组件:${NC}"
+    echo -e "  $0 --download harbor      # 只下载 Harbor 离线包到 dep/"
+    echo -e "  $0 --deploy harbor        # 仅部署 Harbor（需 dep/ 已有离线包；建议先 --download harbor）"
     echo -e "  $0 --deploy docker        # 安装 Docker & Docker Compose (需先 --download)"
     echo -e "  $0 --deploy postgres      # 重新部署 PostgreSQL"
-    echo -e "  $0 --deploy harbor        # 重新部署 Harbor (含 Docker/Nginx)"
     echo -e "  $0 --deploy nomad         # 重新部署 Nomad"
     echo -e "  $0 --deploy consul        # 重新部署 Consul"
     echo -e "  $0 --deploy services      # 构建镜像并部署 E2B 服务 (Nomad/K8S 任务 + 生成 Token)"
@@ -1976,7 +2018,7 @@ show_help() {
 # 注意：deploy-plugin 不带冒号，因为它需要处理多个可选参数
 PARSED_ARGUMENTS=$(getopt \
   --options "h" \
-  --longoptions "help,download,install,install-client,uninstall,remove:,start,stop,deploy:,deploy-plugin,nomad-job,make:,k8s:,create-harbor-project:,runtime:" \
+  --longoptions "help,download,install,install-client,uninstall,remove:,start,stop,deploy:,deploy-plugin,nomad-job,k8s:,create-harbor-project:,runtime:" \
   --name "$0" \
   -- "$@")
 
@@ -1992,6 +2034,7 @@ eval set -- "$PARSED_ARGUMENTS"
 # ===================== 参数解析阶段 =====================
 # 初始化动作标志
 ACTION_DOWNLOAD=false
+DOWNLOAD_COMPONENT="all"
 ACTION_INSTALL=false
 ACTION_INSTALL_CLIENT=false
 ACTION_UNINSTALL=false
@@ -2003,7 +2046,6 @@ DEPLOY_PLUGIN=false
 DEPLOY_PLUGIN_ARGS=()
 NOMAD_JOB=false
 NOMAD_JOB_ARGS=()
-MAKE_TARGET=""
 K8S_NODE_NAME=""
 CREATE_PROJECT=""
 
@@ -2015,6 +2057,15 @@ while true; do
             ;;
         --download)
             ACTION_DOWNLOAD=true
+            # 可选组件名：--download harbor（getopt 未声明参数，残留在 -- 之后或紧跟下一词）
+            if [ -n "${2:-}" ] && [[ "$2" != --* ]]; then
+                case "$2" in
+                    all|harbor|docker|compose|nomad|consul|firecracker|openeuler)
+                        DOWNLOAD_COMPONENT="$2"
+                        shift
+                        ;;
+                esac
+            fi
             ;;
         --install)
             ACTION_INSTALL=true
@@ -2064,10 +2115,6 @@ while true; do
             done
             continue
             ;;
-        --make)
-            MAKE_TARGET="$2"
-            shift
-            ;;
         --k8s)
             export DEPLOY_MODE="k8s"
             # getopt 带 : 会将参数设为空字符串（--k8s ''）或实际值（--k8s worker1）
@@ -2103,6 +2150,16 @@ while true; do
     shift
 done
 
+# --download 的组件名也可能落在 getopt 的剩余参数里：./build.sh --download harbor
+if [ "$ACTION_DOWNLOAD" = true ] && [ -n "${1:-}" ]; then
+    case "$1" in
+        all|harbor|docker|compose|nomad|consul|firecracker|openeuler)
+            DOWNLOAD_COMPONENT="$1"
+            shift
+            ;;
+    esac
+fi
+
 # ===================== 执行逻辑阶段 =====================
 echo "------------------------------$DEPLOY_MODE---------------------------------"
 
@@ -2110,6 +2167,21 @@ echo "------------------------------$DEPLOY_MODE--------------------------------
 if [ "${ACTION_HELP:-false}" = true ]; then
     show_help
     exit 0
+fi
+
+# 清理与下载等操作允许读取旧配置；仅部署、启动时校验承载方式。
+if [ "$ACTION_INSTALL" = true ] || [ "$ACTION_INSTALL_CLIENT" = true ] || \
+   [ "$ACTION_START" = true ] || [ "$DEPLOY_COMPONENT" = "services" ] || \
+   { [ "$NOMAD_JOB" = true ] && [[ "${NOMAD_JOB_ARGS[0]:-}" = deploy || "${NOMAD_JOB_ARGS[0]:-}" = start ]]; }; then
+    configure_orchestrator_type "$DEPLOY_MODE"
+fi
+
+# 安装 worker 不需要 API 节点清单；启动/部署 API 时须在任何运行时操作前检查。
+if [ "$ACTION_START" = true ] || [ "$DEPLOY_COMPONENT" = "services" ] || \
+   { [ "$NOMAD_JOB" = true ] && \
+     [[ "${NOMAD_JOB_ARGS[0]:-}" = deploy || "${NOMAD_JOB_ARGS[0]:-}" = start ]] && \
+     [[ "${NOMAD_JOB_ARGS[1]:-all}" = api || "${NOMAD_JOB_ARGS[1]:-all}" = all ]]; }; then
+    validate_orchestrator_static_nodes "$DEPLOY_MODE"
 fi
 
 # 仅在需要容器运行时的操作前初始化
@@ -2121,7 +2193,6 @@ if [ "$ACTION_INSTALL" = true ] || \
    [ "$ACTION_STOP" = true ] || \
    [ "$DEPLOY_PLUGIN" = true ] || \
    [ "$NOMAD_JOB" = true ] || \
-   [ -n "$MAKE_TARGET" ] || \
    [ -n "$CREATE_PROJECT" ] || \
    [ -n "$REMOVE_COMPONENT" ] || \
    ( [ -n "$DEPLOY_COMPONENT" ] && [ "$DEPLOY_COMPONENT" != "docker" ] ); then
@@ -2132,7 +2203,7 @@ fi
 # 执行下载
 if [ "$ACTION_DOWNLOAD" = true ]; then
     echo "[Action] 下载依赖包..."
-    download_packages
+    download_packages "$DOWNLOAD_COMPONENT"
 fi
 
 # 执行安装
@@ -2145,6 +2216,8 @@ fi
 if [ "$ACTION_INSTALL_CLIENT" = true ]; then
     echo "[Action] 执行安装客户端逻辑..."
     install_client
+    client_status=$?
+    [ "$client_status" -eq 0 ] || exit "$client_status"
 fi
 
 # 执行卸载
@@ -2219,12 +2292,6 @@ if [ "$NOMAD_JOB" = true ]; then
     esac
 fi
 
-# 执行镜像制作
-if [ -n "$MAKE_TARGET" ]; then
-    echo "[Action] 镜像制作，目标: $MAKE_TARGET"
-    make_images "$MAKE_TARGET"
-fi
-
 # 执行创建 Harbor 项目
 if [ -n "$CREATE_PROJECT" ]; then
     echo "[Action] 创建 Harbor 项目: $CREATE_PROJECT"
@@ -2244,7 +2311,6 @@ if [ "$ACTION_DOWNLOAD" = false ] && \
    [ -z "$DEPLOY_COMPONENT" ] && \
    [ "$DEPLOY_PLUGIN" = false ] && \
    [ "$NOMAD_JOB" = false ] && \
-   [ -z "$MAKE_TARGET" ] && \
    [ -z "$CREATE_PROJECT" ] && \
    [ -z "${ACTION_HELP:-}" ]; then
     show_help

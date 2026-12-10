@@ -1,8 +1,8 @@
 #!/bin/bash
 # e2b-orchestrator / template-manager systemd wrapper
-# 职责：解析节点标识与本机 IP → 加载 /opt/e2b-infra/.env → 映射兼容环境变量 → 启动进程
+# 职责：加载 /opt/e2b-infra/.env → 解析节点标识与本机 IP → 映射兼容环境变量 → 启动进程
 # 双模式：DEPLOY_MODE=nomad|k8s（由 .env 提供，默认 nomad）
-#   - nomad：NODE_ID 通过 Consul agent 反查（对齐 nomad 插值 ${node.unique.name}）
+#   - nomad：NODE_ID 通过 Nomad agent 查询（对齐 nomad 插值 ${node.unique.name}）
 #   - k8s  ：NODE_ID = 主机名（对齐 Downward API spec.nodeName；
 #            kubelet --hostname-override 场景须在 .env 显式配置 NODE_ID）
 set -euo pipefail
@@ -48,8 +48,12 @@ resolve_node_id() {
     if [ -n "${NOMAD_ACL_TOKEN:-}" ]; then
         args=(-H "X-Nomad-Token: ${NOMAD_ACL_TOKEN}" "${args[@]}")
     fi
-    node_name=$(curl "${args[@]}" 2>/dev/null | jq -r '.config.Name // empty' 2>/dev/null || true)
-    echo "${node_name:-$(hostname -s)}"
+    node_name=$(curl "${args[@]}" 2>/dev/null | jq -r '.config.NodeName // empty' 2>/dev/null || true)
+    if [ -z "$node_name" ]; then
+        node_name=$(hostname -s)
+        printf 'WARN: 无法从 Nomad agent 获取 config.NodeName，NODE_ID 回退为 %s；请确认 ORCHESTRATOR_STATIC_NODES 的节点名一致，或在 .env 显式设置 NODE_ID。\n' "$node_name" >&2
+    fi
+    echo "$node_name"
 }
 
 LOCAL_IP="$(resolve_local_ip)"
@@ -57,7 +61,7 @@ export NODE_ID="$(resolve_node_id)"
 export HOST_IP="$LOCAL_IP"
 export LOCAL_IP="$LOCAL_IP"
 
-# ---- 与 Nomad job / K8S DaemonSet 对齐的兼容变量映射（.env 显式配置优先）----
+# ---- 宿主机进程的环境变量映射（.env 显式配置优先）----
 # Redis 可选：ENABLE_REDIS=false 时清空注入地址（触发代码内 ErrRedisDisabled 降级），存储后端强制 memory
 if [ "${ENABLE_REDIS:-true}" != "true" ]; then
     unset REDIS_URL REDIS_CLUSTER_URL REDIS_ENDPOINT
@@ -85,7 +89,7 @@ export CONSUL_TOKEN="${CONSUL_TOKEN:-${CONSUL_ACL_TOKEN:-}}"
 export GCP_DOCKER_REPOSITORY_NAME="${GCP_DOCKER_REPOSITORY_NAME:-${HARBOR_HOST:-}}"
 export API_SECRET="${API_SECRET:-${EDGE_API_SECRET:-}}"
 export ORCHESTRATOR_SERVICES="${ORCHESTRATOR_SERVICES:-orchestrator,template-manager}"
-# Harbor 自签 CA：Go（go-containerregistry）经 SSL_CERT_FILE 加载，对齐 DaemonSet 时代的同名变量
+# Harbor 自签 CA：Go（go-containerregistry）经 SSL_CERT_FILE 加载
 if [ -z "${SSL_CERT_FILE:-}" ] && [ -f /etc/harbor/certs/harbor.crt ]; then
     export SSL_CERT_FILE=/etc/harbor/certs/harbor.crt
 fi

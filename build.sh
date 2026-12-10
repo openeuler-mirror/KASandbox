@@ -93,7 +93,6 @@ IMAGES_FILTER=""   # 逗号分隔的镜像名（空 = 全部），由 -i/--image
 
 # 镜像构建配置
 readonly API_IMAGE_NAME="api"
-readonly ORCHESTRATOR_IMAGE_NAME="orchestrator"
 readonly CLIENT_PROXY_IMAGE_NAME="client-proxy"
 readonly WEBHOOK_IMAGE_NAME="e2b-webhook"
 
@@ -106,22 +105,18 @@ show_usage() {
 用法: ./build.sh [选项]
 
 选项:
-  -m, --mooncake         启用 Mooncake 存储后端编译 (包含 CGo 链接)
+  -m, --mooncake         已废弃：Mooncake 编排二进制由 e2b-infra 包提供，此选项不再影响产物
   -f, --firecracker      构建 Firecracker 微虚拟机 (需要 Docker)
   -c, --cri-multiplex    构建 CRI 多路复用器
-  -i, --images [名称]  构建 Docker 镜像；不带参数构建全部 (api/orchestrator/client-proxy/e2b-webhook)，
-                         带参数仅构建指定镜像（可用逗号分隔多个，webhook 是 e2b-webhook 别名）
+  -i, --images [名称]  构建 e2b-webhook Docker 镜像（webhook 是 e2b-webhook 别名）
   -p, --package          打包源码 (包含所有源代码，15MB)
   --package-slim         打包最小化构建包 (仅构建所需文件，< 5MB)
   -n, --package-name NAME 指定打包输出文件名 (不含扩展名，自动追加 .tar.*)
   -h, --help             显示此帮助信息
 
 示例:
-  ./build.sh                              # 标准构建
-  ./build.sh -m -i                        # 使用 Mooncake + 构建镜像
-  ./build.sh -i                           # 构建全部 Docker 镜像
-  ./build.sh -i orchestrator              # 仅构建 orchestrator 镜像
-  ./build.sh -i api,webhook               # 构建 api 与 e2b-webhook 镜像
+  ./build.sh                              # 标准构建（e2b-webhook）
+  ./build.sh -i                           # 构建 e2b-webhook Docker 镜像
   ./build.sh -f                           # 构建 Firecracker
   ./build.sh -c -p                        # 构建 CRI 多路复用 + 打包源码
   ./build.sh --package-slim               # 打包最小化构建包（推荐）
@@ -168,9 +163,10 @@ done
 
 setup_mooncake() {
     log_section "Mooncake Store 依赖准备"
+    log_warn "Mooncake 编排二进制已由 e2b-infra 包提供，-m 在此仅保留兼容性，不再影响产物"
 
     BUILD_TAGS="-tags mooncake"
-
+    
     # 构建 CGo 编译器标志
     local cgo_cflags=(
         "-I/usr/include"
@@ -178,7 +174,7 @@ setup_mooncake() {
         "-I/usr/include/ub/umdk/urma"
         "-I/usr/include/ub/umdk/urma/udma"
     )
-
+    
     # 构建 CGo 链接器标志
     local cgo_ldflags=(
         "-L/usr/lib64/urma"
@@ -187,25 +183,25 @@ setup_mooncake() {
         "-lstdc++ -lnuma -lglog -lgflags -libverbs -ljsoncpp -lzstd -lcurl -luring"
         "-lurma -letcd_wrapper -lspdiag"
     )
-
+    
     # 可选：CUDA 支持
     if [ -d "/usr/local/cuda/lib64" ]; then
         cgo_ldflags+=("-L/usr/local/cuda/lib64 -lcudart")
     fi
-
+    
     # 合并用户手动传入的 CGO flags（追加到内置 flags 之后）
     MOONCAKE_CGO_CFLAGS="${cgo_cflags[*]} ${CGO_CFLAGS:-}"
     MOONCAKE_CGO_LDFLAGS="${cgo_ldflags[*]} ${CGO_LDFLAGS:-}"
     export BUILD_TAGS="$BUILD_TAGS"
-
+    
     log_info "BUILD_TAGS=${BUILD_TAGS}"
     log_info "MOONCAKE_CGO_CFLAGS=${MOONCAKE_CGO_CFLAGS}"
     log_info "MOONCAKE_CGO_LDFLAGS=${MOONCAKE_CGO_LDFLAGS}"
 }
 
 setup_standard_build() {
-    log_section "标准构建（无 Mooncake）"
-    log_warn "提示: 使用 -m 启用 Mooncake，-f 构建 Firecracker，-c 构建 CRI 多路复用器，-i 构建 Docker 镜像"
+    log_section "标准构建（e2b-webhook）"
+    log_warn "提示: -f 构建 Firecracker，-c 构建 CRI 多路复用器，-i 构建 e2b-webhook 镜像"
 }
 
 if $ENABLE_MOONCAKE; then
@@ -223,35 +219,20 @@ export CGO_ENABLED=1
 setup_go_dependencies() {
     log_section "Go Modules 整理和依赖处理"
     
+    # e2b 编排栈（packages/*）已移至 e2b-infra 包，这里只需整理 e2b-webhook
     local tidy_dirs=(
-        "packages/shared"
-        "packages/api"
-        "packages/client-proxy"
-        "packages/envd"
-        "packages/orchestrator"
-        "packages/db"
         "e2b-webhook"
     )
-    
-    local mooncake_src="packages/shared/pkg/storage/storage_mooncake.go"
-    
-    # 非 mooncake 模式下，临时移除 mooncake 源文件避免 tidy 将其依赖加入
-    if ! $ENABLE_MOONCAKE && [ -f "$mooncake_src" ]; then
-        log_warn "移除临时 mooncake 源文件..."
-        mv "$mooncake_src" "${mooncake_src}.bak"
-        # 注册清理函数
-        trap "restore_mooncake_src '$mooncake_src'" EXIT
-    fi
-    
+
     # 执行 go mod tidy 和 vendor（并行执行）
     local dir
     local pids=()
-    
+
     for dir in "${tidy_dirs[@]}"; do
         if ! check_dir "$dir"; then
             continue
         fi
-        
+
         log_warn "→ 进入 $dir 执行 go mod tidy 和 go mod vendor..."
         (
             cd "$dir"
@@ -261,25 +242,12 @@ setup_go_dependencies() {
         ) &
         pids+=($!)
     done
-    
+
     # 等待所有后台任务完成
     local pid
     for pid in "${pids[@]}"; do
         wait "$pid" || log_error "进程 $pid 执行失败"
     done
-    
-    # 恢复 mooncake 源文件
-    restore_mooncake_src "$mooncake_src"
-    trap - EXIT
-}
-
-restore_mooncake_src() {
-    local src=$1
-    local backup="${src}.bak"
-    if [ -f "$backup" ]; then
-        mv "$backup" "$src"
-        log_warn "已恢复 mooncake 源文件"
-    fi
 }
 
 # ============================================================================
@@ -299,6 +267,10 @@ detect_architecture() {
 GOARCH=$(detect_architecture)
 readonly BIN_DIR="bin/${GOARCH}"
 
+# 源码包版本号（原 VERSION 文件已删除，内联于此；与打包仓库 spec 的
+# pkg_version 保持一致，发布新版本时同步修改）
+readonly PROJECT_VERSION="1.1.0"
+
 # ============================================================================
 # 二进制构建
 # ============================================================================
@@ -311,7 +283,7 @@ build_go_module() {
     local module_tags="$BUILD_TAGS"
     local module_cgo_cflags=""
     local module_cgo_ldflags=""
-
+    
     # Mooncake 仅 orchestrator 依赖
     if $ENABLE_MOONCAKE; then
         if [[ "$module_dir" == *"orchestrator"* ]]; then
@@ -321,11 +293,11 @@ build_go_module() {
             module_tags=""
         fi
     fi
-
+    
     if ! check_dir "$module_dir"; then
         return 1
     fi
-
+    
     log_warn "→ 构建 $module_dir -> $output"
     (
         cd "$module_dir"
@@ -334,17 +306,18 @@ build_go_module() {
         # 使用 GOWORK=off：部分模块（如 e2b-webhook）不在 go.work 中，
         # 必须脱离 workspace 才能按各自 go.mod 构建
         GOWORK=off go build $module_tags -o "$output" $build_args
-    )
+    ) || {
+        log_error "✗ $module_dir 构建失败"
+        return 1
+    }
     log_info "✓ $output 构建完成"
 }
 
 # 构建主要二进制文件（并行）
+# e2b 编排栈（api/client-proxy/envd/orchestrator）已由 e2b-infra 包提供，
+# 这里只构建 KASandbox 自有的 e2b-webhook。
 build_main_binaries() {
     local tasks=(
-        "packages/api:../../${BIN_DIR}/api:."
-        "packages/client-proxy:../../${BIN_DIR}/client-proxy:."
-        "packages/envd:../../${BIN_DIR}/envd:./main.go"
-        "packages/orchestrator:../../${BIN_DIR}/orchestrator:."
         "e2b-webhook:../${BIN_DIR}/e2b-webhook:."
     )
     
@@ -359,67 +332,15 @@ build_main_binaries() {
     done
     
     # 等待所有构建完成
-    local pid
+    local pid failed=0
     for pid in "${pids[@]}"; do
-        wait "$pid" || log_error "构建进程 $pid 失败"
+        wait "$pid" || failed=$((failed + 1))
     done
-}
-
-# 构建数据库相关工具（并行）
-build_db_tools() {
-    local db_dir="packages/db"
     
-    if ! check_dir "$db_dir"; then
-        return
+    if [ "$failed" -gt 0 ]; then
+        log_error "✗ $failed 个二进制构建失败"
+        return 1
     fi
-    
-    local pids=()
-    
-    # migrator 后台构建
-    (
-        log_warn "→ 构建 $db_dir 的 migrator"
-        cd "$db_dir"
-        export CGO_CFLAGS=""
-        export CGO_LDFLAGS=""
-        go build -o "../../${BIN_DIR}/migrator" ./scripts/migrator.go
-        log_info "✓ ${BIN_DIR}/migrator 构建完成"
-    ) &
-    pids+=($!)
-
-    # seed-db 后台构建
-    (
-        log_warn "→ 构建 $db_dir 的 seed-db"
-        cd "$db_dir"
-        export CGO_CFLAGS=""
-        export CGO_LDFLAGS=""
-        go build -o "../../${BIN_DIR}/seed-db" ./scripts/seed/postgres/seed-db.go
-        log_info "✓ ${BIN_DIR}/seed-db 构建完成"
-    ) &
-    pids+=($!)
-    
-    # 等待两个构建完成
-    local pid
-    for pid in "${pids[@]}"; do
-        wait "$pid" || log_error "DB 工具构建进程 $pid 失败"
-    done
-}
-
-# 构建 vmm-netns-exec（不需要 CGO）
-build_vmm_netns_exec() {
-    local orch_dir="packages/orchestrator"
-    local exec_dir="$orch_dir/cmd/vmm-netns-exec"
-    
-    if [ ! -d "$exec_dir" ]; then
-        log_error "✗ 目录不存在: $exec_dir"
-        return
-    fi
-    
-    log_warn "→ 构建 $orch_dir 的 vmm-netns-exec"
-    (
-        cd "$orch_dir"
-        CGO_ENABLED=0 GOOS=linux go build -o "../../${BIN_DIR}/vmm-netns-exec" ./cmd/vmm-netns-exec
-    )
-    log_info "✓ ${BIN_DIR}/vmm-netns-exec 构建完成"
 }
 
 # 构建 CRI 多路复用器
@@ -473,11 +394,9 @@ build_docker_images() {
     fi
     
     # 定义镜像构建任务：镜像名|Dockerfile|构建上下文|需要的二进制
+    # （api/client-proxy 镜像已由 e2b-infra 包提供，此处只留 webhook）
     local image_tasks=(
-        "${API_IMAGE_NAME}|packages/api/Dockerfile|packages/api|api"
-        "${ORCHESTRATOR_IMAGE_NAME}|packages/orchestrator/Dockerfile|packages/orchestrator|orchestrator,vmm-netns-exec"
-        "${CLIENT_PROXY_IMAGE_NAME}|packages/client-proxy/Dockerfile|packages/client-proxy|client-proxy"
-        "${WEBHOOK_IMAGE_NAME}|e2b-webhook/Dockerfile.scratch|e2b-webhook|e2b-webhook"
+        "${WEBHOOK_IMAGE_NAME}|e2b-webhook/webhook.Dockerfile|e2b-webhook|e2b-webhook"
     )
 
     # 应用 -i 后的镜像过滤（IMAGES_FILTER 为空 = 全部；webhook 是 e2b-webhook 别名）
@@ -493,7 +412,7 @@ build_docker_images() {
             fi
         done
         if [ ${#selected_tasks[@]} -eq 0 ]; then
-            log_error "未匹配任何镜像：$IMAGES_FILTER（可选：${API_IMAGE_NAME}/${ORCHESTRATOR_IMAGE_NAME}/${CLIENT_PROXY_IMAGE_NAME}/${WEBHOOK_IMAGE_NAME}）"
+            log_error "未匹配任何镜像：$IMAGES_FILTER（可选：${WEBHOOK_IMAGE_NAME}）"
             return 1
         fi
         log_info "仅构建指定镜像：$IMAGES_FILTER"
@@ -511,12 +430,12 @@ build_docker_images() {
     done
     
     # 等待所有镜像构建完成
-    local pid
+    local pid failed=0
     for pid in "${pids[@]}"; do
-        wait "$pid" || log_error "镜像构建进程 $pid 失败"
+        wait "$pid" || failed=$((failed + 1))
     done
     
-    # 显示本次构建涉及的镜像
+    # 显示本次构建涉及的镜像（按行首镜像名 + 冒号边界匹配，避免误匹配带 registry 前缀的同名镜像）
     local selected_names=()
     for task in "${selected_tasks[@]}"; do
         selected_names+=("${task%%|*}")
@@ -525,7 +444,12 @@ build_docker_images() {
     name_pattern=$(IFS='|'; echo "${selected_names[*]}")
     echo -e "${CYAN}已构建镜像:${NC}"
     docker images --format "  {{.Repository}}:{{.Tag}}  ({{.Size}})" \
-        | grep -E "(${name_pattern}) " || true
+        | grep -E "^(${name_pattern}):" || true
+
+    if [ "$failed" -gt 0 ]; then
+        log_error "✗ $failed 个镜像构建失败"
+        return 1
+    fi
 
     # 导出镜像为 tar 包，便于离线分发 / docker load
     save_images_to_tar "${selected_names[@]}"
@@ -580,19 +504,28 @@ build_docker_image() {
         log_error "✗ 缺少必要二进制文件，跳过 $img_name"
         return 1
     fi
-    
+
     # 拷贝二进制到构建上下文
-    copy_binaries_to_context "$ctx" "$binaries"
-    
-    # 执行 Docker 构建
+    if ! copy_binaries_to_context "$ctx" "$binaries"; then
+        log_error "✗ 拷贝二进制到 $ctx 失败，跳过 $img_name"
+        return 1
+    fi
+
+    # 执行 Docker 构建（失败也要继续走清理，避免二进制残留在构建上下文）
+    local build_failed=0
     docker build --platform "linux/${GOARCH}" \
         -f "$dockerfile" \
         -t "$img_name" \
-        "$ctx"
-    
+        "$ctx" || build_failed=1
+
     # 清理拷贝的二进制
     cleanup_binaries_from_context "$ctx" "$binaries"
-    
+
+    if [ "$build_failed" -ne 0 ]; then
+        log_error "✗ 镜像 $img_name 构建失败"
+        return 1
+    fi
+
     log_info "✓ 镜像 $img_name 构建完成"
 }
 
@@ -683,7 +616,7 @@ package_source_code() {
     
     log_section "打包源码"
     
-    local project_version=$(cat VERSION 2>/dev/null || echo "latest")
+    local project_version="${PROJECT_VERSION}"
     local timestamp=$(date +%Y%m%d_%H%M%S)
     local compression=$(detect_compression)
     
@@ -772,7 +705,7 @@ package_source_code_slim() {
     
     log_section "打包最小化构建包"
     
-    local project_version=$(cat VERSION 2>/dev/null || echo "latest")
+    local project_version="${PROJECT_VERSION}"
     local timestamp=$(date +%Y%m%d_%H%M%S)
     local compression=$(detect_compression)
     
@@ -806,7 +739,7 @@ package_source_code_slim() {
     
     log_warn "→ 创建最小化构建包: $package_name"
     log_warn "  压缩算法: $compression"
-    log_warn "  包含: build.sh、cri-multiplex、e2b-webhook、deploy、packages/{api,client-proxy,envd,orchestrator,shared}"
+    log_warn "  包含: build.sh、cri-multiplex、e2b-webhook、deploy、helm"
     
     # 显式指定打包内容（而非排除法），仅包含构建与部署所需文件
     # 同时排除各目录内的 vendor、缓存、生成文件等
@@ -832,14 +765,7 @@ package_source_code_slim() {
             "$repo_dir/cri-multiplex" \
             "$repo_dir/e2b-webhook" \
             "$repo_dir/deploy" \
-            "$repo_dir/packages/api" \
-            "$repo_dir/packages/client-proxy" \
-            "$repo_dir/packages/envd" \
-            "$repo_dir/packages/orchestrator" \
-            "$repo_dir/packages/db" \
-            "$repo_dir/packages/auth" \
-            "$repo_dir/packages/clickhouse" \
-            "$repo_dir/packages/shared"
+            "$repo_dir/helm"
     )
     
     if [ -f "$SCRIPT_DIR/$package_name" ]; then
@@ -942,8 +868,6 @@ else
     mkdir -p "$BIN_DIR"
     log_section "构建二进制文件 ${BUILD_TAGS:+($BUILD_TAGS)} [${GOARCH}]"
     build_main_binaries
-    build_db_tools
-    build_vmm_netns_exec
 fi
 
 # ============================================================================

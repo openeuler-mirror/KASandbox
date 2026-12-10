@@ -74,7 +74,7 @@ fi
 # Add tmpfs for snapshotting
 # TODO: Parametrize this
 sudo mkdir -p /mnt/snapshot-cache
-sudo mount -t tmpfs -o size=65G tmpfs /mnt/snapshot-cache
+mountpoint -q /mnt/snapshot-cache || sudo mount -t tmpfs -o size=65G tmpfs /mnt/snapshot-cache
 
 ulimit -n 1048576
 export GOMAXPROCS='nproc'
@@ -162,7 +162,7 @@ ls -lh $fc_versions_dir
 # We are allocating the hugepages at the start when the memory is not fragmented yet
 echo "[Setting up huge pages]"
 sudo mkdir -p /mnt/hugepages
-mount -t hugetlbfs none /mnt/hugepages
+mountpoint -q /mnt/hugepages || mount -t hugetlbfs none /mnt/hugepages
 
 # 配置 hugetlbfs 开机自动挂载
 if ! grep -q "hugetlbfs" /etc/fstab; then

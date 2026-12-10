@@ -8,7 +8,7 @@ set -euo pipefail
 #   ./deploy.sh --type nomad --db-mode k8s      # Nomad 部署但使用 k8s pod 模式初始化数据库
 #   ./deploy.sh createapikey --type k8s # 仅执行数据库初始化（跳过 build/push/deploy）
 #   ./deploy.sh deploy-webhook          # 仅部署 e2b-webhook（构建镜像 + 渲染模板 + kubectl apply，不经 helm）
-#   ./deploy.sh --build-image api,orchestrator  # 仅构建指定镜像（默认 nomad，可加 --type k8s）
+#   ./deploy.sh --build-image api,client-proxy # 仅构建指定镜像（默认 nomad，可加 --type k8s）
 #   ./deploy.sh --build-image ""                # 构建所有镜像
 
 # ===================== 基础配置 =====================
@@ -51,7 +51,7 @@ Examples:
   ./deploy.sh --type nomad --runtime nerdctl
   ./deploy.sh createapikey --type k8s
   ./deploy.sh deploy-webhook
-  ./deploy.sh --build-image api,orchestrator
+  ./deploy.sh --build-image api,client-proxy
   ./deploy.sh --build-image ""
 EOF
 }
@@ -110,28 +110,9 @@ load_env() {
     set +a
     REGISTRY_URL="$SERVER_IP:$HARBOR_HTTPS_PORT/$REGISTRY_PROJECT"
     export REGISTRY_URL
-    # orchestrator 启动方式：默认容器化（nomad 模式=nomad job / k8s 模式=DaemonSet）
-    # 显式置 systemd 时由节点 e2b-orchestrator.service 承载
-    if [ -z "${ORCHESTRATOR_TYPE:-}" ]; then
-        if [ "$DEPLOY_TYPE" = "k8s" ]; then
-            ORCHESTRATOR_TYPE="k8s"
-        else
-            ORCHESTRATOR_TYPE="nomad"
-        fi
+    if [[ ",${BUILD_IMAGES}," == *,orchestrator,* ]]; then
+        error "不支持构建 orchestrator 容器镜像，请使用宿主机二进制"
     fi
-    export ORCHESTRATOR_TYPE
-    # launcher 值域校验：非法值会让 API 发现实现落入 nomad 兜底（client=nil），
-    # 运行时 GetNodes 必 panic——提前在部署期报错
-    case "$ORCHESTRATOR_TYPE" in
-        systemd|k8s|nomad) ;;
-        *) error "未知 ORCHESTRATOR_TYPE：${ORCHESTRATOR_TYPE}（支持 systemd/k8s/nomad）" ;;
-    esac
-    # 组合校验：k8s 部署下 nomad 发现会让 API 落入 nil Nomad 客户端且 template-manager 不渲染；
-    # nomad 部署下 k8s 发现无 in-cluster 环境（systemd 则由 api job 注入 ORCHESTRATOR_STATIC_NODES，合法）
-    case "$DEPLOY_TYPE:$ORCHESTRATOR_TYPE" in
-        k8s:systemd|k8s:k8s|nomad:nomad|nomad:systemd) ;;
-        *) error "DEPLOY_TYPE=${DEPLOY_TYPE} 与 ORCHESTRATOR_TYPE=${ORCHESTRATOR_TYPE} 组合无效（k8s 部署支持 systemd/k8s，nomad 部署支持 nomad/systemd）" ;;
-    esac
     # PostgreSQL 组件开关：默认部署内置 postgres；显式置 false 时使用外部实例（POSTGRES_CONNECTION_STRING 指向外部地址）
     if [ -z "${ENABLE_POSTGRES:-}" ]; then
         ENABLE_POSTGRES="true"
@@ -164,14 +145,8 @@ load_env() {
         ENABLE_API="true"
     fi
     export ENABLE_API
-    # systemd 模式静态清单：k8s 注入 helm 静态 Endpoints，nomad 注入 api job ORCHESTRATOR_STATIC_NODES；
-    # 空清单部署会静默成功但 API 无节点可调度——提前告警
-    if [ "$ORCHESTRATOR_TYPE" = "systemd" ]; then
-        export ORCHESTRATOR_STATIC_NODES=${ORCHESTRATOR_STATIC_NODES:-}
-        if [ -z "$ORCHESTRATOR_STATIC_NODES" ]; then
-            warn "ORCHESTRATOR_STATIC_NODES 未配置：API 静态发现按空清单运行，请在 .env 配置后重跑 deploy"
-        fi
-    fi
+    # 静态清单供 systemd 模式 API 使用；在实际部署前校验。
+    export ORCHESTRATOR_STATIC_NODES="${ORCHESTRATOR_STATIC_NODES:-}"
 }
 
 # ===================== 容器运行时 =====================
@@ -232,9 +207,9 @@ build_and_push_dockerfiles() {
         if [ -n "$filter" ] && [[ ",${filter}," != *,${name},* ]]; then
             continue
         fi
-        # K8S 模式下 orchestrator 由节点 systemd 服务承载，不再需要容器镜像
-        if [ "$DEPLOY_TYPE" = "k8s" ] && [ "${ORCHESTRATOR_TYPE:-k8s}" = "systemd" ] && [ "$name" = "orchestrator" ]; then
-            step "orchestrator 由 systemd 承载，跳过镜像构建"
+        # 兼容旧 RPM 仍携带该 Dockerfile 的情况；所有部署模式均在宿主机运行 orchestrator。
+        if [ "$name" = "orchestrator" ]; then
+            step "orchestrator 直接运行宿主机二进制，跳过镜像构建与推送"
             continue
         fi
         tag="${REGISTRY_URL}/${name,,}"
@@ -299,11 +274,14 @@ push_prebuilt_images() {
 render_helm_values() {
     info "rendering helm values.yaml ..."
     envsubst < "$SCRIPT_DIR/helm/values-template.yaml" > "$SCRIPT_DIR/helm/values.yaml"
-    # 删除未启用的可选组件模板
+    # 清理旧安装包遗留的 orchestrator 容器模板，以及未启用的可选组件模板。
     rm -f "$SCRIPT_DIR/helm/templates/clickhouse.yaml" \
           "$SCRIPT_DIR/helm/templates/logs-collector.yaml" \
           "$SCRIPT_DIR/helm/templates/otel-collector.yaml" \
-          "$SCRIPT_DIR/helm/templates/loki.yaml"
+          "$SCRIPT_DIR/helm/templates/loki.yaml" \
+          "$SCRIPT_DIR/helm/templates/orchestrator.yaml" \
+          "$SCRIPT_DIR/helm/templates/template-manager.yaml" \
+          "$SCRIPT_DIR/helm/templates/rbac-orchestrator.yaml"
 }
 
 install_helm_chart() {
@@ -422,13 +400,6 @@ wait_for_pods() {
 
 deploy_k8s() {
     render_helm_values
-    # 组件全部关闭（ENABLE_API/ENABLE_EDGE/ENABLE_REDIS/ENABLE_POSTGRES/ENABLE_WEBHOOK 均 false
-    # 且 orchestrator 非 DaemonSet 承载）时 helm 不渲染任何工作负载，整步跳过：
-    # 不安装 release、不配置 webhook 证书、不等待 pod，避免无谓资源与等待
-    if ! helm template e2b-api "$SCRIPT_DIR/helm" 2>/dev/null | grep -qE '^kind: (Deployment|DaemonSet|StatefulSet)$'; then
-        info "no workload resources rendered (all components disabled), skipping k8s deploy"
-        return 0
-    fi
     install_helm_chart
     setup_webhook_certificates
     wait_for_pods
@@ -451,10 +422,12 @@ deploy_webhook() {
     # 2. 渲染 helm values（供 helm template 渲染模板使用）
     render_helm_values
 
-    # 3. 仅渲染 e2b-webhook.yaml 模板并直接应用，不执行 helm install/upgrade
+    # 3. Helm 在 --show-only 过滤前会执行所有模板；本次渲染禁用 API，
+    # 避免独立 webhook 部署依赖静态节点清单。values.yaml 仍保留原 API 开关。
     local manifest="$SCRIPT_DIR/rendered-e2b-webhook.yaml"
     helm template e2b-api "$SCRIPT_DIR/helm" \
         --show-only templates/e2b-webhook.yaml \
+        --set apiEnabled=false \
         > "$manifest"
     info "applying e2b-webhook manifest ..."
     kubectl apply -f "$manifest"
@@ -493,9 +466,9 @@ $LOKI_BUCKET_NAME $LOGS_COLLECTOR_PUBLIC_IP $TEMPLATE_MANAGER_HOST $CLICKHOUSE_P
 $API_PORT $EDGE_API_PORT $EDGE_PROXY_PORT $ORCHESTRATOR_PORT $ORCHESTRATOR_PROXY_PORT $ENVD_TIMEOUT $TEMPLATE_BUCKET_NAME $ALLOW_SANDBOX_INTERNET $SHARED_CHUNK_CACHE_PATH $GRAFANA_OTLP_URL $CLICKHOUSE_HOST $REGISTRY_URL
 $TEMPLATE_MANAGER_PORT $DOCKER_REVERSE_PROXY_PORT $LOKI_SERVICE_PORT $OTEL_COLLECTOR_PROXY_MAX_RESOURCES_MEMORY_MB $OTEL_COLLECTOR_PROXY_RESOURCES_MEMORY_MB $OTEL_COLLECTOR_RESOURCES_CPU_COUNT $GRAFANA_USERNAME $GRAFANA_OTEL_COLLECTOR_TOKEN
 $LOGS_PROXY_PORT $LOGS_HEALTH_PROXY_PORT $STORAGE_PROVIDER $ARTIFACTS_REGISTRY_PROVIDER $API_NODE_POOL $BUILD_NODE_POOL $LOGS_COLLECTOR_VERSION $LOKI_VERSION $OTEL_COLLECTOR_VERSION $CLICKHOUSE_SERVER_PORT $CLICKHOUSE_METRICS_PORT $API_GRPC_PORT $EDGE_HEALTH_PORT $API_GRPC_ADDRESS $DOMAIN_NAME $SANDBOX_STORAGE_BACKEND $ORCHESTRATOR_TYPE $ORCHESTRATOR_STATIC_NODES
-$HARBOR_CERTS_DIR $NODE_ID $GLOG_logtostderr $MOONCAKE_MASTER_ADDR $MOONCAKE_METADATA_SERVER $MOONCAKE_LOCAL_BUFFER_SIZE $MOONCAKE_GLOBAL_SEGMENT_SIZE $MOONCAKE_REPLICA_NUM $MOONCAKE_PROTOCOL $MC_URMA_TRANS_MODE $MOONCAKE_DEVICE_NAME $MC_LOG_ENABLE $MC_LOG_DIR $MC_LOG_LEVEL $MC_STORE_LOCAL_HOT_CACHE_USE_SHM $MC_STORE_LOCAL_HOT_BLOCK_SIZE $MC_STORE_LOCAL_HOT_ADMISSION_THRESHOLD $MC_SLICE_SIZE $MC_WORKERS_PER_CTX $MC_MAX_WR $MC_URMA_BONDING_MULTIPATH_ENABLE $MC_UB_NUMA_AFFINITY_ENABLE
+$HARBOR_CERTS_DIR $NODE_ID $GLOG_logtostderr $MOONCAKE_MASTER_ADDR $MOONCAKE_METADATA_SERVER $MOONCAKE_LOCAL_BUFFER_SIZE $MOONCAKE_GLOBAL_SEGMENT_SIZE $MOONCAKE_PROTOCOL $MC_URMA_TRANS_MODE $MOONCAKE_DEVICE_NAME $MC_LOG_ENABLE $MC_LOG_DIR $MC_LOG_LEVEL $MC_STORE_LOCAL_HOT_CACHE_USE_SHM $MC_STORE_LOCAL_HOT_BLOCK_SIZE $MC_STORE_LOCAL_HOT_ADMISSION_THRESHOLD $MC_SLICE_SIZE $MC_WORKERS_PER_CTX $MC_MAX_WR $MC_URMA_BONDING_MULTIPATH_ENABLE $MC_UB_NUMA_AFFINITY_ENABLE
 $MOONCAKE_UPLOAD_SIGNING_SECRET $MOONCAKE_UPLOAD_MAX_BYTES
-$E2B_VMM_NETNS_EXEC_HELPER
+$E2B_USE_HUGE_PAGES $E2B_FC_NETNS_EXEC_HELPER $E2B_USE_FC_NETNS_EXEC_HELPER
 $API_RESOURCES_CPU_COUNT $API_RESOURCES_MEMORY_MB $API_LIMITS_CPU_COUNT $API_LIMITS_MEMORY_MB
 $TEMPLATE_MANAGER_RESOURCES_CPU_COUNT $TEMPLATE_MANAGER_RESOURCES_MEMORY_MB $TEMPLATE_MANAGER_LIMITS_CPU_COUNT $TEMPLATE_MANAGER_LIMITS_MEMORY_MB
 $COMPRESS_ENABLED $COMPRESS_TYPE $COMPRESS_LEVEL'
@@ -608,130 +581,55 @@ EOF
     fi
 }
 
-# kubelet 重启后，API Server 中的 Ready 状态可能仍是旧值；必须实际探测 exec。
-# 只重试无副作用的探测命令，返回可用 Pod 名；日志走 stderr，避免污染返回值。
-wait_for_pod_exec() {
-    local namespace="$1" selector="$2" container="$3"
-    shift 3
-    local deadline=$((SECONDS + 300)) remaining request_timeout pod_rows pod=""
-    local last_error="No non-terminating Running pod found"
-
-    info "waiting for $selector container $container exec readiness (timeout: 5min)..." >&2
-    while [ "$SECONDS" -lt "$deadline" ]; do
-        remaining=$((deadline - SECONDS))
-        [ "$remaining" -gt 0 ] || break
-        request_timeout=$((remaining < 10 ? remaining : 10))
-        if pod_rows=$(timeout --kill-after=1s "${request_timeout}s" kubectl --request-timeout="${request_timeout}s" \
-            get pods -n "$namespace" -l "$selector" --field-selector=status.phase=Running \
-            -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.metadata.deletionTimestamp}{"\n"}{end}' 2>&1); then
-            # 每次重新选择，跳过 Terminating Pod；保留所有行供 awk 消费，避免管道 SIGPIPE。
-            pod=$(printf '%s\n' "$pod_rows" | awk -F '\t' 'NF == 2 && $2 == "" && !found { print $1; found=1 }')
-            if [ -n "$pod" ]; then
-                remaining=$((deadline - SECONDS))
-                [ "$remaining" -gt 0 ] || break
-                request_timeout=$((remaining < 10 ? remaining : 10))
-                if last_error=$(timeout --kill-after=1s "${request_timeout}s" kubectl --request-timeout="${request_timeout}s" \
-                    exec -n "$namespace" "$pod" -c "$container" -- "$@" 2>&1); then
-                    printf '%s\n' "$pod"
-                    return 0
-                fi
-                last_error="${last_error:-Exec probe failed or timed out for pod $pod}"
-            else
-                last_error="No non-terminating Running pod found for $selector"
-            fi
-        else
-            last_error="${pod_rows:-Pod listing failed or timed out}"
-        fi
-
-        # 权限错误不会随 kubelet 恢复而消失，直接保留原因并失败。
-        case "$last_error" in
-            *Forbidden*|*Unauthorized*|*"You must be logged in"*)
-                echo "ERROR: Cannot probe $selector container $container: $last_error" >&2
-                return 1
-                ;;
-        esac
-        remaining=$((deadline - SECONDS))
-        [ "$remaining" -gt 0 ] || break
-        sleep "$((remaining < 2 ? remaining : 2))"
-    done
-
-    echo "ERROR: Timed out waiting for $selector container $container exec readiness in namespace $namespace (last pod: ${pod:-none}): $last_error" >&2
-    return 1
-}
-
-# K8S Pod 模式：通过 kubectl exec 初始化
+# K8S Pod 模式：通过 kubectl exec + port-forward 初始化
 init_database_k8s() {
-    local NAMESPACE="e2b"
-    local PG_USER="postgres"
-    local PG_DB="mydatabase"
-    local SCRIPT_DIR="/root/.e2b"
-    local SEED_DB="/opt/e2b-infra/bin/seed-db"
-    local POSTGRES_PASSWORD="local"
-    local PG_POD API_POD query result database_exists teams_table_exists team_id token api_key
+    NAMESPACE="e2b"
+    PG_USER="postgres"
+    PG_DB="mydatabase"
+    SCRIPT_DIR="/root/.e2b"
+    SEED_DB="/opt/e2b-infra/bin/seed-db"
+    POSTGRES_PASSWORD="local"
 
-    # 实际验证 kubelet exec 通道和 PostgreSQL 服务，不能只依赖 Pod Ready。
-    PG_POD=$(wait_for_pod_exec "$NAMESPACE" app=postgres postgres \
-        pg_isready -U "$PG_USER" -d postgres -t 2) || return 1
+    # 获取 postgres pod
+    PG_POD=$(kubectl get pod -n "$NAMESPACE" -l app=postgres -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)
+    if [ -z "$PG_POD" ]; then
+        echo "ERROR: No postgres pod found in namespace $NAMESPACE"
+        exit 1
+    fi
     info "Postgres pod: $PG_POD"
 
-    # 1. 先检查数据库是否存在，避免用忽略所有错误的 CREATE 掩盖连接/权限失败。
-    if ! database_exists=$(kubectl exec -n "$NAMESPACE" "$PG_POD" -c postgres -- \
-        psql -X -v ON_ERROR_STOP=1 -U "$PG_USER" -d postgres -qAt \
-        -c "SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = '$PG_DB');"); then
-        echo "ERROR: Failed to check database $PG_DB" >&2
-        return 1
-    fi
-    case "$database_exists" in
-        t) ;;
-        f)
-            info "Creating database $PG_DB..."
-            kubectl exec -n "$NAMESPACE" "$PG_POD" -c postgres -- \
-                psql -X -v ON_ERROR_STOP=1 -U "$PG_USER" -d postgres -c "CREATE DATABASE $PG_DB;" || return 1
-            ;;
-        *) echo "ERROR: Unexpected database existence result: $database_exists" >&2; return 1 ;;
-    esac
+    # 1. 创建数据库
+    info "Creating database if not exists..."
+    kubectl exec -n "$NAMESPACE" "$PG_POD" -- psql -U "$PG_USER" -d postgres -c "CREATE DATABASE $PG_DB;" 2>/dev/null || true
 
-    # 2. 表尚未创建也属于未初始化；先检查表，避免空库查询直接失败。
-    if ! teams_table_exists=$(kubectl exec -n "$NAMESPACE" "$PG_POD" -c postgres -- \
-        psql -X -v ON_ERROR_STOP=1 -U "$PG_USER" -d "$PG_DB" -qAt \
-        -c "SELECT to_regclass('public.teams') IS NOT NULL;"); then
-        echo "ERROR: Failed to check E2B database schema" >&2
-        return 1
-    fi
-    result=f
-    case "$teams_table_exists" in
-        t)
-            query="SELECT EXISTS (SELECT 1 FROM public.teams WHERE name = 'E2B');"
-            if ! result=$(kubectl exec -n "$NAMESPACE" "$PG_POD" -c postgres -- \
-                psql -X -v ON_ERROR_STOP=1 -U "$PG_USER" -d "$PG_DB" -qAt -c "$query"); then
-                echo "ERROR: Failed to check E2B database initialization" >&2
-                return 1
-            fi
-            ;;
-        f) info "E2B database schema is not initialized; continuing after API migrations." ;;
-        *) echo "ERROR: Unexpected teams table existence result: $teams_table_exists" >&2; return 1 ;;
-    esac
-    case "$result" in
-        t) info "E2B team already exists, skipping."; return 0 ;;
-        f) ;;
-        *) echo "ERROR: Unexpected E2B initialization result: $result" >&2; return 1 ;;
-    esac
+    # 2. 检查是否已初始化
+    query="SELECT EXISTS (SELECT 1 FROM teams WHERE name = 'E2B');"
+    result=$(kubectl exec -n "$NAMESPACE" "$PG_POD" -- psql -U "$PG_USER" -d "$PG_DB" -q --tuples-only -c "$query" 2>/dev/null | xargs || true)
 
-    # 3. API 的 db-migrator init 容器先完成迁移；复制前单独验证业务容器的 exec 通道。
-    API_POD=$(wait_for_pod_exec "$NAMESPACE" app=api api /bin/sh -c ':') || return 1
+    if [ "$result" == "t" ]; then
+        info "E2B team already exists, skipping."
+        exit 0
+    fi
+
+    # 3. 找一个能运行 seed-db 的 pod（api pod 即可）
+    API_POD=$(kubectl get pod -n "$NAMESPACE" -l app=api -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)
+    if [ -z "$API_POD" ]; then
+        echo "ERROR: No api pod found. Make sure e2b is deployed."
+        exit 1
+    fi
     info "API pod: $API_POD"
 
     # 4. 复制 seed-db 到 pod
     info "Copying seed-db to api pod..."
-    kubectl cp "$SEED_DB" "$NAMESPACE/$API_POD:/tmp/seed-db" -c api
-    kubectl exec -n "$NAMESPACE" "$API_POD" -c api -- chmod +x /tmp/seed-db
+    kubectl cp "$SEED_DB" "$NAMESPACE/$API_POD:/tmp/seed-db"
+    kubectl exec -n "$NAMESPACE" "$API_POD" -- chmod +x /tmp/seed-db
 
     # 5. 在 pod 内运行 seed-db（使用 K8s 内部 DNS，无需 port-forward）
     info "Running seed-db inside api pod..."
     mkdir -p "$SCRIPT_DIR"
 
     # 关键：用 here-string <<< 传递交互输入，避免管道子 shell 污染
-    kubectl exec -i -n "$NAMESPACE" "$API_POD" -c api -- \
+    kubectl exec -i -n "$NAMESPACE" "$API_POD" -- \
         bash -c "POSTGRES_CONNECTION_STRING='postgresql://${PG_USER}:${POSTGRES_PASSWORD}@postgres.${NAMESPACE}.svc.cluster.local:5432/${PG_DB}?sslmode=disable' /tmp/seed-db" \
         > "$SCRIPT_DIR/user.txt" 2>&1 <<< "admin@e2b.dev" || {
             echo "ERROR: seed-db failed, output:"
@@ -751,7 +649,7 @@ init_database_k8s() {
         exit 1
     fi
 
-    cat > "$SCRIPT_DIR/config.json" <<EOF
+    cat > /root/.e2b/config.json <<EOF
 {
     "teamId": "$team_id",
     "accessToken": "$token",
@@ -764,11 +662,11 @@ EOF
 
     # 7. 更新 tiers
     info "Updating tiers..."
-    kubectl exec -n "$NAMESPACE" "$PG_POD" -c postgres -- \
+    kubectl exec -n "$NAMESPACE" "$PG_POD" -- \
         psql -U "$PG_USER" -d "$PG_DB" -c "UPDATE tiers SET max_length_hours = 10000 WHERE id = 'base_v1';"
-    kubectl exec -n "$NAMESPACE" "$PG_POD" -c postgres -- \
+    kubectl exec -n "$NAMESPACE" "$PG_POD" -- \
         psql -U "$PG_USER" -d "$PG_DB" -c "UPDATE tiers SET concurrent_instances = 10000 WHERE id = 'base_v1';"
-    kubectl exec -n "$NAMESPACE" "$PG_POD" -c postgres -- \
+    kubectl exec -n "$NAMESPACE" "$PG_POD" -- \
         psql -U "$PG_USER" -d "$PG_DB" -c "UPDATE tiers SET max_vcpu = 32, max_ram_mb = 32768 WHERE id = 'base_v1';"
 
     info "Initialization complete!"
@@ -776,11 +674,6 @@ EOF
 
 # 根据 DEPLOY_TYPE 或 --db-mode 参数选择初始化方式
 init_database() {
-    # k8s 模式下 api 组件关闭（ENABLE_API=false）时没有 api pod 消费 api key/tiers，无需初始化
-    if [ "$DEPLOY_TYPE" = "k8s" ] && [ "${ENABLE_API:-true}" != "true" ]; then
-        warn "ENABLE_API=false，不部署 api pod，跳过数据库初始化"
-        return 0
-    fi
     # ENABLE_POSTGRES=false 时使用外部 PostgreSQL，内置初始化（seed-db/tiers 调整）不适用，跳过
     if [ "$ENABLE_POSTGRES" != "true" ]; then
         warn "ENABLE_POSTGRES=false，跳过内置数据库初始化（请确保外部 PostgreSQL 已完成 seed-db 导入与 tiers 配置）"
@@ -812,6 +705,12 @@ init_database() {
 main() {
     parse_args "$@"
     load_env
+    # 构建镜像、初始化数据库和独立 webhook 部署不消费 Orchestrator 配置。
+    if [ "$DEPLOY_WEBHOOK_MODE" != true ] && [ "$BUILD_ONLY_MODE" != true ] && \
+       [ "$CREATE_API_KEY_MODE" != true ]; then
+        configure_orchestrator_type "$DEPLOY_TYPE"
+        validate_orchestrator_static_nodes "$DEPLOY_TYPE"
+    fi
     set_container_runtime "$CONTAINER_RUNTIME"
 
     if [ "$DEPLOY_WEBHOOK_MODE" = true ]; then
