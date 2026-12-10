@@ -831,12 +831,44 @@ func NewCacheFromProcessMemory(
 		return cache, nil
 	}
 
+	// Every byte of the file is written below, through the mapping. In a sparse file each first write fault
+	// goes through ext4 delayed allocation, and once the delayed data nears the free space ext4 writes back the
+	// whole file system from inside that fault. An arm64 kernel-mode fault (process_vm_readv here) holds the
+	// process mmap_lock meanwhile, so on a slow disk every other fault, munmap and /proc/<pid>/cmdline reader of
+	// the orchestrator waits for minutes. Allocated blocks need no delayed allocation, and a disk too full for
+	// the copy fails here with ENOSPC instead of a short read partway through.
+	if err := allocateFile(filePath, size); err != nil {
+		return nil, fmt.Errorf("failed to allocate %d bytes for %s: %w", size, filePath, errors.Join(err, cache.Close()))
+	}
+
 	err = cache.copyProcessMemory(ctx, pid, ranges)
 	if err != nil {
 		return nil, fmt.Errorf("failed to copy process memory: %w", errors.Join(err, cache.Close()))
 	}
 
 	return cache, nil
+}
+
+// allocateFile allocates the blocks of the first size bytes of path. A file system without fallocate keeps
+// the file sparse.
+func allocateFile(path string, size int64) error {
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	for {
+		err = unix.Fallocate(int(f.Fd()), 0, 0, size)
+		if !errors.Is(err, unix.EINTR) {
+			break
+		}
+	}
+	if errors.Is(err, unix.EOPNOTSUPP) {
+		return nil
+	}
+
+	return err
 }
 
 func (c *Cache) copyProcessMemory(
