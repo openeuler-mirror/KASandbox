@@ -44,61 +44,6 @@ check() {
     fi
 }
 
-check_selinux() {
-    if ! command -v getenforce >/dev/null 2>&1; then
-        ok "未安装 SELinux 工具，跳过检查"
-        return
-    fi
-    local config="/etc/selinux/config" state boot_mode
-    if ! state=$(getenforce); then
-        check "无法读取 SELinux 运行状态，安装将中止" 1 "请检查 getenforce 是否能正常执行"
-        return
-    fi
-    case "$state" in
-        Disabled|Permissive)
-            ok "SELinux 当前: $state"
-            ;;
-        Enforcing)
-            warn "SELinux 当前: $state；安装时会设置为 Permissive，启动前可执行 setenforce 0"
-            WARN_COUNT=$((WARN_COUNT + 1))
-            ;;
-        *)
-            check "无法识别 SELinux 运行状态: $state，安装将中止" 1 "请检查 getenforce 的输出"
-            return
-            ;;
-    esac
-    if [ ! -f "$config" ]; then
-        if [ "$state" = "Disabled" ]; then
-            ok "SELinux 开机配置: 未配置（当前 Disabled）"
-        else
-            check "SELinux 已启用但缺少 $config，安装将中止" 1 "请检查 SELinux 策略包及配置文件"
-        fi
-        return
-    fi
-    if ! boot_mode=$(awk -F= '
-        /^[[:space:]]*SELINUX[[:space:]]*=/ {
-            mode=$2
-            sub(/#.*/, "", mode)
-            gsub(/[[:space:]"\047]/, "", mode)
-        }
-        END { print mode }
-    ' "$config" 2>/dev/null); then
-        check "无法读取 $config，安装将中止" 1 "请检查配置文件的读取权限"
-        return
-    fi
-    case "$boot_mode" in
-        disabled|permissive) ok "SELinux 开机配置: $boot_mode" ;;
-        "")
-            warn "SELinux 开机配置: 未配置；安装时会备份并写入 SELINUX=permissive"
-            WARN_COUNT=$((WARN_COUNT + 1))
-            ;;
-        *)
-            warn "SELinux 开机配置: $boot_mode；安装时会备份并设置 SELINUX=permissive"
-            WARN_COUNT=$((WARN_COUNT + 1))
-            ;;
-    esac
-}
-
 # ===================== 通用条件（install 与 start 均需要）=====================
 check_common() {
     info "===== 通用条件 ====="
@@ -135,7 +80,13 @@ check_common() {
         ok "磁盘可用空间充足（当前: $((disk_avail_mb/1024))GB）"
     fi
 
-    check_selinux
+    # SELinux 提示（build.sh install 会执行 setenforce 0）
+    if command -v getenforce >/dev/null 2>&1 && [ "$(getenforce)" != "Disabled" ]; then
+        warn "SELinux 未关闭（当前: $(getenforce)），建议执行 setenforce 0"
+        WARN_COUNT=$((WARN_COUNT + 1))
+    else
+        ok "SELinux 状态正常"
+    fi
 }
 
 # ===================== --install 前置条件 =====================
@@ -270,8 +221,10 @@ check_start() {
     fi
 
     info "----- 端口占用检查 -----"
-    check "Harbor 端口 2900/30443 空闲" \
-        "$(ss -tln 2>/dev/null | grep -qE ':2900|:30443'; [ $? -ne 0 ]; echo $?)" \
+    local _hhttp="${HARBOR_HTTP_PORT:-2900}"
+    local _https="${HARBOR_HTTPS_PORT:-30443}"
+    check "Harbor 端口 ${_hhttp}/${_https} 空闲" \
+        "$(ss -tln 2>/dev/null | grep -qE ":${_hhttp}|:${_https}"; [ $? -ne 0 ]; echo $?)" \
         "端口已被占用，请释放或修改 .env 中 HARBOR_HTTP_PORT/HARBOR_HTTPS_PORT"
     check "Nomad 端口 4646 空闲" \
         "$(ss -tln 2>/dev/null | grep -q ':4646'; [ $? -ne 0 ]; echo $?)" \

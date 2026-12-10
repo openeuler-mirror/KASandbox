@@ -219,7 +219,7 @@ E2B Infra 是一个基于沙箱（Sandbox）的代码执行平台，支持在隔
 yum_install                     init-client.sh
     │                                  │
     ▼                                  ▼
-configure_selinux               start_postgres
+setenforce 0                    start_postgres
     │                                  │
     ▼                                  ▼
 install_e2b                     deploy_harbor
@@ -261,7 +261,7 @@ install_nginx
 yum_install                     init-client.sh
     │                                  │
     ▼                                  ▼
-configure_selinux               start_postgres
+setenforce 0                    start_postgres
     │                                  │
     ▼                                  ▼
 install_e2b                     deploy_harbor
@@ -476,7 +476,6 @@ deploy-worker.sh worker1 worker2 ...
 | `--stop` | - | 停止服务 |
 | `--deploy <组件>` | nomad/consul/postgres/harbor/all | 单独部署指定组件 |
 | `--deploy-plugin` | [target] [template] [selector] [ns] | 部署 E2B 插件 |
-| `--make <target>` | 镜像名 | 制作并推送镜像 |
 | `--k8s [node]` | 节点名（可选） | 启用 K8S 模式 |
 | `-h / --help` | - | 显示帮助 |
 
@@ -511,9 +510,6 @@ deploy-worker.sh worker1 worker2 ...
 
 # 下载离线包
 ./build.sh --download
-
-# 制作镜像
-./build.sh --make api:latest
 
 # 部署 E2B 插件
 ./build.sh --deploy-plugin
@@ -590,27 +586,6 @@ GET /api/v2.0/health
 | x86_64 | swr.cn-north-4.myhuaweicloud.com/.../postgres:latest | postgres:latest |
 | arm64 | ...-linuxarm64 | 同上 + busybox:latest, ubuntu:24.04 |
 
-### 8.2 镜像制作流程（--make）
-
-```
-原始镜像 (如 api:latest)
-    │
-    ▼
-启动临时容器 (temp-images, --privileged, entrypoint=tail)
-    │
-    ▼
-安装系统组件 (systemd, openssh, socat, websocat...)
-    │
-    ▼
-导出容器 → 重新导入 (保留原始 ENTRYPOINT/CMD)
-    │
-    ▼
-推送到 Harbor (<IP>:<PORT>/e2b-orchestration/<image>)
-    │
-    ▼
-清理临时容器
-```
-
 ## 9. 网络配置
 
 ### 9.1 DNS 配置
@@ -660,19 +635,10 @@ iptables -t nat -A OUTPUT -p tcp -d 127.0.0.1 --dport 80 -j REDIRECT --to-port 3
 
 ### 10.1 SELinux
 
-`build.sh --install` 和 `--install-client` 自动将已启用的 SELinux 切到 Permissive，
-并在 `/etc/selinux/config` 写入 `SELINUX=permissive`，使重启后配置保持生效。
-Permissive 保留策略及 AVC 审计，不阻断策略违规访问，不等于禁用 SELinux。
-
-首次修改前将原配置备份到 `/etc/selinux/config.e2b.bak`，重复安装不覆盖备份。
-已有 `SELINUX=disabled` 保持不变，运行状态为 Disabled 时不调用 `setenforce`。
-未安装 SELinux 工具时跳过；已启用但缺少配置文件，或备份、写入、运行时切换失败时停止安装并报错。
-`check-env.sh` 分别检查运行状态和开机配置；读取失败或已启用但缺少配置文件时计为 FAIL，
-可由安装修复的开机配置仅告警。当前为 Disabled 且无配置文件时允许通过。
-
-卸载不自动恢复 SELinux 配置。需要恢复时，请对比备份并手动恢复原 `SELINUX` 值，
-保留安装后的其他管理员修改；恢复 Enforcing 前需确认策略允许现有服务运行。
-具体步骤见[用户指南](../docs/zh/e2b_user_guide.md#43-配置-selinux-permissive)。
+安装时自动关闭：
+```bash
+setenforce 0
+```
 
 ### 10.2 SSL 证书
 
