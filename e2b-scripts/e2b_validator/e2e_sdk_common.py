@@ -73,6 +73,17 @@ def run_path(context: dict[str, object], *parts: str) -> str:
     return f"/tmp/e2e-sdk-{run_id}" + (f"/{suffix}" if suffix else "")
 
 
+def persistent_run_path(context: dict[str, object], *parts: str) -> str:
+    """Like run_path, but relative to the sandbox user's home directory, which survives a cold boot.
+
+    The guest clears /tmp at boot (systemd-tmpfiles "D /tmp"), and a pause with memory=false resumes by
+    cold-booting the sandbox, so files that must outlive such a pause cannot live under run_path.
+    """
+    run_id = str(context["run_id"])
+    suffix = "/".join(part.strip("/") for part in parts if part)
+    return f"e2e-sdk-{run_id}" + (f"/{suffix}" if suffix else "")
+
+
 def sdk_options(*, sandbox_id: str | None = None) -> dict[str, object]:
     """Build explicit SDK options so each Sandbox gets its own proxy route."""
     options: dict[str, object] = {

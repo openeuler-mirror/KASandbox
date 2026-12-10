@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import time
 
 from ..e2b_common import positive_int, print_json
 from . import breakdown as bench_breakdown
@@ -48,6 +49,8 @@ def register(subparsers) -> None:
     parser.add_argument("--sizes", type=_parse_sizes, help="规模档位，逗号分隔（如 1,5,100）；覆盖配置")
     parser.add_argument("--rounds", type=positive_int, help="每档正式测量轮数（默认取配置 scale.rounds）")
     parser.add_argument("-w", "--warmup", type=int, help="热身轮数，结果丢弃（默认取 global.warmup）")
+    parser.add_argument("--launch", choices=("burst", "sdk"), help="发起方式：burst 齐发，sdk 线程（默认取配置 scale.launch）")
+    parser.add_argument("--round-interval", type=float, help="同一档位相邻两轮之间的等待秒数（默认取配置 scale.round_interval）")
     add_template_argument(parser)
     add_common_arguments(parser)
     parser.add_argument("-o", "--output", help="JSON 报告输出路径")
@@ -61,16 +64,25 @@ def register(subparsers) -> None:
 
 
 def judge(tiers: list[dict], criteria: list[dict] | None) -> list[dict]:
-    """达标判定：该档位每一轮整批耗时都小于上限且没有创建失败才算达标；没跑到的档位记为未测。"""
+    """达标判定：该档位每一轮都小于上限且没有创建失败才算达标；没跑到的档位记为未测。
+
+    规则带 server_span_ms_max 时按服务端整批跨度判定（各轮见 server_span_rounds_ms），
+    否则按 wall_ms_max 判定客户端整批耗时（各轮见 wall_rounds_ms）。
+    """
     verdicts = []
     for rule in criteria or []:
-        size, limit = int(rule["size"]), float(rule["wall_ms_max"])
-        verdict = {"name": f"{size} 并发整批耗时 < {limit:g} ms", "passed": None, "actual_ms": None, "detail": "本次没有运行该档位"}
+        size = int(rule["size"])
+        by_span = "server_span_ms_max" in rule
+        limit = float(rule["server_span_ms_max"] if by_span else rule["wall_ms_max"])
+        label = "服务端整批跨度" if by_span else "整批耗时"
+        verdict = {"name": f"{size} 并发{label} < {limit:g} ms", "passed": None, "actual_ms": None, "detail": "本次没有运行该档位"}
         tier = next((item for item in tiers if item["size"] == size), None)
         if tier is not None:
             metrics = tier.get("metrics") or {}
-            walls = metrics.get("wall_rounds_ms") or []
+            walls = metrics.get("server_span_rounds_ms" if by_span else "wall_rounds_ms") or []
             failed = metrics.get("failed") or 0
+            if by_span and len(walls) < (metrics.get("rounds") or 0):
+                walls = []  # 有轮次读不到服务端记录时不下结论
             verdict["passed"] = bool(walls) and max(walls) < limit and not failed
             verdict["actual_ms"] = max(walls) if walls else None
             verdict["detail"] = (
@@ -91,11 +103,15 @@ def run(
     mem_threshold_pct: float,
     breakdown: dict | None = None,
     criteria: list[dict] | None = None,
+    launch: str = "burst",
+    round_interval: float = 0,
 ) -> dict:
     params = {
         "tiers": tiers,
         "rounds": rounds,
         "warmup": warmup,
+        "launch": launch,
+        "round_interval": round_interval,
         "mem_threshold_pct": mem_threshold_pct,
     }
     result = base_result("scale", ctx, params)
@@ -126,6 +142,7 @@ def run(
         create_times: list[float] = []
         server_times: list[float] = []
         server_spans: list[float] = []
+        api_spans: list[float] = []
         destroy_times: list[float] = []
         total_ops = 0
         failed_ops = 0
@@ -134,10 +151,21 @@ def run(
             measured = round_index >= max(0, warmup)
             if collector:
                 collector.arm()
+            if round_index and round_interval > 0:
+                print(f"[bench] scale-n{size}：轮间等待 {round_interval:g}s…", flush=True)
+                time.sleep(round_interval)
             # SDK 创建路径（与用户 max_test 脚本一致）：每批 ≤150 并发、失败自动补充
-            batch = sdk_engine.batch_create(ctx, ctx.template, size, concurrency=size)
-            if collector and measured:
-                collector.add_batch(batch)
+            batch = sdk_engine.batch_create(ctx, ctx.template, size, concurrency=size, burst=launch == "burst")
+            api_span = collector.add_batch(batch) if collector and measured else None
+            if api_span is not None:
+                api_spans.append(api_span)
+            print(
+                f"【第 {round_index + 1}/{max(0, warmup) + rounds} 轮】规模 {size} | 成功 {batch['success']}/{size} | "
+                f"服务端整批跨度（最早到达 API → 最晚 API 返回）: "
+                + (f"{api_span:.1f} ms" if api_span is not None else "无服务端记录")
+                + f" | 客户端整批耗时: {batch['wall_ms']:.1f} ms",
+                flush=True,
+            )
             destroy = sdk_engine.destroy_all(ctx, batch["instances"])
             if measured:
                 walls.append(batch["wall_ms"])
@@ -174,6 +202,10 @@ def run(
         if server_spans:
             # 整批服务端跨度：最早请求发出 → 最晚 startedAt（多轮取均值，与 wall 并列对照）
             metrics["server_batch_span_ms"] = round(sum(server_spans) / len(server_spans), 1)
+        if api_spans:
+            # 服务端整批跨度：最早到达 API → 最晚 API 返回，取自服务端 [PerfTrace] 记录，与客户端时钟无关
+            metrics["server_span_rounds_ms"] = api_spans
+            metrics["server_span_ms"] = round(sum(api_spans) / len(api_spans), 1)
         metrics.update(sdk_engine.latency_stats(destroy_times, "destroy"))
         tier = {"size": size, "pre_wait": pre_wait, "status": "ok", "metrics": metrics}
         if failed_ops:
@@ -221,11 +253,14 @@ def execute(args: argparse.Namespace) -> int:
         scale_tier_list = bench_config.scale_tiers(cfg)
     rounds = args.rounds or int(cfg["scale"].get("rounds", 3))
     warmup = args.warmup if args.warmup is not None else int(bench_config.global_param(cfg, "warmup"))
+    interval = args.round_interval if args.round_interval is not None else float(cfg["scale"].get("round_interval", 0))
     result = run(
         ctx,
         tiers=scale_tier_list,
         rounds=rounds,
         warmup=warmup,
+        launch=args.launch or str(cfg["scale"].get("launch", "burst")),
+        round_interval=interval,
         mem_threshold_pct=float(bench_config.global_param(cfg, "mem_threshold_pct")),
         breakdown=cfg.get("breakdown"),
         criteria=(cfg.get("criteria") or {}).get("scale"),

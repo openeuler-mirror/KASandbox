@@ -49,6 +49,8 @@ BUILTIN: dict[str, Any] = {
             {"size": 200, "pre_wait": 180},
         ],
         "rounds": 3,
+        "launch": "burst",
+        "round_interval": 0,
     },
     "density": {"batch_size": 50, "max_sandboxes": 500},
     "snapshot_concurrency": {
@@ -105,7 +107,7 @@ BUILTIN: dict[str, Any] = {
         "api_log": "",
         "orchestrator_log": "",
     },
-    # 达标标准：scale 某档位的整批耗时上限（毫秒）
+    # 达标标准：scale 某档位的整批耗时上限（毫秒）；写 server_span_ms_max 则按服务端整批跨度判定
     "criteria": {"scale": [{"size": 100, "wall_ms_max": 1000}]},
     "profiles": {
         "quick": {

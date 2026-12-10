@@ -395,10 +395,10 @@ systemctl restart e2b-orchestrator cri-multiplex
 
 | 项目 | 要求 |
 |------|------|
-| 操作系统 | openEuler2403sp3 |
+| 操作系统 | openEuler2403sp3/openEuler2403sp5 |
 | 架构 | x86_64 / arm64 |
 | 内存 | ≥ 16GB（推荐 32GB） |
-| 磁盘 | ≥ 100GB |
+| 磁盘 | ≥ 100GB，不支持机械盘 |
 | 网络 | 可访问外网（下载依赖包时） |
 | 网络后端 | 必须使用 `iptables-nft`（nf_tables 后端），禁用 `iptables-legacy` |
 
