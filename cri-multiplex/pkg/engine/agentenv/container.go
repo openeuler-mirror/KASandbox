@@ -183,10 +183,25 @@ func (e *Engine) ListContainers(_ context.Context, req *runtime.ListContainersRe
 	if req != nil {
 		filter = req.Filter
 	}
-	items := make([]*runtime.Container, 0, len(e.listContainers()))
-	for _, record := range e.listContainers() {
+	reveal := e.revealsFromCRIList(filter.GetLabelSelector())
+	records := e.listContainers()
+	items := make([]*runtime.Container, 0, len(records))
+	for _, record := range records {
 		if record.State == containerStateRemoved {
 			continue
+		}
+		labels := cloneStringMap(record.Labels)
+		if e.hideLabelKey != "" {
+			if pod, found := e.getPod(record.CRISandboxID); found && e.hidesFromCRIList(pod) {
+				if !reveal {
+					continue
+				}
+				// 直连标记由 PodSandbox 提供，调用方可以用它查询所属容器。
+				if labels == nil {
+					labels = make(map[string]string)
+				}
+				labels[e.hideLabelKey] = e.hideLabelValue
+			}
 		}
 		items = append(items, &runtime.Container{
 			Id:           record.ContainerID,
@@ -199,7 +214,7 @@ func (e *Engine) ListContainers(_ context.Context, req *runtime.ListContainersRe
 			ImageRef:    record.ImageRef,
 			State:       containerCRIState(record.State),
 			CreatedAt:   unixNano(record.CreatedAt),
-			Labels:      cloneStringMap(record.Labels),
+			Labels:      labels,
 			Annotations: cloneStringMap(record.Annotations),
 		})
 	}

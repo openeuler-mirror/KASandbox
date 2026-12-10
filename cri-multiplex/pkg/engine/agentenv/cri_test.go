@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -126,6 +127,67 @@ func criRunRequest(annotations map[string]string) *runtime.RunPodSandboxRequest 
 			Labels:      map[string]string{"app": "demo"},
 			Annotations: annotations,
 		},
+	}
+}
+
+func TestDirectSandboxVisibility(t *testing.T) {
+	const key = "flux-sandbox.io/direct"
+	ctx := context.Background()
+	instance, err := New(Config{RuntimeAddress: "passthrough:///agentenv-test", HideLabel: key + "=true"}, engine.Deps{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	instance.lifecycle = &fakeLifecycle{}
+	instance.dialOnce.Do(func() {})
+	for _, pod := range []podRecord{
+		{CRISandboxID: "direct", NativeSandboxID: "native-direct", State: criStateNotReady, Labels: map[string]string{key: "true"}},
+		{CRISandboxID: "regular", NativeSandboxID: "native-regular", State: criStateNotReady},
+		{CRISandboxID: "managed", NativeSandboxID: "native-managed", State: criStateNotReady, PodUID: "uid", Namespace: "default", Name: "pod",
+			LogDirectory: "/var/log/pods/default_pod_uid", Labels: map[string]string{key: "true"}},
+	} {
+		if err := instance.putPod(pod); err != nil {
+			t.Fatal(err)
+		}
+		if err := instance.putContainer(containerRecord{CRISandboxID: pod.CRISandboxID,
+			ContainerID: pod.CRISandboxID + "-app", State: containerStateCreated}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, test := range []struct {
+		name                        string
+		selector                    map[string]string
+		wantPods, wantContainerPods []string
+	}{
+		{name: "kubelet", wantPods: []string{"managed", "regular"}, wantContainerPods: []string{"managed", "regular"}},
+		{name: "openfuyao", selector: map[string]string{key: "true"}, wantPods: []string{"direct", "managed"}, wantContainerPods: []string{"direct"}},
+		{name: "wrong-value", selector: map[string]string{key: "false"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			pods, err := instance.ListPodSandbox(ctx, &runtime.ListPodSandboxRequest{
+				Filter: &runtime.PodSandboxFilter{LabelSelector: test.selector},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			containers, err := instance.ListContainers(ctx, &runtime.ListContainersRequest{
+				Filter: &runtime.ContainerFilter{LabelSelector: test.selector},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var podIDs, containerPods []string
+			for _, pod := range pods.GetItems() {
+				podIDs = append(podIDs, pod.GetId())
+			}
+			for _, container := range containers.GetContainers() {
+				containerPods = append(containerPods, container.GetPodSandboxId())
+			}
+			slices.Sort(podIDs)
+			slices.Sort(containerPods)
+			if !slices.Equal(podIDs, test.wantPods) || !slices.Equal(containerPods, test.wantContainerPods) {
+				t.Fatalf("pods = %v, container pods = %v", podIDs, containerPods)
+			}
+		})
 	}
 }
 

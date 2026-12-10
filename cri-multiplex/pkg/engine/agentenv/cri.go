@@ -116,14 +116,22 @@ func (e *Engine) RunPodSandbox(ctx context.Context, req *runtime.RunPodSandboxRe
 			return nil, status.Error(codes.Unavailable, "previous AgentENV sandbox cleanup is pending")
 		}
 		if existing.NativeSandboxID != "" {
-			found := false
+			var info *runtimeapi.SandboxInfo
 			if !existing.RuntimeDeleted {
-				found, err = e.runtimeSandboxExists(ctx, existing.NativeSandboxID)
+				info, err = e.getRuntimeSandbox(ctx, existing.NativeSandboxID)
 				if err != nil {
 					return nil, err
 				}
 			}
-			if found {
+			if info != nil {
+				if info.GetPhase() == runtimeapi.SandboxPhase_PAUSED || info.GetPhase() == runtimeapi.SandboxPhase_RESUMING {
+					if plan.managed || existing.kubeletManaged() {
+						return nil, status.Error(codes.FailedPrecondition, "resume is not supported for kubelet-managed AgentENV sandboxes")
+					}
+					if err := e.resumePodSandbox(ctx, &existing); err != nil {
+						return nil, err
+					}
+				}
 				if err := e.refreshRuntimeNetwork(ctx, &existing); err != nil {
 					return nil, err
 				}
@@ -426,8 +434,12 @@ func (e *Engine) ListPodSandbox(ctx context.Context, req *runtime.ListPodSandbox
 	}
 
 	filter := req.GetFilter()
+	reveal := e.revealsFromCRIList(filter.GetLabelSelector())
 	items := make([]*runtime.PodSandbox, 0, len(records))
 	for _, record := range records {
+		if !reveal && e.hidesFromCRIList(record) {
+			continue
+		}
 		state := criStateNotReady
 		if info, ok := runtimeStates[record.NativeSandboxID]; ok {
 			if info.GetPhase() == runtimeapi.SandboxPhase_RUNNING {
@@ -637,19 +649,36 @@ func (record podRecord) kubeletManaged() bool {
 	return kubeletPodLogDirectory(record.LogDirectory, record.Namespace, record.Name, record.PodUID)
 }
 
-func (e *Engine) runtimeSandboxExists(ctx context.Context, nativeID string) (bool, error) {
-	if nativeID == "" {
-		return false, nil
-	}
-	_, err := e.lifecycle.Get(ctx, &runtimeapi.SandboxGetRequest{NativeSandboxId: nativeID})
+func (e *Engine) getRuntimeSandbox(ctx context.Context, nativeID string) (*runtimeapi.SandboxInfo, error) {
+	info, err := e.lifecycle.Get(ctx, &runtimeapi.SandboxGetRequest{NativeSandboxId: nativeID})
 	if err == nil {
-		return true, nil
+		if info == nil {
+			return nil, status.Error(codes.Internal, "AgentENV Runtime returned no sandbox")
+		}
+		return info, nil
 	}
 	mapped := e.mapRuntimeError(err)
 	if status.Code(mapped) == codes.NotFound {
-		return false, nil
+		return nil, nil
 	}
-	return false, mapped
+	return nil, mapped
+}
+
+func (e *Engine) resumePodSandbox(ctx context.Context, record *podRecord) error {
+	// 恢复后可能分配新的网络槽位。先持久化空地址，确保响应丢失后仍可重新读取。
+	record.State = criStateNotReady
+	record.RuntimeNetwork = &runtimeNetworkRecord{Mode: runtimeManagedNetworkMode}
+	if err := e.putPod(*record); err != nil {
+		return status.Errorf(codes.Internal, "persist resuming AgentENV sandbox: %v", err)
+	}
+	response, err := e.admin.Resume(ctx, &runtimeapi.SandboxResumeRequest{NativeSandboxId: record.NativeSandboxID})
+	if err != nil {
+		return e.mapRuntimeError(err)
+	}
+	if sandbox := response.GetSandbox(); sandbox.GetNativeSandboxId() != record.NativeSandboxID || sandbox.GetPhase() != runtimeapi.SandboxPhase_RUNNING {
+		return status.Error(codes.Internal, "AgentENV Runtime did not resume the requested sandbox")
+	}
+	return nil
 }
 
 func (e *Engine) deleteRuntimeSandbox(ctx context.Context, nativeID string) error {

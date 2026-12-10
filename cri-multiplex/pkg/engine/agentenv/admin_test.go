@@ -68,6 +68,7 @@ func successfulDeleteOperation(req *runtimeapi.SandboxDeleteRequest) *runtimeapi
 
 type fakeAdmin struct {
 	pause        func(context.Context, *runtimeapi.SandboxPauseRequest) (*runtimeapi.SandboxPauseResponse, error)
+	resume       func(context.Context, *runtimeapi.SandboxResumeRequest) (*runtimeapi.SandboxResumeResponse, error)
 	checkpoint   func(context.Context, *runtimeapi.SandboxCheckpointRequest) (*runtimeapi.CheckpointResult, error)
 	getRuntime   func(context.Context, *runtimeapi.SandboxGetRuntimeRequest) (*runtimeapi.SandboxRuntimeInfo, error)
 	getOperation func(context.Context, *runtimeapi.SandboxOperationGetRequest) (*runtimeapi.OperationStatus, error)
@@ -79,6 +80,12 @@ func (f *fakeAdmin) Pause(ctx context.Context, req *runtimeapi.SandboxPauseReque
 		return &runtimeapi.SandboxPauseResponse{}, nil
 	}
 	return f.pause(ctx, req)
+}
+func (f *fakeAdmin) Resume(ctx context.Context, req *runtimeapi.SandboxResumeRequest, _ ...grpc.CallOption) (*runtimeapi.SandboxResumeResponse, error) {
+	if f.resume == nil {
+		return nil, status.Error(codes.Unimplemented, "resume not configured in test")
+	}
+	return f.resume(ctx, req)
 }
 func (f *fakeAdmin) Checkpoint(ctx context.Context, req *runtimeapi.SandboxCheckpointRequest, _ ...grpc.CallOption) (*runtimeapi.CheckpointResult, error) {
 	if f.checkpoint == nil {
@@ -144,7 +151,7 @@ func TestAdminPauseUsesNativeIDAndValidatesSucceededOperation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AdminPauseSandbox: %v", err)
 	}
-	if !result.SnapshotPersisted || result.VMResumed {
+	if result.SnapshotPersisted || result.VMResumed {
 		t.Fatalf("pause result mismatch: %+v", result)
 	}
 	if captured.GetNativeSandboxId() != nativeID || captured.GetOperationId() != "pause-op-1" || captured.GetTimeoutSeconds() != 2 {
