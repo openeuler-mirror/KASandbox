@@ -13,7 +13,7 @@ import (
 )
 
 func TestNativeCreateUnknownOutcomeRetriesSameOperation(t *testing.T) {
-	for _, code := range []codes.Code{codes.Unknown, codes.DeadlineExceeded} {
+	for _, code := range []codes.Code{codes.Unknown, codes.DeadlineExceeded, codes.Canceled, codes.Unavailable} {
 		t.Run(code.String(), func(t *testing.T) {
 			e, lifecycle, _, path := newRuntimeNetworkTestEngine(t)
 			defer e.Close()

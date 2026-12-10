@@ -68,8 +68,10 @@ func successfulDeleteOperation(req *runtimeapi.SandboxDeleteRequest) *runtimeapi
 
 type fakeAdmin struct {
 	pause        func(context.Context, *runtimeapi.SandboxPauseRequest) (*runtimeapi.SandboxPauseResponse, error)
+	resume       func(context.Context, *runtimeapi.SandboxResumeRequest) (*runtimeapi.SandboxResumeResponse, error)
 	checkpoint   func(context.Context, *runtimeapi.SandboxCheckpointRequest) (*runtimeapi.CheckpointResult, error)
 	getRuntime   func(context.Context, *runtimeapi.SandboxGetRuntimeRequest) (*runtimeapi.SandboxRuntimeInfo, error)
+	getOperation func(context.Context, *runtimeapi.SandboxOperationGetRequest) (*runtimeapi.OperationStatus, error)
 	capabilities func(context.Context, *emptypb.Empty) (*runtimeapi.SandboxCapabilities, error)
 }
 
@@ -78,6 +80,12 @@ func (f *fakeAdmin) Pause(ctx context.Context, req *runtimeapi.SandboxPauseReque
 		return &runtimeapi.SandboxPauseResponse{}, nil
 	}
 	return f.pause(ctx, req)
+}
+func (f *fakeAdmin) Resume(ctx context.Context, req *runtimeapi.SandboxResumeRequest, _ ...grpc.CallOption) (*runtimeapi.SandboxResumeResponse, error) {
+	if f.resume == nil {
+		return nil, status.Error(codes.Unimplemented, "resume not configured in test")
+	}
+	return f.resume(ctx, req)
 }
 func (f *fakeAdmin) Checkpoint(ctx context.Context, req *runtimeapi.SandboxCheckpointRequest, _ ...grpc.CallOption) (*runtimeapi.CheckpointResult, error) {
 	if f.checkpoint == nil {
@@ -99,6 +107,13 @@ func (f *fakeAdmin) Capabilities(ctx context.Context, req *emptypb.Empty, _ ...g
 		return &runtimeapi.SandboxCapabilities{}, nil
 	}
 	return f.capabilities(ctx, req)
+}
+
+func (f *fakeAdmin) GetOperation(ctx context.Context, req *runtimeapi.SandboxOperationGetRequest, _ ...grpc.CallOption) (*runtimeapi.OperationStatus, error) {
+	if f.getOperation == nil {
+		return nil, status.Error(codes.NotFound, "operation not found")
+	}
+	return f.getOperation(ctx, req)
 }
 
 func newTestEngine(t *testing.T, lifecycle lifecycleAPI, admin adminAPI) (*Engine, *core.JSONStateStore) {
@@ -136,7 +151,7 @@ func TestAdminPauseUsesNativeIDAndValidatesSucceededOperation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AdminPauseSandbox: %v", err)
 	}
-	if !result.SnapshotPersisted || result.VMResumed {
+	if result.SnapshotPersisted || result.VMResumed {
 		t.Fatalf("pause result mismatch: %+v", result)
 	}
 	if captured.GetNativeSandboxId() != nativeID || captured.GetOperationId() != "pause-op-1" || captured.GetTimeoutSeconds() != 2 {
@@ -373,8 +388,8 @@ func TestAdminLifecycleIsNotExposed(t *testing.T) {
 	}
 }
 
-func TestModuleDoesNotReconcile(t *testing.T) {
-	if (&Engine{}).Module().Reconciler != nil {
-		t.Fatal("unexpected active reconciler")
+func TestModuleReconcilesPendingCreates(t *testing.T) {
+	if (&Engine{}).Module().Reconciler == nil {
+		t.Fatal("pending create reconciler is missing")
 	}
 }

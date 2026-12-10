@@ -602,10 +602,26 @@ kubectl -n e2b logs -l app.kubernetes.io/name=e2b-webhook --since=5m --prefix |
 | CPU、内存、磁盘 | VM 使用模板规格，Kubernetes 按 Pod requests 调度。启用 AgentENV 准入后，Webhook 为唯一的逻辑容器补齐 CPU、内存，显式填写的值须与模板一致。未启用准入时，把 requests 和 limits 手动填为模板的 CPU、内存值。VM 磁盘大小由模板管理。 |
 | 镜像、命令、环境变量 | Pod 的 `image` 是逻辑容器占位。VM 的根文件系统、环境和启动命令来自模板。业务命令及其环境变量可由 SDK 传给 VM。 |
 | 多容器与 init container | 同一 Pod 的逻辑容器共享一台 VM。启用了 AgentENV 准入时，Pod 必须使用一个普通容器。需要独立运行环境时，使用多个 Pod。 |
-| 探针、日志、远程执行 | 业务就绪可用应用的 HTTP 健康端点。CRI `ExecSync` 不支持 `exec` 探针。业务日志、命令、文件和端口访问见第 9.1 节。 |
+| 探针、日志、远程执行 | 应用在 Pod IP 上提供健康端点时，使用 `httpGet` 或 `tcpSocket` 探针。AgentENV 的 CRI `ExecSync` 返回 `Unimplemented`，`startupProbe`、`readinessProbe` 和 `livenessProbe` 都不支持 `exec`。业务日志、命令、文件和端口访问见第 9.1 节。 |
 | 容量 | Kubernetes 按 Pod requests 调度 AgentENV Pod。这条路径绕过 E2B scheduler 的 Sandbox 数量限制。 |
 | 生命周期 | 更新 mux 和 Runtime 后，新建的 Kubernetes Sandbox 由 kubelet 管理。通过 Kubernetes 创建和删除 Pod。模板不配置实例 TTL，Admin Pause 和 HTTP timeout 会拒绝这类 Sandbox。Runtime 重启后，kubelet 可以根据 Pod 策略新建 Sandbox。业务应按新实例处理。 |
 | envd 鉴权 | 更新 mux 和 Runtime 后，经 kubelet 新建的 Sandbox 自动启用每个 Sandbox 独立的 envd token。Pod 仍只需填写模板注解。已有 Sandbox 在重建后使用该策略。 |
+
+AgentENV 的 Admin v2 能力如下。其他后端的能力以各自的用户指南为准。
+
+| 接口 | AgentENV 行为 |
+| --- | --- |
+| `GetSandboxRuntime` | 按当前 CRI Sandbox ID 查询，响应中包括原生 Sandbox ID 和 Pod 标识。 |
+| `PauseSandbox`、`CheckpointSandbox` | 支持符合对应接口前置条件的直连 Sandbox。kubelet 管理的实例拒绝 Admin Pause。 |
+| `AdminCreateSandbox`、`AdminUpdateSandbox`、`AdminListSandboxes`、`AdminDeleteSandbox`、`AdminListCachedBuilds` | 返回 `Unimplemented`。PodSandbox 的创建和删除走 CRI。 |
+| 恢复直连 Sandbox | 在原节点用相同的 CRI ID 和创建参数再次调用 `RunPodSandbox`。mux 发现原实例处于暂停状态时，调用 AgentENV Runtime 恢复同一实例。 |
+
+OpenFuyao 直连 CRI 创建时，在 PodSandbox 的 **labels** 中传入 `flux-sandbox.io/direct=true`。mux 配置 `-hide-sandbox-label flux-sandbox.io/direct=true` 后，kubelet 的普通列表看不到这些直连实例。OpenFuyao 可用相同的 label selector 查询。
+
+AgentENV 的 Admin Pause 保存原节点的暂停状态，并返回 `snapshotPersisted=false`。要恢复同一个 Sandbox，暂停后保留实例及 CRI 映射，直到恢复完成。执行 `StopPodSandbox` 或 `RemovePodSandbox` 会清理该实例的暂停状态。需要独立快照时，使用 `CheckpointSandbox`。
+| 流式 `Exec`、`Attach`、`PortForward`、`ReopenContainerLog` | 返回 `Unimplemented`。通过 SDK 或 AgentENV proxy 访问 VM。 |
+
+如果创建请求超时，使用原请求重试，mux 会继续使用已记录的创建操作 ID。启用 mux 的 `-orphan-reconcile-enabled` 并更新 Runtime 后，超过创建等待上限和 `-orphan-grace-period` 的未完成记录会参加对账。mux 按 Runtime 返回的原生实例 ID 确认归属后回收，已确认 Ready 的实例继续由其调用方管理。
 
 ## 9. 创建沙箱
 
@@ -858,5 +874,7 @@ bash cri-multiplex/agentenv-verify/run.sh --help
 | --- | --- | --- |
 | `spec.runtimeClassName` | 必填，值为 `agentenv` | Kubernetes 根据 RuntimeClass 选择 AgentENV handler |
 | `metadata.annotations["sandbox.cri/template"]` | 唯一必填的 AgentENV 业务注解 | 填写模板 ID 或别名，统一 Webhook 保留原值 |
+
+仅填写 `sandbox.cri/backend` 无法选中 AgentENV。模板可使用 ID 或别名，容器的 `TEMPLATE_NAME` 不参与 AgentENV 模板选择。启用统一 Webhook 后，它会保留原模板引用，写入内部注解 `aenv.dev/admitted-template`，并校验或补齐逻辑容器的 CPU 和内存。用户只需填写表中的字段。
 
 旧版的 Build、资源、网络和安全配置等 AgentENV 注解已退出创建参数。升级前先更新 Pod 模板。
