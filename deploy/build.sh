@@ -788,19 +788,18 @@ start_client() {
 }
 
 
-# 下载离线依赖。可选组件：all（默认）| harbor | docker | compose | nomad | consul | firecracker | openeuler
+# 下载离线依赖。可选组件：all（默认）| harbor | docker | compose | nomad | consul | openeuler
 # 与 --deploy 对称：./build.sh --download harbor 只拉 Harbor 离线包到 dep/
 download_packages() {
     local filter="${1:-all}"
     local pkg_dir="$DEP_DIR"
     # 架构相关变量映射
-    local docker_arch nomad_arch consul_arch fc_arch oe_arch harbor_pkg
+    local docker_arch nomad_arch consul_arch oe_arch harbor_pkg
     case "$ARCH" in
         x86_64)
             docker_arch="x86_64"
             nomad_arch="amd64"
             consul_arch="amd64"
-            fc_arch="x86_64"
             oe_arch="x86_64"
             harbor_pkg="harbor-offline-installer-v2.13.0.tgz"
             ;;
@@ -808,7 +807,6 @@ download_packages() {
             docker_arch="aarch64"
             nomad_arch="arm64"
             consul_arch="arm64"
-            fc_arch="aarch64"
             oe_arch="aarch64"
             harbor_pkg="harbor-offline-installer-aarch64-v2.13.0.tgz"
             ;;
@@ -818,9 +816,12 @@ download_packages() {
     esac
 
     case "$filter" in
-        all|harbor|docker|compose|nomad|consul|firecracker|openeuler) ;;
+        all|harbor|docker|compose|nomad|consul|openeuler) ;;
+        firecracker)
+            error "Firecracker 由 e2b-infra 包安装到 /fc-versions，无需下载"
+            ;;
         *)
-            error "未知 --download 组件: $filter（支持: all harbor docker compose nomad consul firecracker openeuler）"
+            error "未知 --download 组件: $filter（支持: all harbor docker compose nomad consul openeuler）"
             ;;
     esac
 
@@ -847,7 +848,6 @@ download_packages() {
         "${gh_proxy}/https://github.com/docker/compose/releases/download/v2.40.2/docker-compose-linux-${docker_arch}|docker-compose-linux-${docker_arch}|compose"
         "https://releases.hashicorp.com/nomad/1.10.4/nomad_1.10.4_linux_${nomad_arch}.zip|nomad_1.10.4_linux_${nomad_arch}.zip|nomad"
         "https://releases.hashicorp.com/consul/1.21.4/consul_1.21.4_linux_${consul_arch}.zip|consul_1.21.4_linux_${consul_arch}.zip|consul"
-        "${gh_proxy}/https://github.com/firecracker-microvm/firecracker/releases/download/v1.13.1/firecracker-v1.13.1-${fc_arch}.tgz|firecracker-v1.13.1-${fc_arch}.tgz|firecracker"
         "https://dl-cdn.openeuler.openatom.cn/openEuler-24.03-LTS-SP3/docker_img/${oe_arch}/openEuler-docker.${oe_arch}.tar.xz|openEuler-docker.${oe_arch}.tar.xz|openeuler"
         "${harbor_url}/${harbor_pkg}|${harbor_pkg}|harbor"
     )
@@ -1948,7 +1948,7 @@ show_help() {
     echo -e "  $0 [选项]"
     echo ""
     echo -e "${YELLOW}核心选项:${NC}"
-    echo -e "  ${GREEN}--download${NC} [组件] 下载离线依赖到 dep/（默认 all；可: harbor docker compose nomad consul firecracker openeuler）"
+    echo -e "  ${GREEN}--download${NC} [组件] 下载离线依赖到 dep/（默认 all；可: harbor docker compose nomad consul openeuler）"
     echo -e "  ${GREEN}--install${NC}       安装 Consul, Nomad, DNS 引导及环境初始化"
     echo -e "  ${GREEN}--install-client${NC}  安装客户端组件"
     echo -e "  ${GREEN}--uninstall${NC}     卸载所有组件"
