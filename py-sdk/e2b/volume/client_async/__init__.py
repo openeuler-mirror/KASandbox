@@ -13,7 +13,7 @@ from e2b.volume.connection_config import VolumeConnectionConfig
 logger = logging.getLogger(__name__)
 
 limits = Limits(
-    max_keepalive_connections=int(os.getenv("E2B_MAX_KEEPALIVE_CONNECTIONS", "20")),
+    max_keepalive_connections=int(os.getenv("E2B_MAX_KEEPALIVE_CONNECTIONS", "200")),
     max_connections=int(os.getenv("E2B_MAX_CONNECTIONS", "2000")),
     keepalive_expiry=int(os.getenv("E2B_KEEPALIVE_EXPIRY", "300")),
 )

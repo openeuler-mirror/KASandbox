@@ -127,12 +127,14 @@ func (u *Userfaultfd) Serve(
 	ctx context.Context,
 	fdExit *fdexit.FdExit,
 ) error {
+	defer func() { _ = u.wg.Wait() }()
+
 	pollFds := []unix.PollFd{
 		{Fd: int32(u.fd), Events: unix.POLLIN},
 		{Fd: fdExit.Reader(), Events: unix.POLLIN},
 	}
 
-	eagainCounter := newCounterReporter(u.logger, "uffd: eagain during fd read (accumulated)")
+	eagainCounter := newCounterReporter(u.logger, "uffd: eagain with no pagefaults (accumulated)")
 	defer eagainCounter.Close(ctx)
 
 	noDataCounter := newCounterReporter(u.logger, "uffd: no data in fd (accumulated)")
@@ -150,7 +152,6 @@ func (u *Userfaultfd) Serve(
 		unix.POLLNVAL: "POLLNVAL",
 	}
 
-outerLoop:
 	for {
 		if _, err := unix.Poll(
 			pollFds,
@@ -218,6 +219,7 @@ outerLoop:
 
 		buf := make([]byte, unsafe.Sizeof(UffdMsg{}))
 
+		var pagefaults []*UffdPagefault
 		for {
 			_, err := syscall.Read(int(u.fd), buf)
 			if err == syscall.EINTR {
@@ -226,88 +228,91 @@ outerLoop:
 				continue
 			}
 
-			if err == nil {
-				// There is no error so we can proceed.
-
-				eagainCounter.Log(ctx)
-				noDataCounter.Log(ctx)
-
+			if err == syscall.EAGAIN {
 				break
 			}
 
-			if err == syscall.EAGAIN {
-				eagainCounter.Increase("EAGAIN")
+			if err != nil {
+				u.logger.Error(ctx, "uffd: read error", zap.Error(err))
 
-				// Continue polling the fd.
-				continue outerLoop
+				return fmt.Errorf("failed to read: %w", err)
 			}
 
-			u.logger.Error(ctx, "uffd: read error", zap.Error(err))
+			msg := *(*UffdMsg)(unsafe.Pointer(&buf[0]))
 
-			return fmt.Errorf("failed to read: %w", err)
-		}
+			if msgEvent := getMsgEvent(&msg); msgEvent != UFFD_EVENT_PAGEFAULT {
+				u.logger.Error(ctx, "UFFD serve unexpected event type", zap.Any("event_type", msgEvent))
 
-		msg := *(*UffdMsg)(unsafe.Pointer(&buf[0]))
-
-		if msgEvent := getMsgEvent(&msg); msgEvent != UFFD_EVENT_PAGEFAULT {
-			u.logger.Error(ctx, "UFFD serve unexpected event type", zap.Any("event_type", msgEvent))
-
-			return ErrUnexpectedEventType
-		}
-
-		arg := getMsgArg(&msg)
-		pagefault := (*(*UffdPagefault)(unsafe.Pointer(&arg[0])))
-		flags := pagefault.flags
-
-		addr := getPagefaultAddress(&pagefault)
-
-		offset, regionPageSize, err := u.ma.GetOffset(addr)
-		if err != nil {
-			u.logger.Error(ctx, "UFFD serve get mapping error", zap.Error(err))
-
-			return fmt.Errorf("failed to map: %w", err)
-		}
-
-		// The kernel requires UFFDIO_COPY to operate on a full host page. Page
-		// fault addresses are usually already host-page aligned, but align
-		// defensively (e.g. if UFFD_FEATURE_EXACT_ADDRESS is negotiated) and
-		// recompute the memfile offset for the aligned address.
-		copySize := uffdCopySize(regionPageSize)
-		if aligned := addr &^ (copySize - 1); aligned != addr {
-			alignedOffset, _, mapErr := u.ma.GetOffset(aligned)
-			if mapErr != nil {
-				u.logger.Error(ctx, "UFFD serve get mapping error", zap.Error(mapErr))
-
-				return fmt.Errorf("failed to map: %w", mapErr)
+				return ErrUnexpectedEventType
 			}
 
-			addr = aligned
-			offset = alignedOffset
+			arg := getMsgArg(&msg)
+			pagefault := *(*UffdPagefault)(unsafe.Pointer(&arg[0]))
+			pagefaults = append(pagefaults, &pagefault)
 		}
 
-		// Handle write to missing page (WRITE flag)
-		// If the event has WRITE flag, it was a write to a missing page.
-		// For the write to be executed, we first need to copy the page from the source to the guest memory.
-		if flags&UFFD_PAGEFAULT_FLAG_WRITE != 0 {
-			u.wg.Go(func() error {
-				return u.faultPage(ctx, addr, offset, copySize, u.src, fdExit.SignalExit, block.Write)
-			})
+		if len(pagefaults) == 0 {
+			eagainCounter.Increase("EMPTY_DRAIN")
 
 			continue
 		}
 
-		// Handle read to missing page ("MISSING" flag)
-		// If the event has no flags, it was a read to a missing page and we need to copy the page from the source to the guest memory.
-		if flags == 0 {
-			u.wg.Go(func() error {
-				return u.faultPage(ctx, addr, offset, copySize, u.src, fdExit.SignalExit, block.Read)
-			})
+		eagainCounter.Log(ctx)
+		noDataCounter.Log(ctx)
 
-			continue
+		for _, pagefault := range pagefaults {
+			flags := pagefault.flags
+
+			addr := getPagefaultAddress(pagefault)
+
+			offset, regionPageSize, err := u.ma.GetOffset(addr)
+			if err != nil {
+				u.logger.Error(ctx, "UFFD serve get mapping error", zap.Error(err))
+
+				return fmt.Errorf("failed to map: %w", err)
+			}
+
+			// The kernel requires UFFDIO_COPY to operate on a full host page. Page
+			// fault addresses are usually already host-page aligned, but align
+			// defensively (e.g. if UFFD_FEATURE_EXACT_ADDRESS is negotiated) and
+			// recompute the memfile offset for the aligned address.
+			copySize := uffdCopySize(regionPageSize)
+			if aligned := addr &^ (copySize - 1); aligned != addr {
+				alignedOffset, _, mapErr := u.ma.GetOffset(aligned)
+				if mapErr != nil {
+					u.logger.Error(ctx, "UFFD serve get mapping error", zap.Error(mapErr))
+
+					return fmt.Errorf("failed to map: %w", mapErr)
+				}
+
+				addr = aligned
+				offset = alignedOffset
+			}
+
+			// Handle write to missing page (WRITE flag)
+			// If the event has WRITE flag, it was a write to a missing page.
+			// For the write to be executed, we first need to copy the page from the source to the guest memory.
+			if flags&UFFD_PAGEFAULT_FLAG_WRITE != 0 {
+				u.wg.Go(func() error {
+					return u.faultPage(ctx, addr, offset, copySize, u.src, fdExit.SignalExit, block.Write)
+				})
+
+				continue
+			}
+
+			// Handle read to missing page ("MISSING" flag)
+			// If the event has no flags, it was a read to a missing page and we need to copy the page from the source to the guest memory.
+			if flags == 0 {
+				u.wg.Go(func() error {
+					return u.faultPage(ctx, addr, offset, copySize, u.src, fdExit.SignalExit, block.Read)
+				})
+
+				continue
+			}
+
+			// MINOR and WP flags are not expected as we don't register the uffd with these flags.
+			return fmt.Errorf("unexpected event type: %d, closing uffd", flags)
 		}
-
-		// MINOR and WP flags are not expected as we don't register the uffd with these flags.
-		return fmt.Errorf("unexpected event type: %d, closing uffd", flags)
 	}
 }
 
