@@ -1618,8 +1618,9 @@ start() {
         bash "$E2B_DIR/deploy.sh" || error "执行部署脚本失败"
         # edge 关闭时 3002 无监听，不能劫持 80；-C 先查保证重复执行不累积规则
         if [ "$ENABLE_EDGE" = "true" ]; then
-            iptables -t nat -C PREROUTING -p tcp --dport 80 -j REDIRECT --to-port 3002 2>/dev/null \
-                || iptables -t nat -A PREROUTING -p tcp --dport 80 -j REDIRECT --to-port 3002 \
+            # Only requests to this host: without -d the rule also sends the sandboxes' outbound HTTP to client-proxy.
+            iptables -t nat -C PREROUTING -p tcp -d "$SERVER_IP" --dport 80 -j REDIRECT --to-port 3002 2>/dev/null \
+                || iptables -t nat -A PREROUTING -p tcp -d "$SERVER_IP" --dport 80 -j REDIRECT --to-port 3002 \
                 || error "配置 80→3002 PREROUTING 重定向失败"
             iptables -t nat -C OUTPUT -p tcp -d 127.0.0.1 --dport 80 -j REDIRECT --to-port 3002 2>/dev/null \
                 || iptables -t nat -A OUTPUT -p tcp -d 127.0.0.1 --dport 80 -j REDIRECT --to-port 3002 \
