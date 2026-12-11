@@ -198,7 +198,7 @@ func TestColdCreateWaitsForStateFlush(t *testing.T) {
 	}
 }
 
-func TestColdCreatePersistFailureDestroysSandbox(t *testing.T) {
+func TestColdCreateReturnsWhenPersistFails(t *testing.T) {
 	store, err := engine.NewJSONStateStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -217,22 +217,23 @@ func TestColdCreatePersistFailureDestroysSandbox(t *testing.T) {
 	attachStubEnvd(t, eng)
 	t.Cleanup(func() { _ = eng.Close() })
 
-	_, err = eng.RunPodSandbox(context.Background(), podRequest())
-	if err == nil {
-		t.Fatal("expected create to fail when persist fails")
+	if _, err = eng.RunPodSandbox(context.Background(), podRequest()); err != nil {
+		t.Fatalf("create: %v", err)
 	}
-	if len(fake.destroys) == 0 || fake.destroys[0].id != "sbx-1" {
-		t.Fatalf("expected cubelet destroy after persist fail, got %+v", fake.destroys)
+	if len(fake.destroys) != 0 {
+		t.Fatalf("persist failure must not destroy the sandbox, got %+v", fake.destroys)
 	}
-	if _, ok := eng.get("uid-1"); ok {
-		t.Fatal("local record should be cleared after persist fail")
+	if _, ok := eng.get("uid-1"); !ok {
+		t.Fatal("in-memory record should remain when the index write fails")
 	}
 }
 
 func TestColdCreateStatusAndIdempotentRerun(t *testing.T) {
 	fake := &fakeClient{}
 	eng := newTestEngine(t, fake)
-	resp, err := eng.RunPodSandbox(context.Background(), podRequest())
+	req := podRequest()
+	req.Config.Annotations[annCreateTimeEnvVars] = `{"PATH":"/usr/bin"}`
+	resp, err := eng.RunPodSandbox(context.Background(), req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -246,7 +247,7 @@ func TestColdCreateStatusAndIdempotentRerun(t *testing.T) {
 	if st.Status.Network.GetIp() != "10.1.0.2" || st.Status.State != runtime.PodSandboxState_SANDBOX_READY {
 		t.Fatalf("status = %+v", st.Status)
 	}
-	if _, err := eng.RunPodSandbox(context.Background(), podRequest()); err != nil {
+	if _, err := eng.RunPodSandbox(context.Background(), req); err != nil {
 		t.Fatal(err)
 	}
 	if len(fake.creates) != 1 {
@@ -255,6 +256,9 @@ func TestColdCreateStatusAndIdempotentRerun(t *testing.T) {
 	cold := fake.creates[0].Cold
 	if cold == nil || cold.TemplateID != "tpl-base" || cold.CPU != "2" || cold.Memory != "2048Mi" || cold.DiskLimit != defaultDiskLimit {
 		t.Fatalf("cold spec = %+v", cold)
+	}
+	if cold.CreateTimeEnvVars != `{"PATH":"/usr/bin"}` {
+		t.Fatalf("create_time_env_vars = %q", cold.CreateTimeEnvVars)
 	}
 }
 

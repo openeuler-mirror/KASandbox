@@ -173,6 +173,8 @@ func (e *Engine) ExecSync(ctx context.Context, req *runtime.ExecSyncRequest) (*r
 	// Align with the CubeSandbox SDK / direct path: run the command through
 	// guest envd (SandboxIP:49983), which returns stdout/stderr/exit code.
 	// CubeboxMgr.Exec only returns Ret and is not used here.
+	// Empty token omits X-Access-Token (native / unlocked envd). A token set
+	// via cube.dev/envd-access-token is sent as X-Access-Token.
 	result, err := e.execViaEnvd(ctx, pod.SandboxIP, pod.EnvdAccessToken, req.GetCmd(), req.GetTimeout())
 	if err != nil {
 		return nil, err

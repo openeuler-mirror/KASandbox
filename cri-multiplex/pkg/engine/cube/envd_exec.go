@@ -3,10 +3,8 @@ package cube
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
 	"encoding/base64"
 	"encoding/binary"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -103,7 +101,10 @@ func (e *Engine) envdClient() *http.Client {
 	return e.envdHTTP
 }
 
-func resolveEnvdAccessToken(annotations map[string]string, existing string) string {
+// explicitEnvdAccessToken returns a caller-supplied token only. It never
+// generates one: native Cubelet create leaves envd unlocked unless the
+// annotation is set (see #69 vs aligning with CubeMaster).
+func explicitEnvdAccessToken(annotations map[string]string, existing string) string {
 	if existing = strings.TrimSpace(existing); existing != "" {
 		return existing
 	}
@@ -112,28 +113,17 @@ func resolveEnvdAccessToken(annotations map[string]string, existing string) stri
 			return tok
 		}
 	}
-	return newEnvdAccessToken()
+	return ""
 }
 
-func newEnvdAccessToken() string {
-	b := make([]byte, 16)
-	if _, err := rand.Read(b); err != nil {
-		// Extremely unlikely; fall back to time-derived bytes so create can proceed.
-		return hex.EncodeToString([]byte(fmt.Sprintf("%d", time.Now().UnixNano())))
-	}
-	return hex.EncodeToString(b)
-}
-
-// ensureEnvdAccessToken POSTs /init until envd accepts the token (Cube has no
-// MMDS; first-time setup is allowed when guest token is unset).
-func (e *Engine) ensureEnvdAccessToken(ctx context.Context, sandboxIP, accessToken string) error {
+// postEnvdInit POSTs guest envd /init. A non-empty accessToken installs that
+// token. An empty token still sends timestamp so resume can correct guest
+// clock drift after a long pause (TLS / logs). Cube has no MMDS.
+func (e *Engine) postEnvdInit(ctx context.Context, sandboxIP, accessToken string) error {
 	ip := strings.TrimSpace(sandboxIP)
 	token := strings.TrimSpace(accessToken)
 	if ip == "" {
 		return status.Error(codes.FailedPrecondition, "sandbox has no IP for envd init")
-	}
-	if token == "" {
-		return status.Error(codes.InvalidArgument, "envd access token is empty")
 	}
 
 	timeout := e.cfg.Timeout
@@ -143,10 +133,13 @@ func (e *Engine) ensureEnvdAccessToken(ctx context.Context, sandboxIP, accessTok
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	body, err := json.Marshal(map[string]any{
-		"accessToken": token,
-		"timestamp":   time.Now().UTC().Format(time.RFC3339Nano),
-	})
+	payload := map[string]any{
+		"timestamp": time.Now().UTC().Format(time.RFC3339Nano),
+	}
+	if token != "" {
+		payload["accessToken"] = token
+	}
+	body, err := json.Marshal(payload)
 	if err != nil {
 		return status.Errorf(codes.Internal, "marshal envd init: %v", err)
 	}
@@ -160,8 +153,10 @@ func (e *Engine) ensureEnvdAccessToken(ctx context.Context, sandboxIP, accessTok
 			return status.Errorf(codes.Internal, "create envd init request: %v", err)
 		}
 		req.Header.Set("Content-Type", "application/json")
-		// Resume / retry: already-authorized envd accepts the same token on /init.
-		req.Header.Set(envdAccessTokenHeader, token)
+		if token != "" {
+			// Resume / retry: already-authorized envd accepts the same token on /init.
+			req.Header.Set(envdAccessTokenHeader, token)
+		}
 
 		resp, err := client.Do(req)
 		if err == nil {

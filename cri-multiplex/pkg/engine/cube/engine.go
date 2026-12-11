@@ -41,6 +41,9 @@ const (
 	annSnapshotAttachedAt    = "cube.master.runtime.snapshot.attached_at"
 	annDeleteTombstone       = "cube.pause.delete_tombstone"
 	annEnvdAccessToken       = "cube.dev/envd-access-token"
+	// Cubelet posts /init itself when this annotation is set. The body is env
+	// vars, not an access token. Native CubeMaster uses the same key.
+	annCreateTimeEnvVars = "cube.master.internal.create_time_env_vars"
 
 	podRunning = "running"
 	podPaused  = "paused"
@@ -100,9 +103,11 @@ type Engine struct {
 	hideLabelKey   string
 	hideLabelValue string
 
-	// Background persist coalesces whole-map snapshots. Create/Resume wait for
-	// durability (KASandbox #71); Pause/Destroy/Close also wait. Other updates
-	// may schedule without waiting.
+	// Background persist coalesces whole-map snapshots. Create, Resume, Pause,
+	// Destroy, and Close wait for that flush. Resume and Pause still fail the
+	// RPC when the flush fails. Create logs the flush error and returns success,
+	// matching the E2B engine: the record is in memory, and a disk error does
+	// not tear down the sandbox.
 	persistMu    sync.Mutex
 	persistCond  *sync.Cond
 	persistDirty bool
@@ -303,9 +308,9 @@ func (e *Engine) RunPodSandbox(ctx context.Context, req *runtime.RunPodSandboxRe
 
 	switch {
 	case pod != nil && pod.State == podRunning:
-		if strings.TrimSpace(pod.EnvdAccessToken) == "" && strings.TrimSpace(pod.SandboxIP) != "" {
-			token := resolveEnvdAccessToken(req.GetConfig().GetAnnotations(), "")
-			if err := e.ensureEnvdAccessToken(ctx, pod.SandboxIP, token); err != nil {
+		if token := explicitEnvdAccessToken(req.GetConfig().GetAnnotations(), pod.EnvdAccessToken); token != "" &&
+			strings.TrimSpace(pod.EnvdAccessToken) == "" && strings.TrimSpace(pod.SandboxIP) != "" {
+			if err := e.postEnvdInit(ctx, pod.SandboxIP, token); err != nil {
 				return nil, err
 			}
 			pod.EnvdAccessToken = token
@@ -348,10 +353,15 @@ func (e *Engine) coldCreate(ctx context.Context, req *runtime.RunPodSandboxReque
 		}
 		return nil, status.Error(codes.Internal, "cubelet create returned empty sandbox id or ip")
 	}
-	token := resolveEnvdAccessToken(req.GetConfig().GetAnnotations(), "")
-	if err := e.ensureEnvdAccessToken(ctx, result.SandboxIP, token); err != nil {
-		_ = e.client.Destroy(ctx, result.SandboxID, nil)
-		return nil, err
+	// Default matches native Cubelet: no access-token /init. Env-var /init,
+	// when requested via create_time_env_vars, happens inside cubelet.Create.
+	// An explicit cube.dev/envd-access-token still installs the token (#69).
+	token := explicitEnvdAccessToken(req.GetConfig().GetAnnotations(), "")
+	if token != "" {
+		if err := e.postEnvdInit(ctx, result.SandboxIP, token); err != nil {
+			_ = e.client.Destroy(ctx, result.SandboxID, nil)
+			return nil, err
+		}
 	}
 	buildStart := time.Now()
 	now := time.Now()
@@ -376,11 +386,12 @@ func (e *Engine) coldCreate(ctx context.Context, req *runtime.RunPodSandboxReque
 		CreatedAt:       now,
 	}
 	buildMs := time.Since(buildStart).Milliseconds()
+	// Same policy as E2B persistPodState: the index write finishes before the
+	// RPC returns. A write error is a warning. The in-memory record stays, and
+	// the cubelet VM is not destroyed.
 	commitStart := time.Now()
 	if err := e.commitSync(pod); err != nil {
-		_ = e.client.Destroy(ctx, result.SandboxID, destroyAnnotations(podRunning))
-		_ = e.forget(id)
-		return nil, status.Errorf(codes.Internal, "persist cube sandbox state: %v", err)
+		log.Printf("[CubeEngine] WARNING: persist cube sandbox state cri=%s: %v", id, err)
 	}
 	commitMs := time.Since(commitStart).Milliseconds()
 	totalMs := time.Since(totalStart).Milliseconds()
@@ -412,9 +423,14 @@ func (e *Engine) resume(ctx context.Context, pod *CubePodState) (*runtime.RunPod
 	if result.SandboxIP == "" {
 		return nil, status.Error(codes.Internal, "cubelet resume returned empty sandbox ip")
 	}
-	token := resolveEnvdAccessToken(pod.Annotations, pod.EnvdAccessToken)
-	if err := e.ensureEnvdAccessToken(ctx, result.SandboxIP, token); err != nil {
-		return nil, err
+	token := explicitEnvdAccessToken(pod.Annotations, pod.EnvdAccessToken)
+	// Always POST /init on resume: with a token when the caller set one, or
+	// timestamp-only so guest clock can catch up after the pause.
+	if err := e.postEnvdInit(ctx, result.SandboxIP, token); err != nil {
+		if token != "" {
+			return nil, err
+		}
+		log.Printf("[CubeEngine] WARNING: resume envd clock sync cri=%s: %v", pod.CRISandboxID, err)
 	}
 	pod.State = podRunning
 	pod.ParkedAt = time.Time{}
@@ -665,14 +681,15 @@ func coldSpecFromAnnotations(annotations map[string]string) (coldSpec, error) {
 		}
 	}
 	spec := coldSpec{
-		TemplateID:   templateID,
-		CPU:          cpu,
-		Memory:       mem,
-		DiskLimit:    disk,
-		Container:    strings.TrimSpace(annotations[annContainer]),
-		VolumeName:   strings.TrimSpace(annotations[annVolumeName]),
-		Image:        strings.TrimSpace(annotations[annImage]),
-		StorageMedia: strings.TrimSpace(annotations[annStorageMedia]),
+		TemplateID:        templateID,
+		CPU:               cpu,
+		Memory:            mem,
+		DiskLimit:         disk,
+		Container:         strings.TrimSpace(annotations[annContainer]),
+		VolumeName:        strings.TrimSpace(annotations[annVolumeName]),
+		Image:             strings.TrimSpace(annotations[annImage]),
+		StorageMedia:      strings.TrimSpace(annotations[annStorageMedia]),
+		CreateTimeEnvVars: strings.TrimSpace(annotations[annCreateTimeEnvVars]),
 	}
 	for k, v := range annotations {
 		if strings.HasPrefix(k, "cube.master.rootfs.") || k == "cube.master.template.spec_fingerprint" {
@@ -789,8 +806,9 @@ func (e *Engine) commit(pod CubePodState) error {
 	return nil
 }
 
-// commitSync is commit + wait for the coalesced persist worker. Create/Resume
-// and Pause use this so a successful RPC implies durable local state (#71).
+// commitSync is commit + wait for the coalesced persist worker. Resume and
+// Pause fail the RPC when this returns an error so the snap id is durable.
+// Create waits too, then treats a flush error as a warning.
 func (e *Engine) commitSync(pod CubePodState) error {
 	cp := clonePod(pod)
 	e.mu.Lock()

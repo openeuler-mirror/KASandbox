@@ -35,6 +35,7 @@ func TestExecSyncViaEnvd(t *testing.T) {
 	var gotAuth string
 	var gotAccessToken string
 	var gotInitToken string
+	var gotInitTimestamp string
 	var gotBody []byte
 	var tokenSet bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -42,9 +43,11 @@ func TestExecSyncViaEnvd(t *testing.T) {
 		case r.Method == http.MethodPost && r.URL.Path == "/init":
 			var body struct {
 				AccessToken string `json:"accessToken"`
+				Timestamp   string `json:"timestamp"`
 			}
 			_ = json.NewDecoder(r.Body).Decode(&body)
 			gotInitToken = body.AccessToken
+			gotInitTimestamp = body.Timestamp
 			tokenSet = body.AccessToken != ""
 			w.WriteHeader(http.StatusNoContent)
 			return
@@ -82,11 +85,11 @@ func TestExecSyncViaEnvd(t *testing.T) {
 		t.Fatal(err)
 	}
 	pod, ok := eng.get("uid-1")
-	if !ok || pod.EnvdAccessToken != wantToken {
-		t.Fatalf("stored token = %q ok=%v", pod.EnvdAccessToken, ok)
+	if !ok || pod.EnvdAccessToken != wantToken || gotInitToken != wantToken {
+		t.Fatalf("explicit token create stored=%q init=%q ok=%v", pod.EnvdAccessToken, gotInitToken, ok)
 	}
-	if gotInitToken != wantToken {
-		t.Fatalf("init token = %q, want %q", gotInitToken, wantToken)
+	if gotInitTimestamp == "" {
+		t.Fatal("expected timestamp on /init")
 	}
 
 	created, err := eng.CreateContainer(context.Background(), &runtime.CreateContainerRequest{
@@ -136,13 +139,135 @@ func TestExecSyncViaEnvd(t *testing.T) {
 	}
 }
 
+func TestExecSyncNativeCreateOmitsToken(t *testing.T) {
+	var gotInitToken string
+	var gotAccessToken string
+	var initCalls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/init":
+			initCalls++
+			var body struct {
+				AccessToken string `json:"accessToken"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			gotInitToken = body.AccessToken
+			w.WriteHeader(http.StatusNoContent)
+			return
+		case r.URL.Path == "/process.Process/Start":
+			gotAccessToken = r.Header.Get(envdAccessTokenHeader)
+			w.Header().Set("Content-Type", envdConnectContentType)
+			stdout := base64.StdEncoding.EncodeToString([]byte("ok\n"))
+			_, _ = w.Write(connectEnvelope(0, `{"event":{"data":{"stdout":"`+stdout+`"}}}`))
+			_, _ = w.Write(connectEnvelope(0, `{"event":{"end":{"exitCode":0,"exited":true,"status":"exit status 0"}}}`))
+			_, _ = w.Write(connectEnvelope(envdConnectEndStream, `{}`))
+			return
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	eng := newTestEngine(t, &fakeClient{})
+	eng.envdHTTP = &http.Client{Transport: rewriteHostTransport{
+		base: srv.Client().Transport,
+		host: strings.TrimPrefix(srv.URL, "http://"),
+	}}
+	if _, err := eng.RunPodSandbox(context.Background(), podRequest()); err != nil {
+		t.Fatal(err)
+	}
+	pod, ok := eng.get("uid-1")
+	if !ok || pod.EnvdAccessToken != "" || initCalls != 0 || gotInitToken != "" {
+		t.Fatalf("native create token=%q initCalls=%d initToken=%q ok=%v", pod.EnvdAccessToken, initCalls, gotInitToken, ok)
+	}
+
+	created, err := eng.CreateContainer(context.Background(), &runtime.CreateContainerRequest{
+		PodSandboxId: "uid-1",
+		Config:       &runtime.ContainerConfig{Metadata: &runtime.ContainerMetadata{Name: "app"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.StartContainer(context.Background(), &runtime.StartContainerRequest{ContainerId: created.ContainerId}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.ExecSync(context.Background(), &runtime.ExecSyncRequest{
+		ContainerId: created.ContainerId,
+		Cmd:         []string{"true"},
+		Timeout:     2,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if gotAccessToken != "" {
+		t.Fatalf("X-Access-Token = %q, want empty", gotAccessToken)
+	}
+}
+
+func TestResumePostsTimestampWithoutToken(t *testing.T) {
+	var mu sync.Mutex
+	var inits []struct {
+		token string
+		ts    string
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/init" {
+			var body struct {
+				AccessToken string `json:"accessToken"`
+				Timestamp   string `json:"timestamp"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			inits = append(inits, struct {
+				token string
+				ts    string
+			}{body.AccessToken, body.Timestamp})
+			mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	fake := &fakeClient{}
+	eng := newTestEngine(t, fake)
+	eng.envdHTTP = &http.Client{Transport: rewriteHostTransport{
+		base: srv.Client().Transport,
+		host: strings.TrimPrefix(srv.URL, "http://"),
+	}}
+	if _, err := eng.RunPodSandbox(context.Background(), podRequest()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.Pause(context.Background(), "uid-1"); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	inits = nil
+	mu.Unlock()
+
+	if _, err := eng.RunPodSandbox(context.Background(), podRequest()); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(inits) != 1 {
+		t.Fatalf("resume /init count = %d, want 1", len(inits))
+	}
+	if inits[0].token != "" {
+		t.Fatalf("resume accessToken = %q, want empty", inits[0].token)
+	}
+	if inits[0].ts == "" {
+		t.Fatal("resume /init missing timestamp")
+	}
+}
+
 func TestEnvdRejectsExecWithoutToken(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost && r.URL.Path == "/init" {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
-		if r.Header.Get(envdAccessTokenHeader) == "" {
+		if r.Header.Get(envdAccessTokenHeader) == "" || r.Header.Get(envdAccessTokenHeader) == "rejected-token" {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
@@ -158,10 +283,10 @@ func TestEnvdRejectsExecWithoutToken(t *testing.T) {
 	if _, err := eng.RunPodSandbox(context.Background(), podRequest()); err != nil {
 		t.Fatal(err)
 	}
-	// Clear stored token so ExecSync omits X-Access-Token.
+	// Token is already installed, and envd rejects it.
 	eng.mu.Lock()
 	p := eng.pods["uid-1"]
-	p.EnvdAccessToken = ""
+	p.EnvdAccessToken = "rejected-token"
 	p.ContainerID = "uid-1-c"
 	p.ContainerState = ctrRunning
 	eng.mu.Unlock()
