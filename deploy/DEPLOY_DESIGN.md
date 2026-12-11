@@ -617,6 +617,8 @@ kubectl get svc ingress-nginx-controller -n ingress-nginx -o jsonpath='{.spec.cl
 ```bash
 # HTTP 80 → 3002 重定向（本地访问）
 iptables -t nat -A OUTPUT -p tcp -d 127.0.0.1 --dport 80 -j REDIRECT --to-port 3002
+# HTTP 80 → 3002 重定向（外部访问本机）：只限定发往 SERVER_IP 的请求，不能劫持沙箱访问外网的 HTTP
+iptables -t nat -A PREROUTING -p tcp -d <SERVER_IP> --dport 80 -j REDIRECT --to-port 3002
 ```
 
 ### 9.3 端口映射
