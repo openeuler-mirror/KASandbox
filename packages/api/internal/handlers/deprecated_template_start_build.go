@@ -169,6 +169,14 @@ func (a *APIStore) PostTemplatesTemplateIDBuildsBuildID(c *gin.Context, template
 		return
 	}
 
+	vmmType, err := resolveTemplateBuildVMMType(c.GetHeader(templateVMMTypeHeader), a.config.DefaultVMMType, false)
+	if err != nil {
+		a.sendAPIStoreError(c, http.StatusBadRequest, err.Error())
+		telemetry.ReportErrorByCode(ctx, http.StatusBadRequest, "error when parsing vmm type header", err, telemetry.WithTemplateID(templateID))
+
+		return
+	}
+
 	builderNode, err := a.templateManager.GetAvailableBuildClient(ctx, apiutils.WithClusterFallback(team.ClusterID))
 	if err != nil {
 		a.sendAPIStoreError(c, http.StatusServiceUnavailable, "Error when getting available build client")
@@ -222,6 +230,7 @@ func (a *APIStore) PostTemplatesTemplateIDBuildsBuildID(c *gin.Context, template
 		apiutils.WithClusterFallback(team.ClusterID),
 		builderNode.NodeID,
 		templates.TemplateV1Version,
+		vmmType,
 	)
 
 	a.posthog.CreateAnalyticsUserEvent(ctx, userID.String(), team.ID.String(), "built environment", posthog.NewProperties().

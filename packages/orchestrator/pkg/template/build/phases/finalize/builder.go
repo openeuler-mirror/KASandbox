@@ -119,6 +119,9 @@ func (ppb *PostProcessingBuilder) Layer(
 		BuildID:            ppb.Template.BuildID,
 		KernelVersion:      ppb.Config.KernelVersion,
 		FirecrackerVersion: ppb.Config.FirecrackerVersion,
+
+		VMMType:           ppb.Config.VMMType,
+		StratoVirtVersion: ppb.Config.StratoVirtVersion,
 	}
 
 	// Stamped from the same config as the kernel version above, because it describes
@@ -180,6 +183,7 @@ func (ppb *PostProcessingBuilder) Build(
 
 	// Configure sandbox for final layer
 	sbxConfig := sandbox.NewConfig(sandbox.Config{
+		VMM:               ppb.Config.VMMConfig(),
 		Vcpu:              ppb.Config.VCpuCount,
 		RamMB:             ppb.Config.MemoryMB,
 		HugePages:         ppb.Config.HugePages,

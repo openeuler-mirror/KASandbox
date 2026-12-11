@@ -201,6 +201,7 @@ func (bb *BaseBuilder) buildLayerFromOCI(
 
 	// Allow sandbox internet access during provisioning (nil network = no restrictions).
 	baseSbxConfig := sandbox.NewConfig(sandbox.Config{
+		VMM:               bb.Config.VMMConfig(),
 		Vcpu:              bb.Config.VCpuCount,
 		RamMB:             bb.Config.MemoryMB,
 		HugePages:         bb.Config.HugePages,
@@ -356,6 +357,9 @@ func (bb *BaseBuilder) Layer(
 				BuildID:            uuid.New().String(),
 				KernelVersion:      bb.Config.KernelVersion,
 				FirecrackerVersion: bb.Config.FirecrackerVersion,
+
+				VMMType:           bb.Config.VMMType,
+				StratoVirtVersion: bb.Config.StratoVirtVersion,
 			},
 			Context:      cmdMeta,
 			FromImage:    &bb.Config.FromImage,

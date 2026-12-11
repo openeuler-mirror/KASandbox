@@ -142,7 +142,7 @@ type Config struct {
 	FirecrackerConfig fc.Config
 
 	// VMM selects the VMM backend and guest OS family for this sandbox.
-	// The zero value boots Linux on Firecracker, exactly as before.
+	// The zero value boots Linux on Firecracker.
 	VMM vmm.VMMConfig
 
 	// SkipEnvdWait skips the post-resume wait for envd readiness. Used by the
@@ -188,12 +188,13 @@ func (c *Config) WithTemplateVMM(meta *metadata.Template) *Config {
 		cfg.VMM.VMMVersion = cfg.FirecrackerConfig.FirecrackerVersion
 	}
 	if meta != nil {
-		if vmm.BackendType(meta.Template.VMMType) == vmm.BackendStratoVirt {
+		backend := vmm.BackendType(meta.Template.VMMType).OrDefault()
+		if backend == vmm.BackendStratoVirt {
 			cfg.VMM.Type = vmm.BackendStratoVirt
 			cfg.VMM.VMMVersion = meta.Template.StratoVirtVersion
 			cfg.HugePages = false
-		} else if cfg.VMM.Type == "" {
-			cfg.VMM.Type = vmm.BackendFirecracker
+		} else {
+			cfg.VMM.Type = backend
 		}
 	}
 

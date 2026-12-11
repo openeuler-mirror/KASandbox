@@ -12,6 +12,7 @@ import (
 
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/fc"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/buildcontext"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/config"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/core/rootfs"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/phases"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/phases/base/distro"
@@ -40,7 +41,7 @@ func (bb *BaseBuilder) Hash(ctx context.Context, _ phases.LayerResult) (string, 
 		// build must not reuse layers cached by a Firecracker build of the same image.
 		// Firecracker keeps the original key so its existing caches stay valid.
 		if backend := vmm.BackendType(bb.Config.VMMType).OrDefault(); backend != vmm.BackendFirecracker {
-			baseSource = fmt.Sprintf("vmm:%s:image:%s", backend, baseSource)
+			baseSource = fmt.Sprintf("vmm:%s:%s:%d:image:%s", backend, bb.Config.StratoVirtVersion, config.MemfilePageSize(bb.Config.HugePages), baseSource)
 		}
 	}
 

@@ -91,6 +91,9 @@ func (b *EnsureFreeDiskBuilder) Layer(
 		BuildID:            uuid.NewString(),
 		KernelVersion:      b.Config.KernelVersion,
 		FirecrackerVersion: b.Config.FirecrackerVersion,
+
+		VMMType:           b.Config.VMMType,
+		StratoVirtVersion: b.Config.StratoVirtVersion,
 	}
 
 	notCachedResult := phases.LayerResult{
