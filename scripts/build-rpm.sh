@@ -87,11 +87,12 @@ if ((${#missing_pkgs[@]})); then
     dnf install -y -q "${missing_pkgs[@]}"
 fi
 
-# spec 的 BuildRequires golang 需由 rpm 数据库满足；dnf 仓 golang（如 1.21）
-# 低于 go.mod 要求，仅用于占位，实际编译使用下方安装的新版 Go
+# spec 的 BuildRequires 要求 golang >= 1.25.4，而 dnf 仓 golang（如 1.21）
+# 往往低于该要求；rpmbuild 本身不校验 BuildRequires，这里仅预装一个 golang
+# 兜底，实际编译使用下方安装的私有新版 Go（go.mod 要求的版本）。
 if ! rpm -q golang >/dev/null 2>&1; then
     need_root
-    echo "  → 安装 dnf golang（满足 BuildRequires，实际编译使用新版 Go）"
+    echo "  → 安装 dnf golang（兜底占位，实际编译使用新版 Go）"
     dnf install -y -q golang
 fi
 

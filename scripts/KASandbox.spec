@@ -10,7 +10,9 @@ URL:            https://gitcode.com/src-openeuler/KASandbox
 Source0:        %{name}-%{version}.tar.gz
 
 BuildRequires:  gcc
-BuildRequires:  golang
+# 最低 Go 版本与各 go.mod 的 `go` 指令（1.25.4）、scripts/build-rpm.sh 的
+# REQUIRED_GO 兜底值保持一致；低于该版本时 %build 的 ./build.sh 编译会失败。
+BuildRequires:  golang >= 1.25.4
 BuildRequires:  make
 
 %description
