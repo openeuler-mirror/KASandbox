@@ -515,17 +515,98 @@ deploy_nomad() {
 }
 
 # ===================== 数据库初始化 =====================
+# 迁移探测共享截止时间；同时限制客户端等待和服务端 SQL 执行。
+query_database_before_deadline() {
+    local deadline="$1" query="$2"
+    shift 2
+    local remaining=$((deadline - SECONDS))
+    if [ "$remaining" -le 0 ]; then
+        return 124
+    fi
+    timeout --foreground --kill-after=1s "${remaining}s" "$@" -X -qAt -v ON_ERROR_STOP=1 \
+        -c "SET statement_timeout = '${remaining}s'; $query"
+}
+
+# teams 在早期迁移就会创建，seed-db 还依赖后续表/字段。
+# 按同一安装包的迁移文件检查每个版本，不能只等 teams 或比较最大版本号。
+wait_for_database_migrations() {
+    local timeout_seconds="$1"
+    shift
+    local migration filename versions="" expected_count=0
+    for migration in "$BIN_DIR"/migrations/*.sql; do
+        [ -f "$migration" ] || continue
+        filename="${migration##*/}"
+        if [[ "$filename" =~ ^([0-9]+)_.+\.sql$ ]]; then
+            versions+="${versions:+,}${BASH_REMATCH[1]}"
+            expected_count=$((expected_count + 1))
+        fi
+    done
+    if [ "$expected_count" -eq 0 ]; then
+        error "找不到 PostgreSQL 迁移文件：$BIN_DIR/migrations，请先安装完整的 e2b-infra 包"
+    fi
+
+    local deadline=$((SECONDS + timeout_seconds)) result last_error
+    local probe="SELECT to_regclass('public.teams') IS NOT NULL AND to_regclass('public._migrations') IS NOT NULL;"
+    # 同一版本回滚后不能把之前的 is_applied=true 当作已完成。
+    local query="SELECT COUNT(*) = $expected_count FROM (
+        SELECT DISTINCT ON (version_id) version_id, is_applied
+        FROM public._migrations WHERE version_id IN ($versions)
+        ORDER BY version_id, id DESC
+    ) AS latest WHERE is_applied;"
+
+    info "等待 PostgreSQL 迁移完成（超时 ${timeout_seconds}s）..."
+    last_error="尚未确认 PostgreSQL 迁移状态"
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        if result=$(query_database_before_deadline "$deadline" "$probe" "$@" 2>&1); then
+            if [ "$result" = "t" ]; then
+                [ "$SECONDS" -lt "$deadline" ] || break
+                if result=$(query_database_before_deadline "$deadline" "$query" "$@" 2>&1); then
+                    if [ "$result" = "t" ]; then
+                        info "PostgreSQL 迁移已完成"
+                        return 0
+                    fi
+                    last_error="迁移记录尚未全部应用（需要 ${expected_count} 个版本，检查结果：$result）"
+                else
+                    last_error="${result:-$last_error；数据库查询超时或未返回诊断}"
+                fi
+            else
+                last_error="public.teams 或 public._migrations 尚未创建（检查结果：$result）"
+            fi
+        else
+            last_error="${result:-$last_error；数据库查询超时或未返回诊断}"
+        fi
+
+        local remaining=$((deadline - SECONDS))
+        [ "$remaining" -gt 0 ] || break
+        if [ "$remaining" -gt 2 ]; then
+            sleep 2
+        else
+            sleep "$remaining"
+        fi
+    done
+    printf '最后一次数据库检查：%s\n' "$last_error" >&2
+    error "等待 db-migrator 完成 PostgreSQL 迁移超时（${timeout_seconds}s），未执行 seed-db；请检查 db-migrator 日志和数据库连接"
+}
+
 # 检查 E2B 团队是否已初始化，未初始化则导入默认用户并调整 sandbox 配额
 # 容器模式：直接 $DOCKER_CMD exec 进 postgres 容器执行
 init_database_container() {
     local pg_container="postgres"
     local pg_user="postgres"
     local pg_db="mydatabase"
-    local query="SELECT EXISTS (SELECT 1 FROM teams WHERE name = 'E2B');"
+    local query="SELECT EXISTS (SELECT 1 FROM public.teams WHERE name = 'E2B');"
+    local -a pg_command=("$DOCKER_CMD" exec "$pg_container" psql -U "$pg_user" -d "$pg_db")
 
-    # --tuples-only 只输出数据行；-q 静默模式；xargs 清理首尾空格
+    wait_for_database_migrations 180 "${pg_command[@]}"
     local result
-    result=$($DOCKER_CMD exec "$pg_container" psql -U "$pg_user" -d "$pg_db" -q --tuples-only -c "$query" 2>/dev/null | xargs)
+    if ! result=$(query_database_before_deadline "$((SECONDS + 10))" "$query" "${pg_command[@]}" 2>&1); then
+        printf '%s\n' "$result" >&2
+        error "查询 E2B 团队失败，未执行 seed-db"
+    fi
+    case "$result" in
+        t|f) ;;
+        *) error "查询 E2B 团队返回异常结果：$result，未执行 seed-db" ;;
+    esac
 
     if [ "$result" != "t" ]; then
         info "importing default E2B user..."
@@ -602,9 +683,18 @@ init_database_k8s() {
     info "Creating database if not exists..."
     kubectl exec -n "$NAMESPACE" "$PG_POD" -- psql -U "$PG_USER" -d postgres -c "CREATE DATABASE $PG_DB;" 2>/dev/null || true
 
-    # 2. 检查是否已初始化
-    query="SELECT EXISTS (SELECT 1 FROM teams WHERE name = 'E2B');"
-    result=$(kubectl exec -n "$NAMESPACE" "$PG_POD" -- psql -U "$PG_USER" -d "$PG_DB" -q --tuples-only -c "$query" 2>/dev/null | xargs || true)
+    # 2. 等待迁移完成，再检查是否已初始化
+    local -a pg_command=(kubectl exec -n "$NAMESPACE" "$PG_POD" -- psql -U "$PG_USER" -d "$PG_DB")
+    wait_for_database_migrations 180 "${pg_command[@]}"
+    local query="SELECT EXISTS (SELECT 1 FROM public.teams WHERE name = 'E2B');" result
+    if ! result=$(query_database_before_deadline "$((SECONDS + 10))" "$query" "${pg_command[@]}" 2>&1); then
+        printf '%s\n' "$result" >&2
+        error "查询 E2B 团队失败，未执行 seed-db"
+    fi
+    case "$result" in
+        t|f) ;;
+        *) error "查询 E2B 团队返回异常结果：$result，未执行 seed-db" ;;
+    esac
 
     if [ "$result" == "t" ]; then
         info "E2B team already exists, skipping."

@@ -999,6 +999,8 @@ Nomad API 可使用 `nomad alloc exec -task start API_ALLOC_ID printenv E2B_USE_
 - E2B 业务服务部署（API, Template Manager, Redis 等；按 [4.6 组件开关](#46-组件开关可选) 裁剪，redis/edge 关闭时不提交对应 job）
 - `ORCHESTRATOR_TYPE=systemd` 时：不提交 template-manager job，改为安装并启动 `e2b-orchestrator.service`（见 [4.7 Orchestrator 承载方式](#47-orchestrator-承载方式可选)）
 
+**数据库初始化**：`deploy.sh` 在容器和 Kubernetes 模式下执行 `seed-db` 前，最多等待 180 秒，确认 `public.teams` 存在且 `bin/migrations/*.sql` 对应的迁移均已应用。仅创建 `teams` 表不会提前放行；迁移文件由 e2b-infra 包提供。超时会打印最后一次数据库检查结果并停止初始化；检查数据库连接和 `db-migrator` 日志、完成迁移后可重新执行部署或 `./deploy.sh createapikey --db-mode container`（Kubernetes 使用 `--db-mode k8s`）。`ENABLE_POSTGRES=false` 时仍跳过内置数据库初始化。
+
 ### 5.4 Harbor 协议配置
 
 Harbor 支持 HTTP、HTTPS、两者并存三种模式，通过环境变量 `HARBOR_PROTOCOL` 控制：
