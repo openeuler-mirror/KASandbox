@@ -1,0 +1,4 @@
+# Official Go release checksums: https://go.dev/dl/?mode=json&include=all
+# Keep these in sync with the minimum version in go.mod when adding toolchains.
+9fa5ffeda4170de60f67f3aa0f824e426421ba724c21e133c1e35d6159ca1bec  go1.25.4.linux-amd64.tar.gz
+a68e86d4b72c2c2fecf7dfed667680b6c2a071221bbdb6913cf83ce3f80d9ff0  go1.25.4.linux-arm64.tar.gz
