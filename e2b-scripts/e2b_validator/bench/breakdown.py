@@ -254,12 +254,22 @@ class Collector:
                 return found
             time.sleep(0.2)
 
-    def add_batch(self, batch: dict[str, Any]) -> None:
-        """并入一轮批量创建的结果（sdk_engine.batch_create 的返回值）。"""
+    def add_batch(self, batch: dict[str, Any]) -> float | None:
+        """并入一轮批量创建的结果（sdk_engine.batch_create 的返回值）。
+
+        返回本轮的服务端整批跨度（毫秒）：最早一个请求到达 API 至最晚一个请求从 API 返回；
+        读不到 API 记录时返回 None。
+        """
         items = {item["sandbox_id"].split("-")[0]: item for item in batch.get("results") or [] if item.get("ok")}
         if not items:
-            return
+            return None
         records = self._records(set(items))
+        api = [mine["api"] for mine in records.values() if "api" in mine]
+        span = (
+            round((max(r["start_unix_us"] + r["total_us"] for r in api) - min(r["start_unix_us"] for r in api)) / 1e3, 1)
+            if len(api) == len(items)
+            else None
+        )
         for sandbox_id, item in items.items():
             mine = records.get(sandbox_id, {})
             if any(not record.get("ok", True) for record in mine.values()):
@@ -278,6 +288,7 @@ class Collector:
                         events[f"{key}_done"] = (mine[component]["start_unix_us"] + mine[component]["total_us"]) / 1e6
             for key, value in events.items():
                 self.events.setdefault(key, []).append((value - release) * 1000)
+        return span
 
     def result(self) -> dict[str, Any] | None:
         """本档位的汇总分解；没有样本返回 None。"""

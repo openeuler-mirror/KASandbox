@@ -670,12 +670,17 @@ bash bench.sh create -c 10 -n 100 -m create-only
 ```bash
 # 依次拉起 1、100、200 个，每档 3 轮
 bash bench.sh scale --sizes 1,100,200 --rounds 3
+
+# 100 并发跑 10 轮，轮间等待 120 秒
+bash bench.sh scale --sizes 100 --rounds 10 --round-interval 120
 ```
 
 | 参数 | 含义 | 默认值 |
 | --- | --- | --- |
 | `--sizes <N1,N2,...>` | 规模档位，逗号分隔的正整数；每档一次性并发拉起 N 个 Sandbox | 配置中的 `[[scale.tiers]]` |
 | `--rounds <N>` | 每档测量轮数，多轮取平均 | `[scale].rounds`（3） |
+| `--launch {burst,sdk}` | 发起方式：`burst` 齐发，`sdk` 每个请求一个线程调用 SDK（见 5.5） | `[scale].launch`（`burst`） |
+| `--round-interval <秒>` | 同一档位相邻两轮之间的等待时间，不计入测量 | `[scale].round_interval`（0） |
 | `--enforce-criteria` | 达标标准（见 5.6）不满足时以退出码 `1` 结束 | 只在报告里标出 |
 
 `scale` 仅指定 `--rounds` 时，档位仍取自配置文件。
@@ -795,9 +800,9 @@ bash bench.sh clean-host --dry-run
 | 项目 | 说明 |
 | --- | --- |
 | 测量方法 | 每轮一次性并发拉起 N 个 Sandbox，全部完成后统一销毁；每档多轮取平均 |
-| 计时范围 | 从同步放行至 N 个 Sandbox 全部创建返回 |
+| 计时范围 | 客户端：从起跑至 N 个 Sandbox 全部创建返回；服务端：从最早一个请求到达 API 至最晚一个请求从 API 返回 |
 | 默认档位 | N = 1 / 100 / 200，每档 3 轮；quick：N = 1 / 10，每档 2 轮 |
-| 主要指标 | `wall_ms`、`per_unit_avg_ms`（整批耗时 ÷ N）、单沙箱创建耗时分布、`server_*_ms`、`success_rate` |
+| 主要指标 | `server_span_ms`（服务端整批跨度，各轮见 `server_span_rounds_ms`）、`wall_ms`、`per_unit_avg_ms`（整批耗时 ÷ N）、单沙箱创建耗时分布、`server_*_ms`、`success_rate` |
 
 #### 5.3.3 单机密度（density）
 
@@ -887,6 +892,7 @@ bash bench.sh clean-host --dry-run
 ### 5.5 执行机制与清理
 
 - **同步起跑**：同一批请求在 barrier 处统一放行，计时从放行时刻开始，排除线程池启动抖动。
+- **齐发**：`scale` 默认的发起方式。请求内容取自 SDK 实际要发出的创建请求，先建好全部连接，再由一个线程连续写出，全部请求在约 1 ms 内到达 API，不受线程调度和解释器锁影响。API 不是明文 HTTP 时自动退回线程方式；`--launch sdk` 或 `[scale].launch = "sdk"` 可手动切回。
 - **档间清理**：每档结束后删除本轮 Sandbox，并等待宿主 Firecracker、jailer、NBD 资源回到基线后再进入下一档；配置了 `pre_wait` 的档位先静置再开始，静置时间不计入测量。
 - **内存安全阈值**：宿主 MemAvailable 低于阈值时停止加压，保护宿主稳定性。
 - **清理命令**：`kill-all` 与 `clean-host` 的用法见 5.1.8。
@@ -919,7 +925,7 @@ Sandbox.create（客户端）                   100    282.7    290.6    406.6  
 
 服务端环境变量：`PERF_TRACE=0` 关闭汇总行；`PERF_TRACE_VERBOSE=1` 时每个阶段结束额外输出一行 `[<op>] <阶段> cost: N ms, traceID=...`，用于观察卡住未返回的请求。
 
-**达标标准**：在 `bench.toml` 里用 `[[criteria.scale]]` 配置某档位的整批耗时上限，默认 100 并发 < 1000 ms。判定取该档位各轮中最差的一轮（各轮耗时见 `wall_rounds_ms`），每一轮都小于上限且没有创建失败才算达标；本次没有运行的档位记为"未测"。结论写入报告和结果 JSON 的 `criteria` 字段，默认不改变退出码，加 `--enforce-criteria` 时不达标返回 `1`。
+**达标标准**：在 `bench.toml` 里用 `[[criteria.scale]]` 配置某档位的整批耗时上限，默认 100 并发 < 1000 ms（`wall_ms_max`）。判定取该档位各轮中最差的一轮（各轮耗时见 `wall_rounds_ms`），每一轮都小于上限且没有创建失败才算达标；本次没有运行的档位记为"未测"。规则改写 `server_span_ms_max` 时按服务端整批跨度判定：从最早一个请求到达 API 算到最晚一个请求从 API 返回，取自服务端的 `[PerfTrace]` 记录，不含客户端开销，各轮见 `server_span_rounds_ms`；有轮次读不到服务端记录时不下结论。结论写入报告和结果 JSON 的 `criteria` 字段，默认不改变退出码，加 `--enforce-criteria` 时不达标返回 `1`。
 
 ## 6. 退出码
 
