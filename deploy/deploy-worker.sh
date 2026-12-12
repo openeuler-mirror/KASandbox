@@ -531,7 +531,7 @@ main() {
 
     log_header "多节点部署"
     echo "目标节点: ${nodes[*]}"
-    echo "本地 e2b-infra 路径: $INFRA_SRC"
+    echo "本地 RPM 目录: $INFRA_SRC"
     echo "部署模式: $(if [ $PARALLEL -eq 0 ] && [ ${#nodes[@]} -gt 1 ]; then echo '并行'; else echo '串行'; fi)"
 
     prepare_cni_subnets "${nodes[@]}" || exit 1
