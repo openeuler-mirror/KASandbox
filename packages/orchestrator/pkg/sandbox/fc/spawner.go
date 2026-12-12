@@ -57,7 +57,9 @@ type spawnRequest struct {
 	Args   []string `json:"args"`
 	Env    []string `json:"env"`
 	Setsid bool     `json:"setsid"`
-	Files  int      `json:"files"`
+	// Setpgid puts the child in a process group of its own (see fcSetpgid).
+	Setpgid bool `json:"setpgid"`
+	Files   int  `json:"files"`
 }
 
 type spawnReply struct {
@@ -170,6 +172,7 @@ func spawnChild(req spawnRequest, files []int) (int, error) {
 		Files: fds,
 		Sys: &syscall.SysProcAttr{
 			Setsid:     req.Setsid,
+			Setpgid:    req.Setpgid,
 			Cloneflags: syscall.CLONE_PARENT,
 		},
 	})
@@ -658,10 +661,11 @@ func startSpawned(s *spawnerClient, cmd *exec.Cmd, execCtx context.Context) (sp 
 		env = os.Environ()
 	}
 	r, sent, err := s.spawn(spawnRequest{
-		Path:   cmd.Path,
-		Args:   cmd.Args,
-		Env:    dedupEnv(env),
-		Setsid: cmd.SysProcAttr != nil && cmd.SysProcAttr.Setsid,
+		Path:    cmd.Path,
+		Args:    cmd.Args,
+		Env:     dedupEnv(env),
+		Setsid:  cmd.SysProcAttr != nil && cmd.SysProcAttr.Setsid,
+		Setpgid: cmd.SysProcAttr != nil && cmd.SysProcAttr.Setpgid,
 	}, files)
 	// The child has its own copies now (or never will).
 	closeAll(childEnds)

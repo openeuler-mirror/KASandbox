@@ -43,6 +43,7 @@ var switchSpecs = map[string]switchSpec{
 	"E2B_FC_DIRECT_HELPER":        {kind: kindTruthy, needs: []string{"E2B_FC_PREPARE_VM"}},
 	"E2B_FC_SLIM_MOUNT_NS":        {kind: kindOne},
 	"E2B_FC_SPAWNER":              {kind: kindInt},
+	"E2B_FC_SETPGID":              {kind: kindOne},
 	"E2B_FC_EXIT_NETPOLL":         {kind: kindOne},
 	"SOCKET_WAIT_TIMEOUT_SECONDS": {kind: kindInt},
 	// Network slots and firewall (the pool sizes are checked with the rest of the configuration)
