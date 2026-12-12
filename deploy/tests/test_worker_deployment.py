@@ -201,10 +201,13 @@ printf '%s\n' "$SERVER_IP" "$HARBOR_HOST" "$NODE_ID" "$NODE_LOCAL_IP" \
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("架构不匹配", result.stderr)
         self.env.pop("RPM_ARCH")
+        # 仅 KASandbox RPM 即可部署 worker；e2b-infra RPM 可有可无
         (self.payload / "e2b-infra-1.rpm").unlink()
+        self.assert_ok(self.run_shell(source))
+        (self.payload / "KASandbox-1.rpm").unlink()
         result = self.run_shell(source)
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("e2b-infra RPM", result.stderr)
+        self.assertIn("KASandbox RPM", result.stderr)
 
     def test_remote_missing_mux_is_failure_before_init(self):
         self.prepare_remote()
