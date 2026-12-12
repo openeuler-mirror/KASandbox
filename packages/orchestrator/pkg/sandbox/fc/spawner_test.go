@@ -339,3 +339,36 @@ func TestSpawnerTurnPassesOverAGoneSpawner(t *testing.T) {
 	require.Len(t, made, 2)
 	require.Equal(t, int64(1), liveSpawners())
 }
+
+// childGroupAndSession starts sh with attr through startCmd and returns the pid, process group and session it reports
+// from its own /proc/<pid>/stat.
+func childGroupAndSession(t *testing.T, attr *syscall.SysProcAttr) (pid, pgrp, sid int) {
+	t.Helper()
+	var stdout bytes.Buffer
+	cmd := exec.Command("sh", "-c", `read -r _ _ _ _ pgrp sid _ < /proc/$$/stat; echo "$$ $pgrp $sid"`)
+	cmd.Stdout = &stdout
+	cmd.SysProcAttr = attr
+	p := &Process{cmd: cmd, execCtx: t.Context()}
+	require.NoError(t, p.startCmd(t.Context()))
+	require.NoError(t, p.waitCmd())
+	_, err := fmt.Sscan(stdout.String(), &pid, &pgrp, &sid)
+	require.NoError(t, err, "child wrote %q", stdout.String())
+
+	return pid, pgrp, sid
+}
+
+func TestFirecrackerGroupAndSessionOnBothStartPaths(t *testing.T) {
+	old := fcSpawners
+	t.Cleanup(func() { fcSpawners = old })
+	ourSid, err := unix.Getsid(0)
+	require.NoError(t, err)
+	for _, spawners := range []int{0, 1} {
+		fcSpawners = spawners
+		pid, pgrp, sid := childGroupAndSession(t, &syscall.SysProcAttr{Setpgid: true})
+		require.Equal(t, pid, pgrp, "spawners %d: Setpgid makes the child lead a group of its own", spawners)
+		require.Equal(t, ourSid, sid, "spawners %d: Setpgid keeps the starter's session", spawners)
+		pid, pgrp, sid = childGroupAndSession(t, &syscall.SysProcAttr{Setsid: true})
+		require.Equal(t, pid, pgrp, "spawners %d: Setsid makes the child lead a group of its own", spawners)
+		require.Equal(t, pid, sid, "spawners %d: Setsid makes the child lead a session of its own", spawners)
+	}
+}
