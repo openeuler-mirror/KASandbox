@@ -32,6 +32,11 @@ type CNIManager struct {
 
 	cniConfig *libcni.CNIConfig
 	netConfig *libcni.NetworkConfigList
+
+	// delSem 限制并发 CNI DEL（见 cniDelMaxConcurrency）；nil 表示不限制。
+	delSem chan struct{}
+	// delTimeout 是单次 CNI DEL 的 detached 超时，见 cniDelDetachedTimeout。
+	delTimeout time.Duration
 }
 
 type cniNetworkManager interface {
@@ -65,6 +70,26 @@ type CNIRecord struct {
 // lease release would treat the leases of other pods on it as leaked.
 const DefaultCNIConfDir = "/etc/cni/net-e2b.d"
 
+// cniDelDetachedTimeout 是单次 CNI DEL 的独立（detached）超时。CNI DEL 会剥离
+// 调用方 ctx 的取消信号，用这个超时约束插件执行：客户端超时（kubelet/crictl
+// deadline）只影响调用方返回，不再 SIGKILL bridge 插件、留下半删的 iptables
+// 规则/host-local 租约；未完成的部分由 CleanupManager 重试补齐。
+const cniDelDetachedTimeout = 30 * time.Second
+
+// cniDelMaxConcurrency 是并发 CNI DEL 上限。bridge 插件每次 DEL 都要抢宿主
+// /run/xtables.lock 并扫整张 nat 表（池化后动辄上千条），并发过高会互相拖慢，
+// 单次 DEL 被拖过调用方 deadline（历史上观察到 14~25s）。信号量把并发压到
+// 可控数量，让单次 DEL 稳定在亚秒级完成。
+const cniDelMaxConcurrency = 16
+
+// cniDelWaitTimeout 是并发 DEL 信号量的排队等待预算（同样 detached）。排队
+// 等待与插件执行必须分离：大批量并发删除（如 300 并发 × 300 池）时，后到者
+// 可能在信号量上等几十秒甚至数分钟，这段等待不能吃掉单次执行的
+// cniDelDetachedTimeout（30s）预算——否则整批删除会因排队超时全部失败并留下
+// 半删残留。执行预算保证每个槽位最迟 30s 释放，因此 10 分钟的排队预算对任何
+// 实际批次都足够（避免无限挂起的兜底）。
+const cniDelWaitTimeout = 10 * time.Minute
+
 func NewCNIManager(cfg CNIConfig) (*CNIManager, error) {
 	if cfg.ConfDir == "" {
 		cfg.ConfDir = DefaultCNIConfDir
@@ -87,14 +112,28 @@ func NewCNIManager(cfg CNIConfig) (*CNIManager, error) {
 		return nil, fmt.Errorf("load cni config from %s: %w", cfg.ConfDir, err)
 	}
 
+	delTimeout := cfg.DelTimeout
+	if delTimeout <= 0 {
+		delTimeout = cniDelDetachedTimeout
+	}
+	var delSem chan struct{}
+	if cfg.DelConcurrency > 0 {
+		delSem = make(chan struct{}, cfg.DelConcurrency)
+	} else if cfg.DelConcurrency == 0 {
+		// 0 表示使用默认并发上限；负数表示显式不限制。
+		delSem = make(chan struct{}, cniDelMaxConcurrency)
+	}
+
 	return &CNIManager{
-		confDir:   cfg.ConfDir,
-		binDir:    cfg.BinDir,
-		ifName:    cfg.IfName,
-		netNSDir:  cfg.NetNSDir,
-		prefix:    cfg.NetNSPrefix,
-		cniConfig: libcni.NewCNIConfig([]string{cfg.BinDir}, nil),
-		netConfig: netConfig,
+		confDir:    cfg.ConfDir,
+		binDir:     cfg.BinDir,
+		ifName:     cfg.IfName,
+		netNSDir:   cfg.NetNSDir,
+		prefix:     cfg.NetNSPrefix,
+		cniConfig:  libcni.NewCNIConfig([]string{cfg.BinDir}, nil),
+		netConfig:  netConfig,
+		delSem:     delSem,
+		delTimeout: delTimeout,
 	}, nil
 }
 
@@ -211,19 +250,51 @@ func (m *CNIManager) Add(ctx context.Context, sandboxID string, podCfg *runtime.
 	}, nil
 }
 
-// cniRollbackTimeout bounds the DEL that undoes a failed ADD; it runs detached from the request so that a cancelled
-// request (for example a kubelet timeout that killed the plugin mid-way) still releases what was allocated.
-const cniRollbackTimeout = 30 * time.Second
-
 // rollbackAdd undoes a failed or unusable ADD. The CNI spec requires a DEL after a failed ADD: without it the
 // host-local lease written before the failure stays on disk and its address can never be allocated again.
+//
+// 回滚 DEL 同样走 detached 超时 + 并发限流（与 Del 一致）：即使请求已被取消
+// （kubelet 超时把 ADD 插件杀掉），回滚也不受取消影响，确保 lease 释放。
 func (m *CNIManager) rollbackAdd(ctx context.Context, rt *libcni.RuntimeConf, netnsName string) {
-	delCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cniRollbackTimeout)
-	defer cancel()
-	if err := m.cniConfig.DelNetworkList(delCtx, m.netConfig, rt); err != nil && !isCleanupNotFound(err) {
+	// 排队（限流）用独立的宽松 detached 预算，等待不消耗执行预算。
+	waitCtx, cancelWait := context.WithTimeout(context.WithoutCancel(ctx), cniDelWaitTimeout)
+	defer cancelWait()
+	release, err := m.acquireDelSlot(waitCtx)
+	if err != nil {
 		log.Printf("[CNIManager] WARNING: cni del after failed add %s: %v", rt.ContainerID, err)
+	} else {
+		defer release()
+		// 插件执行仍用独立 detached 超时约束单次 DEL。
+		execCtx, cancelExec := context.WithTimeout(context.WithoutCancel(ctx), m.delTimeoutOrDefault())
+		defer cancelExec()
+		if err := m.cniConfig.DelNetworkList(execCtx, m.netConfig, rt); err != nil && !isCleanupNotFound(err) {
+			log.Printf("[CNIManager] WARNING: cni del after failed add %s: %v", rt.ContainerID, err)
+		}
 	}
 	_ = netns.DeleteNamed(netnsName)
+}
+
+// delTimeoutOrDefault 返回生效的 detached 超时；直接构造的 CNIManager（测试）
+// delTimeout 为 0，回退到默认值，避免 WithTimeout(ctx, 0) 立即超时。
+func (m *CNIManager) delTimeoutOrDefault() time.Duration {
+	if m.delTimeout > 0 {
+		return m.delTimeout
+	}
+	return cniDelDetachedTimeout
+}
+
+// acquireDelSlot 获取一个并发 DEL 槽位（方案 1：并发限流）。无槽位时等待，
+// 等待窗口受 ctx 约束。返回的释放函数必须在执行结束后调用。
+func (m *CNIManager) acquireDelSlot(ctx context.Context) (func(), error) {
+	if m.delSem == nil {
+		return func() {}, nil
+	}
+	select {
+	case m.delSem <- struct{}{}:
+		return func() { <-m.delSem }, nil
+	case <-ctx.Done():
+		return nil, fmt.Errorf("wait for cni del slot: %w", ctx.Err())
+	}
 }
 
 func (m *CNIManager) Del(ctx context.Context, rec *CNIRecord, podCfg *runtime.PodSandboxConfig) error {
@@ -231,8 +302,24 @@ func (m *CNIManager) Del(ctx context.Context, rec *CNIRecord, podCfg *runtime.Po
 		return nil
 	}
 
+	// 方案 2（detached 超时）：剥离调用方 ctx 的取消信号，用独立超时执行 DEL，
+	// 客户端超时不再 SIGKILL bridge 插件。方案 1（并发限流）的排队等待使用
+	// 独立的宽松 detached 预算（cniDelWaitTimeout），不与单次执行预算
+	// （cniDelDetachedTimeout）共用——否则高并发大批量删除时后到者会因排队
+	// 超时失败并留下半删残留。
+	waitCtx, cancelWait := context.WithTimeout(context.WithoutCancel(ctx), cniDelWaitTimeout)
+	defer cancelWait()
+	release, err := m.acquireDelSlot(waitCtx)
+	if err != nil {
+		return fmt.Errorf("cni del %s: %w", rec.SandboxID, err)
+	}
+	defer release()
+
+	execCtx, cancelExec := context.WithTimeout(context.WithoutCancel(ctx), m.delTimeoutOrDefault())
+	defer cancelExec()
+
 	rt := m.runtimeConf(rec.SandboxID, rec.NetNSPath, podCfg)
-	err := m.cniConfig.DelNetworkList(ctx, m.netConfig, rt)
+	err = m.cniConfig.DelNetworkList(execCtx, m.netConfig, rt)
 	if isCleanupNotFound(err) {
 		err = nil
 	}

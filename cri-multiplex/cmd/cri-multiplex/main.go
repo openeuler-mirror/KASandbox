@@ -123,6 +123,8 @@ func main() {
 	cniPoolEnabled := flag.Bool("cni-pool-enabled", false, "Enable the E2B CNI netns/veth prewarm pool (only takes effect together with -cni-pool-size > 0)")
 	cniPoolSize := flag.Int("cni-pool-size", 0, "E2B CNI netns/veth prewarm pool size (0 disables pooling; warm entries are reused by RunPodSandbox to skip serial CNI ADD under concurrency)")
 	cniPoolPrepareSandboxNet := flag.Bool("cni-pool-prepare-sandbox-net", false, "Also set up the sandbox taps, default route, ip_forward and tap ARP settings in pooled netns, so the orchestrator skips that work on creation (requires an orchestrator that detects prepared netns)")
+	cniDelTimeout := flag.Duration("cni-del-timeout", 30*time.Second, "Detached timeout for a single CNI DEL; the DEL runs without the client's cancellation signal so a kubelet/crictl deadline does not SIGKILL the bridge plugin mid-way (leftover rules/leases are completed by cleanup retries)")
+	cniDelConcurrency := flag.Int("cni-del-concurrency", 16, "Limit concurrent CNI DELs (0 = default limit, -1 = unlimited); prevents a mass-delete burst from serializing on the host xtables lock and dragging individual DELs past their deadline")
 	androidEnabled := flag.Bool("android-enabled", false, "Enable Android Cuttlefish runtime")
 	androidArtifactsDir := flag.String("android-artifacts-dir", "/home/fjq/cf17", "Android Cuttlefish artifacts directory")
 	androidNodeIP := flag.String("android-node-ip", "", "Node IP for Android ADB/WebRTC access (auto-detected if empty)")
@@ -176,6 +178,8 @@ func main() {
 			PoolEnabled:           *cniPoolEnabled,
 			PoolSize:              *cniPoolSize,
 			PoolPrepareSandboxNet: *cniPoolPrepareSandboxNet,
+			DelTimeout:            *cniDelTimeout,
+			DelConcurrency:        *cniDelConcurrency,
 		},
 		StateStore:        stateStore,
 		HideLabel:         *hideSandboxLabel,
@@ -213,12 +217,14 @@ func main() {
 		LaunchTimeout:        *androidLaunchTimeout,
 		StateDir:             *androidStateDir,
 		CNI: engine.CNIConfig{
-			Enabled:     *cniEnabled,
-			ConfDir:     *cniConfDir,
-			BinDir:      *cniBinDir,
-			IfName:      *cniIfName,
-			NetNSDir:    *cniNetNSDir,
-			NetNSPrefix: *androidCNINetNSPrefix,
+			Enabled:        *cniEnabled,
+			ConfDir:        *cniConfDir,
+			BinDir:         *cniBinDir,
+			IfName:         *cniIfName,
+			NetNSDir:       *cniNetNSDir,
+			NetNSPrefix:    *androidCNINetNSPrefix,
+			DelTimeout:     *cniDelTimeout,
+			DelConcurrency: *cniDelConcurrency,
 		},
 		StateStore: stateStore,
 	})

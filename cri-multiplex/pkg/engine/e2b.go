@@ -60,6 +60,15 @@ type CNIConfig struct {
 	// sandbox. Needs an orchestrator that detects prepared netns; an older
 	// one fails on the existing taps.
 	PoolPrepareSandboxNet bool
+	// DelTimeout 为单次 CNI DEL 的独立超时（detached，默认 30s）。CNI DEL
+	// 会剥离调用方 ctx 的取消信号，用这个超时单独约束插件执行，避免客户端
+	// 超时（kubelet/crictl deadline）直接 SIGKILL bridge 插件、留下半删的
+	// 规则/租约（由 CleanupManager 重试补齐）。<=0 用默认值。
+	DelTimeout time.Duration
+	// DelConcurrency 为并发 CNI DEL 上限（默认 16，<=0 表示不限制）。大量
+	// 沙箱并发删除时，每次 DEL 都要抢宿主 xtables 锁并扫整张 nat 表，并发
+	// 过高会把单次 DEL 拖到超时；这里用一个信号量把并发压到可控范围。
+	DelConcurrency int
 }
 
 type E2BEngine interface {

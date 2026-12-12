@@ -1,10 +1,12 @@
 package engine
 
 import (
+	"context"
 	"net"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	cnitypes "github.com/containernetworking/cni/pkg/types"
 	current "github.com/containernetworking/cni/pkg/types/100"
@@ -138,3 +140,122 @@ func TestNewCNIManagerDefaults(t *testing.T) {
 }
 
 var _ = cnitypes.Result(&current.Result{})
+
+func TestNewCNIManagerDelConfig(t *testing.T) {
+	confDir := t.TempDir()
+	binDir := t.TempDir()
+	writeFile(t, filepath.Join(confDir, "10-test.conflist"), `{"cniVersion":"1.0.0","name":"test-net","plugins":[{"type":"bridge"}]}`)
+
+	// 默认：detached 超时取 cniDelDetachedTimeout，并发上限取 cniDelMaxConcurrency。
+	m, err := NewCNIManager(CNIConfig{ConfDir: confDir, BinDir: binDir})
+	if err != nil {
+		t.Fatalf("NewCNIManager: %v", err)
+	}
+	if m.delTimeout != cniDelDetachedTimeout {
+		t.Fatalf("default delTimeout = %v, want %v", m.delTimeout, cniDelDetachedTimeout)
+	}
+	if cap(m.delSem) != cniDelMaxConcurrency {
+		t.Fatalf("default delSem capacity = %d, want %d", cap(m.delSem), cniDelMaxConcurrency)
+	}
+
+	// 显式配置生效。
+	m2, err := NewCNIManager(CNIConfig{ConfDir: confDir, BinDir: binDir, DelTimeout: 5 * time.Second, DelConcurrency: 3})
+	if err != nil {
+		t.Fatalf("NewCNIManager: %v", err)
+	}
+	if m2.delTimeout != 5*time.Second || cap(m2.delSem) != 3 {
+		t.Fatalf("configured delTimeout/delSem mismatch: %v/%d", m2.delTimeout, cap(m2.delSem))
+	}
+
+	// 负值 = 显式不限制并发。
+	m3, err := NewCNIManager(CNIConfig{ConfDir: confDir, BinDir: binDir, DelConcurrency: -1})
+	if err != nil {
+		t.Fatalf("NewCNIManager: %v", err)
+	}
+	if m3.delSem != nil {
+		t.Fatalf("DelConcurrency<0 should disable the semaphore, got %v", m3.delSem)
+	}
+}
+
+func TestDelTimeoutOrDefault(t *testing.T) {
+	if got := (&CNIManager{}).delTimeoutOrDefault(); got != cniDelDetachedTimeout {
+		t.Fatalf("zero delTimeout = %v, want default %v", got, cniDelDetachedTimeout)
+	}
+	if got := (&CNIManager{delTimeout: time.Minute}).delTimeoutOrDefault(); got != time.Minute {
+		t.Fatalf("delTimeout = %v, want 1m", got)
+	}
+}
+
+func TestAcquireDelSlotLimitsConcurrency(t *testing.T) {
+	m := &CNIManager{delSem: make(chan struct{}, 1)}
+	release, err := m.acquireDelSlot(context.Background())
+	if err != nil {
+		t.Fatalf("first acquire: %v", err)
+	}
+
+	// 槽位被占用时第二个 acquire 在 ctx 窗口内拿不到 → 超时失败。
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if _, err := m.acquireDelSlot(ctx); err == nil {
+		t.Fatal("expected second acquire to time out while the slot is held")
+	}
+
+	release()
+	release2, err := m.acquireDelSlot(context.Background())
+	if err != nil {
+		t.Fatalf("acquire after release: %v", err)
+	}
+	release2()
+}
+
+func TestAcquireDelSlotUnlimited(t *testing.T) {
+	m := &CNIManager{}
+	release, err := m.acquireDelSlot(context.Background())
+	if err != nil {
+		t.Fatalf("nil semaphore acquire: %v", err)
+	}
+	release()
+}
+
+// TestDetachedDelContextIgnoresClientCancel 验证方案 2 的核心语义：客户端 ctx 已取消
+// （kubelet/crictl deadline）时，剥离取消信号后生成的 detached ctx 仍可用，并发限流
+// 排队照常进行，DEL 不会因为客户端超时而被提前 SIGKILL。
+func TestDetachedDelContextIgnoresClientCancel(t *testing.T) {
+	m := &CNIManager{delSem: make(chan struct{}, 1)}
+	clientCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	delCtx, delCancel := context.WithTimeout(context.WithoutCancel(clientCtx), m.delTimeoutOrDefault())
+	defer delCancel()
+	if err := delCtx.Err(); err != nil {
+		t.Fatalf("detached del ctx should not inherit the client cancel: %v", err)
+	}
+	release, err := m.acquireDelSlot(delCtx)
+	if err != nil {
+		t.Fatalf("acquire with detached ctx: %v", err)
+	}
+	release()
+}
+
+// TestDelWaitBudgetSeparatedFromExecBudget 固化方案 1 的修正：信号量排队等待用独立
+// 的宽松 detached 预算（cniDelWaitTimeout），不能与单次执行预算（cniDelDetachedTimeout）
+// 共用——否则 300 并发 × 300 池场景下后到者排队几十秒会把 30s 执行预算耗尽，
+// 整批删除因排队超时失败并留下半删残留（实测复现 256/300 失败）。
+func TestDelWaitBudgetSeparatedFromExecBudget(t *testing.T) {
+	if cniDelWaitTimeout <= cniDelDetachedTimeout {
+		t.Fatalf("cniDelWaitTimeout=%v must exceed cniDelDetachedTimeout=%v", cniDelWaitTimeout, cniDelDetachedTimeout)
+	}
+
+	// 客户端 ctx 已取消时，排队等待仍走 detached wait 预算（与执行预算无关）。
+	m := &CNIManager{delSem: make(chan struct{}, 1)}
+	clientCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	waitCtx, waitCancel := context.WithTimeout(context.WithoutCancel(clientCtx), cniDelWaitTimeout)
+	defer waitCancel()
+	release, err := m.acquireDelSlot(waitCtx)
+	if err != nil {
+		t.Fatalf("acquire with detached wait ctx: %v", err)
+	}
+	release()
+}
