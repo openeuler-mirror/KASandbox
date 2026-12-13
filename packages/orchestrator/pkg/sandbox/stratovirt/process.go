@@ -225,9 +225,12 @@ func (p *Process) Create(
 		return fmt.Errorf("set mmds config: %w", err)
 	}
 
-	if err := p.setMmds(ctx, metadata.LoggerMetadata(), nil); err != nil {
-		_ = p.Stop(ctx)
-		return fmt.Errorf("set mmds: %w", err)
+	// Linux template builds leave AccessToken nil and skip MMDS (matching Firecracker) so guest envd does not bake the build sandbox ID into snapshots; reboots (AccessToken != nil) and non-Linux guests still write MMDS.
+	if p.Versions.OsType.OrDefault() != vmm.OsLinux || options.AccessToken != nil {
+		if err := p.setMmds(ctx, metadata.LoggerMetadata(), options.AccessToken); err != nil {
+			_ = p.Stop(ctx)
+			return fmt.Errorf("set mmds: %w", err)
+		}
 	}
 
 	return nil
