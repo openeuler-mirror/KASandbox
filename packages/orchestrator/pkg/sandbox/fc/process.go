@@ -279,8 +279,8 @@ func NewProcess(
 	tCmd := time.Now()
 	restoredSandbox := rootfsPaths.TemplateID != "" && rootfsPaths.BuildID != ""
 
-	// A restored V2 sandbox may use the fc-netns-exec --prepare-vm chain
-	// (buildStartCommand checks the helper probe and E2B_FC_PREPARE_VM);
+	// A restored V2 sandbox may use the vmm-netns-exec --prepare-vm chain
+	// (buildStartCommand checks the helper probe and E2B_VMM_PREPARE_VM);
 	// otherwise nil keeps the bash script
 	var prepArgv []string
 	if restoredSandbox && rootfsPaths.TemplateVersion >= 2 {

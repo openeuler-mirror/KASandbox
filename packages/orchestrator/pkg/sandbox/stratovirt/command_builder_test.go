@@ -21,9 +21,9 @@ func TestLinuxRestoreCommand(t *testing.T) {
 	config, err := cfg.ParseBuilder()
 	require.NoError(t, err)
 	config.SandboxDir = "/fc-vm"
-	helper := filepath.Join(t.TempDir(), "fc-netns-exec")
+	helper := filepath.Join(t.TempDir(), "vmm-netns-exec")
 	require.NoError(t, os.WriteFile(helper, []byte("#!/bin/sh\nexit 2\n"), 0o755))
-	config.FirecrackerNetnsExecHelper = helper
+	config.VMMNetnsExecHelper = helper
 	config.StratoVirtVersionsDir = "/stratovirt-versions"
 	builder := NewCommandBuilder(config)
 	versions := Config{KernelVersion: "6.1.158", StratoVirtVersion: "dev", OsType: vmm.OsLinux}
@@ -39,7 +39,7 @@ func TestLinuxRestoreCommand(t *testing.T) {
 	}
 
 	restore := builder.Build(versions, files, slot, bootArgs, false, 1024, 1, false, incoming, 3, 0)
-	require.Equal(t, config.FirecrackerNetnsExecHelper, restore.PrepareArgv[0])
+	require.Equal(t, config.VMMNetnsExecHelper, restore.PrepareArgv[0])
 	require.Contains(t, restore.PrepareArgv, "--prepare-vm")
 	require.Contains(t, restore.PrepareArgv, "ns-7")
 	require.Contains(t, restore.PrepareArgv, "/stratovirt-versions/dev/stratovirt")

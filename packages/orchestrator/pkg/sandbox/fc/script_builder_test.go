@@ -20,9 +20,9 @@ func TestStartScriptBuilder_Build(t *testing.T) {
 	t.Parallel()
 	config, err := cfg.ParseBuilder()
 	require.NoError(t, err)
-	helper := filepath.Join(t.TempDir(), "fc-netns-exec")
+	helper := filepath.Join(t.TempDir(), "vmm-netns-exec")
 	require.NoError(t, os.WriteFile(helper, []byte("#!/bin/sh\nexit 2\n"), 0o755))
-	config.FirecrackerNetnsExecHelper = helper
+	config.VMMNetnsExecHelper = helper
 
 	tests := []struct {
 		name                  string
@@ -174,29 +174,29 @@ func TestFirecrackerCommandFallsBackWithoutHelper(t *testing.T) {
 		if content != "" {
 			require.NoError(t, os.WriteFile(helper, []byte(content), 0o755))
 		}
-		config.FirecrackerNetnsExecHelper = helper
+		config.VMMNetnsExecHelper = helper
 
 		return NewStartScriptBuilder(config).firecrackerCommand(args, paths)
 	}
 	const withoutHelper = "ip netns exec ns-1 /fc/firecracker --api-sock /tmp/fc.sock"
 	require.Equal(t, withoutHelper, command(filepath.Join(t.TempDir(), "missing"), ""))
 	// Executable, but not in a format this host runs, as a helper built for another architecture.
-	require.Equal(t, withoutHelper, command(filepath.Join(t.TempDir(), "fc-netns-exec"), "\x7fELF\x00\x00\x00\x00"))
+	require.Equal(t, withoutHelper, command(filepath.Join(t.TempDir(), "vmm-netns-exec"), "\x7fELF\x00\x00\x00\x00"))
 	// Runs, but not as the helper does: only the usage exit 2 counts.
-	require.Equal(t, withoutHelper, command(filepath.Join(t.TempDir(), "fc-netns-exec"), "#!/bin/sh\nexit 127\n"))
-	helper := filepath.Join(t.TempDir(), "fc-netns-exec")
+	require.Equal(t, withoutHelper, command(filepath.Join(t.TempDir(), "vmm-netns-exec"), "#!/bin/sh\nexit 127\n"))
+	helper := filepath.Join(t.TempDir(), "vmm-netns-exec")
 	require.Equal(t, helper+" ns-1 /fc/firecracker --api-sock /tmp/fc.sock", command(helper, "#!/bin/sh\nexit 2\n"))
 }
 
 func TestFirecrackerCommandFindsAHelperInPath(t *testing.T) {
 	dir := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "fc-netns-exec-in-path"), []byte("#!/bin/sh\nexit 2\n"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "vmm-netns-exec-in-path"), []byte("#!/bin/sh\nexit 2\n"), 0o755))
 	t.Setenv("PATH", dir)
 	config, err := cfg.ParseBuilder()
 	require.NoError(t, err)
-	config.FirecrackerNetnsExecHelper = "fc-netns-exec-in-path"
+	config.VMMNetnsExecHelper = "vmm-netns-exec-in-path"
 	args := startScriptArgs{NamespaceID: "ns-1", FirecrackerPath: "/fc/firecracker", FirecrackerSocket: "/tmp/fc.sock"}
-	require.Equal(t, "fc-netns-exec-in-path ns-1 /fc/firecracker --api-sock /tmp/fc.sock",
+	require.Equal(t, "vmm-netns-exec-in-path ns-1 /fc/firecracker --api-sock /tmp/fc.sock",
 		NewStartScriptBuilder(config).firecrackerCommand(args, RootfsPaths{TemplateID: "t", BuildID: "b"}))
 }
 
@@ -220,9 +220,9 @@ func TestBuildStartCommandFallsBackWhenTheHelperDoesNotRun(t *testing.T) {
 	config, err := cfg.ParseBuilder()
 	require.NoError(t, err)
 	// Runs but is not the helper, so the script uses ip netns exec, which needs the host mount table.
-	helper := filepath.Join(t.TempDir(), "fc-netns-exec")
+	helper := filepath.Join(t.TempDir(), "vmm-netns-exec")
 	require.NoError(t, os.WriteFile(helper, []byte("#!/bin/sh\nexit 1\n"), 0o755))
-	config.FirecrackerNetnsExecHelper = helper
+	config.VMMNetnsExecHelper = helper
 	cmd, done := buildStartCommand(t.Context(), t.Context(), config, "true", nil, true, []string{helper, "--prepare-vm"}, "/fc/firecracker")
 	defer done()
 	require.Equal(t, []string{"unshare", "-m", "--", "bash", "-c", "true"}, cmd.Args)

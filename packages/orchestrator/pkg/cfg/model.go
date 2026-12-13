@@ -23,7 +23,7 @@ const DefaultBusyboxVersion = "1.35"
 
 type BuilderConfig struct {
 	DomainName                 string `env:"DOMAIN_NAME"              envDefault:""`
-	FirecrackerNetnsExecHelper string `env:"E2B_FC_NETNS_EXEC_HELPER" envDefault:"/opt/e2b-infra/bin/fc-netns-exec"`
+	VMMNetnsExecHelper         string `env:"E2B_VMM_NETNS_EXEC_HELPER" envDefault:"/opt/e2b-infra/bin/vmm-netns-exec"`
 	FirecrackerVersionsDir     string `env:"FIRECRACKER_VERSIONS_DIR" envDefault:"/fc-versions"`
 	StratoVirtVersionsDir      string `env:"STRATOVIRT_VERSIONS_DIR"  envDefault:"/stratovirt-versions"`
 	StratoVirtKernelsDir       string `env:"STRATOVIRT_KERNELS_DIR"   envDefault:"/stratovirt-kernels"`
@@ -53,7 +53,7 @@ type BuilderConfig struct {
 func makePathsAbsolute(c *BuilderConfig) error {
 	for _, item := range []*string{
 		&c.DefaultCacheDir,
-		&c.FirecrackerNetnsExecHelper,
+		&c.VMMNetnsExecHelper,
 		&c.FirecrackerVersionsDir,
 		&c.StratoVirtVersionsDir,
 		&c.StratoVirtKernelsDir,
@@ -71,7 +71,7 @@ func makePathsAbsolute(c *BuilderConfig) error {
 	} {
 		dir := *item
 
-		if item == &c.FirecrackerNetnsExecHelper {
+		if item == &c.VMMNetnsExecHelper {
 			dir = strings.TrimSpace(dir)
 			*item = dir
 			if dir == "" || dir == "disabled" || dir == "ip-netns-exec" {

@@ -132,7 +132,7 @@ func (sb *StartScriptBuilder) firecrackerCommand(args startScriptArgs, rootfsPat
 		args.FirecrackerSocket,
 	)
 
-	helper := strings.TrimSpace(sb.builderConfig.FirecrackerNetnsExecHelper)
+	helper := strings.TrimSpace(sb.builderConfig.VMMNetnsExecHelper)
 	if helper == "" || helper == "disabled" || helper == "ip-netns-exec" {
 		return fmt.Sprintf("ip netns exec %s %s", args.NamespaceID, firecrackerArgs)
 	}
@@ -203,7 +203,7 @@ func (sb *StartScriptBuilder) getKernelPath(args startScriptArgs) string {
 	return filepath.Join(args.SandboxDir, args.SandboxKernelDir, args.SandboxKernelFile)
 }
 
-// PrepareVMArgv builds the full argv of the fc-netns-exec --prepare-vm mode
+// PrepareVMArgv builds the full argv of the vmm-netns-exec --prepare-vm mode
 // (the helper and the firecracker command), which moves the bash preparation
 // chain of the V2 start script into the helper. Only for the V2 layout; V1 and
 // template build VMs keep the script.
@@ -224,7 +224,7 @@ func (sb *StartScriptBuilder) PrepareVMArgv(
 		KernelName:   args.SandboxKernelFile,
 	}
 
-	return prep.Argv(sb.builderConfig.FirecrackerNetnsExecHelper, args.NamespaceID,
+	return prep.Argv(sb.builderConfig.VMMNetnsExecHelper, args.NamespaceID,
 		args.FirecrackerPath, "--api-sock", args.FirecrackerSocket)
 }
 
@@ -293,10 +293,9 @@ func buildStartCommand(
 			fallback.Note(ctx, "network.tap_hold", "firecracker")
 		}
 	}
-
 	return vmm.BuildStartCommand(ctx, execCtx, vmm.StartCommandOptions{
 		MetricPrefix:    "fc",
-		Helper:          config.FirecrackerNetnsExecHelper,
+		Helper:          config.VMMNetnsExecHelper,
 		StartScript:     startScript,
 		PrepareArgv:     prepArgv,
 		RestoredSandbox: restoredSandbox,

@@ -38,8 +38,8 @@ import (
 //     private mount namespace from there, copying the small frozen table
 //     instead of thousands of host entries, at a constant cost.
 //  3. The orchestrator opens the target netns in the host view and passes it
-//     through ExtraFiles (fd 3 in the child; E2B_FC_NETNS_FD tells
-//     fc-netns-exec in the script to setns by fd), so the start does not rely
+//     through ExtraFiles (fd 3 in the child; E2B_VMM_NETNS_FD tells
+//     vmm-netns-exec in the script to setns by fd), so the start does not rely
 //     on /run/netns being visible in the new mount namespace.
 //
 // The holder lives as long as a pipe: its stdin is the read end of a pipe whose
@@ -52,28 +52,28 @@ import (
 // changes in a multi-threaded process. Any failure falls back to the plain
 // `unshare -m` start and is logged once.
 
-// fcNetnsFDEnv matches netnsFDEnv in cmd/fc-netns-exec
-const fcNetnsFDEnv = "E2B_FC_NETNS_FD"
+// vmmNetnsFDEnv matches netnsFDEnv in cmd/vmm-netns-exec
+const vmmNetnsFDEnv = "E2B_VMM_NETNS_FD"
 
-// helperGoMaxProcsEnv: with a P per host core, fc-netns-exec's threads wake each other and spin. Firecracker ignores it.
+// helperGoMaxProcsEnv: with a P per host core, vmm-netns-exec's threads wake each other and spin. Firecracker ignores it.
 const helperGoMaxProcsEnv = "GOMAXPROCS=1"
 
-// mountPrivateEnv lets fc-netns-exec --prepare-vm skip mount --make-rprivate /; an older helper ignores it.
-const mountPrivateEnv = "E2B_FC_MOUNT_PRIVATE"
+// mountPrivateEnv lets vmm-netns-exec --prepare-vm skip mount --make-rprivate /; an older helper ignores it.
+const mountPrivateEnv = "E2B_VMM_MOUNT_PRIVATE"
 
-// slimMountNS (E2B_FC_SLIM_MOUNT_NS) makes the pinned mount namespace cheaper to copy at every start. The switch also
+// slimMountNS (E2B_VMM_SLIM_MOUNT_NS) makes the pinned mount namespace cheaper to copy at every start. The switch also
 // has the slot firewall open its socket per operation (network/firewall.go).
-var slimMountNS = os.Getenv("E2B_FC_SLIM_MOUNT_NS") == "1"
+var slimMountNS = os.Getenv("E2B_VMM_SLIM_MOUNT_NS") == "1"
 
-// prepareVMEnv controls whether fc-netns-exec --prepare-vm replaces the bash
+// prepareVMEnv controls whether vmm-netns-exec --prepare-vm replaces the bash
 // preparation chain (mount, mkdir and ln processes become direct system calls
 // in the helper). On by default, 0/false turns it off; a helper that fails the
 // probe also falls back to the script.
-const prepareVMEnv = "E2B_FC_PREPARE_VM"
+const prepareVMEnv = "E2B_VMM_PREPARE_VM"
 
-// directHelper (E2B_FC_DIRECT_HELPER) starts the --prepare-vm helper directly, which enters the pinned namespace (-mntns).
+// directHelper (E2B_VMM_DIRECT_HELPER) starts the --prepare-vm helper directly, which enters the pinned namespace (-mntns).
 var directHelper = slices.Contains([]string{"1", "true", "yes", "on"},
-	strings.ToLower(strings.TrimSpace(os.Getenv("E2B_FC_DIRECT_HELPER"))))
+	strings.ToLower(strings.TrimSpace(os.Getenv("E2B_VMM_DIRECT_HELPER"))))
 
 var pinnedMountNS struct {
 	once        sync.Once
@@ -303,7 +303,7 @@ func BuildStartCommand(
 		)
 	}
 	cmd.ExtraFiles = []*os.File{netnsFile}
-	cmd.Env = append(os.Environ(), fmt.Sprintf("%s=%d", fcNetnsFDEnv, 3))
+	cmd.Env = append(os.Environ(), fmt.Sprintf("%s=%d", vmmNetnsFDEnv, 3))
 
 	return cmd, extendStartCommand(cmd, netnsFile, opts.TapQueue, opts.TapEnv)
 }
@@ -385,7 +385,7 @@ func noteStartChainSteps(ctx context.Context, prefix string, prepArgv []string) 
 // minimal and references no netns. If it is unavailable it only logs, and
 // sandbox starts fall back to plain unshare -m.
 func WarmupPinnedMountNS(ctx context.Context, builderConfig cfg.BuilderConfig) {
-	helper := strings.TrimSpace(builderConfig.FirecrackerNetnsExecHelper)
+	helper := strings.TrimSpace(builderConfig.VMMNetnsExecHelper)
 	if helper == "" || helper == "disabled" || helper == "ip-netns-exec" {
 		return
 	}
@@ -490,7 +490,7 @@ func setupPinnedMountNS(ctx context.Context, helper string) (string, error) {
 		return "", fmt.Errorf("nsenter pinned mount ns failed: %w (%s)", err, strings.TrimSpace(string(out)))
 	}
 
-	// Probe 2: does the helper support E2B_FC_NETNS_FD (the helper and the
+	// Probe 2: does the helper support E2B_VMM_NETNS_FD (the helper and the
 	// orchestrator may come from different deployments; without support fall
 	// back entirely, so the start chain does not rely on a missing capability)
 	selfNetNS, err := os.Open("/proc/self/ns/net")
@@ -501,13 +501,13 @@ func setupPinnedMountNS(ctx context.Context, helper string) (string, error) {
 	}
 	probe := exec.CommandContext(ctx, helper, "self", "/bin/true")
 	probe.ExtraFiles = []*os.File{selfNetNS}
-	probe.Env = append(os.Environ(), fmt.Sprintf("%s=%d", fcNetnsFDEnv, 3))
+	probe.Env = append(os.Environ(), fmt.Sprintf("%s=%d", vmmNetnsFDEnv, 3))
 	out, probeErr := probe.CombinedOutput()
 	selfNetNS.Close()
 	if probeErr != nil {
 		teardown()
 
-		return "", fmt.Errorf("helper %s does not support %s mode: %w (%s)", helper, fcNetnsFDEnv, probeErr, strings.TrimSpace(string(out)))
+		return "", fmt.Errorf("helper %s does not support %s mode: %w (%s)", helper, vmmNetnsFDEnv, probeErr, strings.TrimSpace(string(out)))
 	}
 
 	// Probe 3: does the helper support --prepare-vm. Not fatal: without it the
@@ -520,7 +520,7 @@ func setupPinnedMountNS(ctx context.Context, helper string) (string, error) {
 		zap.L().Info("helper --prepare-vm probe passed, bash start script chain merged into helper", zap.String("helper", helper))
 	}
 
-	// Probe 4: can the helper enter the pinned mount namespace itself (-mntns, E2B_FC_DIRECT_HELPER)
+	// Probe 4: can the helper enter the pinned mount namespace itself (-mntns, E2B_VMM_DIRECT_HELPER)
 	if pinnedMountNS.prepareVMOK && prepareVMEnabled() && directHelper {
 		directProbe := exec.CommandContext(ctx, helper, "--prepare-vm", "-mntns", nsPath, "--probe")
 		if out, err := directProbe.CombinedOutput(); err != nil {

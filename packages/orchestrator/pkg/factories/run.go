@@ -892,7 +892,7 @@ func run(config cfg.Config, opts Options) (success bool) {
 		vmm.WarmupPinnedMountNS(ctx, config.BuilderConfig)
 		// The tap keeper (E2B_PAUSE_DEFER_FC_EXIT) likewise has to start before the network pool fills. Closers run in
 		// reverse, so it stops after the network pool released its slots.
-		network.StartTapKeeper(ctx, config.BuilderConfig.FirecrackerNetnsExecHelper)
+		network.StartTapKeeper(ctx, config.BuilderConfig.VMMNetnsExecHelper)
 		closers = append(closers, closer{"tap keeper", network.StopTapKeeper})
 		startService("network pool", func() error {
 			v1Pool.Populate(ctx)

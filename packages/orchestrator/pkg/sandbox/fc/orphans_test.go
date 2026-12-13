@@ -26,8 +26,8 @@ func TestIsOrchestratorFirecrackerCmdline(t *testing.T) {
 			want:     true,
 		},
 		{
-			name:     "fc-netns-exec wrapper",
-			cmdline:  "/opt/e2b-infra/bin/fc-netns-exec ns-1 /fc-versions/1.4.0/firecracker --api-sock /tmp/fc-test-sandbox-static-id.sock",
+			name:     "vmm-netns-exec wrapper",
+			cmdline:  "/opt/e2b-infra/bin/vmm-netns-exec ns-1 /fc-versions/1.4.0/firecracker --api-sock /tmp/fc-test-sandbox-static-id.sock",
 			versions: versionsDir,
 			want:     true,
 		},

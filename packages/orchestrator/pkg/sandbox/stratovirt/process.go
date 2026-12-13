@@ -316,7 +316,7 @@ func (p *Process) Resume(
 	tapFD := 0
 	linuxRestore := p.Versions.OsType.OrDefault() == vmm.OsLinux
 	if p.slot != nil && p.slot.HoldsTapQueue() {
-		if linuxRestore && vmm.DirectPrepareReady(ctx, p.config.FirecrackerNetnsExecHelper) {
+		if linuxRestore && vmm.DirectPrepareReady(ctx, p.config.VMMNetnsExecHelper) {
 			if tapQueue = p.slot.TakeTapQueue(); tapQueue != nil {
 				tapFD = 4
 			}
@@ -341,7 +341,7 @@ func (p *Process) Resume(
 
 	cmd, closeStartFiles := vmm.BuildStartCommand(ctx, p.execCtx, vmm.StartCommandOptions{
 		MetricPrefix:     "sv",
-		Helper:           p.config.FirecrackerNetnsExecHelper,
+		Helper:           p.config.VMMNetnsExecHelper,
 		StartScript:      cmdResult.Value,
 		PrepareArgv:      cmdResult.PrepareArgv,
 		RestoredSandbox:  linuxRestore,

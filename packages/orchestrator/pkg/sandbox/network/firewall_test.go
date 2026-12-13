@@ -402,7 +402,7 @@ func newRealStickyConn(t *testing.T) (*nftables.Conn, *netlink.Conn, uint64) {
 	return conn, nl, ino
 }
 
-// maxPassedFDsForTest mirrors maxPassedFDs of fc-netns-exec's tap keeper.
+// maxPassedFDsForTest mirrors maxPassedFDs of vmm-netns-exec's tap keeper.
 const maxPassedFDsForTest = 8
 
 func TestCloseGate_WaitsForTheKeeperToCloseTheSocket(t *testing.T) { //nolint:paralleltest // sets package switches and the keeper

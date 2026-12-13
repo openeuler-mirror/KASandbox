@@ -114,7 +114,7 @@ func (b *CommandBuilder) Build(
 			KernelDir:    versions.SandboxKernelDir(),
 			KernelName:   SandboxKernelFile,
 		}
-		prepareArgv = prep.Argv(b.config.FirecrackerNetnsExecHelper, slot.NamespaceID(), argv...)
+		prepareArgv = prep.Argv(b.config.VMMNetnsExecHelper, slot.NamespaceID(), argv...)
 	}
 
 	// Cold boot and the restore fallback keep the shell launcher. Render the
@@ -155,7 +155,7 @@ func (b *CommandBuilder) linuxNetnsPrefix(restoredSandbox bool) string {
 	if !restoredSandbox {
 		return "ip netns exec"
 	}
-	helper := strings.TrimSpace(b.config.FirecrackerNetnsExecHelper)
+	helper := strings.TrimSpace(b.config.VMMNetnsExecHelper)
 	if helper == "" || helper == "disabled" || helper == "ip-netns-exec" || !vmm.NetnsExecHelperUsable(helper) {
 		return "ip netns exec"
 	}

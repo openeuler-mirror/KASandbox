@@ -38,18 +38,18 @@ var switchSpecs = map[string]switchSpec{
 	"MAX_STARTING_INSTANCES_SCOPE":    {kind: kindEnum, values: []string{"create", "vm"}},
 	"E2B_SNAPSHOT_SLOT_SCOPE_VM":      {kind: kindOne},
 	// Start chain
-	"E2B_FC_NETNS_EXEC_HELPER":    {kind: kindAny},
-	"E2B_FC_PREPARE_VM":           {kind: kindTruthy},
-	"E2B_FC_DIRECT_HELPER":        {kind: kindTruthy, needs: []string{"E2B_FC_PREPARE_VM"}},
-	"E2B_FC_SLIM_MOUNT_NS":        {kind: kindOne},
+	"E2B_VMM_NETNS_EXEC_HELPER":   {kind: kindAny},
+	"E2B_VMM_PREPARE_VM":          {kind: kindTruthy},
+	"E2B_VMM_DIRECT_HELPER":       {kind: kindTruthy, needs: []string{"E2B_VMM_PREPARE_VM"}},
+	"E2B_VMM_SLIM_MOUNT_NS":       {kind: kindOne},
 	"E2B_FC_SPAWNER":              {kind: kindInt},
 	"E2B_FC_SETPGID":              {kind: kindOne},
 	"E2B_FC_EXIT_NETPOLL":         {kind: kindOne},
 	"SOCKET_WAIT_TIMEOUT_SECONDS": {kind: kindInt},
 	// Network slots and firewall (the pool sizes are checked with the rest of the configuration)
 	"E2B_SLOT_DISABLE_IPV6":         {kind: kindOne},
-	"E2B_FW_KEEPER_CLOSE":           {kind: kindOne, needs: []string{"E2B_FC_SLIM_MOUNT_NS", "E2B_PAUSE_DEFER_FC_EXIT"}},
-	"E2B_FW_STICKY_CONN":            {kind: kindOne, needs: []string{"E2B_FC_SLIM_MOUNT_NS"}},
+	"E2B_FW_KEEPER_CLOSE":           {kind: kindOne, needs: []string{"E2B_VMM_SLIM_MOUNT_NS", "E2B_PAUSE_DEFER_FC_EXIT"}},
+	"E2B_FW_STICKY_CONN":            {kind: kindOne, needs: []string{"E2B_VMM_SLIM_MOUNT_NS"}},
 	"E2B_THROWAWAY_SLOT_RETURN_NOW": {kind: kindOne},
 	// NBD rootfs
 	"E2B_NBD_ASYNC_TEARDOWN":   {kind: kindOne},
@@ -88,7 +88,7 @@ var switchSpecs = map[string]switchSpec{
 // otherE2BVariables are the E2B_ variables that are no orchestrator switch: set by it for its helpers, or read by
 // tools, tests or other services.
 var otherE2BVariables = []string{
-	"E2B_FC_SPAWNER_SERVE", "E2B_FC_NETNS_FD", "E2B_FC_MOUNT_PRIVATE", "E2B_FC_START_SCRIPT_DIAG",
+	"E2B_FC_SPAWNER_SERVE", "E2B_VMM_NETNS_FD", "E2B_VMM_MOUNT_PRIVATE", "E2B_VMM_START_SCRIPT_DIAG",
 	"E2B_DEBUG", "E2B_API_KEY", "E2B_DOMAIN", "E2B_BENCH_FDS", "E2B_CHRONY_PHC", "E2B_ID_LIKE",
 	"E2B_LIVE_S3_BUCKET", "E2B_LIVE_S3_LARGE_MB", "E2B_UFFD_KERNEL_SEMANTICS",
 	"E2B_WP_HANDLERS", "E2B_WP_PAGES", "E2B_WP_ROUNDS", "E2B_USE_HUGE_PAGES",
@@ -108,7 +108,7 @@ func switchOn(name, value string) bool {
 
 		return err == nil && n > 0
 	case kindTruthy:
-		if name == "E2B_FC_PREPARE_VM" { // on unless turned off
+		if name == "E2B_VMM_PREPARE_VM" { // on unless turned off
 			return !slices.Contains(truthyOff, v)
 		}
 

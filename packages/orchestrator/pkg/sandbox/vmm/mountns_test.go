@@ -108,7 +108,7 @@ func TestBuildStartCommandFallsBackWhenNotRestored(t *testing.T) {
 	require.NoError(t, err)
 	cmd, done := BuildStartCommand(t.Context(), t.Context(), StartCommandOptions{
 		MetricPrefix:    "sv",
-		Helper:          "/opt/e2b-infra/bin/fc-netns-exec",
+		Helper:          "/opt/e2b-infra/bin/vmm-netns-exec",
 		StartScript:     "echo hi",
 		RestoredSandbox: false,
 		TapQueue:        tapQueue,
