@@ -179,3 +179,17 @@ func TestAddSnapshot_FailureLeavesTheDiffsToTheCaller(t *testing.T) {
 	}
 	assert.True(t, swapped, "the provisional swap must be signalled on failure")
 }
+
+func TestGetTemplate_CacheHitSkipsStorageFlags(t *testing.T) {
+	t.Parallel()
+
+	c := newTestCache(time.Hour)
+	buildID := "cached-build"
+	expected := &storageTemplate{}
+	c.cache.Set(storage.Paths{BuildID: buildID}.CacheKey(), expected, time.Hour)
+
+	// c.flags is nil; reaching useNFSCache or PeerToPeerChunkTransferFlag on a cache hit would panic.
+	got, err := c.GetTemplate(t.Context(), buildID, false, false)
+	require.NoError(t, err)
+	assert.Same(t, expected, got)
+}

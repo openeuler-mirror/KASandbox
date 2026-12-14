@@ -170,6 +170,16 @@ func (c *Cache) GetTemplate(
 	))
 	defer span.End()
 
+	var maxLen int64
+	if len(opts) > 0 {
+		maxLen = opts[0].MaxSandboxLengthHours
+	}
+	// On a cache hit return the cached template before setting up storage wrappers
+	// or creating a new template with a cache directory that would be dropped.
+	if t := c.getCachedTemplate(ctx, storage.Paths{BuildID: buildID}.CacheKey(), templateTTL(maxLen)); t != nil {
+		return t, nil
+	}
+
 	persistence := c.persistence
 	// Because of the template caching, if we enable the NFS cache feature flag,
 	// it will start working only for new orchestrators or new builds.
@@ -186,15 +196,6 @@ func (c *Cache) GetTemplate(
 	// This allows pulling data directly from the peer before GCS upload completes.
 	if c.flags.BoolFlag(ctx, featureflags.PeerToPeerChunkTransferFlag) {
 		persistence = peerclient.NewRoutingProvider(persistence, c.peers)
-	}
-
-	var maxLen int64
-	if len(opts) > 0 {
-		maxLen = opts[0].MaxSandboxLengthHours
-	}
-	// On a cache hit return the cached template before creating a new one with a cache directory that would be dropped.
-	if t := c.getCachedTemplate(ctx, storage.Paths{BuildID: buildID}.CacheKey(), templateTTL(maxLen)); t != nil {
-		return t, nil
 	}
 	storageTemplate, err := newTemplateFromStorage(
 		c.config.BuilderConfig,
