@@ -1,6 +1,6 @@
 //go:build linux
 
-package fc
+package vmm
 
 import (
 	"context"
@@ -68,8 +68,13 @@ type spawnReply struct {
 	Err string `json:"err,omitempty"`
 }
 
+// IsSpawnerProcess reports whether the current process is running as a VMM spawner helper.
+func IsSpawnerProcess() bool {
+	return os.Getenv(spawnerServeEnv) == "1"
+}
+
 func init() {
-	if os.Getenv(spawnerServeEnv) != "1" {
+	if !IsSpawnerProcess() {
 		return
 	}
 	os.Exit(serveSpawner(os.NewFile(spawnerCtlFD, "fc-spawner-ctl")))
@@ -315,6 +320,11 @@ func spawnerFallbackReason(err error) string {
 	default:
 		return "unavailable"
 	}
+}
+
+// SpawnerStatus reports the configured spawner count and currently live spawners.
+func SpawnerStatus() (configured int, live int64) {
+	return fcSpawners, liveSpawners()
 }
 
 func liveSpawners() int64 {
@@ -607,7 +617,8 @@ func (s *spawnerClient) spawn(req spawnRequest, files []*os.File) (r spawnReply,
 	return r, true, nil
 }
 
-type spawnedCmd struct {
+// SpawnedCmd represents a child process started via a VMM spawner process.
+type SpawnedCmd struct {
 	proc  *os.Process
 	state *os.ProcessState
 
@@ -619,7 +630,7 @@ type spawnedCmd struct {
 }
 
 // startSpawned starts cmd through s as cmd.Start would; with sent false, cmd.Start can still start it.
-func startSpawned(s *spawnerClient, cmd *exec.Cmd, execCtx context.Context) (sp *spawnedCmd, sent bool, err error) {
+func startSpawned(s *spawnerClient, cmd *exec.Cmd, execCtx context.Context) (sp *SpawnedCmd, sent bool, err error) {
 	if cmd.Err != nil {
 		return nil, false, cmd.Err
 	}
@@ -681,7 +692,7 @@ func startSpawned(s *spawnerClient, cmd *exec.Cmd, execCtx context.Context) (sp 
 
 		return nil, true, fmt.Errorf("find spawned process %d: %w", r.Pid, err)
 	}
-	sp = &spawnedCmd{proc: proc}
+	sp = &SpawnedCmd{proc: proc}
 	for i, r := range readEnds {
 		sp.copies.Add(1)
 		go func(w io.Writer, r *os.File) {
@@ -705,7 +716,7 @@ func startSpawned(s *spawnerClient, cmd *exec.Cmd, execCtx context.Context) (sp 
 }
 
 // Wait waits for the child and its output, with the errors exec.Cmd.Wait returns.
-func (sp *spawnedCmd) Wait() error {
+func (sp *SpawnedCmd) Wait() error {
 	state, err := sp.proc.Wait()
 	if sp.stopKill != nil {
 		sp.stopKill()
@@ -742,51 +753,60 @@ func dedupEnv(env []string) []string {
 	return out
 }
 
-func (p *Process) startCmd(ctx context.Context) error {
+// StartCmd starts cmd through the shared spawner pool when configured,
+// falling back to cmd.Start if the spawner is unavailable before the request is sent.
+func StartCmd(ctx, execCtx context.Context, cmd *exec.Cmd) (*SpawnedCmd, error) {
 	if fcSpawners > 0 {
 		s, err := getSpawner()
 		if err == nil {
-			var sp *spawnedCmd
+			var sp *SpawnedCmd
 			var sent bool
-			sp, sent, err = startSpawned(s, p.cmd, p.execCtx)
+			sp, sent, err = startSpawned(s, cmd, execCtx)
 			if err == nil {
-				p.spawned = sp
-
-				return nil
+				return sp, nil
 			}
 			if sent {
-				return err
+				return nil, err
 			}
 		}
 		spawner.warnOnce.Do(func() {
-			zap.L().Warn("fc spawner unavailable, starting Firecracker from the orchestrator", zap.Error(err))
+			zap.L().Warn("fc spawner unavailable, starting VMM from the orchestrator", zap.Error(err))
 		})
 		fallback.Note(ctx, "fc.spawner", spawnerFallbackReason(err))
 	}
 
-	return p.cmd.Start()
+	return nil, cmd.Start()
 }
 
-func (p *Process) waitCmd() error {
-	if p.spawned != nil {
-		return p.spawned.Wait()
+// WaitCmd waits for cmd (or its spawned handle) to exit.
+func WaitCmd(cmd *exec.Cmd, sp *SpawnedCmd) error {
+	if sp != nil {
+		return sp.Wait()
 	}
 
-	return p.cmd.Wait()
+	return cmd.Wait()
 }
 
-func (p *Process) osProcess() *os.Process {
-	if p.spawned != nil {
-		return p.spawned.proc
+// OSProcess returns the running os.Process for cmd or its spawned handle.
+func OSProcess(cmd *exec.Cmd, sp *SpawnedCmd) *os.Process {
+	if sp != nil {
+		return sp.proc
+	}
+	if cmd != nil {
+		return cmd.Process
 	}
 
-	return p.cmd.Process
+	return nil
 }
 
-func (p *Process) processState() *os.ProcessState {
-	if p.spawned != nil {
-		return p.spawned.state
+// ProcessStateOf returns the final os.ProcessState for cmd or its spawned handle.
+func ProcessStateOf(cmd *exec.Cmd, sp *SpawnedCmd) *os.ProcessState {
+	if sp != nil {
+		return sp.state
+	}
+	if cmd != nil {
+		return cmd.ProcessState
 	}
 
-	return p.cmd.ProcessState
+	return nil
 }

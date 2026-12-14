@@ -1,6 +1,6 @@
 //go:build linux
 
-package fc
+package vmm
 
 import (
 	"os"

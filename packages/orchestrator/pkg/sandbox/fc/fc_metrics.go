@@ -17,6 +17,7 @@ import (
 	"go.opentelemetry.io/otel/metric"
 	"go.uber.org/zap"
 
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/vmm"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
 	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
@@ -111,8 +112,8 @@ func countBalanceDirtyThreads() int {
 }
 
 func init() {
-	// The fc spawner (spawner.go) only forks; the orchestrator samples.
-	if os.Getenv(spawnerServeEnv) == "1" {
+	// The shared VMM spawner only forks; the orchestrator samples.
+	if vmm.IsSpawnerProcess() {
 		return
 	}
 	go monitorDirtyPageThrottle()

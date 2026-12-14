@@ -318,8 +318,8 @@ var _ = utils.Must(otel.Meter("github.com/e2b-dev/infra/packages/orchestrator/pk
 	Int64ObservableGauge("orchestrator.helper.alive",
 		metric.WithDescription("Helper processes that run: helper, and for the spawners also the places"),
 		metric.WithInt64Callback(func(_ context.Context, o metric.Int64Observer) error {
-			if fcSpawners > 0 {
-				o.Observe(liveSpawners(), metric.WithAttributes(attribute.String("helper", "fc_spawner"), attribute.Int("of", fcSpawners)))
+			if configured, live := vmm.SpawnerStatus(); configured > 0 {
+				o.Observe(live, metric.WithAttributes(attribute.String("helper", "fc_spawner"), attribute.Int("of", configured)))
 			}
 			if started, running := vmm.MountNSHolderStatus(); started {
 				var alive int64

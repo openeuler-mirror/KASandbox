@@ -58,6 +58,7 @@ type Process struct {
 	Versions  Config
 
 	cmd       *exec.Cmd
+	spawned   *vmm.SpawnedCmd
 	qmpSocket string
 	qmpClient *qmpClient
 
@@ -424,10 +425,11 @@ func (p *Process) startProcess(
 
 	p.cmd = cmd
 
-	err := cmd.Start()
+	sp, err := vmm.StartCmd(ctx, p.execCtx, cmd)
 	if err != nil {
 		return fmt.Errorf("error starting stratovirt process: %w", err)
 	}
+	p.spawned = sp
 
 	startCtx, cancelStart := context.WithCancelCause(ctx)
 	defer cancelStart(fmt.Errorf("stratovirt finished starting"))
@@ -436,8 +438,8 @@ func (p *Process) startProcess(
 		defer stderrWriter.Close()
 		defer stdoutWriter.Close()
 
-		vmm.AwaitExitIfNetpoll(cmd.Process.Pid)
-		waitErr := cmd.Wait()
+		vmm.AwaitExitIfNetpoll(p.osProcess().Pid)
+		waitErr := p.waitCmd()
 		p.qmpClient.close()
 		if waitErr != nil {
 			var exitErr *exec.ExitError
@@ -482,7 +484,8 @@ func (p *Process) startProcess(
 }
 
 func (p *Process) Stop(ctx context.Context) error {
-	if p.cmd == nil || p.cmd.Process == nil {
+	proc := p.osProcess()
+	if proc == nil {
 		return fmt.Errorf("stratovirt process not started")
 	}
 
@@ -495,7 +498,7 @@ func (p *Process) Stop(ctx context.Context) error {
 
 	ctx = context.WithoutCancel(ctx)
 
-	state, err := vmm.ProcessState(ctx, p.cmd.Process.Pid)
+	state, err := vmm.ProcessState(ctx, proc.Pid)
 	if err != nil {
 		logger.L().Warn(ctx, "failed to get stratovirt process state", zap.Error(err), logger.WithSandboxID(p.files.SandboxID))
 	} else if state == "D" {
@@ -506,7 +509,7 @@ func (p *Process) Stop(ctx context.Context) error {
 	if err != nil {
 		logger.L().Warn(ctx, "QMP quit failed, falling back to SIGTERM", zap.Error(err))
 
-		err = p.cmd.Process.Signal(syscall.SIGTERM)
+		err = proc.Signal(syscall.SIGTERM)
 		if errors.Is(err, os.ErrProcessDone) {
 			logger.L().Info(ctx, "stratovirt process already exited", logger.WithSandboxID(p.files.SandboxID))
 
@@ -520,14 +523,14 @@ func (p *Process) Stop(ctx context.Context) error {
 	go func() {
 		select {
 		case <-time.After(10 * time.Second):
-			err := p.cmd.Process.Kill()
+			err := proc.Kill()
 			if err != nil {
 				logger.L().Warn(ctx, "failed to send SIGKILL to stratovirt process", zap.Error(err))
 			} else {
 				logger.L().Info(ctx, "sent SIGKILL to stratovirt process because it was not responding to SIGTERM for 10 seconds", logger.WithSandboxID(p.files.SandboxID))
 			}
 
-			state, err := vmm.ProcessState(ctx, p.cmd.Process.Pid)
+			state, err := vmm.ProcessState(ctx, proc.Pid)
 			if err != nil {
 				logger.L().Warn(ctx, "failed to get stratovirt process state after sending SIGKILL", zap.Error(err), logger.WithSandboxID(p.files.SandboxID))
 			} else if state == "D" {
@@ -589,11 +592,20 @@ func (p *Process) createSnapshotFromDir(ctx context.Context, dir string) error {
 }
 
 func (p *Process) Pid() (int, error) {
-	if p.cmd == nil || p.cmd.Process == nil {
+	proc := p.osProcess()
+	if proc == nil {
 		return 0, fmt.Errorf("stratovirt process not started")
 	}
 
-	return p.cmd.Process.Pid, nil
+	return proc.Pid, nil
+}
+
+func (p *Process) osProcess() *os.Process {
+	return vmm.OSProcess(p.cmd, p.spawned)
+}
+
+func (p *Process) waitCmd() error {
+	return vmm.WaitCmd(p.cmd, p.spawned)
 }
 
 func (p *Process) Exit() *utils.ErrorOnce {

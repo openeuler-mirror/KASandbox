@@ -191,8 +191,8 @@ type Process struct {
 
 	cmd     *exec.Cmd
 	execCtx context.Context
-	// spawned is set when the fc spawner started cmd (see spawner.go)
-	spawned *spawnedCmd
+	// spawned is set when the shared spawner started cmd (see vmm/spawner.go)
+	spawned *vmm.SpawnedCmd
 
 	// closeNetnsFD closes the parent's copy of the netns fd passed to the start
 	// chain through ExtraFiles, after the command started; a no-op without one
@@ -845,6 +845,28 @@ func RestoreGateFrom(ctx context.Context) RestoreGate {
 	gate, _ := ctx.Value(restoreGateKey{}).(RestoreGate)
 
 	return gate
+}
+
+func (p *Process) startCmd(ctx context.Context) error {
+	sp, err := vmm.StartCmd(ctx, p.execCtx, p.cmd)
+	if err != nil {
+		return err
+	}
+	p.spawned = sp
+
+	return nil
+}
+
+func (p *Process) waitCmd() error {
+	return vmm.WaitCmd(p.cmd, p.spawned)
+}
+
+func (p *Process) osProcess() *os.Process {
+	return vmm.OSProcess(p.cmd, p.spawned)
+}
+
+func (p *Process) processState() *os.ProcessState {
+	return vmm.ProcessStateOf(p.cmd, p.spawned)
 }
 
 // endResume ends Resume (see finishStart), leaving the restore gate unless a StartExitError keeps it for the retry.
