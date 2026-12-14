@@ -380,10 +380,24 @@ func isCgroupV2() bool {
 	return err == nil
 }
 
+// requireCgroupV2At fails when mount is not a cgroup v2 hierarchy. The
+// sandbox accounting below uses v2-only files and CLONE_INTO_CGROUP, so a v1
+// node must fail at startup instead of returning success and failing every
+// sandbox creation later.
+func requireCgroupV2At(mount string) error {
+	if _, err := os.Stat(filepath.Join(mount, "cgroup.controllers")); err != nil {
+		return &UnsupportedError{
+			Reason: "cgroup v2 is not mounted at " + mount + " (cgroup v1 is not supported by this build)",
+			Detail: err.Error(),
+		}
+	}
+
+	return nil
+}
+
 func (m *managerImpl) Initialize(ctx context.Context) error {
-	if !isCgroupV2() {
-		logger.L().Info(ctx, "cgroup v1 detected, skipping initialization")
-		return nil
+	if err := requireCgroupV2At(cgroupV2MountPoint); err != nil {
+		return err
 	}
 
 	root := m.rootPath()

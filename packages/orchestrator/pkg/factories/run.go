@@ -671,12 +671,12 @@ func run(config cfg.Config, opts Options) (success bool) {
 	// container the container root has to be delegated first (kasandbox-init),
 	// otherwise cgroup v2 refuses to enable controllers below it.
 	var cgroupManager cgroup.Manager
+	cgroupRoot := cgroup.RootCgroupPath
 	if cgroupEnabled() {
 		// A systemd orchestrator keeps the native node-global sandbox root
 		// (/sys/fs/cgroup/e2b). Inside the agentpod container that root carries
 		// the container's own PID 1, so it has to be delegated first: cgroup v2
 		// refuses to enable controllers below a cgroup that still has processes.
-		cgroupRoot := cgroup.RootCgroupPath
 		if cgroup.IsContainerMode() {
 			delegatedRoot, delegateErr := cgroup.DelegateContainerRoot(ctx)
 			if delegateErr != nil {
@@ -806,6 +806,7 @@ func run(config cfg.Config, opts Options) (success bool) {
 			NetworkConfig: config.NetworkConfig,
 			EgressProxy:   egressSetup.Proxy,
 			CgroupManager: cgroupManager,
+			CgroupRoot:    cgroupRoot,
 			StorageConfig: config.StorageConfig,
 		})
 		reclaimClean = !summary.HasFailures()

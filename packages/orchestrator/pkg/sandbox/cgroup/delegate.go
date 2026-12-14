@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 
 	"go.uber.org/zap"
@@ -34,14 +35,25 @@ const (
 	initCgroupName = "kasandbox-init"
 	// sandboxRootName mirrors the bare-metal sandbox root.
 	sandboxRootName = "e2b"
+	// procCgroupInitIno is the kernel-fixed inode of the initial cgroup
+	// namespace (PROC_CGROUP_INIT_INO). Any other inode means the container
+	// runs in its own (private) cgroup namespace, where /sys/fs/cgroup is the
+	// container root.
+	procCgroupInitIno = 0xEFFFFFFB
 )
 
 // IsContainerMode reports whether the orchestrator runs as a Pod/container and
 // therefore needs its own cgroup root delegated. The deployment's
-// ORCHESTRATOR_TYPE is the only signal: k8s means a Pod/container, everything
-// else (systemd, unset, unreadable) keeps the native node-global root.
+// ORCHESTRATOR_TYPE is the only signal: k8s and agentpod both mean a
+// Pod/container, everything else (systemd, unset, unreadable) keeps the native
+// node-global root.
 func IsContainerMode() bool {
-	return env.GetEnv("ORCHESTRATOR_TYPE", "systemd") == "k8s"
+	switch env.GetEnv("ORCHESTRATOR_TYPE", "systemd") {
+	case "k8s", "agentpod":
+		return true
+	default:
+		return false
+	}
 }
 
 // UnsupportedError reports that the host cannot provide the cgroup v2 features
@@ -71,88 +83,159 @@ func DelegateContainerRoot(ctx context.Context) (string, error) {
 		return "", err
 	}
 
+	if err := prepareDelegatedRoots(ctx, root); err != nil {
+		return "", err
+	}
+
+	sandboxRoot := filepath.Join(root, sandboxRootName)
+	logger.L().Info(ctx, "delegated container cgroup",
+		zap.String("container_root", root),
+		zap.String("sandbox_root", sandboxRoot),
+	)
+
+	return sandboxRoot, nil
+}
+
+// prepareDelegatedRoots makes root safe to host controllers and ensures the
+// kasandbox-init/e2b children exist. It is idempotent: when root is already
+// empty and the children exist, it only re-applies the controller settings.
+func prepareDelegatedRoots(ctx context.Context, root string) error {
 	initDir := filepath.Join(root, initCgroupName)
 	sandboxRoot := filepath.Join(root, sandboxRootName)
 
 	if err := os.MkdirAll(initDir, 0o755); err != nil {
-		return "", fmt.Errorf("create %s: %w", initDir, err)
+		return fmt.Errorf("create %s: %w", initDir, err)
 	}
 
 	if err := moveAllProcesses(ctx, root, initDir); err != nil {
-		return "", err
+		return err
 	}
 
 	if err := os.MkdirAll(sandboxRoot, 0o755); err != nil {
-		return "", fmt.Errorf("create %s: %w", sandboxRoot, err)
+		return fmt.Errorf("create %s: %w", sandboxRoot, err)
 	}
 
 	// The sandbox root must stay empty: the orchestrator never writes its own
 	// processes there, it only exists to hold sbx-* children.
 	if procs, err := os.ReadFile(filepath.Join(sandboxRoot, "cgroup.procs")); err == nil {
 		if strings.TrimSpace(string(procs)) != "" {
-			return "", fmt.Errorf("%s must not contain processes, found %q", sandboxRoot, strings.TrimSpace(string(procs)))
+			return fmt.Errorf("%s must not contain processes, found %q", sandboxRoot, strings.TrimSpace(string(procs)))
 		}
 	}
 
 	controllers := availableControllers(filepath.Join(root, "cgroup.controllers"))
 	for _, dir := range []string{root, sandboxRoot} {
 		if err := enableControllers(dir, controllers); err != nil {
-			return "", err
+			return err
 		}
 	}
 
-	logger.L().Info(ctx, "delegated container cgroup",
-		zap.String("container_root", root),
-		zap.String("sandbox_root", sandboxRoot),
-		zap.Strings("controllers", controllers),
-	)
-
-	return sandboxRoot, nil
+	return nil
 }
 
 // containerCgroupRoot resolves the cgroup that belongs to this container.
 //
-// With a private cgroup namespace /proc/self/cgroup is "0::/" and the cgroup v2
-// mount point already is the container root. With the host cgroup namespace the
-// path from /proc/self/cgroup is appended and validated.
+// The namespace inode decides how /proc/self/cgroup is interpreted:
+//   - private namespace: /sys/fs/cgroup is the container root, regardless of
+//     the current path (which becomes 0::/kasandbox-init after delegation);
+//   - host namespace: the path from /proc/self/cgroup identifies the container
+//     scope; a trailing /kasandbox-init is stripped so a restarted orchestrator
+//     resolves the same root instead of nesting a second kasandbox-init.
 func containerCgroupRoot() (string, error) {
 	data, err := os.ReadFile("/proc/self/cgroup")
 	if err != nil {
 		return "", fmt.Errorf("read /proc/self/cgroup: %w", err)
 	}
 
-	var rel string
-	for _, line := range strings.Split(string(data), "\n") {
+	rel, err := parseV2CgroupPath(string(data))
+	if err != nil {
+		return "", err
+	}
+
+	initial, err := cgroupNamespaceIsInitial()
+	if err != nil {
+		return "", err
+	}
+
+	return resolveContainerRootAt(cgroupV2MountPoint, rel, initial)
+}
+
+// parseV2CgroupPath returns the path from the unified "0::<path>" entry.
+func parseV2CgroupPath(data string) (string, error) {
+	for line := range strings.SplitSeq(data, "\n") {
 		if strings.HasPrefix(line, "0::") {
-			rel = strings.TrimPrefix(line, "0::")
-
-			break
-		}
-	}
-	if rel == "" {
-		return "", &UnsupportedError{
-			Reason: "the node runs a cgroup v1 hierarchy (no \"0::\" entry in /proc/self/cgroup); " +
-				"container-scoped sandbox accounting needs cgroup v2 (systemd.unified_cgroup_hierarchy=1)",
-			Detail: strings.TrimSpace(string(data)),
+			return strings.TrimSpace(strings.TrimPrefix(line, "0::")), nil
 		}
 	}
 
-	if _, err := os.Stat(filepath.Join(cgroupV2MountPoint, "cgroup.controllers")); err != nil {
-		return "", &UnsupportedError{
-			Reason: "cgroup v2 is not mounted at " + cgroupV2MountPoint,
-			Detail: err.Error(),
+	return "", &UnsupportedError{
+		Reason: "the node runs a cgroup v1 hierarchy (no \"0::\" entry in /proc/self/cgroup); " +
+			"container-scoped sandbox accounting needs cgroup v2 (systemd.unified_cgroup_hierarchy=1)",
+		Detail: strings.TrimSpace(data),
+	}
+}
+
+// cgroupNamespaceIsInitial reports whether the process runs in the initial
+// (host) cgroup namespace.
+func cgroupNamespaceIsInitial() (bool, error) {
+	link, err := os.Readlink("/proc/self/ns/cgroup")
+	if err != nil {
+		return false, fmt.Errorf("read /proc/self/ns/cgroup: %w", err)
+	}
+
+	ino, err := parseCgroupNamespaceInode(link)
+	if err != nil {
+		return false, err
+	}
+
+	return ino == procCgroupInitIno, nil
+}
+
+// parseCgroupNamespaceInode parses "cgroup:[4026531835]" (or a numeric value).
+func parseCgroupNamespaceInode(link string) (uint64, error) {
+	open := strings.Index(link, "[")
+	closeIdx := strings.Index(link, "]")
+	if open == -1 || closeIdx <= open {
+		return 0, fmt.Errorf("unexpected cgroup namespace link %q", link)
+	}
+
+	ino, err := strconv.ParseUint(link[open+1:closeIdx], 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("parse cgroup namespace inode %q: %w", link, err)
+	}
+
+	return ino, nil
+}
+
+// trimDelegatedSuffix removes a trailing /kasandbox-init, which is where the
+// delegation moves the container processes. Without it a second delegation (or
+// an orchestrator restart in the same container) would treat kasandbox-init as
+// the container root and create nested kasandbox-init/e2b cgroups.
+func trimDelegatedSuffix(rel string) string {
+	clean := filepath.Clean(rel)
+	if clean == "/" || clean == "." {
+		return clean
+	}
+	if filepath.Base(clean) == initCgroupName {
+		return filepath.Dir(clean)
+	}
+
+	return clean
+}
+
+// resolveContainerRootAt is the testable core of containerCgroupRoot. mount is
+// /sys/fs/cgroup in production; tests pass a temporary hierarchy.
+func resolveContainerRootAt(mount, rel string, initial bool) (string, error) {
+	root := mount
+	if initial {
+		rel = trimDelegatedSuffix(rel)
+		root = filepath.Join(mount, rel)
+		if root == mount {
+			return "", fmt.Errorf("container cgroup resolved to the node root %s; run the orchestrator in a Pod cgroup (host cgroup namespace) or a private cgroup namespace", root)
 		}
-	}
-
-	root := filepath.Join(cgroupV2MountPoint, filepath.Clean(rel))
-
-	// Never operate on the node root: that would put KASandbox cgroups next to
-	// kubepods.slice and break the "accounted to the Pod" property.
-	if root == cgroupV2MountPoint {
-		return "", fmt.Errorf("container cgroup resolved to the node root %s; a private cgroup namespace is required", root)
-	}
-	if !strings.HasPrefix(root, cgroupV2MountPoint+string(os.PathSeparator)) {
-		return "", fmt.Errorf("container cgroup %s is outside %s", root, cgroupV2MountPoint)
+		if !strings.HasPrefix(root, mount+string(os.PathSeparator)) {
+			return "", fmt.Errorf("container cgroup %s is outside %s", root, mount)
+		}
 	}
 
 	if _, err := os.Stat(filepath.Join(root, "cgroup.controllers")); err != nil {
