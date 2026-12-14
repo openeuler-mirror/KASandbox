@@ -10,8 +10,8 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/fallback"
 )
 
-// exitNetpoll (E2B_FC_EXIT_NETPOLL) parks the exit waiter in the network poller instead of a blocking waitid.
-var exitNetpoll = os.Getenv("E2B_FC_EXIT_NETPOLL") == "1"
+// exitNetpoll (E2B_VMM_EXIT_NETPOLL) parks the exit waiter in the network poller instead of a blocking waitid.
+var exitNetpoll = os.Getenv("E2B_VMM_EXIT_NETPOLL") == "1"
 
 // SetExitNetpollForTest overrides the exitNetpoll toggle for tests and returns
 // a restore function.
@@ -36,7 +36,7 @@ func AwaitExitIfNetpoll(pid int) {
 func awaitExitNetpoll(pid int) {
 	fd, err := unix.PidfdOpen(pid, unix.PIDFD_NONBLOCK)
 	if err != nil {
-		fallback.Note(nil, "fc.exit_netpoll", fallback.Errno(err)) //nolint:staticcheck // no ctx here
+		fallback.Note(nil, "vmm.exit_netpoll", fallback.Errno(err)) //nolint:staticcheck // no ctx here
 
 		return
 	}
@@ -45,7 +45,7 @@ func awaitExitNetpoll(pid int) {
 	defer f.Close()
 	rc, err := f.SyscallConn()
 	if err != nil {
-		fallback.Note(nil, "fc.exit_netpoll", "poller") //nolint:staticcheck // no ctx here
+		fallback.Note(nil, "vmm.exit_netpoll", "poller") //nolint:staticcheck // no ctx here
 
 		return
 	}
