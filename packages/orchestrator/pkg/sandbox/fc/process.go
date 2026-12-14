@@ -741,7 +741,7 @@ func (p *Process) Resume(
 	}
 	telemetry.ReportEvent(ctx, "set fc metrics")
 
-	if gate := RestoreGateFrom(ctx); gate != nil {
+	if gate := vmm.RestoreGateFrom(ctx); gate != nil {
 		leaveGate = gate.Leave
 	}
 	phase5Start := time.Now()
@@ -825,26 +825,6 @@ func (p *Process) Resume(
 // Exit exposes the process exit signal for the VMM backend contract.
 func (p *Process) Exit() *utils.ErrorOnce {
 	return p.exit
-}
-
-// RestoreGate is a starting slot held across Process.Resume, which leaves it unless a StartExitError keeps it for the
-// retry of the start; whoever puts a gate into the context leaves it in the end too, so Leave is idempotent.
-type RestoreGate interface {
-	Leave()
-}
-
-type restoreGateKey struct{}
-
-// WithRestoreGate returns a context whose Process.Resume calls go through gate.
-func WithRestoreGate(ctx context.Context, gate RestoreGate) context.Context {
-	return context.WithValue(ctx, restoreGateKey{}, gate)
-}
-
-// RestoreGateFrom returns the gate WithRestoreGate put into ctx, or nil.
-func RestoreGateFrom(ctx context.Context) RestoreGate {
-	gate, _ := ctx.Value(restoreGateKey{}).(RestoreGate)
-
-	return gate
 }
 
 func (p *Process) startCmd(ctx context.Context) error {

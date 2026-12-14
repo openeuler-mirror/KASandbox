@@ -395,6 +395,10 @@ func (p *Process) Resume(
 	}
 	zap.L().Sugar().Debugf("[ResumeSandbox] sv set mmds-data cost: %.3f ms, traceID=%s", time.Since(phaseStart).Seconds()*1000, traceID)
 
+	if gate := vmm.RestoreGateFrom(ctx); gate != nil {
+		gate.Leave()
+	}
+
 	telemetry.ReportEvent(ctx, "resumed stratovirt")
 	return nil
 }
