@@ -146,6 +146,8 @@ func (lb *LayerExecutor) BuildLayer(
 		BuildID:            cmd.CurrentLayer.Template.BuildID,
 		KernelVersion:      sbx.Config.FirecrackerConfig.KernelVersion,
 		FirecrackerVersion: sbx.Config.FirecrackerConfig.FirecrackerVersion,
+		VMMType:            meta.Template.VMMType,
+		StratoVirtVersion:  meta.Template.StratoVirtVersion,
 	})
 	err = lb.PauseAndUpload(
 		ctx,

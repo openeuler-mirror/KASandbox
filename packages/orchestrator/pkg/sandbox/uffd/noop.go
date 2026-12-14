@@ -8,8 +8,8 @@ import (
 	"github.com/RoaringBitmap/roaring/v2"
 
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/block"
-	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/fc"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/uffd/userfaultfd"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/vmm"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage/header"
 	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
 )
@@ -37,8 +37,8 @@ func (m *NoopMemory) Prefault(_ context.Context, _ int64, _ []byte) (bool, error
 
 // DiffMetadata ignores useTrackerDirty: without a UFFD serve loop there is no
 // page tracker, so the memory-info RPC is the only source.
-func (m *NoopMemory) DiffMetadata(ctx context.Context, f *fc.Process, _ bool) (*header.DiffMetadata, error) {
-	diffInfo, err := f.MemoryInfo(ctx, m.blockSize)
+func (m *NoopMemory) DiffMetadata(ctx context.Context, process vmm.Process, _ bool) (*header.DiffMetadata, error) {
+	diffInfo, err := process.MemoryInfo(ctx, m.blockSize)
 	if err != nil {
 		return nil, err
 	}

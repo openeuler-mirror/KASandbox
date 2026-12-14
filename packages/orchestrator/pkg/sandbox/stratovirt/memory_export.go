@@ -2,6 +2,7 @@ package stratovirt
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 
@@ -171,8 +172,8 @@ func (p *Process) ExportMemory(
 	_ bool,
 	_ bool,
 	_ block.DedupBudget,
-	_ *roaring.Bitmap,
-	_ *utils.SetOnce[*header.DiffMetadata],
+	empty *roaring.Bitmap,
+	metaOut *utils.SetOnce[*header.DiffMetadata],
 	_ bool,
 	_ bool,
 	_ block.ReadonlyDevice,
@@ -213,7 +214,19 @@ func (p *Process) ExportMemory(
 		return nil, err
 	}
 
-	return block.NewCacheFromProcessMemory(ctx, blockSize, cachePath, pid, hostRanges)
+	cache, err := block.NewCacheFromProcessMemory(ctx, blockSize, cachePath, pid, hostRanges)
+	if err != nil {
+		return nil, err
+	}
+	if err := metaOut.SetValue(&header.DiffMetadata{
+		Dirty:     include,
+		Empty:     empty,
+		BlockSize: blockSize,
+	}); err != nil {
+		return nil, errors.Join(err, cache.Close())
+	}
+
+	return cache, nil
 }
 
 func addUint64(a, b uint64) (uint64, bool) {

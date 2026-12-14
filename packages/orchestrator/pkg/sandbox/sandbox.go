@@ -177,6 +177,29 @@ func NewConfig(c Config) *Config {
 	return &c
 }
 
+// WithTemplateVMM returns a shallow copy of c with VMM resolved from c.VMM,
+// FirecrackerConfig defaults, and (when meta is non-nil) the template metadata.
+func (c *Config) WithTemplateVMM(meta *metadata.Template) *Config {
+	cfg := *c
+	if cfg.VMM.KernelVersion == "" {
+		cfg.VMM.KernelVersion = cfg.FirecrackerConfig.KernelVersion
+	}
+	if cfg.VMM.VMMVersion == "" {
+		cfg.VMM.VMMVersion = cfg.FirecrackerConfig.FirecrackerVersion
+	}
+	if meta != nil {
+		if vmm.BackendType(meta.Template.VMMType) == vmm.BackendStratoVirt {
+			cfg.VMM.Type = vmm.BackendStratoVirt
+			cfg.VMM.VMMVersion = meta.Template.StratoVirtVersion
+			cfg.HugePages = false
+		} else if cfg.VMM.Type == "" {
+			cfg.VMM.Type = vmm.BackendFirecracker
+		}
+	}
+
+	return &cfg
+}
+
 // GetNetworkEgress returns the egress config in a thread-safe manner.
 func (c *Config) GetNetworkEgress() *orchestrator.SandboxNetworkEgressConfig {
 	c.mu.RLock()
@@ -1025,21 +1048,15 @@ func (f *Factory) CreateSandbox(
 		return cleanup.deferUntilFCExit(ctx, cgroupHandle.Remove)
 	})
 
-	vmmConfig := vmm.VMMConfig{
-		Type:           config.VMM.Type,
-		KernelVersion:  config.FirecrackerConfig.KernelVersion,
-		VMMVersion:     config.FirecrackerConfig.FirecrackerVersion,
-		OsType:         config.VMM.OsType,
-		AndroidVersion: config.VMM.AndroidVersion,
-	}
-	vmmFactory := newVMMProcessFactory(vmmConfig.Type)
+	config = config.WithTemplateVMM(nil)
+	vmmFactory := newVMMProcessFactory(config.VMM.Type)
 	fcHandle, err := vmmFactory.NewProcess(
 		ctx,
 		execCtx,
 		f.config,
 		ips,
 		sandboxFiles,
-		vmmConfig,
+		config.VMM,
 		[]rootfspkg.Provider{rootfsProvider},
 		vmm.RootfsPaths(fc.ConstantRootfsPaths),
 	)
@@ -1081,14 +1098,18 @@ func (f *Factory) CreateSandbox(
 
 	telemetry.ReportEvent(ctx, "created fc client")
 
-	fcPageSize := int64(header.PageSize)
-	if config.HugePages {
-		fcPageSize = int64(header.HugepageSize)
+	memfileBlockSize := int64(header.PageSize)
+	if config.VMM.Backend() == vmm.BackendStratoVirt && config.VMM.OsType.OrDefault() == vmm.OsLinux {
+		if h := memfile.Header(); h != nil && h.Metadata != nil && h.Metadata.BlockSize > 0 {
+			memfileBlockSize = int64(h.Metadata.BlockSize)
+		}
+	} else if config.HugePages {
+		memfileBlockSize = int64(header.HugepageSize)
 	}
 	resources := &Resources{
 		Slot:   ips,
 		rootfs: rootfsProvider,
-		memory: uffd.NewNoopMemory(memfileSize, fcPageSize),
+		memory: uffd.NewNoopMemory(memfileSize, memfileBlockSize),
 	}
 
 	metadata := &Metadata{
@@ -1786,14 +1807,8 @@ func (f *Factory) resumeSandbox(
 		return cleanup.deferUntilFCExit(ctx, cgroupHandle.Remove)
 	})
 
-	vmmConfig := vmm.VMMConfig{
-		Type:           config.VMM.Type,
-		KernelVersion:  config.FirecrackerConfig.KernelVersion,
-		VMMVersion:     config.FirecrackerConfig.FirecrackerVersion,
-		OsType:         config.VMM.OsType,
-		AndroidVersion: config.VMM.AndroidVersion,
-	}
-	vmmFactory := newVMMProcessFactory(vmmConfig.Type)
+	config = config.WithTemplateVMM(&meta)
+	vmmFactory := newVMMProcessFactory(config.VMM.Type)
 	fcHandle, fcErr := vmmFactory.NewProcess(
 		ctx,
 		execCtx,
@@ -1801,7 +1816,7 @@ func (f *Factory) resumeSandbox(
 		ips,
 		sandboxFiles,
 		// The versions need to base exactly the same as the paused sandbox template because of the FC compatibility.
-		vmmConfig,
+		config.VMM,
 		[]rootfspkg.Provider{overlay},
 		vmm.RootfsPaths(fc.RootfsPaths{
 			TemplateVersion: meta.Version,
@@ -1918,10 +1933,11 @@ func (f *Factory) resumeSandbox(
 
 	// uffd-minor needs the memfd, which a resume with others in flight keeps while it copies the pages (minorAllowed).
 	ld := sandboxLDContext(runtime, config)
+	isFirecracker := config.VMM.Backend() == vmm.BackendFirecracker
 	useMinor := f.featureFlags.BoolFlag(ctx, featureflags.UffdMinorFlag, ld)
 	useMemfd := useMinor || f.featureFlags.BoolFlag(ctx, featureflags.UseMemFdFlag, ld)
 	privateBecause := "flags"
-	if useMemfd && !fc.FCSupportsMemfd(config.FirecrackerConfig.FirecrackerVersion, config.FirecrackerConfig.FirecrackerPath(f.config)) {
+	if useMemfd && (!isFirecracker || !fc.FCSupportsMemfd(config.FirecrackerConfig.FirecrackerVersion, config.FirecrackerConfig.FirecrackerPath(f.config))) {
 		useMemfd, privateBecause = false, "firecracker"
 	}
 	minor := useMemfd && useMinor && minorAllowed(ropts.starting)
@@ -1934,7 +1950,7 @@ func (f *Factory) resumeSandbox(
 	// The operator must only enable the flag where the deployed FC accepts
 	// use_sync_wp: FC's MemBackendConfig is deny_unknown_fields, so a mismatch
 	// fails the snapshot load loudly instead of silently downgrading.
-	useSyncWP := f.featureFlags.BoolFlag(ctx, featureflags.UseSyncWPFlag, sandboxLDContext(runtime, config))
+	useSyncWP := isFirecracker && f.featureFlags.BoolFlag(ctx, featureflags.UseSyncWPFlag, ld)
 	// Keep the flag only for a binary that takes use_sync_wp, or every snapshot load fails; the resume then uses WP_ASYNC.
 	if useSyncWP {
 		if fcPath := config.FirecrackerConfig.FirecrackerPath(f.config); !fc.FCSupportsSyncWP(fcPath) {
@@ -2334,6 +2350,9 @@ func (s *Sandbox) Pause(
 	var pauseOpts pauseOptions
 	for _, opt := range opts {
 		opt(&pauseOpts)
+	}
+	if pauseOpts.maintainSandbox && s.fcProcess() == nil {
+		return nil, errors.New("in-place checkpoint requires the firecracker backend")
 	}
 
 	ctx, span := tracer.Start(ctx, "sandbox-snapshot", trace.WithAttributes(
@@ -2914,7 +2933,7 @@ func (s *Sandbox) processMemorySnapshot(ctx context.Context, buildID uuid.UUID, 
 		}
 	}()
 
-	memfileDiffMetadata, err := s.Resources.memory.DiffMetadata(ctx, s.fcProcess(), useTrackerDirty)
+	memfileDiffMetadata, err := s.Resources.memory.DiffMetadata(ctx, s.process, useTrackerDirty)
 	if err != nil {
 		return MemorySnapshot{}, nil, fmt.Errorf("failed to get memfile metadata: %w", err)
 	}
@@ -3010,11 +3029,6 @@ func (s *Sandbox) processMemorySnapshot(ctx context.Context, buildID uuid.UUID, 
 		memfd = s.memory.Memfd(ctx)
 	}
 
-	fcProc := s.fcProcess()
-	if fcProc == nil {
-		return MemorySnapshot{}, nil, errors.New("in-place memory export requires the firecracker backend")
-	}
-
 	// The memfd export leaves out the blocks that match skipBase; not with dedup, which compares the same pages itself.
 	var skipBase block.ReadonlyDevice
 	if memfd != nil && (!keepMemfdOpen || inPlaceSkipUnchanged) && dedupBase == nil &&
@@ -3027,7 +3041,7 @@ func (s *Sandbox) processMemorySnapshot(ctx context.Context, buildID uuid.UUID, 
 		memfileHeader,
 		memfileDiffMetadata,
 		s.config.DefaultCacheDir,
-		fcProc,
+		s.process,
 		memfd,
 		s.featureFlags.BoolFlag(ctx, featureflags.MemfdBackgroundCopyFlag, sandboxLDContext(s.Runtime, s.Config)),
 		dedupBase,
@@ -3500,7 +3514,7 @@ func pauseProcessMemory(
 	originalHeader *header.Header,
 	diffMetadata *header.DiffMetadata,
 	cacheDir string,
-	fc *fc.Process,
+	process vmm.Process,
 	memfd *block.Memfd,
 	bgCopy bool,
 	originalMemfile block.ReadonlyDevice,
@@ -3537,7 +3551,7 @@ func pauseProcessMemory(
 	// ExportMemory owns memfd and closes it on all paths, EXCEPT when
 	// keepMemfdOpen is set (in-place snapshot): then it borrows the fd and the
 	// running VM keeps ownership.
-	cache, err := fc.ExportMemory(
+	cache, err := process.ExportMemory(
 		ctx, diffMetadata.Dirty, memfileDiffPath, diffMetadata.BlockSize, memfd, bgCopy,
 		originalMemfile, dedupBestEffort, dedupDirectIO, dedupBudget, diffMetadata.Empty, metaOut,
 		dedupInflightServe, keepMemfdOpen, skipBase,

@@ -10,8 +10,8 @@ import (
 	"github.com/RoaringBitmap/roaring/v2"
 
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/block"
-	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/fc"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/uffd/userfaultfd"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/vmm"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage/header"
 	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
 )
@@ -47,7 +47,7 @@ type MemoryBackend interface {
 	// tracker (installs + synchronous WP-fault promotions) without calling
 	// Firecracker; callers must only set it for sandboxes resumed with
 	// use_sync_wp — under WP_ASYNC the tracker never sees guest writes.
-	DiffMetadata(ctx context.Context, f *fc.Process, useTrackerDirty bool) (*header.DiffMetadata, error)
+	DiffMetadata(ctx context.Context, process vmm.Process, useTrackerDirty bool) (*header.DiffMetadata, error)
 	PrefetchData(ctx context.Context) (block.PrefetchData, error)
 	// Prefault returns whether this call installed the page (false on
 	// skipped/present/deferred nil-error paths); see Userfaultfd.Prefault.

@@ -33,6 +33,7 @@ import (
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/fc"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/rootfs"
 	sbxtemplate "github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/template"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/vmm"
 	buildenvd "github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/core/envd"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/metadata"
 	"github.com/e2b-dev/infra/packages/shared/pkg/events"
@@ -140,10 +141,6 @@ func (s *Server) Create(ctx context.Context, req *orchestrator.SandboxCreateRequ
 
 	// set up tracing
 	ctx, childSpan := tracer.Start(ctx, "sandbox-create")
-
-	if err := fc.CheckHugePages(req.GetSandbox().GetHugePages()); err != nil {
-		return nil, status.Errorf(codes.FailedPrecondition, "cannot create sandbox on this node: %s", err)
-	}
 
 	traceID := childSpan.SpanContext().TraceID().String()
 	defer childSpan.End()
@@ -308,6 +305,13 @@ func (s *Server) Create(ctx context.Context, req *orchestrator.SandboxCreateRequ
 	meta, err := template.Metadata()
 	if err != nil {
 		return nil, fmt.Errorf("failed to read template metadata: %w", err)
+	}
+
+	config = config.WithTemplateVMM(&meta)
+	if config.VMM.Type != vmm.BackendStratoVirt {
+		if err := fc.CheckHugePages(req.GetSandbox().GetHugePages()); err != nil {
+			return nil, status.Errorf(codes.FailedPrecondition, "cannot create sandbox on this node: %s", err)
+		}
 	}
 
 	fsOnly = meta.IsFilesystemOnly()
@@ -1568,6 +1572,8 @@ func (s *Server) snapshotAndCacheSandbox(
 		BuildID:            buildID,
 		KernelVersion:      sbx.Config.FirecrackerConfig.KernelVersion,
 		FirecrackerVersion: sbx.Config.FirecrackerConfig.FirecrackerVersion,
+		VMMType:            meta.Template.VMMType,
+		StratoVirtVersion:  meta.Template.StratoVirtVersion,
 	})
 
 	var pauseOpts []sandbox.PauseOption
