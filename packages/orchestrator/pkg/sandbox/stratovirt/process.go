@@ -197,6 +197,7 @@ func (p *Process) Create(
 		hugePages,
 		"",
 		p.vsockGuestCID,
+		0,
 	)
 
 	p.rootfsPath = cmdResult.RootfsPath
@@ -313,6 +314,7 @@ func (p *Process) Resume(
 		p.hugePages,
 		incomingURI,
 		p.vsockGuestCID,
+		0,
 	)
 
 	cmd := exec.CommandContext(p.execCtx, "unshare", "-m", "--", "bash", "-c", cmdResult.Value)

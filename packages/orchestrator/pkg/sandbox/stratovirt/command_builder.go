@@ -40,6 +40,7 @@ func (b *CommandBuilder) Build(
 	_ bool,
 	incomingURI string,
 	vsockGuestCID int64,
+	tapFD int,
 ) *CommandResult {
 	kernelPath := filepath.Join(b.config.SandboxDir, versions.SandboxKernelDir(), SandboxKernelFile)
 	rootfsPath := filepath.Join(b.config.SandboxDir, SandboxRootfsFile)
@@ -101,7 +102,7 @@ func (b *CommandBuilder) Build(
 			"-device virtio-rng-pci,id=rng0,rng=objrng0,bus=pcie.0,addr=0x5,max-bytes=%d,period=%d "+
 			"-drive file=%s,id=rootfs,readonly=off,aio=off,direct=off "+
 			"-device virtio-blk-pci,drive=rootfs,id=blk,bus=pcie.0,addr=0x2 "+
-			"-netdev tap,id=netdev,ifname=%s "+
+			"-netdev %s "+
 			"-device virtio-net-pci,netdev=netdev,id=%s,bus=pcie.0,addr=0x8,mac=%s "+
 			"-qmp unix:%s,server,nowait "+
 			"-serial %s "+
@@ -122,7 +123,7 @@ func (b *CommandBuilder) Build(
 		entropyBytesSize,
 		entropyRefillTime,
 		rootfsPath,
-		slot.TapName(),
+		linuxNetdevArg(slot.TapName(), tapFD),
 		slot.VpeerName(),
 		slot.TapMAC(),
 		qmpSocket,
@@ -137,6 +138,14 @@ func (b *CommandBuilder) Build(
 		KernelPath: kernelPath,
 		QmpSocket:  qmpSocket,
 	}
+}
+
+func linuxNetdevArg(tapName string, tapFD int) string {
+	if tapFD > 0 {
+		return fmt.Sprintf("tap,id=netdev,fd=%d", tapFD)
+	}
+
+	return "tap,id=netdev,ifname=" + tapName
 }
 
 func (b *CommandBuilder) buildAndroidCommand(versions Config, files *storage.SandboxFiles, slot *network.Slot, qmpSocket string, guestConsoleLogs bool, memoryMB, vcpuCount int64, incomingArg string, vsockGuestCID int64) *CommandResult {

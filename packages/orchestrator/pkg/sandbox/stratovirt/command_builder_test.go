@@ -26,3 +26,10 @@ func TestDefaultKernelArgsUsesSerialConsoleForVirt(t *testing.T) {
 	_, hasPCIOff := args["pci"]
 	assert.False(t, hasPCIOff)
 }
+
+func TestLinuxNetdevArg(t *testing.T) {
+	t.Parallel()
+
+	assert.Equal(t, "tap,id=netdev,ifname=tap0", linuxNetdevArg("tap0", 0))
+	assert.Equal(t, "tap,id=netdev,fd=4", linuxNetdevArg("tap0", 4))
+}
