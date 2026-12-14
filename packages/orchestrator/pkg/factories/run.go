@@ -820,7 +820,7 @@ func run(config cfg.Config, opts Options) (success bool) {
 	}
 
 	fc.KillOrphanedProcesses(ctx, config.FirecrackerVersionsDir)
-	// The spawners (E2B_FC_SPAWNER) start with the first sandbox; they are stopped near the end of the shutdown.
+	// The spawners (E2B_VMM_SPAWNER) start with the first sandbox; they are stopped near the end of the shutdown.
 	closers = append(closers, closer{"vmm spawners", vmm.CloseSpawners})
 	devicePool.ReclaimOrphanedDevices(ctx)
 	startService("nbd device pool", func() error {

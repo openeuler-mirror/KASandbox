@@ -22,7 +22,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// testSpawner's spawner is this test binary run again, whose init serves on E2B_FC_SPAWNER_SERVE.
+// testSpawner's spawner is this test binary run again, whose init serves on E2B_VMM_SPAWNER_SERVE.
 func testSpawner(t *testing.T) *spawnerClient {
 	t.Helper()
 	s, err := getSpawner()
@@ -104,9 +104,9 @@ func TestSpawnerConcurrentStarts(t *testing.T) {
 }
 
 func TestStartCmdThroughSpawner(t *testing.T) {
-	old := fcSpawners
-	fcSpawners = 1
-	t.Cleanup(func() { fcSpawners = old })
+	old := vmmSpawners
+	vmmSpawners = 1
+	t.Cleanup(func() { vmmSpawners = old })
 	var stdout, stderr bytes.Buffer
 	cmd := exec.Command("sh", "-c", `echo "$PPID $FOO"; echo oops >&2; exit 3`)
 	cmd.Env = []string{"FOO=a", "FOO=b"}
@@ -160,7 +160,7 @@ func TestSpawnerKillsAChildReportedAfterTheTimeout(t *testing.T) {
 	_, sent, err := s.spawn(spawnRequest{Path: "/bin/true", Args: []string{"true"}},
 		[]*os.File{devNull, devNull, devNull})
 	require.True(t, sent)
-	require.EqualError(t, err, "fc spawner did not answer")
+	require.EqualError(t, err, "vmm spawner did not answer")
 	// The late answer reports a child of this process, as a CLONE_PARENT fork does.
 	sleep, err := exec.LookPath("sleep")
 	require.NoError(t, err)
@@ -284,13 +284,13 @@ func withSpawners(t *testing.T, places int, start func() (*spawnerClient, error)
 	savedSlots := spawner.slots
 	spawner.slots = nil
 	spawner.mu.Unlock()
-	savedStart, savedBase, savedN := startSpawnerFunc, spawnerRestartBase, fcSpawners
-	startSpawnerFunc, spawnerRestartBase, fcSpawners = start, 100*time.Millisecond, places
+	savedStart, savedBase, savedN := startSpawnerFunc, spawnerRestartBase, vmmSpawners
+	startSpawnerFunc, spawnerRestartBase, vmmSpawners = start, 100*time.Millisecond, places
 	t.Cleanup(func() {
 		spawner.mu.Lock()
 		spawner.slots = savedSlots
 		spawner.mu.Unlock()
-		startSpawnerFunc, spawnerRestartBase, fcSpawners = savedStart, savedBase, savedN
+		startSpawnerFunc, spawnerRestartBase, vmmSpawners = savedStart, savedBase, savedN
 	})
 }
 
@@ -299,7 +299,7 @@ func TestSpawnerStartFailureIsRetriedAfterABackoff(t *testing.T) {
 	withSpawners(t, 1, func() (*spawnerClient, error) {
 		starts++
 		if starts == 1 {
-			return nil, fmt.Errorf("start fc spawner: %w", unix.EAGAIN)
+			return nil, fmt.Errorf("start vmm spawner: %w", unix.EAGAIN)
 		}
 		c, _ := fakeSpawnerClient(t)
 
@@ -358,12 +358,12 @@ func childGroupAndSession(t *testing.T, attr *syscall.SysProcAttr) (pid, pgrp, s
 }
 
 func TestFirecrackerGroupAndSessionOnBothStartPaths(t *testing.T) {
-	old := fcSpawners
-	t.Cleanup(func() { fcSpawners = old })
+	old := vmmSpawners
+	t.Cleanup(func() { vmmSpawners = old })
 	ourSid, err := unix.Getsid(0)
 	require.NoError(t, err)
 	for _, spawners := range []int{0, 1} {
-		fcSpawners = spawners
+		vmmSpawners = spawners
 		pid, pgrp, sid := childGroupAndSession(t, &syscall.SysProcAttr{Setpgid: true})
 		require.Equal(t, pid, pgrp, "spawners %d: Setpgid makes the child lead a group of its own", spawners)
 		require.Equal(t, ourSid, sid, "spawners %d: Setpgid keeps the starter's session", spawners)
