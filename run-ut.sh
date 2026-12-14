@@ -67,9 +67,10 @@ DOCKER_SKIP_TESTS=(
 )
 
 # 格式: 包路径|测试路径|需要sudo|说明
-# e2b 编排栈（packages/*）已由 e2b-infra 仓维护，这里只跑 cri-multiplex
+# e2b 编排栈（packages/*）已由 e2b-infra 仓维护，这里跑 cri-multiplex 与 nbdmgr
 PKG_LIST=(
   "cri-multiplex|./...|false|CRI multiplex shim"
+  "nbdmgr|./...|false|NBD device manager module"
 )
 
 usage() {
@@ -77,7 +78,7 @@ usage() {
 Usage: $0 [options]
 
 Options:
-  -p, --package PKG    Only run package (cri-multiplex/e2b-webhook)
+  -p, --package PKG    Only run package (cri-multiplex/e2b-webhook/nbdmgr)
   --no-race            Disable -race
   --sudo               Kept for compatibility; no sudo-requiring packages remain
   --skip-docker        Skip Docker/testcontainers tests (for gate CI without Docker)
