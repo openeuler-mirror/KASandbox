@@ -17,7 +17,7 @@ import (
 )
 
 const (
-	waitInterval              = 10 * time.Millisecond
+	waitInterval              = 1 * time.Millisecond
 	defaultWaitTimeoutSeconds = 300
 )
 
@@ -59,13 +59,16 @@ func (c *qmpClient) connect(ctx context.Context) error {
 		if err == nil {
 			break
 		}
+		if dialCtx.Err() != nil {
+			return fmt.Errorf("error connecting to QMP socket %s: %w", c.socketPath, context.Cause(dialCtx))
+		}
 		// The socket path can exist before the server starts listening.
 		if !errors.Is(err, syscall.ECONNREFUSED) {
 			return fmt.Errorf("error connecting to QMP socket %s: %w", c.socketPath, err)
 		}
 		select {
 		case <-dialCtx.Done():
-			return fmt.Errorf("error connecting to QMP socket %s: %w", c.socketPath, dialCtx.Err())
+			return fmt.Errorf("error connecting to QMP socket %s: %w", c.socketPath, context.Cause(dialCtx))
 		case <-ticker.C:
 		}
 	}

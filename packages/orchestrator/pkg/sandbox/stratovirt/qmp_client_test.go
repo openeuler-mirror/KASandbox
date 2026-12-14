@@ -113,3 +113,19 @@ func TestQMPConnectRetryStops(t *testing.T) {
 		})
 	}
 }
+
+func TestQMPConnectStopsOnCanceledContextCause(t *testing.T) {
+	path, _ := boundQMPSocket(t)
+	cause := errors.New("stratovirt process exited")
+	ctx, cancel := context.WithCancelCause(context.Background())
+	timer := time.AfterFunc(5*time.Millisecond, func() { cancel(cause) })
+	defer timer.Stop()
+
+	client := newQMPClient(path)
+	if err := client.connect(ctx); !errors.Is(err, cause) {
+		t.Fatalf("connect error = %v, want %v", err, cause)
+	}
+	if client.conn != nil || client.decoder != nil {
+		t.Fatal("failed connect published a connection")
+	}
+}

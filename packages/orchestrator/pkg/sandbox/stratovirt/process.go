@@ -392,6 +392,7 @@ func (p *Process) startProcess(
 				if status, ok := exitErr.Sys().(syscall.WaitStatus); ok && status.Signaled() &&
 					(status.Signal() == syscall.SIGKILL || status.Signal() == syscall.SIGTERM) {
 					p.exitOnce.SetError(nil)
+					cancelStart(fmt.Errorf("stratovirt process was killed: %w", waitErr))
 					return
 				}
 			}
@@ -404,6 +405,7 @@ func (p *Process) startProcess(
 		}
 
 		p.exitOnce.SetError(nil)
+		cancelStart(errors.New("stratovirt process exited"))
 	}()
 
 	err = socket.Wait(startCtx, p.qmpSocket)
@@ -411,7 +413,7 @@ func (p *Process) startProcess(
 		return fmt.Errorf("error waiting for stratovirt QMP socket: %w", err)
 	}
 
-	err = p.qmpClient.connect(ctx)
+	err = p.qmpClient.connect(startCtx)
 	if err != nil {
 		return fmt.Errorf("error connecting to QMP: %w", err)
 	}
