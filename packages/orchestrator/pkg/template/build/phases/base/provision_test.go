@@ -3,8 +3,11 @@
 package base
 
 import (
+	"bytes"
 	"strings"
 	"testing"
+
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/writer"
 )
 
 // Provisioning must not decide the chrony time source: it runs on a build node,
@@ -27,5 +30,37 @@ func TestProvisionScriptDefersChronySourceToBoot(t *testing.T) {
 		if !strings.Contains(provisionScriptFile, want) {
 			t.Errorf("provision.sh missing chrony config line %q", want)
 		}
+	}
+}
+
+func TestStratoVirtLogStripWriterFeedsPrefixFilteredWriter(t *testing.T) {
+	t.Parallel()
+
+	var out bytes.Buffer
+	filtered := &writer.PrefixFilteredWriter{
+		Writer:       &out,
+		PrefixFilter: provisionLogPrefix,
+	}
+	w := &stratovirtLogStripWriter{dst: filtered}
+
+	chunks := []string{
+		"2026-12-14T16:00:00: [123][456][serial.rs:10]:INFO: kernel boot line\n",
+		"2026-12-14T16:00:01: [123][456][serial.rs:10]:INFO: [ext",
+		"ernal] starting provision\n",
+		"[external] already stripped\n",
+		"2026-12-14T16:00:02: [123][456][serial.rs:10]:INFO: [external] trailing without newline",
+	}
+	for _, chunk := range chunks {
+		if _, err := w.Write([]byte(chunk)); err != nil {
+			t.Fatalf("Write(%q) error = %v", chunk, err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+
+	want := "starting provision\nalready stripped\ntrailing without newline\n"
+	if got := out.String(); got != want {
+		t.Fatalf("filtered output = %q, want %q", got, want)
 	}
 }

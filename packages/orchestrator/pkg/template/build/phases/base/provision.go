@@ -23,6 +23,7 @@ import (
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/block"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/fc"
 	sbxtemplate "github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/template"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/vmm"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/config"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/core/filesystem"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/core/rootfs"
@@ -85,7 +86,10 @@ func (bb *BaseBuilder) provisionSandbox(
 	defer childSpan.End()
 
 	zapWriter := &zapio.Writer{Log: userLogger.Detach(ctx), Level: zap.DebugLevel}
-	prefixedLogsWriter := &writer.PrefixFilteredWriter{Writer: zapWriter, PrefixFilter: logExternalPrefix}
+	var prefixedLogsWriter io.WriteCloser = &writer.PrefixFilteredWriter{Writer: zapWriter, PrefixFilter: logExternalPrefix}
+	if sandboxConfig.VMM.Backend() == vmm.BackendStratoVirt {
+		prefixedLogsWriter = &stratovirtLogStripWriter{dst: prefixedLogsWriter}
+	}
 	defer prefixedLogsWriter.Close()
 
 	exitCodeReader, exitCodeWriter := io.Pipe()
@@ -114,6 +118,9 @@ func (bb *BaseBuilder) provisionSandbox(
 		scanner := bufio.NewScanner(exitCodeReader)
 		for scanner.Scan() {
 			line := scanner.Text()
+			if sandboxConfig.VMM.Backend() == vmm.BackendStratoVirt {
+				line = stripStratoVirtLogPrefix(line)
+			}
 			if after, ok := strings.CutPrefix(line, rootfs.ProvisioningExitPrefix); ok {
 				exitStatus := after
 				if exitStatus == "0" {
@@ -284,4 +291,58 @@ func (bb *BaseBuilder) enlargeDiskAfterProvisioning(
 	}
 
 	return nil
+}
+
+// stratovirtLogStripWriter strips StratoVirt's redirect-to-log prefix from each
+// line before forwarding to a PrefixFilteredWriter, matching Firecracker's raw
+// guest console output.
+type stratovirtLogStripWriter struct {
+	dst io.WriteCloser
+	buf bytes.Buffer
+}
+
+func (w *stratovirtLogStripWriter) Write(p []byte) (int, error) {
+	n := len(p)
+	for len(p) > 0 {
+		idx := bytes.IndexByte(p, '\n')
+		if idx < 0 {
+			w.buf.Write(p)
+			return n, nil
+		}
+
+		var line string
+		if w.buf.Len() == 0 {
+			line = string(p[:idx])
+		} else {
+			w.buf.Write(p[:idx])
+			line = w.buf.String()
+			w.buf.Reset()
+		}
+		p = p[idx+1:]
+
+		if _, err := io.WriteString(w.dst, stripStratoVirtLogPrefix(line)+"\n"); err != nil {
+			return n, err
+		}
+	}
+
+	return n, nil
+}
+
+func (w *stratovirtLogStripWriter) Close() error {
+	var writeErr error
+	if w.buf.Len() > 0 {
+		line := stripStratoVirtLogPrefix(w.buf.String())
+		w.buf.Reset()
+		_, writeErr = io.WriteString(w.dst, line)
+	}
+
+	return errors.Join(writeErr, w.dst.Close())
+}
+
+func stripStratoVirtLogPrefix(line string) string {
+	if _, message, ok := strings.Cut(line, "]:INFO: "); ok {
+		return message
+	}
+
+	return line
 }
