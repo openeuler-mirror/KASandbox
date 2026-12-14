@@ -40,6 +40,7 @@ import (
 	"github.com/e2b-dev/infra/packages/db/pkg/pool"
 	"github.com/e2b-dev/infra/packages/shared/pkg/apierrors"
 	sharedclusters "github.com/e2b-dev/infra/packages/shared/pkg/clusters/discovery"
+	"github.com/e2b-dev/infra/packages/shared/pkg/consts"
 	"github.com/e2b-dev/infra/packages/shared/pkg/env"
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
@@ -125,6 +126,12 @@ func serviceDiscoveryProvider(config cfg.Config, localEnv bool) string {
 		}
 	}
 
+	// KASandbox AgentPod deployments run the orchestrators as ordinary pods;
+	// the Kubernetes pod lister is their node and builder plane.
+	if config.OrchestratorType == cfg.OrchestratorTypeAgentpod {
+		return cfg.ServiceDiscoveryProviderKubernetes
+	}
+
 	if localEnv {
 		return cfg.ServiceDiscoveryProviderLocal
 	}
@@ -138,17 +145,20 @@ func newKubernetesServiceDiscovery(ctx context.Context, config cfg.Config, newKu
 		return serviceDiscovery{}, fmt.Errorf("kubernetes client: %w", err)
 	}
 
+	// AgentPod instances are ordinary pods: several share one node and its
+	// IP, so they are addressed by pod IP and identified by pod name.
+	// hostNetwork DaemonSet pods keep HostIP addressing and machine identity.
+	newPods := func(labelSelector string) servicediscovery.Discoverer {
+		if config.OrchestratorType == cfg.OrchestratorTypeAgentpod {
+			return kube.NewPodsByPodIdentity(client, config.K8sNamespace, labelSelector, consts.OrchestratorAPIPort)
+		}
+
+		return kube.NewPods(client, config.K8sNamespace, labelSelector)
+	}
+
 	return serviceDiscovery{
-		nodes: kube.NewPods(
-			client,
-			config.K8sNamespace,
-			config.K8sOrchestratorPodLabelSelector,
-		),
-		templateBuilders: kube.NewPods(
-			client,
-			config.K8sNamespace,
-			config.K8sTemplateManagerPodLabelSelector,
-		),
+		nodes:            newPods(config.K8sOrchestratorPodLabelSelector),
+		templateBuilders: newPods(config.K8sTemplateManagerPodLabelSelector),
 	}, nil
 }
 
@@ -412,15 +422,30 @@ func NewAPIStore(ctx context.Context, tel *telemetry.Client, redisClient redis.U
 
 	go a.updateDBThrottleLimits(ctx)
 
-	// Wait till there's at least one, otherwise we can't create sandboxes yet
+	// Wait till there's at least one, otherwise we can't create sandboxes
+	// yet. Template-only deployments never sync the node plane; their
+	// readiness is a template builder showing up in the cluster pool.
 	go func() {
 		ticker := time.NewTicker(5 * time.Millisecond)
+		defer ticker.Stop()
+
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				if orch.NodeCount() != 0 {
+				ready := orch.NodeCount() != 0
+				if orch.TemplateOnly() {
+					ready = false
+					for _, c := range clusters.GetClusters() {
+						if len(c.GetTemplateBuilders()) > 0 {
+							ready = true
+							break
+						}
+					}
+				}
+
+				if ready {
 					logger.L().Info(ctx, "Nodes are ready, setting API as healthy")
 					a.Healthy.Store(true)
 
