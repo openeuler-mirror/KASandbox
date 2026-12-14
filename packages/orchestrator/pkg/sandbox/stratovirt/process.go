@@ -50,7 +50,7 @@ type Process struct {
 	vcpuCount int64
 	memoryMB  int64
 	hugePages bool
-	Versions Config
+	Versions  Config
 
 	cmd       *exec.Cmd
 	qmpSocket string
@@ -198,9 +198,12 @@ func (p *Process) Create(
 	p.kernelPath = cmdResult.KernelPath
 
 	cmd := exec.CommandContext(p.execCtx, "unshare", "-m", "--", "bash", "-c", cmdResult.Value)
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		Setsid: true,
+	sysProcAttr := &syscall.SysProcAttr{Setsid: true}
+	if cgroupFD >= 0 {
+		sysProcAttr.UseCgroupFD = true
+		sysProcAttr.CgroupFD = cgroupFD
 	}
+	cmd.SysProcAttr = sysProcAttr
 
 	err = p.startProcess(ctx, metadata, options.Stdout, options.Stderr, cmd)
 	if err != nil {
@@ -285,10 +288,10 @@ func (p *Process) Resume(
 
 	cmd := exec.CommandContext(p.execCtx, "unshare", "-m", "--", "bash", "-c", cmdResult.Value)
 	sysProcAttr := &syscall.SysProcAttr{Setsid: true}
-	// if cgroupFD >= 0 {
-	// 	sysProcAttr.UseCgroupFD = true
-	// 	sysProcAttr.CgroupFD = cgroupFD
-	// }
+	if cgroupFD >= 0 {
+		sysProcAttr.UseCgroupFD = true
+		sysProcAttr.CgroupFD = cgroupFD
+	}
 	cmd.SysProcAttr = sysProcAttr
 
 	phaseStart = time.Now()

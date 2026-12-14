@@ -666,17 +666,30 @@ func run(config cfg.Config, opts Options) (success bool) {
 
 	hostStatsDelivery := clickhousehoststats.NewMultiDelivery(hostStatsTargets...)
 
-	// cgroup manager for resource accounting
-	cgroupManager, err := cgroup.NewManager()
-	if err != nil {
-		logger.L().Fatal(ctx, "failed to initialize cgroup manager", zap.Error(err))
-	}
+	// cgroup accounting is an opt-in startup feature: inside a container the
+	// /sys/fs/cgroup root carries the container's own processes, so sandbox
+	// cgroups can only be created after the container root is delegated
+	// (kasandbox-init, see the agentpod design). Default off.
+	var cgroupManager cgroup.Manager
+	if cgroupEnabled() {
+		// Inside the agentpod container the cgroup root has to be delegated
+		// first: cgroup v2 refuses to enable controllers below a cgroup that
+		// still has processes (the container is running as PID 1 in it).
+		cgroupRoot, delegateErr := cgroup.DelegateContainerRoot(ctx)
+		if delegateErr != nil {
+			logger.L().Fatal(ctx, "failed to delegate container cgroup", zap.Error(delegateErr))
+		}
 
-	if err := cgroupManager.Initialize(ctx); err != nil {
-		logger.L().Fatal(ctx, "failed to initialize root cgroup", zap.Error(err))
-	}
+		cgroupManager = cgroup.NewManagerAt(cgroupRoot)
+		if err := cgroupManager.Initialize(ctx); err != nil {
+			logger.L().Fatal(ctx, "failed to initialize root cgroup", zap.Error(err))
+		}
 
-	logger.L().Info(ctx, "cgroup accounting enabled", zap.String("root", cgroup.RootCgroupPath))
+		logger.L().Info(ctx, "cgroup accounting enabled", zap.String("root", cgroupRoot))
+	} else {
+		cgroupManager = cgroup.NewNoopManager()
+		logger.L().Info(ctx, "cgroup accounting disabled", zap.String("reason", "CGROUP_ENABLED=false"))
+	}
 
 	// Redis sandbox events delivery target
 	if redisClient != nil {
@@ -1334,4 +1347,11 @@ func recoverLinkedObjects(ctx context.Context, template storage.Spec) {
 	case writtenBack > 0:
 		logger.L().Info(ctx, "linked memfile objects checked after a stop", fields...)
 	}
+}
+
+// cgroupEnabled reports whether sandbox cgroup accounting is enabled. It is a
+// startup feature (CGROUP_ENABLED) and defaults to false: inside a container
+// the cgroup root cannot be delegated implicitly.
+func cgroupEnabled() bool {
+	return env.GetEnv("CGROUP_ENABLED", "false") == "true"
 }
