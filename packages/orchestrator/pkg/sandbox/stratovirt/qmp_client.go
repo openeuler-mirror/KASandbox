@@ -106,7 +106,7 @@ func (c *qmpClient) connect(ctx context.Context) error {
 		return fmt.Errorf("error clearing QMP greeting deadline: %w", err)
 	}
 
-	zap.L().Sugar().Infof("QMP greeting: version=%d.%d.%d, package=%s, capabilities=%v",
+	zap.L().Sugar().Debugf("QMP greeting: version=%d.%d.%d, package=%s, capabilities=%v",
 		greeting.QMP.Version.Qemu.Major,
 		greeting.QMP.Version.Qemu.Micro,
 		greeting.QMP.Version.Qemu.Minor,

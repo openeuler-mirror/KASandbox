@@ -238,6 +238,7 @@ func (p *Process) Resume(
 ) error {
 	ctx, span := tracer.Start(ctx, "resume-stratovirt")
 	defer span.End()
+	traceID := span.SpanContext().TraceID().String()
 
 	if err := p.prepareDiskLinks(); err != nil {
 		return err
@@ -255,18 +256,18 @@ func (p *Process) Resume(
 		return fmt.Errorf("unpack stratovirt snapshot: %w", err)
 	}
 	telemetry.ReportEvent(ctx, "unpacked stratovirt snapshot")
-	zap.L().Sugar().Infof("[ResumeSandbox] unpack snapshot cost: %.3f ms, traceID=%s", time.Since(phaseStart).Seconds()*1000)
+	zap.L().Sugar().Debugf("[ResumeSandbox] unpack snapshot cost: %.3f ms, traceID=%s", time.Since(phaseStart).Seconds()*1000, traceID)
 
 	phaseStart = time.Now()
 	telemetry.ReportEvent(ctx, "symlinked rootfs")
-	zap.L().Sugar().Infof("[ResumeSandbox] get rootfs path cost: %.3f ms, traceID=%s", time.Since(phaseStart).Seconds()*1000)
+	zap.L().Sugar().Debugf("[ResumeSandbox] get rootfs path cost: %.3f ms, traceID=%s", time.Since(phaseStart).Seconds()*1000, traceID)
 
 	phaseStart = time.Now()
 	if err := socket.Wait(ctx, uffdSocketPath); err != nil {
 		return fmt.Errorf("error waiting for uffd socket: %w", err)
 	}
 	telemetry.ReportEvent(ctx, "uffd socket ready")
-	zap.L().Sugar().Infof("[ResumeSandbox] get uffd sock path cost: %.3f ms, traceID=%s", time.Since(phaseStart).Seconds()*1000)
+	zap.L().Sugar().Debugf("[ResumeSandbox] get uffd sock path cost: %.3f ms, traceID=%s", time.Since(phaseStart).Seconds()*1000, traceID)
 
 	incomingURI := fmt.Sprintf("file:%s,memory=external,mapped=false,uffd_sock=%s", restoreDir, uffdSocketPath)
 
@@ -297,7 +298,7 @@ func (p *Process) Resume(
 		return fmt.Errorf("error starting stratovirt: %w", err)
 	}
 	telemetry.ReportEvent(ctx, "configured stratovirt")
-	zap.L().Sugar().Infof("[ResumeSandbox] start sv cost: %.3f ms, traceID=%s", time.Since(phaseStart).Seconds()*1000)
+	zap.L().Sugar().Debugf("[ResumeSandbox] start sv cost: %.3f ms, traceID=%s", time.Since(phaseStart).Seconds()*1000, traceID)
 
 	phaseStart = time.Now()
 	select {
@@ -307,21 +308,21 @@ func (p *Process) Resume(
 	case <-uffdReady:
 	}
 	telemetry.ReportEvent(ctx, "uffd ready")
-	zap.L().Sugar().Infof("[ResumeSandbox] sv wait uffd-ready cost: %.3f ms, traceID=%s", time.Since(phaseStart).Seconds()*1000)
+	zap.L().Sugar().Debugf("[ResumeSandbox] sv wait uffd-ready cost: %.3f ms, traceID=%s", time.Since(phaseStart).Seconds()*1000, traceID)
 
 	phaseStart = time.Now()
 	if err := p.setMmdsConfig(ctx); err != nil {
 		_ = p.Stop(ctx)
 		return fmt.Errorf("set mmds config: %w", err)
 	}
-	zap.L().Sugar().Infof("[ResumeSandbox] sv set mmds-config cost: %.3f ms, traceID=%s", time.Since(phaseStart).Seconds()*1000)
+	zap.L().Sugar().Debugf("[ResumeSandbox] sv set mmds-config cost: %.3f ms, traceID=%s", time.Since(phaseStart).Seconds()*1000, traceID)
 
 	phaseStart = time.Now()
 	if err := p.setMmds(ctx, metadata.LoggerMetadata(), accessToken); err != nil {
 		_ = p.Stop(ctx)
 		return fmt.Errorf("set mmds: %w", err)
 	}
-	zap.L().Sugar().Infof("[ResumeSandbox] sv set mmds-data cost: %.3f ms, traceID=%s", time.Since(phaseStart).Seconds()*1000)
+	zap.L().Sugar().Debugf("[ResumeSandbox] sv set mmds-data cost: %.3f ms, traceID=%s", time.Since(phaseStart).Seconds()*1000, traceID)
 
 	telemetry.ReportEvent(ctx, "resumed stratovirt")
 	return nil
