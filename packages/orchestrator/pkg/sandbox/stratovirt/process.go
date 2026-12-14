@@ -207,6 +207,11 @@ func (p *Process) Create(
 	if logLinuxConsole {
 		applyStratoVirtLogLevel(cmd, true, env.IsDebug())
 	}
+	// Cold boot opens the TAP by name. A reused slot may still have an open
+	// queue in the TAP keeper when E2B_PAUSE_DEFER_FC_EXIT is enabled.
+	if p.slot != nil {
+		p.slot.ReleaseHeldTap(ctx)
+	}
 	sysProcAttr := &syscall.SysProcAttr{Setsid: true}
 	if cgroupFD >= 0 {
 		sysProcAttr.UseCgroupFD = true
@@ -303,6 +308,23 @@ func (p *Process) Resume(
 
 	incomingURI := fmt.Sprintf("file:%s,memory=external,mapped=false,uffd_sock=%s", restoreDir, uffdSocketPath)
 
+	// Linux single-NIC restores can inherit a held TAP queue (fd 4) when the
+	// helper runs directly (unix.Exec into StratoVirt), so the child PID is
+	// StratoVirt itself and StopNoWait's exit gate guarantees fd 4 is closed
+	// before slot reuse. Non-direct paths and non-Linux VMs open the TAP by name.
+	var tapQueue *os.File
+	tapFD := 0
+	linuxRestore := p.Versions.OsType.OrDefault() == vmm.OsLinux
+	if p.slot != nil && p.slot.HoldsTapQueue() {
+		if linuxRestore && vmm.DirectPrepareReady(ctx, p.config.FirecrackerNetnsExecHelper) {
+			if tapQueue = p.slot.TakeTapQueue(); tapQueue != nil {
+				tapFD = 4
+			}
+		} else {
+			p.slot.ReleaseHeldTap(ctx)
+		}
+	}
+
 	cmdResult := NewCommandBuilder(p.config).Build(
 		p.Versions,
 		p.files,
@@ -314,10 +336,20 @@ func (p *Process) Resume(
 		p.hugePages,
 		incomingURI,
 		p.vsockGuestCID,
-		0,
+		tapFD,
 	)
 
-	cmd := exec.CommandContext(p.execCtx, "unshare", "-m", "--", "bash", "-c", cmdResult.Value)
+	cmd, closeStartFiles := vmm.BuildStartCommand(ctx, p.execCtx, vmm.StartCommandOptions{
+		MetricPrefix:     "sv",
+		Helper:           p.config.FirecrackerNetnsExecHelper,
+		StartScript:      cmdResult.Value,
+		PrepareArgv:      cmdResult.PrepareArgv,
+		RestoredSandbox:  linuxRestore,
+		Slot:             p.slot,
+		TapQueue:         tapQueue,
+		TapRequireDirect: true,
+	})
+	defer closeStartFiles()
 	applyStratoVirtLogLevel(cmd, false, env.IsDebug())
 	sysProcAttr := &syscall.SysProcAttr{Setsid: true}
 	if cgroupFD >= 0 {
@@ -327,9 +359,13 @@ func (p *Process) Resume(
 	cmd.SysProcAttr = sysProcAttr
 
 	phaseStart = time.Now()
-	if err := p.startProcess(ctx, metadata.LoggerMetadata(), nil, nil, cmd); err != nil {
+	startErr := p.startProcess(ctx, metadata.LoggerMetadata(), nil, nil, cmd)
+	if closeStartFiles != nil {
+		closeStartFiles()
+	}
+	if startErr != nil {
 		_ = p.Stop(ctx)
-		return fmt.Errorf("error starting stratovirt: %w", err)
+		return fmt.Errorf("error starting stratovirt: %w", startErr)
 	}
 	telemetry.ReportEvent(ctx, "configured stratovirt")
 	zap.L().Sugar().Debugf("[ResumeSandbox] start sv cost: %.3f ms, traceID=%s", time.Since(phaseStart).Seconds()*1000, traceID)

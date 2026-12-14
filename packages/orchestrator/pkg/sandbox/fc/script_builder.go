@@ -5,7 +5,6 @@ package fc
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -13,13 +12,18 @@ import (
 	"strings"
 	"sync"
 	txtTemplate "text/template"
-	"time"
 
-	"go.uber.org/zap"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/metric"
 
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/cfg"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/artifact"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/network"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/vmm"
+	"github.com/e2b-dev/infra/packages/shared/pkg/fallback"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
+	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
 )
 
 // startScriptArgs represents the arguments for the start script template
@@ -133,62 +137,11 @@ func (sb *StartScriptBuilder) firecrackerCommand(args startScriptArgs, rootfsPat
 		return fmt.Sprintf("ip netns exec %s %s", args.NamespaceID, firecrackerArgs)
 	}
 
-	if rootfsPaths.TemplateID == "" || rootfsPaths.BuildID == "" || !netnsExecHelperUsable(helper) {
+	if rootfsPaths.TemplateID == "" || rootfsPaths.BuildID == "" || !vmm.NetnsExecHelperUsable(helper) {
 		return fmt.Sprintf("ip netns exec %s %s", args.NamespaceID, firecrackerArgs)
 	}
 
 	return fmt.Sprintf("%s %s %s", helper, args.NamespaceID, firecrackerArgs)
-}
-
-var (
-	// usableNetnsExecHelpers caches by path whether the helper runs; WarmupPinnedMountNS probes it at startup.
-	usableNetnsExecHelpers sync.Map
-	// probeNetnsExecHelperMu makes the starts that come together wait for one probe of a helper.
-	probeNetnsExecHelperMu sync.Mutex
-)
-
-const netnsExecHelperProbeTimeout = 5 * time.Second
-
-// netnsExecHelperUsable reports whether the helper runs; if not, every start would fail, so ip netns exec is used.
-func netnsExecHelperUsable(path string) bool {
-	if usable, ok := usableNetnsExecHelpers.Load(path); ok {
-		return usable.(bool)
-	}
-	probeNetnsExecHelperMu.Lock()
-	defer probeNetnsExecHelperMu.Unlock()
-	if usable, ok := usableNetnsExecHelpers.Load(path); ok {
-		return usable.(bool)
-	}
-	// LookPath also resolves a bare name in PATH, as the start script's shell does.
-	resolved, err := exec.LookPath(path)
-	if err == nil {
-		err = probeNetnsExecHelper(resolved)
-	}
-	if err != nil {
-		zap.L().Warn("fc netns exec helper is not usable, starting firecracker with ip netns exec",
-			zap.String("path", path), zap.Error(err))
-	}
-	usableNetnsExecHelpers.Store(path, err == nil)
-
-	return err == nil
-}
-
-// probeNetnsExecHelper runs the helper without arguments, which must exit 2 with its usage.
-func probeNetnsExecHelper(path string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), netnsExecHelperProbeTimeout)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, path)
-	cmd.Env = append(os.Environ(), helperGoMaxProcsEnv)
-	err := cmd.Run()
-	var exitErr *exec.ExitError
-	switch {
-	case errors.As(err, &exitErr) && exitErr.ExitCode() == 2:
-		return nil
-	case err == nil:
-		return errors.New("exited 0 without arguments, expected the usage exit 2")
-	default:
-		return err
-	}
 }
 
 // GenerateScript builds and executes the start script template with the provided arguments
@@ -262,17 +215,120 @@ func (sb *StartScriptBuilder) PrepareVMArgv(
 ) []string {
 	args := sb.buildArgs(versions, files, rootfsPaths, namespaceID)
 
-	helper := strings.TrimSpace(sb.builderConfig.FirecrackerNetnsExecHelper)
+	prep := vmm.PrepareVM{
+		SandboxDir:   args.SandboxDir,
+		RootfsSource: args.HostRootfsPath,
+		RootfsName:   args.SandboxRootfsFile,
+		KernelSource: args.HostKernelPath,
+		KernelDir:    args.SandboxKernelDir,
+		KernelName:   args.SandboxKernelFile,
+	}
 
-	return []string{
-		helper, "--prepare-vm",
-		"-sandbox-dir", args.SandboxDir,
-		"-rootfs-src", args.HostRootfsPath,
-		"-rootfs-name", args.SandboxRootfsFile,
-		"-kernel-src", args.HostKernelPath,
-		"-kernel-dir", args.SandboxKernelDir,
-		"-kernel-name", args.SandboxKernelFile,
-		args.NamespaceID,
-		args.FirecrackerPath, "--api-sock", args.FirecrackerSocket,
+	return prep.Argv(sb.builderConfig.FirecrackerNetnsExecHelper, args.NamespaceID,
+		args.FirecrackerPath, "--api-sock", args.FirecrackerSocket)
+}
+
+const fcTapFDEnv = "FC_TAP_FD"
+
+// fcBinaryMarkers caches what firecrackerHas found, by binary and marker: builds of one version differ in features.
+var fcBinaryMarkers sync.Map
+
+type fcBinaryKey struct {
+	path   string
+	size   int64
+	mtime  int64
+	marker string
+}
+
+type binaryProbe struct {
+	once  sync.Once
+	found bool
+}
+
+// firecrackerHas reports whether the Firecracker binary at path contains marker, read once per path, size and mtime.
+func firecrackerHas(path, marker string) bool {
+	info, err := os.Stat(path)
+	if err != nil {
+		return false
+	}
+	key := fcBinaryKey{path: path, size: info.Size(), mtime: info.ModTime().UnixNano(), marker: marker}
+	v, ok := fcBinaryMarkers.Load(key)
+	if !ok {
+		v, _ = fcBinaryMarkers.LoadOrStore(key, &binaryProbe{})
+	}
+	probe := v.(*binaryProbe)
+	probe.once.Do(func() {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			// Do not cache a failed read either: the next start reads again.
+			fcBinaryMarkers.CompareAndDelete(key, probe)
+
+			return
+		}
+		probe.found = bytes.Contains(data, []byte(marker))
+	})
+
+	return probe.found
+}
+
+func buildStartCommand(
+	ctx context.Context,
+	execCtx context.Context,
+	config cfg.BuilderConfig,
+	startScript string,
+	slot *network.Slot,
+	restoredSandbox bool,
+	prepArgv []string,
+	fcPath string,
+) (*exec.Cmd, func()) {
+	// A held tap queue (E2B_PAUSE_DEFER_FC_EXIT) goes to a Firecracker that reads FC_TAP_FD; any other opens the released tap by name.
+	var tapQueue *os.File
+	var tapEnv []string
+	if slot != nil && slot.HoldsTapQueue() {
+		if firecrackerHas(fcPath, fcTapFDEnv) {
+			tapQueue = slot.TakeTapQueue()
+			tapEnv = []string{fcTapFDEnv + "=4", fmt.Sprintf("FC_TAP_OFFLOAD=%d", network.TapQueueOffload)}
+		} else {
+			slot.ReleaseHeldTap(ctx)
+			fallback.Note(ctx, "network.tap_hold", "firecracker")
+		}
+	}
+
+	return vmm.BuildStartCommand(ctx, execCtx, vmm.StartCommandOptions{
+		MetricPrefix:    "fc",
+		Helper:          config.FirecrackerNetnsExecHelper,
+		StartScript:     startScript,
+		PrepareArgv:     prepArgv,
+		RestoredSandbox: restoredSandbox,
+		Slot:            slot,
+		TapQueue:        tapQueue,
+		TapEnv:          tapEnv,
+	})
+}
+
+// ReleaseStartFiles closes the files of a Firecracker never started: a tap queue left open takes the slot's traffic.
+func (p *Process) ReleaseStartFiles() {
+	if p.closeNetnsFD != nil {
+		p.closeNetnsFD()
 	}
 }
+
+// orchestrator.helper.alive reports the spawners and the mount namespace holder. The holder is not started again: a
+// later one would copy the host mounts of that moment, such as a template build's, and keep them alive.
+var _ = utils.Must(otel.Meter("github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/fc").
+	Int64ObservableGauge("orchestrator.helper.alive",
+		metric.WithDescription("Helper processes that run: helper, and for the spawners also the places"),
+		metric.WithInt64Callback(func(_ context.Context, o metric.Int64Observer) error {
+			if fcSpawners > 0 {
+				o.Observe(liveSpawners(), metric.WithAttributes(attribute.String("helper", "fc_spawner"), attribute.Int("of", fcSpawners)))
+			}
+			if started, running := vmm.MountNSHolderStatus(); started {
+				var alive int64
+				if running {
+					alive = 1
+				}
+				o.Observe(alive, metric.WithAttributes(attribute.String("helper", "mount_ns_holder")))
+			}
+
+			return nil
+		})))

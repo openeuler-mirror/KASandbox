@@ -1,16 +1,13 @@
-package fc
+package vmm
 
 import (
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
-
-	"github.com/e2b-dev/infra/packages/orchestrator/pkg/cfg"
 )
 
 // Once the holder has exited and been reaped, holderGone is set, so starts
@@ -53,42 +50,70 @@ func TestHolderScriptDropsDockerOverlays(t *testing.T) {
 	require.Equal(t, "/var/lib/docker/overlay2/aaa/merged\n/home/docker/overlay2/0b83e99d68d3/merged\n", string(out))
 }
 
-func TestReleaseStartFilesClosesTheStartChainFiles(t *testing.T) {
+func TestDirectPrepareReadyChecksFlagsAndState(t *testing.T) { //nolint:paralleltest // mutates package-wide probe state
+	origPrepOK := pinnedMountNS.prepareVMOK
+	origDirectOK := pinnedMountNS.directOK
+	origHolderGone := pinnedMountNS.holderGone.Load()
+	t.Cleanup(func() {
+		pinnedMountNS.prepareVMOK = origPrepOK
+		pinnedMountNS.directOK = origDirectOK
+		pinnedMountNS.holderGone.Store(origHolderGone)
+	})
+
+	require.False(t, DirectPrepareReady(t.Context(), ""))
+	require.False(t, DirectPrepareReady(t.Context(), "disabled"))
+	require.False(t, DirectPrepareReady(t.Context(), "ip-netns-exec"))
+
+	pinnedMountNS.prepareVMOK = true
+	pinnedMountNS.directOK = false
+	pinnedMountNS.holderGone.Store(false)
+	require.False(t, DirectPrepareReady(t.Context(), "/nonexistent-helper"))
+
+	pinnedMountNS.directOK = true
+	pinnedMountNS.holderGone.Store(true)
+	require.False(t, DirectPrepareReady(t.Context(), "/bin/true"))
+}
+
+func TestExtendStartCommandClosesFilesOnce(t *testing.T) {
 	t.Parallel()
 	for _, withTap := range []bool{false, true} {
 		netnsFile, err := os.Open(os.DevNull)
 		require.NoError(t, err)
 		var tapQueue *os.File
+		var tapEnv []string
 		if withTap {
 			tapQueue, err = os.Open(os.DevNull)
 			require.NoError(t, err)
+			tapEnv = []string{"FC_TAP_FD=4"}
 		}
 		cmd := exec.Command("true")
 		cmd.ExtraFiles = []*os.File{netnsFile}
-		p := &Process{closeNetnsFD: extendStartCommand(cmd, netnsFile, tapQueue)}
-		p.ReleaseStartFiles()
+		closeFn := extendStartCommand(cmd, netnsFile, tapQueue, tapEnv)
+		if withTap {
+			require.Len(t, cmd.ExtraFiles, 2)
+			require.Contains(t, cmd.Env, "FC_TAP_FD=4")
+		}
+		closeFn()
 		require.ErrorIs(t, netnsFile.Close(), os.ErrClosed)
 		if withTap {
 			require.ErrorIs(t, tapQueue.Close(), os.ErrClosed)
 		}
-		// Called again from the cleanup after configure closed them.
-		p.ReleaseStartFiles()
-		p.closeNetnsFD()
+		closeFn()
 	}
-	// The fallback start chain has nothing to close.
-	(&Process{closeNetnsFD: func() {}}).ReleaseStartFiles()
-	(&Process{}).ReleaseStartFiles()
 }
 
-func TestBuildStartCommandFallsBackWhenTheHelperDoesNotRun(t *testing.T) {
+func TestBuildStartCommandFallsBackWhenNotRestored(t *testing.T) {
 	t.Parallel()
-	config, err := cfg.ParseBuilder()
+	tapQueue, err := os.Open(os.DevNull)
 	require.NoError(t, err)
-	// Runs but is not the helper, so the script uses ip netns exec, which needs the host mount table.
-	helper := filepath.Join(t.TempDir(), "fc-netns-exec")
-	require.NoError(t, os.WriteFile(helper, []byte("#!/bin/sh\nexit 1\n"), 0o755))
-	config.FirecrackerNetnsExecHelper = helper
-	cmd, done := buildStartCommand(t.Context(), t.Context(), config, "true", nil, true, []string{helper, "--prepare-vm"}, "/fc/firecracker")
+	cmd, done := BuildStartCommand(t.Context(), t.Context(), StartCommandOptions{
+		MetricPrefix:    "sv",
+		Helper:          "/opt/e2b-infra/bin/fc-netns-exec",
+		StartScript:     "echo hi",
+		RestoredSandbox: false,
+		TapQueue:        tapQueue,
+	})
 	defer done()
-	require.Equal(t, []string{"unshare", "-m", "--", "bash", "-c", "true"}, cmd.Args)
+	require.Equal(t, []string{"unshare", "-m", "--", "bash", "-c", "echo hi"}, cmd.Args)
+	require.ErrorIs(t, tapQueue.Close(), os.ErrClosed)
 }

@@ -56,6 +56,7 @@ import (
 	networkv2 "github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/network/v2"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/template"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/template/peerclient"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/vmm"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/server"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/service"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/service/machineinfo"
@@ -888,7 +889,7 @@ func run(config cfg.Config, opts Options) (success bool) {
 		// reclaim, NewStorageLocal), and before the pool fills, so its frozen
 		// mount table is minimal and references no netns. A failure only logs,
 		// and sandboxes start with plain unshare -m as before.
-		fc.WarmupPinnedMountNS(ctx, config.BuilderConfig)
+		vmm.WarmupPinnedMountNS(ctx, config.BuilderConfig)
 		// The tap keeper (E2B_PAUSE_DEFER_FC_EXIT) likewise has to start before the network pool fills. Closers run in
 		// reverse, so it stops after the network pool released its slots.
 		network.StartTapKeeper(ctx, config.BuilderConfig.FirecrackerNetnsExecHelper)

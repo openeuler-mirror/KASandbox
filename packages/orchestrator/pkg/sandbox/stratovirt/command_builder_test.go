@@ -1,13 +1,81 @@
 package stratovirt
 
 import (
+	"os"
+	"path/filepath"
 	"runtime"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/cfg"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/network"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/vmm"
+	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
 )
+
+func TestLinuxRestoreCommand(t *testing.T) {
+	t.Parallel()
+
+	config, err := cfg.ParseBuilder()
+	require.NoError(t, err)
+	config.SandboxDir = "/fc-vm"
+	helper := filepath.Join(t.TempDir(), "fc-netns-exec")
+	require.NoError(t, os.WriteFile(helper, []byte("#!/bin/sh\nexit 2\n"), 0o755))
+	config.FirecrackerNetnsExecHelper = helper
+	config.StratoVirtVersionsDir = "/stratovirt-versions"
+	builder := NewCommandBuilder(config)
+	versions := Config{KernelVersion: "6.1.158", StratoVirtVersion: "dev", OsType: vmm.OsLinux}
+	files := (&storage.CachePaths{}).NewSandboxFilesWithStaticID("test", "build")
+	slot := &network.Slot{Idx: 7}
+	incoming := "file:/snapshots/test,memory=external,uffd_sock=/tmp/test.sock"
+	bootArgs := "panic=1 marker='a b'"
+	const drive = "file=/fc-vm/rootfs.ext4,id=rootfs,readonly=off,aio=off,direct=off"
+
+	expectedMachine := "type=virt"
+	if runtime.GOARCH == "amd64" || runtime.GOARCH == "386" {
+		expectedMachine = "type=q35"
+	}
+
+	restore := builder.Build(versions, files, slot, bootArgs, false, 1024, 1, false, incoming, 3, 0)
+	require.Equal(t, config.FirecrackerNetnsExecHelper, restore.PrepareArgv[0])
+	require.Contains(t, restore.PrepareArgv, "--prepare-vm")
+	require.Contains(t, restore.PrepareArgv, "ns-7")
+	require.Contains(t, restore.PrepareArgv, "/stratovirt-versions/dev/stratovirt")
+	require.Contains(t, restore.PrepareArgv, expectedMachine)
+	require.Contains(t, restore.PrepareArgv, bootArgs)
+	require.Contains(t, restore.PrepareArgv, drive)
+	require.Contains(t, restore.PrepareArgv, "tap,id=netdev,ifname="+slot.TapName())
+	require.Contains(t, restore.PrepareArgv, "virtio-rng-pci,id=rng0,rng=objrng0,bus=pcie.0,addr=0x5,max-bytes=1024,period=100")
+	require.Contains(t, restore.PrepareArgv, "virtio-blk-pci,drive=rootfs,id=blk,bus=pcie.0,addr=0x2")
+	require.Contains(t, restore.PrepareArgv, "virtio-net-pci,netdev=netdev,id="+slot.VpeerName()+",bus=pcie.0,addr=0x8,mac="+slot.TapMAC())
+	require.Contains(t, restore.PrepareArgv, "vhost-vsock-pci,id=vsock0,bus=pcie.0,addr=0x6,guest-cid=3")
+	require.NotContains(t, restore.PrepareArgv, "virtconsole,id=console0,chardev=console0")
+	require.Equal(t, []string{"-incoming", incoming}, restore.PrepareArgv[len(restore.PrepareArgv)-2:])
+	require.Contains(t, restore.Value, quoteShellArg(helper)+" 'ns-7' ")
+	require.Contains(t, restore.Value, quoteShellArg(incoming))
+	require.Contains(t, restore.Value, quoteShellArg(drive))
+
+	restoreWithTapFD := builder.Build(versions, files, slot, bootArgs, false, 1024, 1, false, incoming, 3, 4)
+	require.Contains(t, restoreWithTapFD.PrepareArgv, "tap,id=netdev,fd=4")
+	require.Contains(t, restoreWithTapFD.Value, quoteShellArg("tap,id=netdev,ifname="+slot.TapName()))
+	require.NotContains(t, restoreWithTapFD.Value, "fd=4")
+
+	coldBoot := builder.Build(versions, files, slot, bootArgs, true, 1024, 1, false, "", 0, 0)
+	require.Empty(t, coldBoot.PrepareArgv)
+	require.Contains(t, coldBoot.Value, "ip netns exec 'ns-7' ")
+	require.Contains(t, coldBoot.Value, quoteShellArg(expectedMachine))
+	require.Contains(t, coldBoot.Value, quoteShellArg(drive))
+	require.Contains(t, coldBoot.Value, quoteShellArg("redirect-to-log"))
+}
+
+func TestLinuxNetdevArg(t *testing.T) {
+	t.Parallel()
+
+	assert.Equal(t, "tap,id=netdev,ifname=tap0", linuxNetdevArg("tap0", 0))
+	assert.Equal(t, "tap,id=netdev,fd=4", linuxNetdevArg("tap0", 4))
+}
 
 func TestDefaultKernelArgsUsesSerialConsoleForVirt(t *testing.T) {
 	t.Parallel()
@@ -25,11 +93,4 @@ func TestDefaultKernelArgsUsesSerialConsoleForVirt(t *testing.T) {
 	assert.False(t, hasQuiet)
 	_, hasPCIOff := args["pci"]
 	assert.False(t, hasPCIOff)
-}
-
-func TestLinuxNetdevArg(t *testing.T) {
-	t.Parallel()
-
-	assert.Equal(t, "tap,id=netdev,ifname=tap0", linuxNetdevArg("tap0", 0))
-	assert.Equal(t, "tap,id=netdev,fd=4", linuxNetdevArg("tap0", 4))
 }
