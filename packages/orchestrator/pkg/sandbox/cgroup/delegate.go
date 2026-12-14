@@ -10,6 +10,7 @@ import (
 
 	"go.uber.org/zap"
 
+	"github.com/e2b-dev/infra/packages/shared/pkg/env"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 )
 
@@ -34,6 +35,14 @@ const (
 	// sandboxRootName mirrors the bare-metal sandbox root.
 	sandboxRootName = "e2b"
 )
+
+// IsContainerMode reports whether the orchestrator runs as a Pod/container and
+// therefore needs its own cgroup root delegated. The deployment's
+// ORCHESTRATOR_TYPE is the only signal: k8s means a Pod/container, everything
+// else (systemd, unset, unreadable) keeps the native node-global root.
+func IsContainerMode() bool {
+	return env.GetEnv("ORCHESTRATOR_TYPE", "systemd") == "k8s"
+}
 
 // UnsupportedError reports that the host cannot provide the cgroup v2 features
 // the container-mode sandbox accounting needs. Callers should fail fast with

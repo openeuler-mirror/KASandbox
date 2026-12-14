@@ -666,18 +666,24 @@ func run(config cfg.Config, opts Options) (success bool) {
 
 	hostStatsDelivery := clickhousehoststats.NewMultiDelivery(hostStatsTargets...)
 
-	// cgroup accounting is an opt-in startup feature: inside a container the
-	// /sys/fs/cgroup root carries the container's own processes, so sandbox
-	// cgroups can only be created after the container root is delegated
-	// (kasandbox-init, see the agentpod design). Default off.
+	// cgroup accounting is an opt-in startup feature (default off). A systemd
+	// orchestrator uses the node-global sandbox root; inside the agentpod
+	// container the container root has to be delegated first (kasandbox-init),
+	// otherwise cgroup v2 refuses to enable controllers below it.
 	var cgroupManager cgroup.Manager
 	if cgroupEnabled() {
-		// Inside the agentpod container the cgroup root has to be delegated
-		// first: cgroup v2 refuses to enable controllers below a cgroup that
-		// still has processes (the container is running as PID 1 in it).
-		cgroupRoot, delegateErr := cgroup.DelegateContainerRoot(ctx)
-		if delegateErr != nil {
-			logger.L().Fatal(ctx, "failed to delegate container cgroup", zap.Error(delegateErr))
+		// A systemd orchestrator keeps the native node-global sandbox root
+		// (/sys/fs/cgroup/e2b). Inside the agentpod container that root carries
+		// the container's own PID 1, so it has to be delegated first: cgroup v2
+		// refuses to enable controllers below a cgroup that still has processes.
+		cgroupRoot := cgroup.RootCgroupPath
+		if cgroup.IsContainerMode() {
+			delegatedRoot, delegateErr := cgroup.DelegateContainerRoot(ctx)
+			if delegateErr != nil {
+				logger.L().Fatal(ctx, "failed to delegate container cgroup", zap.Error(delegateErr))
+			}
+
+			cgroupRoot = delegatedRoot
 		}
 
 		cgroupManager = cgroup.NewManagerAt(cgroupRoot)
