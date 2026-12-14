@@ -296,6 +296,7 @@ Automatically set in local mode. Set before running to override:
 - `TARGET_ARCH` - Target architecture override (`amd64` or `arm64`; default: host architecture)
 - `HOST_ENVD_PATH` - Envd binary path (default: `../envd/bin/envd`)
 - `HOST_KERNELS_DIR` - Kernel versions dir (local: `{storage}/kernels`, prod: `/fc-kernels`)
+- `STRATOVIRT_KERNELS_DIR` - StratoVirt Linux kernel versions dir (prod: `/stratovirt-kernels`)
 - `FIRECRACKER_VERSIONS_DIR` - Firecracker versions dir (local: `{storage}/fc-versions`, prod: `/fc-versions`)
 - `ORCHESTRATOR_BASE_PATH` - Base orchestrator data (local: `{storage}/orchestrator`, prod: `/orchestrator`)
 - `SANDBOX_DIR` - Sandbox working dir (default: `/fc-vm`)

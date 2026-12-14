@@ -3,13 +3,11 @@ package vmm
 import (
 	"context"
 	"fmt"
-	"path/filepath"
 	"sort"
 	"strings"
 
 	"go.uber.org/zap"
 
-	"github.com/e2b-dev/infra/packages/orchestrator/pkg/cfg"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 )
 
@@ -158,10 +156,6 @@ type VMMConfig struct {
 
 func (c VMMConfig) Backend() BackendType {
 	return c.Type.OrDefault()
-}
-
-func (c VMMConfig) HostKernelPath(config cfg.BuilderConfig) string {
-	return filepath.Join(config.HostKernelsDir, c.KernelVersion, "vmlinux.bin")
 }
 
 type KernelArgs map[string]string

@@ -26,6 +26,7 @@ type BuilderConfig struct {
 	FirecrackerNetnsExecHelper string `env:"E2B_FC_NETNS_EXEC_HELPER" envDefault:"/opt/e2b-infra/bin/fc-netns-exec"`
 	FirecrackerVersionsDir     string `env:"FIRECRACKER_VERSIONS_DIR" envDefault:"/fc-versions"`
 	StratoVirtVersionsDir      string `env:"STRATOVIRT_VERSIONS_DIR"  envDefault:"/stratovirt-versions"`
+	StratoVirtKernelsDir       string `env:"STRATOVIRT_KERNELS_DIR"   envDefault:"/stratovirt-kernels"`
 	FirmwarePackagesRoot       string `env:"FIRMWARE_PACKAGES_ROOT"   envDefault:"/firmware"`
 	CvdHostPackagesRoot        string        `env:"CVD_HOST_PACKAGES_ROOT"   envDefault:"/cvd-host-packages"`
 	AndroidFinalSnapshotWait   time.Duration `env:"ANDROID_FINAL_SNAPSHOT_WAIT" envDefault:"60s"`
@@ -55,6 +56,7 @@ func makePathsAbsolute(c *BuilderConfig) error {
 		&c.FirecrackerNetnsExecHelper,
 		&c.FirecrackerVersionsDir,
 		&c.StratoVirtVersionsDir,
+		&c.StratoVirtKernelsDir,
 		&c.CvdHostPackagesRoot,
 		&c.FirmwarePackagesRoot,
 		&c.HostBusyboxDir,
