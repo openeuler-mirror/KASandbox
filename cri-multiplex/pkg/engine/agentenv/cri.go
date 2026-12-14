@@ -132,13 +132,15 @@ func (e *Engine) RunPodSandbox(ctx context.Context, req *runtime.RunPodSandboxRe
 						return nil, err
 					}
 				}
+				previousNetwork := existing.RuntimeNetwork
 				if err := e.refreshRuntimeNetwork(ctx, &existing); err != nil {
 					return nil, err
 				}
 				if err := e.ensurePodNetwork(existing); err != nil {
 					return nil, err
 				}
-				if existing.State != criStateReady || existing.LastError != "" || existing.RequestFingerprintHex == "" {
+				if existing.State != criStateReady || existing.LastError != "" || existing.RequestFingerprintHex == "" ||
+					existing.RuntimeNetwork != previousNetwork {
 					existing.State = criStateReady
 					existing.LastError = ""
 					existing.RequestFingerprintHex = hex.EncodeToString(fingerprint)
@@ -270,11 +272,14 @@ func (e *Engine) completePodCreate(ctx context.Context, plan *createPlan, record
 	if err := ctx.Err(); err != nil {
 		return nil, e.keepPendingCreate(record, status.FromContextError(err).Err())
 	}
-	if err := e.refreshRuntimeNetwork(ctx, &record); err != nil {
+	if networkErr := e.refreshRuntimeNetwork(ctx, &record); networkErr != nil {
 		if ctx.Err() != nil {
 			return nil, e.keepPendingCreate(record, status.FromContextError(ctx.Err()).Err())
 		}
-		return nil, e.rollbackFailedCreate(ctx, record, err)
+		if retryableNetworkRead(networkErr) {
+			return nil, e.keepPendingCreate(record, networkErr)
+		}
+		return nil, e.rollbackFailedCreate(ctx, record, networkErr)
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, e.keepPendingCreate(record, status.FromContextError(err).Err())
@@ -293,6 +298,15 @@ func (e *Engine) completePodCreate(ctx context.Context, plan *createPlan, record
 		plan.criID, nativeID, runtimeCreateMs,
 		persistMs, time.Since(adapterStarted).Milliseconds())
 	return &runtime.RunPodSandboxResponse{PodSandboxId: plan.criID}, nil
+}
+
+func retryableNetworkRead(err error) bool {
+	switch status.Code(err) {
+	case codes.Canceled, codes.DeadlineExceeded, codes.Unavailable, codes.ResourceExhausted, codes.Unknown:
+		return true
+	default:
+		return false
+	}
 }
 
 func (e *Engine) keepPendingCreate(record podRecord, cause error) error {
@@ -364,11 +378,17 @@ func (e *Engine) PodSandboxStatus(ctx context.Context, req *runtime.PodSandboxSt
 	if criID == "" {
 		return nil, status.Error(codes.InvalidArgument, "pod sandbox id is required")
 	}
+	unlock, err := e.lockSandbox(ctx, criID)
+	if err != nil {
+		return nil, status.FromContextError(err).Err()
+	}
+	defer unlock()
 	record, found := e.getPod(criID)
 	if !found {
 		return nil, status.Errorf(codes.NotFound, "AgentENV pod sandbox %s not found", criID)
 	}
 
+	previousNetwork := record.RuntimeNetwork
 	state := criStateNotReady
 	if record.NativeSandboxID != "" {
 		if err := e.ensureClients(); err != nil {
@@ -376,9 +396,9 @@ func (e *Engine) PodSandboxStatus(ctx context.Context, req *runtime.PodSandboxSt
 		}
 		info, err := e.lifecycle.Get(ctx, &runtimeapi.SandboxGetRequest{NativeSandboxId: record.NativeSandboxID})
 		if err == nil {
-			networkReady, err := e.currentPodNetworkReady(ctx, record)
+			networkReady, err := e.currentPodNetworkReady(ctx, &record)
 			if err != nil {
-				return nil, status.Errorf(codes.Internal, "check AgentENV pod network: %v", err)
+				return nil, err
 			}
 			if info.GetPhase() == runtimeapi.SandboxPhase_RUNNING && networkReady {
 				state = criStateReady
@@ -387,11 +407,17 @@ func (e *Engine) PodSandboxStatus(ctx context.Context, req *runtime.PodSandboxSt
 			return nil, e.mapRuntimeError(err)
 		}
 	}
-	if record.State != criStateCreating && record.State != criStateCleanupPending && record.State != state {
-		if err := e.setPodState(criID, state); err != nil {
+	if record.State != criStateCreating && record.State != criStateCleanupPending && (record.State != state || record.RuntimeNetwork != previousNetwork) {
+		record.State = state
+		var err error
+		if state == criStateReady {
+			err = e.putPod(record)
+		} else {
+			err = e.setPodState(criID, state)
+		}
+		if err != nil {
 			return nil, status.Errorf(codes.Internal, "persist AgentENV CRI sandbox state: %v", err)
 		}
-		record.State = state
 	}
 	createdAt := record.CreatedAt
 	if createdAt.IsZero() {
@@ -443,7 +469,7 @@ func (e *Engine) ListPodSandbox(ctx context.Context, req *runtime.ListPodSandbox
 		state := criStateNotReady
 		if info, ok := runtimeStates[record.NativeSandboxID]; ok {
 			if info.GetPhase() == runtimeapi.SandboxPhase_RUNNING {
-				networkReady, err := e.currentPodNetworkReady(ctx, record)
+				networkReady, err := e.currentPodNetworkReady(ctx, &record)
 				if err != nil {
 					return nil, status.Errorf(codes.Internal, "check AgentENV pod network: %v", err)
 				}
@@ -783,8 +809,16 @@ func (e *Engine) refreshRuntimeNetwork(ctx context.Context, record *podRecord) e
 	if record.RuntimeNetwork.PodIP != "" && (record.RuntimeNetwork.PodIP != ip || record.RuntimeNetwork.NetNSPath != path) {
 		return status.Error(codes.FailedPrecondition, "Runtime network identity changed")
 	}
-	record.RuntimeNetwork = &runtimeNetworkRecord{Mode: runtimeManagedNetworkMode, PodIP: ip, NetNSPath: path}
-	return e.ensurePodNetworkFacts(*record)
+	if record.RuntimeNetwork.PodIP == ip && record.RuntimeNetwork.NetNSPath == path {
+		return e.ensurePodNetworkFacts(*record)
+	}
+	candidate := *record
+	candidate.RuntimeNetwork = &runtimeNetworkRecord{Mode: runtimeManagedNetworkMode, PodIP: ip, NetNSPath: path}
+	if err := e.ensurePodNetworkFacts(candidate); err != nil {
+		return err
+	}
+	record.RuntimeNetwork = candidate.RuntimeNetwork
+	return nil
 }
 func (e *Engine) ensurePodNetworkFacts(record podRecord) error {
 	ready, err := e.podNetworkReady(record)
@@ -799,19 +833,19 @@ func validRuntimePodIP(value string) bool {
 }
 
 // currentPodNetworkReady 核对活实例归属，不能把被复用的原生 slot 当成旧网络。
-func (e *Engine) currentPodNetworkReady(ctx context.Context, record podRecord) (bool, error) {
+func (e *Engine) currentPodNetworkReady(ctx context.Context, record *podRecord) (bool, error) {
 	if record.RuntimeNetwork != nil {
 		if record.RuntimeDeleted {
 			return false, nil
 		}
-		if err := e.refreshRuntimeNetwork(ctx, &record); err != nil {
+		if err := e.refreshRuntimeNetwork(ctx, record); err != nil {
 			if status.Code(err) == codes.FailedPrecondition || status.Code(err) == codes.NotFound {
 				return false, nil
 			}
 			return false, err
 		}
 	}
-	return e.podNetworkReady(record)
+	return e.podNetworkReady(*record)
 }
 
 // ExecSync 不提供 CRI 命令执行；业务命令统一通过 SDK 调用。
