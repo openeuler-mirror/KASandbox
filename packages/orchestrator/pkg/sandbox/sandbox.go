@@ -683,7 +683,7 @@ type Factory struct {
 	Sandboxes         *Map
 	config            cfg.BuilderConfig
 	networkPool       network.PoolInterface
-	devicePool        *nbd.DevicePool
+	devicePool        nbd.Allocator
 	featureFlags      *featureflags.Client
 	hostStatsDelivery hoststats.Delivery
 	cgroupManager     cgroup.Manager
@@ -719,7 +719,7 @@ func NewFactory(
 	ctx context.Context,
 	config cfg.BuilderConfig,
 	networkPool network.PoolInterface,
-	devicePool *nbd.DevicePool,
+	devicePool nbd.Allocator,
 	featureFlags *featureflags.Client,
 	hostStatsDelivery hoststats.Delivery,
 	cgroupManager cgroup.Manager,
