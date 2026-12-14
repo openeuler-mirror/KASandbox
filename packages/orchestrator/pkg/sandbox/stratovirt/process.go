@@ -17,6 +17,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapio"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/cfg"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/network"
@@ -240,11 +241,6 @@ func (p *Process) Resume(
 	defer span.End()
 	traceID := span.SpanContext().TraceID().String()
 
-	if err := p.prepareDiskLinks(); err != nil {
-		return err
-	}
-
-	phaseStart := time.Now()
 	restoreDir := p.files.SandboxRestoreDir(p.config.StorageConfig)
 	if err := os.MkdirAll(restoreDir, 0o755); err != nil {
 		return fmt.Errorf("create restore dir: %w", err)
@@ -252,22 +248,44 @@ func (p *Process) Resume(
 	cleanup := func() { _ = os.RemoveAll(restoreDir) }
 	defer cleanup()
 
-	if err := unpackSnapshot(snapfile.Path(), restoreDir); err != nil {
-		return fmt.Errorf("unpack stratovirt snapshot: %w", err)
-	}
-	telemetry.ReportEvent(ctx, "unpacked stratovirt snapshot")
-	zap.L().Sugar().Debugf("[ResumeSandbox] unpack snapshot cost: %.3f ms, traceID=%s", time.Since(phaseStart).Seconds()*1000, traceID)
+	prepStart := time.Now()
+	eg, egCtx := errgroup.WithContext(ctx)
+	eg.Go(func() error {
+		t0 := time.Now()
+		if err := p.prepareDiskLinks(); err != nil {
+			return err
+		}
+		telemetry.ReportEvent(egCtx, "symlinked rootfs")
+		zap.L().Sugar().Debugf("[ResumeSandbox] get rootfs path cost: %.3f ms, traceID=%s", time.Since(t0).Seconds()*1000, traceID)
 
-	phaseStart = time.Now()
-	telemetry.ReportEvent(ctx, "symlinked rootfs")
-	zap.L().Sugar().Debugf("[ResumeSandbox] get rootfs path cost: %.3f ms, traceID=%s", time.Since(phaseStart).Seconds()*1000, traceID)
+		return nil
+	})
+	eg.Go(func() error {
+		t0 := time.Now()
+		if err := restoreSnapshotFiles(snapfile, restoreDir); err != nil {
+			return fmt.Errorf("unpack stratovirt snapshot: %w", err)
+		}
+		telemetry.ReportEvent(egCtx, "unpacked stratovirt snapshot")
+		zap.L().Sugar().Debugf("[ResumeSandbox] unpack snapshot cost: %.3f ms, traceID=%s", time.Since(t0).Seconds()*1000, traceID)
 
-	phaseStart = time.Now()
-	if err := socket.Wait(ctx, uffdSocketPath); err != nil {
-		return fmt.Errorf("error waiting for uffd socket: %w", err)
+		return nil
+	})
+	eg.Go(func() error {
+		t0 := time.Now()
+		if err := socket.Wait(egCtx, uffdSocketPath); err != nil {
+			return fmt.Errorf("error waiting for uffd socket: %w", err)
+		}
+		telemetry.ReportEvent(egCtx, "uffd socket ready")
+		zap.L().Sugar().Debugf("[ResumeSandbox] get uffd sock path cost: %.3f ms, traceID=%s", time.Since(t0).Seconds()*1000, traceID)
+
+		return nil
+	})
+	if err := eg.Wait(); err != nil {
+		return err
 	}
-	telemetry.ReportEvent(ctx, "uffd socket ready")
-	zap.L().Sugar().Debugf("[ResumeSandbox] get uffd sock path cost: %.3f ms, traceID=%s", time.Since(phaseStart).Seconds()*1000, traceID)
+	zap.L().Sugar().Debugf("[ResumeSandbox] sv restore prep total cost: %.3f ms, traceID=%s", time.Since(prepStart).Seconds()*1000, traceID)
+
+	var phaseStart time.Time
 
 	incomingURI := fmt.Sprintf("file:%s,memory=external,mapped=false,uffd_sock=%s", restoreDir, uffdSocketPath)
 
