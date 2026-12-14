@@ -714,13 +714,15 @@ uninstall_e2b() {
     modprobe -r nbd
 }
 
-# 清理 Firecracker 运行时目录（由 init-client.sh 创建）
+# 清理 Firecracker/StratoVirt 运行时目录（由 init-client.sh 创建）
 uninstall_fc_directories() {
     info "开始清理 Firecracker 运行时目录..."
     local fc_dirs=(
         "/fc-envd"
         "/fc-kernels"
+        "/stratovirt-kernels"
         "/fc-versions"
+        "/stratovirt-versions"
         "/fc-vm"
     )
     local d

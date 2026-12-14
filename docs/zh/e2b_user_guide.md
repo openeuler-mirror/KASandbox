@@ -222,6 +222,13 @@ rpm -ivh e2b-infra-*.aarch64.rpm
 #    两者都落地 /opt/e2b-infra/，下述命令均在该目录执行
 rpm -ivh KASandbox-*.aarch64.rpm        # x86_64 机器选择对应 x86_64 包
 rpm -ivh e2b-infra-*.aarch64.rpm        # Android 场景改装 e2b-infra-android-*.aarch64.rpm，见 2.4
+
+# （可选）如需使用 StratoVirt 运行 Linux 沙箱，执行部署脚本前从 openEuler 24.03-LTS-SP3 update 源安装最新 stratovirt RPM
+ARCH=$(uname -m)
+BASE_URL="https://dl-cdn.openeuler.openatom.cn/openEuler-24.03-LTS-SP3/update/${ARCH}/Packages"
+PKG=$(curl -fsSL "${BASE_URL}/" | grep -oE "stratovirt-[0-9][^\"']*\.${ARCH}\.rpm" | sort -V | tail -n 1)
+dnf install -y "${BASE_URL}/${PKG}"
+
 cd /opt/e2b-infra
 
 # 2. 修改 .env 中的 SERVER_IP 为本机 IP
@@ -265,6 +272,13 @@ python3 create_sandbox.py --server-ip <SERVER_IP>
 #    两者都落地 /opt/e2b-infra/，下述命令均在该目录执行
 rpm -ivh KASandbox-*.aarch64.rpm        # x86_64 机器选择对应 x86_64 包
 rpm -ivh e2b-infra-*.aarch64.rpm        # Android 场景改装 e2b-infra-android-*.aarch64.rpm，见 2.4
+
+# （可选）如需使用 StratoVirt 运行 Linux 沙箱，执行部署脚本前从 openEuler 24.03-LTS-SP3 update 源安装最新 stratovirt RPM
+ARCH=$(uname -m)
+BASE_URL="https://dl-cdn.openeuler.openatom.cn/openEuler-24.03-LTS-SP3/update/${ARCH}/Packages"
+PKG=$(curl -fsSL "${BASE_URL}/" | grep -oE "stratovirt-[0-9][^\"']*\.${ARCH}\.rpm" | sort -V | tail -n 1)
+dnf install -y "${BASE_URL}/${PKG}"
+
 cd /opt/e2b-infra
 
 # 2. 修改 .env：SERVER_IP 为本机 IP，DEPLOY_MODE=k8s
@@ -1133,6 +1147,8 @@ kubectl get pods -n kube-system -o wide
 **前置条件确认**
 
 在 Master 执行 `deploy-worker.sh`。目标节点须由用户预先加入 Kubernetes 集群并处于 `Ready` 状态，具备 containerd、kubelet、crictl 和可用的 RPM 软件源；脚本负责部署已有节点上的 orchestrator 与 cri-multiplex，不负责节点入群。worker 上的 `curl`、`jq` 用于部署后健康与 CRI 校验（`verify_worker`），脚本会在安装依赖阶段通过 dnf/yum 自动安装。Master 需具备 kubectl 集群管理权限以及 root SSH 访问权限。worker 无需管理员 kubeconfig。
+
+如需在 Worker 节点使用 StratoVirt 运行 Linux 沙箱，请在执行 `deploy-worker.sh` 前于目标 Worker 上从 `https://dl-cdn.openeuler.openatom.cn/openEuler-24.03-LTS-SP3/update/$(uname -m)/Packages` 下载并安装最新 `stratovirt` RPM（命令同 2.3 步骤 1）；未安装时仅使用默认 Firecracker，不受影响。
 
 部署行为通过命令行参数控制，不读取旧的部署环境变量；Master `.env` 仅提供存储、Harbor、Redis 等服务运行配置。执行 `bash ./deploy-worker.sh --help` 查看全部选项。执行前请确认以下安装包、证书和工具已就绪；脚本启动时会自动执行预检（`preflight_check`），任一缺失即报错退出：
 
