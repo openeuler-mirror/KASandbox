@@ -43,6 +43,7 @@ func (b *CommandBuilder) Build(
 	incomingURI string,
 	vsockGuestCID int64,
 	tapFD int,
+	memPath string,
 ) *CommandResult {
 	kernelPath := filepath.Join(b.config.SandboxDir, versions.SandboxKernelDir(), SandboxKernelFile)
 	rootfsPath := filepath.Join(b.config.SandboxDir, SandboxRootfsFile)
@@ -98,6 +99,10 @@ func (b *CommandBuilder) Build(
 		"-device", fmt.Sprintf("virtio-net-pci,netdev=netdev,id=%s,bus=pcie.0,addr=0x8,mac=%s", slot.VpeerName(), slot.TapMAC()),
 		"-qmp", "unix:" + qmpSocket + ",server,nowait",
 		"-serial", serialBackend,
+	}
+	// StratoVirt maps baseline memfd MAP_PRIVATE(CoW).
+	if memPath != "" {
+		argv = append(argv, "-mem-path", memPath)
 	}
 	if vsockGuestCID > 0 {
 		argv = append(argv, "-device", fmt.Sprintf("vhost-vsock-pci,id=vsock0,bus=pcie.0,addr=0x6,guest-cid=%d", vsockGuestCID))

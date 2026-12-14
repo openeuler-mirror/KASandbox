@@ -108,6 +108,10 @@ type Userfaultfd struct {
 	pageSize    uintptr
 	pageTracker *block.Tracker
 
+	// base: with a shared baseline, faultPage publishes the page into it and
+	// wakes the fault instead of installing it.
+	base *BaseLease
+
 	// shared is the memfd guest memory, set when it is registered for minor faults; see install.
 	shared *sharedMemory
 	// settleRequests guards the pageTracker / prefetchTracker. Workers take
@@ -205,6 +209,31 @@ func uffdCopySize(regionPageSize uintptr) uintptr {
 	return uintptr(block.PAGE_SIZE)
 }
 
+// validateRegionPageSize accepts the snapshot page size, HugeTLB, or the host
+// base page for a host-page-aligned region.
+func validateRegionPageSize(region memory.Region) error {
+	if region.PageSize == 0 {
+		return fmt.Errorf("invalid region page size 0 for region %d", region.BaseHostVirtAddr)
+	}
+
+	if region.PageSize == header.PageSize || region.PageSize == header.HugepageSize {
+		return nil
+	}
+
+	hostPageSize := uintptr(block.PAGE_SIZE)
+	if region.PageSize != hostPageSize || hostPageSize%header.PageSize != 0 {
+		return fmt.Errorf("unsupported page size: %d for region %d", region.PageSize, region.BaseHostVirtAddr)
+	}
+	if region.BaseHostVirtAddr%hostPageSize != 0 || region.Size%hostPageSize != 0 || region.Offset%hostPageSize != 0 {
+		return fmt.Errorf("memory region at %#x with size %d and offset %d is not aligned to host page size %d", region.BaseHostVirtAddr, region.Size, region.Offset, hostPageSize)
+	}
+
+	return nil
+}
+
+// SetBaseline must be called before Serve.
+func (u *Userfaultfd) SetBaseline(base *BaseLease) { u.base = base }
+
 // NewStateOnly builds a handler around an existing page tracker with NO
 // userfaultfd behind it, for tests and tooling that exercise the state-export
 // surface (ExportPageStates, PageSize, Logger, WPFaultsResolved). Serving,
@@ -255,6 +284,14 @@ func NewUserfaultfdFromFd(fd uintptr, src PageReader, m *memory.Mapping, generat
 	pageSize, err := mappingPageSize(src, m, uintptr(block.PAGE_SIZE))
 	if err != nil {
 		return nil, err
+	}
+	for _, r := range m.Regions {
+		if r.PageSize != pageSize {
+			return nil, fmt.Errorf("region page size mismatch: %d != %d for region %d", r.PageSize, pageSize, r.BaseHostVirtAddr)
+		}
+		if err := validateRegionPageSize(r); err != nil {
+			return nil, err
+		}
 	}
 
 	var wakeupPipe [2]int
@@ -677,7 +714,16 @@ func (u *Userfaultfd) Serve(
 					pclass = pageClassResident
 					result = faultResultPresent
 
-					u.mapWrittenPage(pf.flags&UFFD_PAGEFAULT_FLAG_MINOR != 0, addr)
+					if u.base != nil {
+						// The page went into the baseline's mapping, not
+						// the faulting one, so a MISSING queued after the
+						// first WAKE is never cleared by the kernel's PTE recheck.
+						if wakeErr := u.fd.wake(addr, copySize); wakeErr != nil {
+							u.logger.Warn(ctx, "UFFD serve failed waking resident shared page", zap.Error(wakeErr))
+						}
+					} else {
+						u.mapWrittenPage(pf.flags&UFFD_PAGEFAULT_FLAG_MINOR != 0, addr)
+					}
 
 					return nil
 				case block.Zero, block.Removed:
@@ -1022,6 +1068,36 @@ func (u *Userfaultfd) faultPage(
 			err = fmt.Errorf("uffd serve panic: %v", r)
 		}
 	}()
+
+	if u.base != nil {
+		// Publish the page once for every sandbox of the build and let the
+		// fault retry into the page cache. The source is ignored: a Removed
+		// page re-faults to the baseline content, like a file mapping after
+		// MADV_DONTNEED.
+		zero, fillErr := u.base.EnsurePage(ctx, offset, u.src)
+		if fillErr == nil {
+			addr &= ^(copySize - 1)
+			if zero {
+				fillErr = u.fd.zeropage(addr, copySize)
+			} else {
+				fillErr = u.fd.wake(addr, copySize)
+			}
+		}
+		if fillErr == nil {
+			return faultInstalled, nil
+		}
+
+		if errors.Is(fillErr, unix.EAGAIN) {
+			span.SetAttributes(attribute.Bool("uffd.copy_eagain", true))
+			u.logger.Debug(ctx, "UFFD baseline fill EAGAIN, deferring", zap.Uintptr("addr", addr))
+			return faultDeferred, nil
+		}
+
+		joinedErr := errors.Join(fillErr, safeInvoke(onFailure))
+		span.RecordError(joinedErr)
+		u.logger.Error(ctx, "UFFD baseline fill error", zap.Error(joinedErr))
+		return faultDiscarded, fmt.Errorf("shared baseline fill: %w", joinedErr)
+	}
 
 	var writeErr error
 

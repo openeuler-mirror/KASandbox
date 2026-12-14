@@ -175,7 +175,7 @@ func (sb *StepBuilder) Build(
 		HugePages:         sb.Config.HugePages,
 		FreePageReporting: sb.Config.FreePageReporting,
 		FreePageHinting:   sb.Config.FreePageHinting,
-
+		Build:             true,
 		Envd: sandbox.EnvdMetadata{
 			Version: sb.EnvdVersion,
 		},

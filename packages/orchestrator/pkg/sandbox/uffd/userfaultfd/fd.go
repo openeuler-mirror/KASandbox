@@ -75,6 +75,8 @@ import (
 	"runtime"
 	"syscall"
 	"unsafe"
+
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/block"
 )
 
 const (
@@ -109,6 +111,7 @@ const (
 	UFFD_PAGEFAULT_FLAG_WP    = C.UFFD_PAGEFAULT_FLAG_WP
 
 	UFFD_FEATURE_MISSING_HUGETLBFS = C.UFFD_FEATURE_MISSING_HUGETLBFS
+	UFFD_FEATURE_MISSING_SHMEM     = C.UFFD_FEATURE_MISSING_SHMEM
 	UFFD_FEATURE_EVENT_REMOVE      = C.UFFD_FEATURE_EVENT_REMOVE
 	UFFD_FEATURE_WP_ASYNC          = C.UFFD_FEATURE_WP_ASYNC
 )
@@ -285,6 +288,56 @@ func (f Fd) wake(addr, pagesize uintptr) error {
 
 	if _, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uintptr(f), UFFDIO_WAKE, uintptr(unsafe.Pointer(&uffdRange))); errno != 0 {
 		return errno
+	}
+
+	return nil
+}
+
+// copyPage publishes one host page into the shared baseline through the
+// orchestrator's own mapping of it, so the page lands in the memfd. EEXIST
+// means another lease loaded it first.
+func (f Fd) copyPage(addr uintptr, data []byte) error {
+	if addr%uintptr(block.PAGE_SIZE) != 0 || len(data) != block.PAGE_SIZE {
+		return fmt.Errorf("unaligned host-page COPY: addr %#x, %d bytes", addr, len(data))
+	}
+
+	var pinner runtime.Pinner
+	pinner.Pin(&data[0])
+	defer pinner.Unpin()
+
+	cpy := newUffdioCopy(data, CULong(addr), CULong(len(data)), 0, 0)
+
+	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uintptr(f), UFFDIO_COPY, uintptr(unsafe.Pointer(&cpy)))
+	if errno == syscall.EEXIST {
+		return nil
+	}
+
+	if errno != 0 {
+		return errno
+	}
+	return classifyCopyResult(int64(cpy.copy), int64(block.PAGE_SIZE))
+}
+
+// zeropage installs a read-only zero page in a guest's private mapping of the
+// baseline; guest writes CoW it. EEXIST: a competing fault already resolved
+// the page, so only wake the pending fault.
+func (f Fd) zeropage(addr, pagesize uintptr) error {
+	if pagesize != uintptr(block.PAGE_SIZE) || addr%pagesize != 0 {
+		return fmt.Errorf("unaligned host-page ZEROPAGE: addr %#x, page size %#x", addr, pagesize)
+	}
+
+	zero := newUffdioZero(CULong(addr), CULong(pagesize), 0)
+
+	if _, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uintptr(f), UFFDIO_ZEROPAGE, uintptr(unsafe.Pointer(&zero))); errno != 0 {
+		if errno == syscall.EEXIST {
+			return f.wake(addr, pagesize)
+		}
+
+		return errno
+	}
+
+	if zero.zeropage != CLong(pagesize) {
+		return fmt.Errorf("UFFDIO_ZEROPAGE filled %d bytes, expected %d", zero.zeropage, pagesize)
 	}
 
 	return nil

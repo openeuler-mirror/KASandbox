@@ -78,7 +78,7 @@ func TestStopOfSandboxWhoseFirecrackerNeverStarted(t *testing.T) { //nolint:para
 				pathRootfs{path: filepath.Join(dir, "rootfs")}, fc.RootfsPaths{TemplateVersion: 2})
 			require.NoError(t, err)
 			err = p.Resume(t.Context(), sbxlogger.SandboxMetadata{SandboxID: "test"}, filepath.Join(dir, "uffd.sock"),
-				nil, make(chan struct{}), nil, cgroup.NoCgroupFD, false, false, fc.RateLimiterConfig{}, fc.RateLimiterConfig{})
+				nil, make(chan struct{}), nil, cgroup.NoCgroupFD, false, false, fc.RateLimiterConfig{}, fc.RateLimiterConfig{}, "")
 			require.ErrorContains(t, err, "error starting fc process")
 			require.ErrorContains(t, err, "exec format error")
 			memory := &stopRecordingMemory{}

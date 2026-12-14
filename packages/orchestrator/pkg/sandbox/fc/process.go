@@ -641,7 +641,12 @@ func (p *Process) Resume(
 	useSyncWP bool,
 	txRateLimit RateLimiterConfig,
 	driveRateLimit RateLimiterConfig,
+	sharedMemPath string,
 ) (e error) {
+	if sharedMemPath != "" {
+		return fmt.Errorf("shared memory restore is not supported by the firecracker backend")
+	}
+
 	ctx, span := tracer.Start(ctx, "resume-fc")
 	defer span.End()
 	traceID := span.SpanContext().TraceID().String()

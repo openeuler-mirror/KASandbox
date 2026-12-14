@@ -21,8 +21,15 @@ import (
 
 const DefaultBusyboxVersion = "1.35"
 
+const (
+	MemoryBackendUffd  = "uffd"
+	MemoryBackendMemfd = "memfd"
+)
+
 type BuilderConfig struct {
+
 	DomainName                 string `env:"DOMAIN_NAME"              envDefault:""`
+	SandboxMemoryBackend       string `env:"SANDBOX_MEMORY_BACKEND" envDefault:"uffd"`
 	VMMNetnsExecHelper         string `env:"E2B_VMM_NETNS_EXEC_HELPER" envDefault:"/opt/e2b-infra/bin/vmm-netns-exec"`
 	FirecrackerVersionsDir     string `env:"FIRECRACKER_VERSIONS_DIR" envDefault:"/fc-versions"`
 	StratoVirtVersionsDir      string `env:"STRATOVIRT_VERSIONS_DIR"  envDefault:"/stratovirt-versions"`
@@ -181,6 +188,15 @@ func (c Config) NodeAddress() *string {
 	return &addr
 }
 
+func validateMemoryBackend(backend string) error {
+	switch backend {
+	case MemoryBackendUffd, MemoryBackendMemfd:
+		return nil
+	default:
+		return fmt.Errorf("SANDBOX_MEMORY_BACKEND must be %q or %q, got %q", MemoryBackendUffd, MemoryBackendMemfd, backend)
+	}
+}
+
 func Parse() (Config, error) {
 	config, err := env.ParseAsWithOptions[Config](env.Options{
 		FuncMap: map[reflect.Type]env.ParserFunc{
@@ -192,6 +208,10 @@ func Parse() (Config, error) {
 		},
 	})
 	if err != nil {
+		return config, err
+	}
+
+	if err = validateMemoryBackend(config.SandboxMemoryBackend); err != nil {
 		return config, err
 	}
 
@@ -232,6 +252,10 @@ func ParseBuilder() (BuilderConfig, error) {
 	}
 
 	if err = makePathsAbsolute(&model); err != nil {
+		return BuilderConfig{}, err
+	}
+
+	if err = validateMemoryBackend(model.SandboxMemoryBackend); err != nil {
 		return BuilderConfig{}, err
 	}
 
