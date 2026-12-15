@@ -871,94 +871,20 @@ func (p *Process) Pid() (int, error) {
 
 func (p *Process) Stop(ctx context.Context) error {
 	proc := p.osProcess()
-	if proc == nil {
-		// No cmd.Wait records the exit of a process that never ran: a stop waiting for Exit would wait forever.
-		err := errors.New("fc process not started")
-		p.exit.SetError(err)
-
-		return err
-	}
-
-	// Always remove the metrics FIFO, even if the process already exited,
-	// to avoid leaving orphaned files behind.
-	if removeErr := os.Remove(p.metricsPath); removeErr != nil && !os.IsNotExist(removeErr) {
-		logger.L().Warn(ctx, "failed to remove fc metrics FIFO", zap.Error(removeErr), logger.WithSandboxID(p.files.SandboxID))
-	}
-
-	pid := proc.Pid
-
-	// Check if the Firecracker leader has already exited. Descendant cleanup is
-	// handled by the sandbox cgroup so Stop never signals a numeric process group.
-	select {
-	case <-p.Exit().Done():
-		logger.L().Info(ctx, "fc process already exited", logger.WithSandboxID(p.files.SandboxID))
-
-		return nil
-	default:
-	}
-
-	// this function should never fail b/c a previous context was canceled.
-	ctx = context.WithoutCancel(ctx)
-
-	// On Linux >= 5.4, Go backs os.Process with pidfd, so Signal is safe against PID reuse.
-	err := proc.Signal(syscall.SIGTERM)
-	if err != nil {
-		if errors.Is(err, os.ErrProcessDone) {
-			// Reaped, but Exit may not be set yet: wait for it below.
-			logger.L().Info(ctx, "fc process already exited", logger.WithSandboxID(p.files.SandboxID))
-		} else {
-			logger.L().Warn(ctx, "failed to send SIGTERM to fc process", zap.Error(err), logger.WithSandboxID(p.files.SandboxID))
+	if proc != nil {
+		// Always remove the metrics FIFO, even if the process already exited,
+		// to avoid leaving orphaned files behind.
+		if removeErr := os.Remove(p.metricsPath); removeErr != nil && !os.IsNotExist(removeErr) {
+			logger.L().Warn(ctx, "failed to remove fc metrics FIFO", zap.Error(removeErr), logger.WithSandboxID(p.files.SandboxID))
 		}
 	}
 
-	termDeadline := time.NewTimer(10 * time.Second)
-	defer termDeadline.Stop()
-
-	select {
-	case <-p.Exit().Done():
-		return nil
-	case <-termDeadline.C:
-		killErr := proc.Kill()
-		if killErr == nil {
-			logger.L().Info(ctx, "sent SIGKILL to fc process because it was not responding to SIGTERM for 10 seconds",
-				logger.WithSandboxID(p.files.SandboxID),
-			)
-		}
-		if errors.Is(killErr, os.ErrProcessDone) {
-			logger.L().Info(ctx, "fc process already exited", logger.WithSandboxID(p.files.SandboxID))
-
-			return nil
-		}
-		if killErr != nil && !errors.Is(killErr, os.ErrProcessDone) {
-			logger.L().Warn(ctx, "failed to send SIGKILL to fc process", zap.Error(killErr), logger.WithSandboxID(p.files.SandboxID))
-		}
-
-		killDeadline := time.NewTimer(time.Second)
-		defer killDeadline.Stop()
-
-		select {
-		case <-p.Exit().Done():
-			return nil
-		case <-killDeadline.C:
-			return fmt.Errorf("fc process %d still exists after SIGKILL", pid)
-		}
-	}
+	return vmm.StopProcess(ctx, p.files.SandboxID, proc, p.exit)
 }
 
 // StopNoWait sends SIGTERM and returns Stop as the wait for the exit, or nil after a Stop with nothing to wait for.
 func (p *Process) StopNoWait(ctx context.Context) (func() error, error) {
-	proc := p.osProcess()
-	select {
-	case <-p.Exit().Done():
-		proc = nil
-	default:
-	}
-	if proc == nil {
-		return nil, p.Stop(ctx)
-	}
-	_ = proc.Signal(syscall.SIGTERM) // Stop sends it again and logs a failure
-
-	return func() error { return p.Stop(context.WithoutCancel(ctx)) }, nil
+	return vmm.StopProcessNoWait(ctx, p.osProcess(), p.exit, p.Stop)
 }
 
 func (p *Process) Pause(ctx context.Context) error {

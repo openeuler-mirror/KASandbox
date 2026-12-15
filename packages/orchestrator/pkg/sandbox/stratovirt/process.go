@@ -488,65 +488,12 @@ func (p *Process) startProcess(
 }
 
 func (p *Process) Stop(ctx context.Context) error {
-	proc := p.osProcess()
-	if proc == nil {
-		return fmt.Errorf("stratovirt process not started")
-	}
+	return vmm.StopProcess(ctx, p.files.SandboxID, p.osProcess(), p.exitOnce)
+}
 
-	select {
-	case <-p.exitOnce.Done():
-		logger.L().Info(ctx, "stratovirt process already exited", logger.WithSandboxID(p.files.SandboxID))
-		return nil
-	default:
-	}
-
-	ctx = context.WithoutCancel(ctx)
-
-	state, err := vmm.ProcessState(ctx, proc.Pid)
-	if err != nil {
-		logger.L().Warn(ctx, "failed to get stratovirt process state", zap.Error(err), logger.WithSandboxID(p.files.SandboxID))
-	} else if state == "D" {
-		logger.L().Info(ctx, "stratovirt process is in the D state before we call SIGTERM", logger.WithSandboxID(p.files.SandboxID))
-	}
-
-	err = p.qmpClient.quitVM(ctx)
-	if err != nil {
-		logger.L().Warn(ctx, "QMP quit failed, falling back to SIGTERM", zap.Error(err))
-
-		err = proc.Signal(syscall.SIGTERM)
-		if errors.Is(err, os.ErrProcessDone) {
-			logger.L().Info(ctx, "stratovirt process already exited", logger.WithSandboxID(p.files.SandboxID))
-
-			return nil
-		}
-		if err != nil {
-			logger.L().Warn(ctx, "failed to send SIGTERM to stratovirt process", zap.Error(err))
-		}
-	}
-
-	go func() {
-		select {
-		case <-time.After(10 * time.Second):
-			err := proc.Kill()
-			if err != nil {
-				logger.L().Warn(ctx, "failed to send SIGKILL to stratovirt process", zap.Error(err))
-			} else {
-				logger.L().Info(ctx, "sent SIGKILL to stratovirt process because it was not responding to SIGTERM for 10 seconds", logger.WithSandboxID(p.files.SandboxID))
-			}
-
-			state, err := vmm.ProcessState(ctx, proc.Pid)
-			if err != nil {
-				logger.L().Warn(ctx, "failed to get stratovirt process state after sending SIGKILL", zap.Error(err), logger.WithSandboxID(p.files.SandboxID))
-			} else if state == "D" {
-				logger.L().Info(ctx, "stratovirt process is in the D state after we call SIGKILL", logger.WithSandboxID(p.files.SandboxID))
-			}
-		case <-p.exitOnce.Done():
-			p.qmpClient.close()
-			return
-		}
-	}()
-
-	return nil
+// StopNoWait sends SIGTERM and returns Stop as the wait for the exit, or nil after a Stop with nothing to wait for.
+func (p *Process) StopNoWait(ctx context.Context) (func() error, error) {
+	return vmm.StopProcessNoWait(ctx, p.osProcess(), p.exitOnce, p.Stop)
 }
 
 func (p *Process) Pause(ctx context.Context) error {

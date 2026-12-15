@@ -166,11 +166,11 @@ func TestProcessStopRecordsExitOfProcessThatNeverStarted(t *testing.T) {
 			}()
 			select {
 			case err := <-stopped:
-				require.ErrorContains(t, err, "fc process not started")
+				require.ErrorContains(t, err, "vmm process not started")
 			case <-time.After(5 * time.Second):
 				t.Fatal("the exit of a process that never started was not recorded")
 			}
-			require.ErrorContains(t, p.exit.Error(), "fc process not started")
+			require.ErrorContains(t, p.exit.Error(), "vmm process not started")
 		})
 	}
 }
