@@ -205,6 +205,7 @@ class WebhookDeployTests(unittest.TestCase):
             env=self.env, capture_output=True, text=True, check=True)
         (chart / 'values.yaml').write_text(rendered.stdout)
         result = subprocess.run(['helm', 'template', 'e2b-api', str(chart), '-n', 'e2b',
+                                 '--set', 'apiEnabled=false',
                                  '--show-only', 'templates/e2b-webhook.yaml'],
                                 capture_output=True, text=True)
         self.assertNotEqual(result.returncode, 0)
@@ -213,6 +214,8 @@ class WebhookDeployTests(unittest.TestCase):
     def test_full_k8s_chart_receives_ca_before_helm_install(self):
         # Load functions without main; keep the real Helm renderer while replacing
         # cluster installation/waiting. This also covers the shared render path.
+        with (self.install / '.env').open('a') as env:
+            env.write('export ORCHESTRATOR_STATIC_NODES="node1=192.0.2.1"\n')
         library = self.install / 'deploy-library.sh'
         library.write_text((self.install / 'deploy.sh').read_text().rsplit('\nmain "$@"', 1)[0])
         manifest = self.base / 'helm-rendered.yaml'

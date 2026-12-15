@@ -30,17 +30,18 @@ const (
 )
 
 type coldSpec struct {
-	TemplateID   string
-	CPU          string
-	Memory       string
-	DiskLimit    string
-	Container    string
-	VolumeName   string
-	Image        string
-	StorageMedia string
-	ImageAnns    map[string]string
-	Command      []string
-	Args         []string
+	TemplateID        string
+	CPU               string
+	Memory            string
+	DiskLimit         string
+	Container         string
+	VolumeName        string
+	Image             string
+	StorageMedia      string
+	ImageAnns         map[string]string
+	CreateTimeEnvVars string
+	Command           []string
+	Args              []string
 }
 
 type resumeSpec struct {
@@ -165,6 +166,9 @@ func (c *grpcCubeClient) Create(ctx context.Context, req createRequest) (createR
 			annMasterTemplateID:      req.Cold.TemplateID,
 			annMasterTemplateVersion: templateVersion,
 			annMasterAppSnapshotVer:  templateVersion,
+		}
+		if req.Cold.CreateTimeEnvVars != "" {
+			msg.Annotations[annCreateTimeEnvVars] = req.Cold.CreateTimeEnvVars
 		}
 	} else {
 		return createResult{}, status.Error(codes.InvalidArgument, "cubelet create: empty request")

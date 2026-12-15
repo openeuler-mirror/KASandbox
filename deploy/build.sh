@@ -13,7 +13,7 @@ source "$WORK_DIR/.env" || { echo "❌ .env 加载失败：$WORK_DIR/.env" >&2; 
 HARBOR_USER="${HARBOR_USERNAME:-admin}"
 # PG_PORT 派生自 .env 的 POSTGRES_PORT，保持单一数据源（须在 source .env 之后）
 PG_PORT="${POSTGRES_PORT:-5432}"
-# orchestrator 启动方式：默认容器化（nomad job / DaemonSet）；显式置 systemd 时由节点 e2b-orchestrator.service 承载
+# orchestrator 直接运行宿主机二进制：K8S 使用 systemd，Nomad 支持 raw_exec 或 systemd。
 ORCHESTRATOR_TYPE="${ORCHESTRATOR_TYPE:-}"
 # PostgreSQL 组件开关：默认安装内置 postgres；显式置 false 时跳过（使用外部实例，POSTGRES_CONNECTION_STRING 指向外部地址）
 ENABLE_POSTGRES="${ENABLE_POSTGRES:-true}"
@@ -195,12 +195,13 @@ pull_docker_images() {
 
 install_consul() {
     info "开始安装 Consul..."
-    ./install-consul.sh --version "${CONSUL_VERSION}" || error "Consul 安装失败"
+    # 兼容旧 RPM 中脚本缺少执行位，并从脚本目录定位安装器。
+    bash "$WORK_DIR/install-consul.sh" --version "${CONSUL_VERSION}" || error "Consul 安装失败"
 }
 
 install_nomad() {
     info "开始安装 Nomad..."
-    ./install-nomad.sh --version "${NOMAD_VERSION}" || error "Nomad 安装失败"
+    bash "$WORK_DIR/install-nomad.sh" --version "${NOMAD_VERSION}" || error "Nomad 安装失败"
 }
 
 install_docker() {
@@ -499,16 +500,18 @@ install_orchestrator_systemd() {
     fi
     info "安装 e2b-orchestrator systemd 服务..."
     local src_unit="$E2B_DIR/e2b-orchestrator.service"
-    local src_wrapper="$E2B_DIR/orchestrator-run.sh"
-    # install_client 场景（K8S worker）：文件由 deploy-worker.sh 分发到 $E2B_DIR，或随 RPM 落盘
+    local src_wrapper="$WORK_DIR/orchestrator-run.sh"
+    # wrapper 与 build.sh 同版本；worker 在 RPM 安装后分发这组脚本。
     [ -f "$src_unit" ] || src_unit="$WORK_DIR/e2b-orchestrator.service"
-    [ -f "$src_wrapper" ] || src_wrapper="$WORK_DIR/orchestrator-run.sh"
+    [ -f "$src_wrapper" ] || src_wrapper="$E2B_DIR/bin/orchestrator-run.sh"
     [ -f "$src_unit" ] || error "缺少 unit 文件：$E2B_DIR/e2b-orchestrator.service"
     [ -f "$src_wrapper" ] || error "缺少 wrapper 脚本：$E2B_DIR/orchestrator-run.sh"
 
     mkdir -p "$E2B_DIR/bin"
-    cp -fv "$src_wrapper" "$E2B_DIR/bin/orchestrator-run.sh"
-    chmod +x "$E2B_DIR/bin/orchestrator-run.sh"
+    if [ "$src_wrapper" != "$E2B_DIR/bin/orchestrator-run.sh" ]; then
+        cp -fv "$src_wrapper" "$E2B_DIR/bin/orchestrator-run.sh" || error "安装 orchestrator wrapper 失败"
+    fi
+    chmod +x "$E2B_DIR/bin/orchestrator-run.sh" || error "设置 orchestrator wrapper 权限失败"
 
     if [ "$DEPLOY_MODE" = "k8s" ]; then
         sed '/^After=/s/ nomad\.service//' "$src_unit" > /etc/systemd/system/e2b-orchestrator.service
@@ -524,13 +527,14 @@ install_orchestrator_systemd() {
     success "e2b-orchestrator systemd 服务安装完成"
 }
 
-# 启动（幂等）：K8S 集群节点/单机部署完成后调用
+# 安装/升级后重启，确保新二进制和配置生效。
 start_orchestrator_systemd() {
     if [ "$ORCHESTRATOR_TYPE" != "systemd" ]; then
         return 0
     fi
     systemctl daemon-reload
-    systemctl enable --now e2b-orchestrator || error "启动 e2b-orchestrator 服务失败"
+    systemctl enable e2b-orchestrator || error "启用 e2b-orchestrator 服务失败"
+    systemctl restart e2b-orchestrator || error "重启 e2b-orchestrator 服务失败"
 }
 
 uninstall_orchestrator_systemd() {
@@ -668,10 +672,12 @@ uninstall_harbor() {
     info "删除 Harbor 安装目录: $WORK_DIR/harbor"
     rm -rf "$WORK_DIR/harbor" 2>/dev/null || true
 
-    # 清理 Harbor 相关的容器运行时证书配置
-    info "清理 Docker/Containerd 证书配置: /etc/docker/certs.d/$HOST_IP:$HARBOR_HTTPS_PORT 及 /etc/containerd/certs.d/$HOST_IP:$HARBOR_HTTPS_PORT"
-    rm -rf /etc/docker/certs.d/${HOST_IP}:$HARBOR_HTTPS_PORT 2>/dev/null || true
-    rm -rf /etc/containerd/certs.d/${HOST_IP}:*$HARBOR_HTTPS_PORT 2>/dev/null || true
+    # 清理 Harbor 相关的容器运行时证书配置（与安装时同一 registry 键）
+    local harbor_registry
+    harbor_registry="$(harbor_registry_key)"
+    info "清理 Docker/Containerd 证书配置: /etc/docker/certs.d/$harbor_registry 及 /etc/containerd/certs.d/$harbor_registry"
+    rm -rf "/etc/docker/certs.d/$harbor_registry" 2>/dev/null || true
+    rm -rf "/etc/containerd/certs.d/$harbor_registry" 2>/dev/null || true
     info "删除 Harbor 证书目录: $HARBOR_CERTS_DIR"
     rm -rf $HARBOR_CERTS_DIR 2>/dev/null || true
     # 删除 Harbor 数据目录（带安全校验，拒绝 /data 等宽路径）
@@ -755,19 +761,24 @@ install() {
 }
 
 # 在k8s其他节点部署template-manager
-install_client() {
+install_client() (
+    set -e
     info "===== 开始批量安装客户端组件（本机IP：$HOST_IP）====="
     install_base_packages
-    command -v setenforce >/dev/null 2>&1 && setenforce 0
+    if command -v setenforce >/dev/null 2>&1; then
+        setenforce 0 || true
+    fi
     # 配置harbor证书
     configure_harbor_cert_trust
-    cp -fv "$WORK_DIR/init-client.sh" "$E2B_DIR/init-client.sh"
-    bash $E2B_DIR/init-client.sh || error "初始化客户端组件失败"
+    if [ "$WORK_DIR" != "$E2B_DIR" ]; then
+        cp -fv "$WORK_DIR/init-client.sh" "$E2B_DIR/init-client.sh" || error "安装 init-client.sh 失败"
+    fi
+    bash "$E2B_DIR/init-client.sh" || error "初始化客户端组件失败"
     # orchestrator systemd 化：worker 节点安装后立即启用（新部署无 DaemonSet，无 5008 端口冲突）
     install_orchestrator_systemd
     start_orchestrator_systemd
     success "===== 所有客户端组件安装完成 ====="
-}
+)
 
 start_client() {
     info "===== 开始启动客户端组件（本机IP：$HOST_IP）====="
@@ -777,19 +788,18 @@ start_client() {
 }
 
 
-# 下载离线依赖。可选组件：all（默认）| harbor | docker | compose | nomad | consul | firecracker | openeuler
+# 下载离线依赖。可选组件：all（默认）| harbor | docker | compose | nomad | consul | openeuler
 # 与 --deploy 对称：./build.sh --download harbor 只拉 Harbor 离线包到 dep/
 download_packages() {
     local filter="${1:-all}"
     local pkg_dir="$DEP_DIR"
     # 架构相关变量映射
-    local docker_arch nomad_arch consul_arch fc_arch oe_arch harbor_pkg
+    local docker_arch nomad_arch consul_arch oe_arch harbor_pkg
     case "$ARCH" in
         x86_64)
             docker_arch="x86_64"
             nomad_arch="amd64"
             consul_arch="amd64"
-            fc_arch="x86_64"
             oe_arch="x86_64"
             harbor_pkg="harbor-offline-installer-v2.13.0.tgz"
             ;;
@@ -797,7 +807,6 @@ download_packages() {
             docker_arch="aarch64"
             nomad_arch="arm64"
             consul_arch="arm64"
-            fc_arch="aarch64"
             oe_arch="aarch64"
             harbor_pkg="harbor-offline-installer-aarch64-v2.13.0.tgz"
             ;;
@@ -807,15 +816,18 @@ download_packages() {
     esac
 
     case "$filter" in
-        all|harbor|docker|compose|nomad|consul|firecracker|openeuler) ;;
+        all|harbor|docker|compose|nomad|consul|openeuler) ;;
+        firecracker)
+            error "Firecracker 由 e2b-infra 包安装到 /fc-versions，无需下载"
+            ;;
         *)
-            error "未知 --download 组件: $filter（支持: all harbor docker compose nomad consul firecracker openeuler）"
+            error "未知 --download 组件: $filter（支持: all harbor docker compose nomad consul openeuler）"
             ;;
     esac
 
     echo "开始下载 $ARCH 架构软件包（组件: $filter）..."
 
-    # 国内网络不可达源使用镜像: docker 用华为云镜像, github 用 ghfast.top 代理（同 L1503 websocat 的做法）
+    # 国内网络不可达源使用镜像: docker 用华为云镜像, github 用 ghfast.top 代理
     local gh_proxy="https://ghfast.top"
     local docker_mirror harbor_url
     case "$ARCH" in
@@ -836,7 +848,6 @@ download_packages() {
         "${gh_proxy}/https://github.com/docker/compose/releases/download/v2.40.2/docker-compose-linux-${docker_arch}|docker-compose-linux-${docker_arch}|compose"
         "https://releases.hashicorp.com/nomad/1.10.4/nomad_1.10.4_linux_${nomad_arch}.zip|nomad_1.10.4_linux_${nomad_arch}.zip|nomad"
         "https://releases.hashicorp.com/consul/1.21.4/consul_1.21.4_linux_${consul_arch}.zip|consul_1.21.4_linux_${consul_arch}.zip|consul"
-        "${gh_proxy}/https://github.com/firecracker-microvm/firecracker/releases/download/v1.13.1/firecracker-v1.13.1-${fc_arch}.tgz|firecracker-v1.13.1-${fc_arch}.tgz|firecracker"
         "https://dl-cdn.openeuler.openatom.cn/openEuler-24.03-LTS-SP3/docker_img/${oe_arch}/openEuler-docker.${oe_arch}.tar.xz|openEuler-docker.${oe_arch}.tar.xz|openeuler"
         "${harbor_url}/${harbor_pkg}|${harbor_pkg}|harbor"
     )
@@ -875,24 +886,7 @@ download_packages() {
 }
 
 uninstall_docker_resources() {
-    info "清理脚本创建的 Docker 容器和镜像..."
-    
-    # 定义脚本创建的容器名称列表
-    local script_containers=(
-        "temp-images"
-    )
-    
-    # 停止并删除脚本创建的容器
-    for container in "${script_containers[@]}"; do
-        if $DOCKER_CMD ps -a --format "{{.Names}}" | grep -q "^${container}$"; then
-            info "停止并删除容器: $container"
-            $DOCKER_CMD stop "$container" 2>/dev/null || true
-            $DOCKER_CMD rm -f "$container" 2>/dev/null || true
-            success "容器 $container 已清理"
-        else
-            info "容器 $container 不存在，跳过"
-        fi
-    done
+    info "清理脚本创建的 Docker 镜像..."
     
     # 定义脚本拉取的镜像列表（根据 pull_docker_images 函数中的定义）
     local script_images=(
@@ -919,7 +913,9 @@ uninstall_docker_resources() {
     done
     
     # 清理推送到 Harbor 的 orchestration 镜像（如 193.12.7.2:30443/e2b-orchestration/o*）
-    local registry_prefix="${SERVER_IP}:${HARBOR_HTTPS_PORT}/${REGISTRY_PROJECT}"
+    # 与 configure_harbor_cert_trust / harbor_get_url 共用同一 registry 键
+    local registry_prefix
+    registry_prefix="$(harbor_registry_key)/${REGISTRY_PROJECT}"
     info "清理 Harbor 镜像: ${registry_prefix}/..."
     local harbor_images
     harbor_images=$($DOCKER_CMD images --format "{{.Repository}}:{{.Tag}}" | grep "^${registry_prefix}/" || true)
@@ -1139,7 +1135,7 @@ start_postgres() {
     local pg_container="postgres"
     local pg_user="postgres"
     local pg_db="mydatabase"
-    $DOCKER_CMD exec -it "$pg_container" psql -U "$pg_user" -d "$pg_db" -c "\q" > /dev/null 2>&1
+    $DOCKER_CMD exec "$pg_container" psql -U "$pg_user" -d "$pg_db" -c "\q" > /dev/null 2>&1
     if [ $? -eq 0 ]; then
         success "PostgreSQL 启动成功！可正常连接和使用"
     else
@@ -1264,28 +1260,31 @@ EOF
     fi
 }
 
+# harbor_registry_key() 已上移 common.sh（build.sh 与 deploy-worker.sh 共用，见 common.sh 顶部加载）
 # 根据容器运行时配置 Harbor HTTPS 证书信任
 # nerdctl（通常为 k8s 节点）直接配置 containerd；docker 则配置 Docker daemon
 configure_harbor_cert_trust() {
+    local harbor_registry
+    harbor_registry="$(harbor_registry_key)"
     if [ "$DEPLOY_MODE" = "k8s" ]; then
         # 1. 准备 certs.d 目录与 hosts.toml（containerd 现代配置方式）
-        mkdir -p "/etc/containerd/certs.d/$HOST_IP:$HARBOR_HTTPS_PORT"
+        mkdir -p "/etc/containerd/certs.d/$harbor_registry"
         # 幂等：证书内容一致则跳过拷贝
-        local ctr_crt="/etc/containerd/certs.d/$HOST_IP:$HARBOR_HTTPS_PORT/harbor.crt"
+        local ctr_crt="/etc/containerd/certs.d/$harbor_registry/harbor.crt"
         if [ -f "$ctr_crt" ] && cmp -s "$HARBOR_CERTS_DIR/harbor.crt" "$ctr_crt"; then
             info "containerd harbor.crt 已存在且内容一致，跳过"
         else
             cp -f "$HARBOR_CERTS_DIR/harbor.crt" "$ctr_crt" || error "复制 harbor.crt 失败"
         fi
         # 幂等：hosts.toml 内容一致则跳过重写
-        local hosts_toml="/etc/containerd/certs.d/$HOST_IP:$HARBOR_HTTPS_PORT/hosts.toml"
+        local hosts_toml="/etc/containerd/certs.d/$harbor_registry/hosts.toml"
         local tmp_hosts_toml
         tmp_hosts_toml="$(mktemp)"
         cat > "$tmp_hosts_toml" << EOF
-server = "https://$HOST_IP:$HARBOR_HTTPS_PORT"
-[host."https://$HOST_IP:$HARBOR_HTTPS_PORT"]
+server = "https://$harbor_registry"
+[host."https://$harbor_registry"]
   capabilities = ["pull", "resolve", "push"]
-  ca = "/etc/containerd/certs.d/$HOST_IP:$HARBOR_HTTPS_PORT/harbor.crt"
+  ca = "/etc/containerd/certs.d/$harbor_registry/harbor.crt"
   skip_verify = false
 EOF
         if [ -f "$hosts_toml" ] && cmp -s "$tmp_hosts_toml" "$hosts_toml"; then
@@ -1363,9 +1362,9 @@ EOF
     if [ "$DOCKER_CMD" = "docker" ]; then
         # Docker 模式：配置 Docker 信任 Harbor HTTPS 证书
         info "配置 Docker 信任 Harbor HTTPS 证书..."
-        mkdir -p "/etc/docker/certs.d/$HOST_IP:$HARBOR_HTTPS_PORT"
+        mkdir -p "/etc/docker/certs.d/$harbor_registry"
         # 幂等：证书内容一致则跳过拷贝与运行时重启
-        local docker_crt="/etc/docker/certs.d/$HOST_IP:$HARBOR_HTTPS_PORT/ca.crt"
+        local docker_crt="/etc/docker/certs.d/$harbor_registry/ca.crt"
         if [ -f "$docker_crt" ] && cmp -s "$HARBOR_CERTS_DIR/harbor.crt" "$docker_crt"; then
             info "Docker ca.crt 已存在且内容一致，跳过（不重启运行时）"
         else
@@ -1377,8 +1376,8 @@ EOF
 }
 
 harbor_get_url() {
-    # Harbor 固定 HTTPS-only
-    echo "https://$HOST_IP:$HARBOR_HTTPS_PORT"
+    # Harbor 固定 HTTPS-only；与证书目录、镜像前缀共用同一 registry 键
+    echo "https://$(harbor_registry_key)"
 }
 
 harbor_wait_healthy() {
@@ -1579,12 +1578,7 @@ start() {
             error "节点 $node_name 不存在，请检查节点名是否正确"
         fi
 
-        # sandbox 标签仅 k8s/nomad 模式被 API 节点发现（k8sDiscovery）消费；
-        # systemd 模式节点池改走 ORCHESTRATOR_STATIC_NODES 静态清单，跳过打标
-        if [ "$ORCHESTRATOR_TYPE" != "systemd" ]; then
-            kubectl label node "$node_name" node-role.kubernetes.io/sandbox=true --overwrite || error "设置 sandbox 节点标签失败"
-            kubectl label node "$node_name" node-role.kubernetes.io/$BUILD_NODE_POOL= --overwrite || error "设置 build 节点池标签失败"
-        fi
+        # orchestrator 节点通过 ORCHESTRATOR_STATIC_NODES 发现；仅为应用 Pod 设置调度标签。
         kubectl label node "$node_name" node-role.kubernetes.io/$API_NODE_POOL= --overwrite || error "设置 API 节点池标签失败"
         # ENABLE_POSTGRES=false 时无需 postgres 节点池标签（helm postgres.yaml 不渲染）
         if [ "$ENABLE_POSTGRES" = "true" ]; then
@@ -1617,8 +1611,6 @@ start() {
         systemctl restart nomad || error "重启 Nomad 服务失败"
 
         wait_for_port "$NOMAD_PORT" tcp 1 0
-        # 删掉服务
-        rm -fv "$E2B_DIR/bin/orchestrator.Dockerfile"
         # orchestrator 须在 API（deploy.sh nomad job）之前启动，原因同 k8s 分支
         install_orchestrator_systemd
         start_orchestrator_systemd
@@ -1626,8 +1618,9 @@ start() {
         bash "$E2B_DIR/deploy.sh" || error "执行部署脚本失败"
         # edge 关闭时 3002 无监听，不能劫持 80；-C 先查保证重复执行不累积规则
         if [ "$ENABLE_EDGE" = "true" ]; then
-            iptables -t nat -C PREROUTING -p tcp --dport 80 -j REDIRECT --to-port 3002 2>/dev/null \
-                || iptables -t nat -A PREROUTING -p tcp --dport 80 -j REDIRECT --to-port 3002 \
+            # Only requests to this host: without -d the rule also sends the sandboxes' outbound HTTP to client-proxy.
+            iptables -t nat -C PREROUTING -p tcp -d "$SERVER_IP" --dport 80 -j REDIRECT --to-port 3002 2>/dev/null \
+                || iptables -t nat -A PREROUTING -p tcp -d "$SERVER_IP" --dport 80 -j REDIRECT --to-port 3002 \
                 || error "配置 80→3002 PREROUTING 重定向失败"
             iptables -t nat -C OUTPUT -p tcp -d 127.0.0.1 --dport 80 -j REDIRECT --to-port 3002 2>/dev/null \
                 || iptables -t nat -A OUTPUT -p tcp -d 127.0.0.1 --dport 80 -j REDIRECT --to-port 3002 \
@@ -1852,83 +1845,6 @@ stop() {
     success "e2b-infra 服务停止完成！"
 }
 
-make_images() {
-    # 1. 保存原镜像的 Entrypoint 和 Cmd 配置
-    # 注意: join 输出的是空格分隔的参数串，可直接用于 --change "ENTRYPOINT ..."
-    local image_name="$1"
-    local orig_entry orig_cmd
-    orig_entry=$($DOCKER_CMD inspect "$image_name" --format='{{join .Config.Entrypoint " "}}')
-    orig_cmd=$($DOCKER_CMD inspect "$image_name" --format='{{join .Config.Cmd " "}}')
-
-    echo "原 ENTRYPOINT: $orig_entry"
-    echo "原 CMD: $orig_cmd"
-
-    local temp_image="temp-images"
-    # 2. 清理并启动临时容器（用 tail 保持运行，覆盖原 entrypoint）
-    $DOCKER_CMD rm -f "$temp_image" 2>/dev/null
-    $DOCKER_CMD run -d --name "$temp_image" --privileged --network host --entrypoint tail \
-        "$image_name" \
-        -f /dev/null
-
-    # 3. 进入容器安装组件（自动识别 yum / apt 包管理器）
-    $DOCKER_CMD exec "$temp_image" bash -c '
-    if command -v yum >/dev/null 2>&1; then
-        PKG_MGR="yum"
-        PKGS="systemd systemd-sysv openssh-server sudo chrony linuxptp socat curl wget iputils bind-utils iproute nc tcpdump passwd"
-        INSTALL_CMD="yum install -y ${PKGS} && yum clean all && rm -rf /var/cache/yum /var/tmp/* /tmp/*"
-    elif command -v apt-get >/dev/null 2>&1; then
-        PKG_MGR="apt"
-        PKGS="systemd systemd-sysv openssh-server sudo chrony linuxptp socat curl wget iputils-ping bind9-utils iproute2 netcat-openbsd tcpdump passwd"
-        INSTALL_CMD="apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y ${PKGS} && apt-get clean && rm -rf /var/lib/apt/lists/* /var/tmp/* /tmp/*"
-    else
-        echo "不支持的包管理器，仅支持 yum / apt" >&2
-        exit 1
-    fi
-    echo "使用包管理器: ${PKG_MGR}"
-    eval "${INSTALL_CMD}"
-    '
-
-    $DOCKER_CMD exec "$temp_image" bash -c '
-        ARCH=$(uname -m)
-        case "$ARCH" in
-            x86_64)  WS_ARCH="x86_64-unknown-linux-musl" ;;
-            aarch64) WS_ARCH="aarch64-unknown-linux-musl" ;;
-            *) echo "不支持的架构: $ARCH" >&2; exit 1 ;;
-        esac
-        echo "下载 websocat for $ARCH ($WS_ARCH)"
-        wget -O /usr/local/bin/websocat "https://ghfast.top/https://github.com/vi/websocat/releases/latest/download/websocat.${WS_ARCH}" && \
-        chmod a+x /usr/local/bin/websocat && \
-        websocat --version'
-
-    # 4. 停止容器并导出导入（关键：恢复原来的 Entrypoint 和 Cmd）
-    # 原镜像无 ENTRYPOINT/CMD 时（join 输出为空或 <no value>）跳过对应 --change，
-    # 避免 docker import 把 "null"/"<no value>" 写成字面量入口
-    local harbor_url
-    harbor_url=$(harbor_get_url)
-    local registry_addr="${harbor_url#*://}"
-    local change_args=()
-    if [ -n "$orig_entry" ] && [ "$orig_entry" != "<no value>" ]; then
-        change_args+=(--change "ENTRYPOINT $orig_entry")
-    fi
-    if [ -n "$orig_cmd" ] && [ "$orig_cmd" != "<no value>" ]; then
-        change_args+=(--change "CMD $orig_cmd")
-    fi
-    $DOCKER_CMD stop "$temp_image"
-    $DOCKER_CMD export "$temp_image" | $DOCKER_CMD import \
-        "${change_args[@]}" \
-        - "${registry_addr}/e2b-orchestration/${image_name}"
-
-    # 5. 推送新镜像
-    $DOCKER_CMD push "${registry_addr}/e2b-orchestration/${image_name}"
-
-    # 6. 验证配置是否与原镜像一致
-    $DOCKER_CMD inspect "${registry_addr}/e2b-orchestration/${image_name}" \
-        --format='Entrypoint: {{.Config.Entrypoint}} Cmd: {{.Config.Cmd}}'
-
-    # 7. 清理临时容器
-    $DOCKER_CMD rm -f "$temp_image"
-}
-
 # =============================================================================
 # 单独部署组件函数
 # =============================================================================
@@ -2025,7 +1941,7 @@ undeploy_component() {
 
 # =============================================================================
 # E2B Infra 管理脚本
-# 支持长参数: --install, --uninstall, --start, --stop, --deploy, --make <target>
+# 支持长参数: --install, --uninstall, --start, --stop, --deploy
 # =============================================================================
 show_help() {
     echo -e "${GREEN}E2B Infra 管理工具 v1.0 (ARM64 Support)${NC}"
@@ -2033,7 +1949,7 @@ show_help() {
     echo -e "  $0 [选项]"
     echo ""
     echo -e "${YELLOW}核心选项:${NC}"
-    echo -e "  ${GREEN}--download${NC} [组件] 下载离线依赖到 dep/（默认 all；可: harbor docker compose nomad consul firecracker openeuler）"
+    echo -e "  ${GREEN}--download${NC} [组件] 下载离线依赖到 dep/（默认 all；可: harbor docker compose nomad consul openeuler）"
     echo -e "  ${GREEN}--install${NC}       安装 Consul, Nomad, DNS 引导及环境初始化"
     echo -e "  ${GREEN}--install-client${NC}  安装客户端组件"
     echo -e "  ${GREEN}--uninstall${NC}     卸载所有组件"
@@ -2046,7 +1962,6 @@ show_help() {
     echo -e "    <template>: 模板名 (默认: base)"
     echo -e "    <selector>: K8s 选择器 (默认: app=openclaw-deploy-for-local-exec)"
     echo -e "    <namespace>: K8s 命名空间 (默认: default)"
-    echo -e "  ${GREEN}--make <target>${NC}  在当前环境下制作镜像"
     echo -e "  ${GREEN}--nomad-job <操作> [任务名]${NC}  管理 Nomad 任务"
     echo -e "    操作: deploy(部署) | stop(停止) | start(启动) | delete(删除) | list(列表)"
     echo -e "    任务名: redis | template-manager | edge | api | all (默认: all)"
@@ -2104,7 +2019,7 @@ show_help() {
 # 注意：deploy-plugin 不带冒号，因为它需要处理多个可选参数
 PARSED_ARGUMENTS=$(getopt \
   --options "h" \
-  --longoptions "help,download,install,install-client,uninstall,remove:,start,stop,deploy:,deploy-plugin,nomad-job,make:,k8s:,create-harbor-project:,runtime:" \
+  --longoptions "help,download,install,install-client,uninstall,remove:,start,stop,deploy:,deploy-plugin,nomad-job,k8s:,create-harbor-project:,runtime:" \
   --name "$0" \
   -- "$@")
 
@@ -2132,7 +2047,6 @@ DEPLOY_PLUGIN=false
 DEPLOY_PLUGIN_ARGS=()
 NOMAD_JOB=false
 NOMAD_JOB_ARGS=()
-MAKE_TARGET=""
 K8S_NODE_NAME=""
 CREATE_PROJECT=""
 
@@ -2202,10 +2116,6 @@ while true; do
             done
             continue
             ;;
-        --make)
-            MAKE_TARGET="$2"
-            shift
-            ;;
         --k8s)
             export DEPLOY_MODE="k8s"
             # getopt 带 : 会将参数设为空字符串（--k8s ''）或实际值（--k8s worker1）
@@ -2260,6 +2170,21 @@ if [ "${ACTION_HELP:-false}" = true ]; then
     exit 0
 fi
 
+# 清理与下载等操作允许读取旧配置；仅部署、启动时校验承载方式。
+if [ "$ACTION_INSTALL" = true ] || [ "$ACTION_INSTALL_CLIENT" = true ] || \
+   [ "$ACTION_START" = true ] || [ "$DEPLOY_COMPONENT" = "services" ] || \
+   { [ "$NOMAD_JOB" = true ] && [[ "${NOMAD_JOB_ARGS[0]:-}" = deploy || "${NOMAD_JOB_ARGS[0]:-}" = start ]]; }; then
+    configure_orchestrator_type "$DEPLOY_MODE"
+fi
+
+# 安装 worker 不需要 API 节点清单；启动/部署 API 时须在任何运行时操作前检查。
+if [ "$ACTION_START" = true ] || [ "$DEPLOY_COMPONENT" = "services" ] || \
+   { [ "$NOMAD_JOB" = true ] && \
+     [[ "${NOMAD_JOB_ARGS[0]:-}" = deploy || "${NOMAD_JOB_ARGS[0]:-}" = start ]] && \
+     [[ "${NOMAD_JOB_ARGS[1]:-all}" = api || "${NOMAD_JOB_ARGS[1]:-all}" = all ]]; }; then
+    validate_orchestrator_static_nodes "$DEPLOY_MODE"
+fi
+
 # 仅在需要容器运行时的操作前初始化
 # install-client、download、help 等不依赖容器运行时，避免在无 docker/nerdctl 环境报错
 # 部署 docker 组件本身不需要预装容器运行时（install_docker 会自行安装 docker），故排除
@@ -2269,7 +2194,6 @@ if [ "$ACTION_INSTALL" = true ] || \
    [ "$ACTION_STOP" = true ] || \
    [ "$DEPLOY_PLUGIN" = true ] || \
    [ "$NOMAD_JOB" = true ] || \
-   [ -n "$MAKE_TARGET" ] || \
    [ -n "$CREATE_PROJECT" ] || \
    [ -n "$REMOVE_COMPONENT" ] || \
    ( [ -n "$DEPLOY_COMPONENT" ] && [ "$DEPLOY_COMPONENT" != "docker" ] ); then
@@ -2293,6 +2217,8 @@ fi
 if [ "$ACTION_INSTALL_CLIENT" = true ]; then
     echo "[Action] 执行安装客户端逻辑..."
     install_client
+    client_status=$?
+    [ "$client_status" -eq 0 ] || exit "$client_status"
 fi
 
 # 执行卸载
@@ -2367,12 +2293,6 @@ if [ "$NOMAD_JOB" = true ]; then
     esac
 fi
 
-# 执行镜像制作
-if [ -n "$MAKE_TARGET" ]; then
-    echo "[Action] 镜像制作，目标: $MAKE_TARGET"
-    make_images "$MAKE_TARGET"
-fi
-
 # 执行创建 Harbor 项目
 if [ -n "$CREATE_PROJECT" ]; then
     echo "[Action] 创建 Harbor 项目: $CREATE_PROJECT"
@@ -2392,7 +2312,6 @@ if [ "$ACTION_DOWNLOAD" = false ] && \
    [ -z "$DEPLOY_COMPONENT" ] && \
    [ "$DEPLOY_PLUGIN" = false ] && \
    [ "$NOMAD_JOB" = false ] && \
-   [ -z "$MAKE_TARGET" ] && \
    [ -z "$CREATE_PROJECT" ] && \
    [ -z "${ACTION_HELP:-}" ]; then
     show_help

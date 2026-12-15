@@ -8,7 +8,7 @@ set -euo pipefail
 #   ./deploy.sh --type nomad --db-mode k8s      # Nomad 部署但使用 k8s pod 模式初始化数据库
 #   ./deploy.sh createapikey --type k8s # 仅执行数据库初始化（跳过 build/push/deploy）
 #   ./deploy.sh deploy-webhook          # 仅部署 e2b-webhook（构建镜像 + 渲染模板 + kubectl apply，不经 helm）
-#   ./deploy.sh --build-image api,orchestrator  # 仅构建指定镜像（默认 nomad，可加 --type k8s）
+#   ./deploy.sh --build-image api,client-proxy # 仅构建指定镜像（默认 nomad，可加 --type k8s）
 #   ./deploy.sh --build-image ""                # 构建所有镜像
 
 # ===================== 基础配置 =====================
@@ -51,7 +51,7 @@ Examples:
   ./deploy.sh --type nomad --runtime nerdctl
   ./deploy.sh createapikey --type k8s
   ./deploy.sh deploy-webhook
-  ./deploy.sh --build-image api,orchestrator
+  ./deploy.sh --build-image api,client-proxy
   ./deploy.sh --build-image ""
 EOF
 }
@@ -110,28 +110,9 @@ load_env() {
     set +a
     REGISTRY_URL="$SERVER_IP:$HARBOR_HTTPS_PORT/$REGISTRY_PROJECT"
     export REGISTRY_URL
-    # orchestrator 启动方式：默认容器化（nomad 模式=nomad job / k8s 模式=DaemonSet）
-    # 显式置 systemd 时由节点 e2b-orchestrator.service 承载
-    if [ -z "${ORCHESTRATOR_TYPE:-}" ]; then
-        if [ "$DEPLOY_TYPE" = "k8s" ]; then
-            ORCHESTRATOR_TYPE="k8s"
-        else
-            ORCHESTRATOR_TYPE="nomad"
-        fi
+    if [[ ",${BUILD_IMAGES}," == *,orchestrator,* ]]; then
+        error "不支持构建 orchestrator 容器镜像，请使用宿主机二进制"
     fi
-    export ORCHESTRATOR_TYPE
-    # launcher 值域校验：非法值会让 API 发现实现落入 nomad 兜底（client=nil），
-    # 运行时 GetNodes 必 panic——提前在部署期报错
-    case "$ORCHESTRATOR_TYPE" in
-        systemd|k8s|nomad) ;;
-        *) error "未知 ORCHESTRATOR_TYPE：${ORCHESTRATOR_TYPE}（支持 systemd/k8s/nomad）" ;;
-    esac
-    # 组合校验：k8s 部署下 nomad 发现会让 API 落入 nil Nomad 客户端且 template-manager 不渲染；
-    # nomad 部署下 k8s 发现无 in-cluster 环境（systemd 则由 api job 注入 ORCHESTRATOR_STATIC_NODES，合法）
-    case "$DEPLOY_TYPE:$ORCHESTRATOR_TYPE" in
-        k8s:systemd|k8s:k8s|nomad:nomad|nomad:systemd) ;;
-        *) error "DEPLOY_TYPE=${DEPLOY_TYPE} 与 ORCHESTRATOR_TYPE=${ORCHESTRATOR_TYPE} 组合无效（k8s 部署支持 systemd/k8s，nomad 部署支持 nomad/systemd）" ;;
-    esac
     # PostgreSQL 组件开关：默认部署内置 postgres；显式置 false 时使用外部实例（POSTGRES_CONNECTION_STRING 指向外部地址）
     if [ -z "${ENABLE_POSTGRES:-}" ]; then
         ENABLE_POSTGRES="true"
@@ -164,14 +145,8 @@ load_env() {
         ENABLE_API="true"
     fi
     export ENABLE_API
-    # systemd 模式静态清单：k8s 注入 helm 静态 Endpoints，nomad 注入 api job ORCHESTRATOR_STATIC_NODES；
-    # 空清单部署会静默成功但 API 无节点可调度——提前告警
-    if [ "$ORCHESTRATOR_TYPE" = "systemd" ]; then
-        export ORCHESTRATOR_STATIC_NODES=${ORCHESTRATOR_STATIC_NODES:-}
-        if [ -z "$ORCHESTRATOR_STATIC_NODES" ]; then
-            warn "ORCHESTRATOR_STATIC_NODES 未配置：API 静态发现按空清单运行，请在 .env 配置后重跑 deploy"
-        fi
-    fi
+    # 静态清单供 systemd 模式 API 使用；在实际部署前校验。
+    export ORCHESTRATOR_STATIC_NODES="${ORCHESTRATOR_STATIC_NODES:-}"
 }
 
 # ===================== 容器运行时 =====================
@@ -232,9 +207,9 @@ build_and_push_dockerfiles() {
         if [ -n "$filter" ] && [[ ",${filter}," != *,${name},* ]]; then
             continue
         fi
-        # K8S 模式下 orchestrator 由节点 systemd 服务承载，不再需要容器镜像
-        if [ "$DEPLOY_TYPE" = "k8s" ] && [ "${ORCHESTRATOR_TYPE:-k8s}" = "systemd" ] && [ "$name" = "orchestrator" ]; then
-            step "orchestrator 由 systemd 承载，跳过镜像构建"
+        # 兼容旧 RPM 仍携带该 Dockerfile 的情况；所有部署模式均在宿主机运行 orchestrator。
+        if [ "$name" = "orchestrator" ]; then
+            step "orchestrator 直接运行宿主机二进制，跳过镜像构建与推送"
             continue
         fi
         tag="${REGISTRY_URL}/${name,,}"
@@ -331,11 +306,15 @@ render_helm_values() {
     fi
     cp -a "$chart_source" "$HELM_CHART_DIR"
     envsubst < "$HELM_CHART_DIR/values-template.yaml" > "$HELM_CHART_DIR/values.yaml"
-    # 仅修改临时副本，保留 RPM / 源码中的全部模板和 values。
+    # 仅在临时副本中清理旧 orchestrator 容器模板和未启用的可选组件，
+    # 保留 RPM / 源码中的全部模板和 values。
     rm -f "$HELM_CHART_DIR/templates/clickhouse.yaml" \
           "$HELM_CHART_DIR/templates/logs-collector.yaml" \
           "$HELM_CHART_DIR/templates/otel-collector.yaml" \
-          "$HELM_CHART_DIR/templates/loki.yaml"
+          "$HELM_CHART_DIR/templates/loki.yaml" \
+          "$HELM_CHART_DIR/templates/orchestrator.yaml" \
+          "$HELM_CHART_DIR/templates/template-manager.yaml" \
+          "$HELM_CHART_DIR/templates/rbac-orchestrator.yaml"
 }
 
 install_helm_chart() {
@@ -477,9 +456,12 @@ deploy_webhook() (
 
     # 先部署服务，避免未就绪的 webhook 拦截 Pod。caBundle 和证书摘要在
     # 渲染时写入；重跑时证书摘要变化会触发 Deployment 滚动更新。
+    # Helm 在 --show-only 过滤前会执行所有模板；仅本次渲染禁用 API，
+    # 避免独立 webhook 部署依赖静态节点清单。
     local manifest="$DEPLOY_WORK_DIR/e2b-webhook.yaml"
     helm template e2b-api "$HELM_CHART_DIR" -n e2b \
         --show-only templates/e2b-webhook.yaml \
+        --set apiEnabled=false \
         --set webhook.registerAdmission=false \
         --set-file "webhook.caBundle=$DEPLOY_WORK_DIR/ca-bundle" > "$manifest"
     info "applying e2b-webhook manifest ..."
@@ -490,6 +472,7 @@ deploy_webhook() (
 
     helm template e2b-api "$HELM_CHART_DIR" -n e2b \
         --show-only templates/e2b-webhook.yaml \
+        --set apiEnabled=false \
         --set webhook.registerAdmission=true \
         --set-file "webhook.caBundle=$DEPLOY_WORK_DIR/ca-bundle" > "$manifest"
     kubectl apply -f "$manifest"
@@ -513,7 +496,7 @@ $TEMPLATE_MANAGER_PORT $DOCKER_REVERSE_PROXY_PORT $LOKI_SERVICE_PORT $OTEL_COLLE
 $LOGS_PROXY_PORT $LOGS_HEALTH_PROXY_PORT $STORAGE_PROVIDER $ARTIFACTS_REGISTRY_PROVIDER $API_NODE_POOL $BUILD_NODE_POOL $LOGS_COLLECTOR_VERSION $LOKI_VERSION $OTEL_COLLECTOR_VERSION $CLICKHOUSE_SERVER_PORT $CLICKHOUSE_METRICS_PORT $API_GRPC_PORT $EDGE_HEALTH_PORT $API_GRPC_ADDRESS $DOMAIN_NAME $SANDBOX_STORAGE_BACKEND $ORCHESTRATOR_TYPE $ORCHESTRATOR_STATIC_NODES
 $HARBOR_CERTS_DIR $NODE_ID $GLOG_logtostderr $MOONCAKE_MASTER_ADDR $MOONCAKE_METADATA_SERVER $MOONCAKE_LOCAL_BUFFER_SIZE $MOONCAKE_GLOBAL_SEGMENT_SIZE $MOONCAKE_PROTOCOL $MC_URMA_TRANS_MODE $MOONCAKE_DEVICE_NAME $MC_LOG_ENABLE $MC_LOG_DIR $MC_LOG_LEVEL $MC_STORE_LOCAL_HOT_CACHE_USE_SHM $MC_STORE_LOCAL_HOT_BLOCK_SIZE $MC_STORE_LOCAL_HOT_ADMISSION_THRESHOLD $MC_SLICE_SIZE $MC_WORKERS_PER_CTX $MC_MAX_WR $MC_URMA_BONDING_MULTIPATH_ENABLE $MC_UB_NUMA_AFFINITY_ENABLE
 $MOONCAKE_UPLOAD_SIGNING_SECRET $MOONCAKE_UPLOAD_MAX_BYTES
-$E2B_FC_NETNS_EXEC_HELPER $E2B_USE_FC_NETNS_EXEC_HELPER
+$E2B_USE_HUGE_PAGES $E2B_FC_NETNS_EXEC_HELPER $E2B_USE_FC_NETNS_EXEC_HELPER
 $API_RESOURCES_CPU_COUNT $API_RESOURCES_MEMORY_MB $API_LIMITS_CPU_COUNT $API_LIMITS_MEMORY_MB
 $TEMPLATE_MANAGER_RESOURCES_CPU_COUNT $TEMPLATE_MANAGER_RESOURCES_MEMORY_MB $TEMPLATE_MANAGER_LIMITS_CPU_COUNT $TEMPLATE_MANAGER_LIMITS_MEMORY_MB
 $COMPRESS_ENABLED $COMPRESS_TYPE $COMPRESS_LEVEL'
@@ -560,17 +543,98 @@ deploy_nomad() {
 }
 
 # ===================== 数据库初始化 =====================
+# 迁移探测共享截止时间；同时限制客户端等待和服务端 SQL 执行。
+query_database_before_deadline() {
+    local deadline="$1" query="$2"
+    shift 2
+    local remaining=$((deadline - SECONDS))
+    if [ "$remaining" -le 0 ]; then
+        return 124
+    fi
+    timeout --foreground --kill-after=1s "${remaining}s" "$@" -X -qAt -v ON_ERROR_STOP=1 \
+        -c "SET statement_timeout = '${remaining}s'; $query"
+}
+
+# teams 在早期迁移就会创建，seed-db 还依赖后续表/字段。
+# 按同一安装包的迁移文件检查每个版本，不能只等 teams 或比较最大版本号。
+wait_for_database_migrations() {
+    local timeout_seconds="$1"
+    shift
+    local migration filename versions="" expected_count=0
+    for migration in "$BIN_DIR"/migrations/*.sql; do
+        [ -f "$migration" ] || continue
+        filename="${migration##*/}"
+        if [[ "$filename" =~ ^([0-9]+)_.+\.sql$ ]]; then
+            versions+="${versions:+,}${BASH_REMATCH[1]}"
+            expected_count=$((expected_count + 1))
+        fi
+    done
+    if [ "$expected_count" -eq 0 ]; then
+        error "找不到 PostgreSQL 迁移文件：$BIN_DIR/migrations，请先安装完整的 e2b-infra 包"
+    fi
+
+    local deadline=$((SECONDS + timeout_seconds)) result last_error
+    local probe="SELECT to_regclass('public.teams') IS NOT NULL AND to_regclass('public._migrations') IS NOT NULL;"
+    # 同一版本回滚后不能把之前的 is_applied=true 当作已完成。
+    local query="SELECT COUNT(*) = $expected_count FROM (
+        SELECT DISTINCT ON (version_id) version_id, is_applied
+        FROM public._migrations WHERE version_id IN ($versions)
+        ORDER BY version_id, id DESC
+    ) AS latest WHERE is_applied;"
+
+    info "等待 PostgreSQL 迁移完成（超时 ${timeout_seconds}s）..."
+    last_error="尚未确认 PostgreSQL 迁移状态"
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        if result=$(query_database_before_deadline "$deadline" "$probe" "$@" 2>&1); then
+            if [ "$result" = "t" ]; then
+                [ "$SECONDS" -lt "$deadline" ] || break
+                if result=$(query_database_before_deadline "$deadline" "$query" "$@" 2>&1); then
+                    if [ "$result" = "t" ]; then
+                        info "PostgreSQL 迁移已完成"
+                        return 0
+                    fi
+                    last_error="迁移记录尚未全部应用（需要 ${expected_count} 个版本，检查结果：$result）"
+                else
+                    last_error="${result:-$last_error；数据库查询超时或未返回诊断}"
+                fi
+            else
+                last_error="public.teams 或 public._migrations 尚未创建（检查结果：$result）"
+            fi
+        else
+            last_error="${result:-$last_error；数据库查询超时或未返回诊断}"
+        fi
+
+        local remaining=$((deadline - SECONDS))
+        [ "$remaining" -gt 0 ] || break
+        if [ "$remaining" -gt 2 ]; then
+            sleep 2
+        else
+            sleep "$remaining"
+        fi
+    done
+    printf '最后一次数据库检查：%s\n' "$last_error" >&2
+    error "等待 db-migrator 完成 PostgreSQL 迁移超时（${timeout_seconds}s），未执行 seed-db；请检查 db-migrator 日志和数据库连接"
+}
+
 # 检查 E2B 团队是否已初始化，未初始化则导入默认用户并调整 sandbox 配额
 # 容器模式：直接 $DOCKER_CMD exec 进 postgres 容器执行
 init_database_container() {
     local pg_container="postgres"
     local pg_user="postgres"
     local pg_db="mydatabase"
-    local query="SELECT EXISTS (SELECT 1 FROM teams WHERE name = 'E2B');"
+    local query="SELECT EXISTS (SELECT 1 FROM public.teams WHERE name = 'E2B');"
+    local -a pg_command=("$DOCKER_CMD" exec "$pg_container" psql -U "$pg_user" -d "$pg_db")
 
-    # --tuples-only 只输出数据行；-q 静默模式；xargs 清理首尾空格
+    wait_for_database_migrations 180 "${pg_command[@]}"
     local result
-    result=$($DOCKER_CMD exec "$pg_container" psql -U "$pg_user" -d "$pg_db" -q --tuples-only -c "$query" 2>/dev/null | xargs)
+    if ! result=$(query_database_before_deadline "$((SECONDS + 10))" "$query" "${pg_command[@]}" 2>&1); then
+        printf '%s\n' "$result" >&2
+        error "查询 E2B 团队失败，未执行 seed-db"
+    fi
+    case "$result" in
+        t|f) ;;
+        *) error "查询 E2B 团队返回异常结果：$result，未执行 seed-db" ;;
+    esac
 
     if [ "$result" != "t" ]; then
         info "importing default E2B user..."
@@ -587,7 +651,13 @@ EOF
 
         info "initializing user into postgres..."
         chmod +x "$BIN_DIR/seed-db"
-        POSTGRES_CONNECTION_STRING="$POSTGRES_CONNECTION_STRING" "$BIN_DIR/seed-db" | tee "$SCRIPT_DIR/user.txt"
+        # seed-db reads the e-mail from stdin; feed the same default as the k8s path so that an unattended deploy works
+        if ! POSTGRES_CONNECTION_STRING="$POSTGRES_CONNECTION_STRING" "$BIN_DIR/seed-db" \
+            > "$SCRIPT_DIR/user.txt" 2>&1 <<< "admin@e2b.dev"; then
+            cat "$SCRIPT_DIR/user.txt"
+            error "初始化用户失败（seed-db），输出如上。请排查原因后重新执行部署，部署脚本会在团队尚未创建时重新初始化用户。"
+        fi
+        cat "$SCRIPT_DIR/user.txt"
 
         # 从 user.txt 中提取变量
         local team_id token api_key
@@ -641,9 +711,18 @@ init_database_k8s() {
     info "Creating database if not exists..."
     kubectl exec -n "$NAMESPACE" "$PG_POD" -- psql -U "$PG_USER" -d postgres -c "CREATE DATABASE $PG_DB;" 2>/dev/null || true
 
-    # 2. 检查是否已初始化
-    query="SELECT EXISTS (SELECT 1 FROM teams WHERE name = 'E2B');"
-    result=$(kubectl exec -n "$NAMESPACE" "$PG_POD" -- psql -U "$PG_USER" -d "$PG_DB" -q --tuples-only -c "$query" 2>/dev/null | xargs || true)
+    # 2. 等待迁移完成，再检查是否已初始化
+    local -a pg_command=(kubectl exec -n "$NAMESPACE" "$PG_POD" -- psql -U "$PG_USER" -d "$PG_DB")
+    wait_for_database_migrations 180 "${pg_command[@]}"
+    local query="SELECT EXISTS (SELECT 1 FROM public.teams WHERE name = 'E2B');" result
+    if ! result=$(query_database_before_deadline "$((SECONDS + 10))" "$query" "${pg_command[@]}" 2>&1); then
+        printf '%s\n' "$result" >&2
+        error "查询 E2B 团队失败，未执行 seed-db"
+    fi
+    case "$result" in
+        t|f) ;;
+        *) error "查询 E2B 团队返回异常结果：$result，未执行 seed-db" ;;
+    esac
 
     if [ "$result" == "t" ]; then
         info "E2B team already exists, skipping."
@@ -744,6 +823,12 @@ init_database() {
 main() {
     parse_args "$@"
     load_env
+    # 构建镜像、初始化数据库和独立 webhook 部署不消费 Orchestrator 配置。
+    if [ "$DEPLOY_WEBHOOK_MODE" != true ] && [ "$BUILD_ONLY_MODE" != true ] && \
+       [ "$CREATE_API_KEY_MODE" != true ]; then
+        configure_orchestrator_type "$DEPLOY_TYPE"
+        validate_orchestrator_static_nodes "$DEPLOY_TYPE"
+    fi
     set_container_runtime "$CONTAINER_RUNTIME"
 
     if [ "$DEPLOY_WEBHOOK_MODE" = true ]; then

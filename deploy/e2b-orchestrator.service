@@ -14,8 +14,7 @@ ExecStart=/opt/e2b-infra/bin/orchestrator-run.sh
 Restart=always
 RestartSec=3
 
-# 对齐原 Nomad kill_timeout=10m：SIGTERM 后留 10 分钟排空沙箱
-# （同时修复 K8S DaemonSet 默认 30s 强杀的缺陷）
+# SIGTERM 后留 10 分钟排空沙箱
 KillSignal=SIGTERM
 TimeoutStopSec=600
 

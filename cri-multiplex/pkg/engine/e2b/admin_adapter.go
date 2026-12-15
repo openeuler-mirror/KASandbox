@@ -3,6 +3,7 @@ package e2b
 import (
 	"context"
 	"strconv"
+	"strings"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -157,6 +158,9 @@ func (e *Engine) AdminPauseSandbox(ctx context.Context, ref engine.SandboxRef, o
 	if err != nil {
 		return nil, err
 	}
+	if err := validateSnapshotMetadata(pod, opts.Metadata, true); err != nil {
+		return nil, err
+	}
 	startedAt, finishedAt, err := e.AdminPause(ctx, adminOperationFrom(pod, opts), adminTimeoutSeconds(opts.Timeout))
 	if err != nil {
 		return nil, err
@@ -168,6 +172,9 @@ func (e *Engine) AdminPauseSandbox(ctx context.Context, ref engine.SandboxRef, o
 func (e *Engine) AdminCheckpointSandbox(ctx context.Context, ref engine.SandboxRef, opts engine.AdminOpOptions) (*engine.AdminOpResult, error) {
 	pod, err := e.resolveAdminRef(ref)
 	if err != nil {
+		return nil, err
+	}
+	if err := validateSnapshotMetadata(pod, opts.Metadata, false); err != nil {
 		return nil, err
 	}
 	resumed, startedAt, finishedAt, err := e.AdminCheckpoint(ctx, adminOperationFrom(pod, opts), adminTimeoutSeconds(opts.Timeout))
@@ -243,8 +250,35 @@ func (e *Engine) resolveAdminRef(ref engine.SandboxRef) (*podInfo, error) {
 	}
 }
 
-// adminOperationFrom 用 pod 身份补齐 E2BOperation；Metadata 覆盖 team/template/build，
-// 缺失时沿用 pod 上的值，避免调用方必须重复传。
+// validateSnapshotMetadata 要求 Pause/Checkpoint 显式传入 API 预分配的快照 build，
+// 并拒绝把沙箱的源 build 当作落盘目标。Pause 还要求显式传 snapshot template。
+func validateSnapshotMetadata(pod *podInfo, metadata map[string]string, requireTemplate bool) error {
+	buildID := strings.TrimSpace(metadata[metaKeyBuildID])
+	if buildID == "" {
+		return status.Error(codes.InvalidArgument,
+			"metadata.build_id is required; it must be the API-preallocated snapshot build")
+	}
+	if pod.buildID == "" {
+		return status.Errorf(codes.FailedPrecondition,
+			"sandbox %s has no recorded source build; cannot verify the snapshot destination", pod.sandboxID)
+	}
+	if buildID == pod.buildID {
+		return status.Errorf(codes.FailedPrecondition,
+			"build_id %s is the sandbox's source build; an API-preallocated snapshot build is required", buildID)
+	}
+	if requireTemplate {
+		templateID := strings.TrimSpace(metadata[metaKeyTemplateID])
+		if templateID == "" {
+			return status.Error(codes.InvalidArgument,
+				"metadata.template_id is required; it must be the API-preallocated snapshot template")
+		}
+	}
+	return nil
+}
+
+// adminOperationFrom 用 pod 身份补齐 E2BOperation；team/template 缺失时可沿用 pod。
+// build_id 是快照落盘目标，绝不回退到 pod.buildID：回退会把增量快照写进沙箱的
+// 源模板构建目录。调用方必须显式传 API 预分配的 snapshot build。
 func adminOperationFrom(pod *podInfo, opts engine.AdminOpOptions) E2BOperation {
 	pick := func(key, fallback string) string {
 		if v := opts.Metadata[key]; v != "" {
@@ -257,8 +291,8 @@ func adminOperationFrom(pod *podInfo, opts engine.AdminOpOptions) E2BOperation {
 		CRISandboxID: pod.sandboxID,
 		E2BSandboxID: pod.e2bSandboxID,
 		TeamID:       pick(extraKeyTeamID, pod.teamID),
-		TemplateID:   pick(metaKeyTemplateID, pod.templateID),
-		BuildID:      pick(metaKeyBuildID, pod.buildID),
+		TemplateID:   strings.TrimSpace(pick(metaKeyTemplateID, pod.templateID)),
+		BuildID:      strings.TrimSpace(opts.Metadata[metaKeyBuildID]),
 	}
 }
 

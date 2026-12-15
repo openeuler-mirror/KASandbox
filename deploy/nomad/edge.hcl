@@ -89,7 +89,7 @@ job "client-proxy" {
 
         REDIS_URL           = "${REDIS_ENDPOINT}"
         REDIS_CLUSTER_URL   = ""
-        REDIS_TLS_CA_BASE64 = "${redis_tls_ca_base64}"
+        REDIS_TLS_CA_BASE64 = ""
 
         # used only when client-proxy is deployed directly in the cluster next to the API
         API_GRPC_ADDRESS = "${API_GRPC_ADDRESS}"

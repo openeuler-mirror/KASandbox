@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log"
@@ -107,26 +108,43 @@ func (e *Engine) RunPodSandbox(ctx context.Context, req *runtime.RunPodSandboxRe
 		if existing.PodUID != plan.podUID {
 			return nil, status.Error(codes.AlreadyExists, "sandbox id belongs to another Pod")
 		}
-		if existing.RequestFingerprint != "" && existing.RequestFingerprint != string(fingerprint) &&
-			!(plan.managed && existing.NativeSandboxID != "" && existing.CreateOperationID == "cri-create:"+plan.criID) {
+		if !matchesCreateRequest(existing, plan, fingerprint) {
 			return nil, status.Errorf(codes.AlreadyExists,
 				"AgentENV sandbox %s already has a different create request", plan.criID)
 		}
+		if existing.State == criStateCleanupPending {
+			return nil, status.Error(codes.Unavailable, "previous AgentENV sandbox cleanup is pending")
+		}
 		if existing.NativeSandboxID != "" {
-			found, err := e.runtimeSandboxExists(ctx, existing.NativeSandboxID)
-			if err != nil {
-				return nil, err
+			var info *runtimeapi.SandboxInfo
+			if !existing.RuntimeDeleted {
+				info, err = e.getRuntimeSandbox(ctx, existing.NativeSandboxID)
+				if err != nil {
+					return nil, err
+				}
 			}
-			if found {
+			if info != nil {
+				if info.GetPhase() == runtimeapi.SandboxPhase_PAUSED || info.GetPhase() == runtimeapi.SandboxPhase_RESUMING {
+					if plan.managed || existing.kubeletManaged() {
+						return nil, status.Error(codes.FailedPrecondition, "resume is not supported for kubelet-managed AgentENV sandboxes")
+					}
+					if err := e.resumePodSandbox(ctx, &existing); err != nil {
+						return nil, err
+					}
+				}
+				previousNetwork := existing.RuntimeNetwork
 				if err := e.refreshRuntimeNetwork(ctx, &existing); err != nil {
 					return nil, err
 				}
 				if err := e.ensurePodNetwork(existing); err != nil {
 					return nil, err
 				}
-				if existing.State != criStateReady || existing.LastError != "" {
+				if existing.State != criStateReady || existing.LastError != "" || existing.RequestFingerprintHex == "" ||
+					existing.RuntimeNetwork != previousNetwork {
 					existing.State = criStateReady
 					existing.LastError = ""
+					existing.RequestFingerprintHex = hex.EncodeToString(fingerprint)
+					existing.LegacyFingerprint = ""
 					if err := e.putPod(existing); err != nil {
 						return nil, status.Errorf(codes.Internal, "persist recovered AgentENV sandbox: %v", err)
 					}
@@ -138,62 +156,93 @@ func (e *Engine) RunPodSandbox(ctx context.Context, req *runtime.RunPodSandboxRe
 					"reclaim stale AgentENV sandbox %s: %v", existing.CRISandboxID, err)
 			}
 		} else {
-			return e.completePodCreate(ctx, plan, existing, string(fingerprint))
+			return e.completePodCreate(ctx, plan, existing, fingerprint)
 		}
 	}
 	now := time.Now()
-	operationID := "cri-create:" + plan.criID
-	if plan.managed {
-		// 持久化后重试沿用同一个 ID。旧 VM 消失后的新建使用新的 ID。
-		operationID += ":" + rand.Text()
-	}
+	// 同一次创建的重试沿用持久化的操作 ID，重建则使用新的 ID。
+	operationID := "cri-create-v2:" + rand.Text()
 	record := podRecord{
-		CRISandboxID:       plan.criID,
-		PodUID:             plan.podUID,
-		Attempt:            plan.attempt,
-		Name:               plan.name,
-		Namespace:          plan.namespace,
-		LogDirectory:       plan.podConfig.GetLogDirectory(),
-		TemplateID:         plan.templateID,
-		Labels:             cloneStringMap(plan.labels),
-		Annotations:        cloneStringMap(plan.annotations),
-		CreateOperationID:  operationID,
-		RequestFingerprint: string(fingerprint),
-		CreateStartedAt:    now,
-		State:              criStateCreating,
-		CreatedAt:          now,
+		CRISandboxID:          plan.criID,
+		PodUID:                plan.podUID,
+		Attempt:               plan.attempt,
+		Name:                  plan.name,
+		Namespace:             plan.namespace,
+		LogDirectory:          plan.podConfig.GetLogDirectory(),
+		TemplateID:            plan.templateID,
+		Labels:                cloneStringMap(plan.labels),
+		Annotations:           cloneStringMap(plan.annotations),
+		CreateOperationID:     operationID,
+		RequestFingerprintHex: hex.EncodeToString(fingerprint),
+		CreateStartedAt:       now,
+		State:                 criStateCreating,
+		CreatedAt:             now,
 	}
 	record.RuntimeNetwork = &runtimeNetworkRecord{Mode: runtimeManagedNetworkMode}
 	if err := e.putPod(record); err != nil {
 		return nil, status.Errorf(codes.Internal, "persist pending AgentENV CRI sandbox: %v", err)
 	}
 	completeStarted := time.Now()
-	response, err := e.completePodCreate(ctx, plan, record, string(fingerprint))
+	response, err := e.completePodCreate(ctx, plan, record, fingerprint)
 	log.Printf("[PerfTrace] sandbox=%s network_mode=runtime-managed lock_wait_ms=%d runpod_total_ms=%d success=%t", plan.criID, lockWaitMs, time.Since(completeStarted).Milliseconds(), err == nil)
 	return response, err
 }
-func (e *Engine) completePodCreate(ctx context.Context, plan *createPlan, record podRecord, fingerprint string) (*runtime.RunPodSandboxResponse, error) {
+func matchesCreateRequest(record podRecord, plan *createPlan, fingerprint []byte) bool {
+	if record.RequestFingerprintHex != "" {
+		return record.RequestFingerprintHex == hex.EncodeToString(fingerprint)
+	}
+	if record.LegacyFingerprint == string(fingerprint) {
+		return true
+	}
+	// 旧版把 SHA-256 原始字节直接写成 JSON 字符串。无法无损读回时，
+	// 用旧投影中的创建参数校验，避免把同 UID 的不同请求错误地当作重试。
+	legacyManaged := plan.managed && record.NativeSandboxID != "" &&
+		record.CreateOperationID == "cri-create:"+plan.criID
+	if !legacyManaged && len(record.LegacyFingerprint) == sha256.Size &&
+		!strings.ContainsRune(record.LegacyFingerprint, '\uFFFD') {
+		return false
+	}
+	sameTemplate := record.TemplateID == plan.templateID
+	if legacyManaged && record.Annotations[annTemplate] != "" &&
+		record.Annotations[annTemplate] == plan.annotations[annTemplate] {
+		sameTemplate = true
+	}
+	return sameTemplate && record.Name == plan.name && record.Namespace == plan.namespace &&
+		record.Attempt == plan.attempt && record.kubeletManaged() == plan.managed
+}
+
+func (e *Engine) completePodCreate(ctx context.Context, plan *createPlan, record podRecord, fingerprint []byte) (*runtime.RunPodSandboxResponse, error) {
 	adapterStarted := time.Now()
 	plan.spec.RuntimeNetwork = nil
+	createCtx, cancel := context.WithTimeout(ctx, defaultCRIOperationTimeoutSeconds*time.Second)
+	defer cancel()
+	deadline, _ := createCtx.Deadline()
+	remaining := time.Until(deadline)
+	if createCtx.Err() != nil {
+		return nil, status.FromContextError(createCtx.Err()).Err()
+	}
+	if remaining <= 0 {
+		return nil, status.Error(codes.DeadlineExceeded, "AgentENV create deadline elapsed")
+	}
+	timeoutSeconds := uint64((remaining + time.Second - 1) / time.Second)
 	runtimeCreateStarted := time.Now()
-	response, err := e.lifecycle.Create(ctx, &runtimeapi.SandboxCreateRequest{
+	response, err := e.lifecycle.Create(createCtx, &runtimeapi.SandboxCreateRequest{
 		OperationId:        record.CreateOperationID,
-		RequestFingerprint: []byte(fingerprint),
+		RequestFingerprint: fingerprint,
 		Spec:               plan.spec,
-		TimeoutSeconds:     defaultCRIOperationTimeoutSeconds,
+		TimeoutSeconds:     timeoutSeconds,
 	})
 	if err != nil {
+		if createCtx.Err() != nil {
+			return nil, e.keepPendingCreate(record, status.FromContextError(createCtx.Err()).Err())
+		}
 		mapped := e.mapRuntimeError(err)
-		if code := status.Code(mapped); code != codes.DeadlineExceeded && code != codes.Unknown {
+		switch status.Code(mapped) {
+		case codes.Canceled, codes.DeadlineExceeded, codes.Unavailable, codes.Unknown:
+			return nil, e.keepPendingCreate(record, mapped)
+		default:
 			return nil, e.rollbackFailedCreate(ctx, record, mapped)
 		}
-		record.LastError = mapped.Error()
-		if persistErr := e.putPod(record); persistErr != nil {
-			return nil, status.Errorf(codes.Internal,
-				"AgentENV create outcome is unknown and pending state persistence failed: %v; original: %v",
-				persistErr, mapped)
-		}
-		return nil, mapped
 	}
 	runtimeCreateMs := time.Since(runtimeCreateStarted).Milliseconds()
 
@@ -220,14 +269,25 @@ func (e *Engine) completePodCreate(ctx context.Context, plan *createPlan, record
 	}
 
 	record.NativeSandboxID = nativeID
-	if err := e.refreshRuntimeNetwork(ctx, &record); err != nil {
-		return nil, e.rollbackFailedCreate(ctx, record, err)
+	if err := ctx.Err(); err != nil {
+		return nil, e.keepPendingCreate(record, status.FromContextError(err).Err())
 	}
-	record.State = criStateCreating
-	record.LastError = ""
-	// 保存 ready 投影。
+	if networkErr := e.refreshRuntimeNetwork(ctx, &record); networkErr != nil {
+		if ctx.Err() != nil {
+			return nil, e.keepPendingCreate(record, status.FromContextError(ctx.Err()).Err())
+		}
+		if retryableNetworkRead(networkErr) {
+			return nil, e.keepPendingCreate(record, networkErr)
+		}
+		return nil, e.rollbackFailedCreate(ctx, record, networkErr)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, e.keepPendingCreate(record, status.FromContextError(err).Err())
+	}
 	record.State = criStateReady
 	record.LastError = ""
+	record.RequestFingerprintHex = hex.EncodeToString(fingerprint)
+	record.LegacyFingerprint = ""
 	persistStarted := time.Now()
 	if err := e.putPod(record); err != nil {
 		return nil, e.rollbackFailedCreate(ctx, record,
@@ -240,6 +300,23 @@ func (e *Engine) completePodCreate(ctx context.Context, plan *createPlan, record
 	return &runtime.RunPodSandboxResponse{PodSandboxId: plan.criID}, nil
 }
 
+func retryableNetworkRead(err error) bool {
+	switch status.Code(err) {
+	case codes.Canceled, codes.DeadlineExceeded, codes.Unavailable, codes.ResourceExhausted, codes.Unknown:
+		return true
+	default:
+		return false
+	}
+}
+
+func (e *Engine) keepPendingCreate(record podRecord, cause error) error {
+	record.LastError = cause.Error()
+	if err := e.putPod(record); err != nil {
+		return status.Errorf(codes.Internal, "persist pending AgentENV create: %v; original: %v", err, cause)
+	}
+	return cause
+}
+
 func (e *Engine) rollbackFailedCreate(ctx context.Context, record podRecord, cause error) error {
 	if err := e.rollbackPodCreate(ctx, record); err != nil {
 		return status.Errorf(codes.Internal, "%v; rollback failed: %v", cause, err)
@@ -249,10 +326,11 @@ func (e *Engine) rollbackFailedCreate(ctx context.Context, record podRecord, cau
 
 // rollbackPodCreate 回收一次未完成 Create 的全部资源；失败时保留 cleanup-pending 供后续 CRI 清理重试。
 func (e *Engine) rollbackPodCreate(ctx context.Context, record podRecord) error {
-	rollbackCtx := context.WithoutCancel(ctx)
+	rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultCRIDeleteTimeoutSeconds*time.Second)
+	defer cancel()
 	var errs []error
 	if record.NativeSandboxID != "" && !record.RuntimeDeleted {
-		if err := e.deleteRuntimeSandbox(rollbackCtx, record.CRISandboxID, record.NativeSandboxID); err != nil {
+		if err := e.deleteRuntimeSandbox(rollbackCtx, record.NativeSandboxID); err != nil {
 			errs = append(errs, fmt.Errorf("delete Runtime sandbox: %w", err))
 		}
 	}
@@ -267,6 +345,7 @@ func (e *Engine) rollbackPodCreate(ctx context.Context, record podRecord) error 
 
 	record.State = criStateCleanupPending
 	record.LastError = ""
+	record.RuntimeDeleted = record.NativeSandboxID != ""
 	if err := e.putPod(record); err != nil {
 		return fmt.Errorf("persist completed rollback: %w", err)
 	}
@@ -299,11 +378,17 @@ func (e *Engine) PodSandboxStatus(ctx context.Context, req *runtime.PodSandboxSt
 	if criID == "" {
 		return nil, status.Error(codes.InvalidArgument, "pod sandbox id is required")
 	}
+	unlock, err := e.lockSandbox(ctx, criID)
+	if err != nil {
+		return nil, status.FromContextError(err).Err()
+	}
+	defer unlock()
 	record, found := e.getPod(criID)
 	if !found {
 		return nil, status.Errorf(codes.NotFound, "AgentENV pod sandbox %s not found", criID)
 	}
 
+	previousNetwork := record.RuntimeNetwork
 	state := criStateNotReady
 	if record.NativeSandboxID != "" {
 		if err := e.ensureClients(); err != nil {
@@ -311,9 +396,9 @@ func (e *Engine) PodSandboxStatus(ctx context.Context, req *runtime.PodSandboxSt
 		}
 		info, err := e.lifecycle.Get(ctx, &runtimeapi.SandboxGetRequest{NativeSandboxId: record.NativeSandboxID})
 		if err == nil {
-			networkReady, err := e.currentPodNetworkReady(ctx, record)
+			networkReady, err := e.currentPodNetworkReady(ctx, &record)
 			if err != nil {
-				return nil, status.Errorf(codes.Internal, "check AgentENV pod network: %v", err)
+				return nil, err
 			}
 			if info.GetPhase() == runtimeapi.SandboxPhase_RUNNING && networkReady {
 				state = criStateReady
@@ -322,11 +407,17 @@ func (e *Engine) PodSandboxStatus(ctx context.Context, req *runtime.PodSandboxSt
 			return nil, e.mapRuntimeError(err)
 		}
 	}
-	if record.State != criStateCreating && record.State != criStateCleanupPending && record.State != state {
-		if err := e.setPodState(criID, state); err != nil {
+	if record.State != criStateCreating && record.State != criStateCleanupPending && (record.State != state || record.RuntimeNetwork != previousNetwork) {
+		record.State = state
+		var err error
+		if state == criStateReady {
+			err = e.putPod(record)
+		} else {
+			err = e.setPodState(criID, state)
+		}
+		if err != nil {
 			return nil, status.Errorf(codes.Internal, "persist AgentENV CRI sandbox state: %v", err)
 		}
-		record.State = state
 	}
 	createdAt := record.CreatedAt
 	if createdAt.IsZero() {
@@ -369,12 +460,16 @@ func (e *Engine) ListPodSandbox(ctx context.Context, req *runtime.ListPodSandbox
 	}
 
 	filter := req.GetFilter()
+	reveal := e.revealsFromCRIList(filter.GetLabelSelector())
 	items := make([]*runtime.PodSandbox, 0, len(records))
 	for _, record := range records {
+		if !reveal && e.hidesFromCRIList(record) {
+			continue
+		}
 		state := criStateNotReady
 		if info, ok := runtimeStates[record.NativeSandboxID]; ok {
 			if info.GetPhase() == runtimeapi.SandboxPhase_RUNNING {
-				networkReady, err := e.currentPodNetworkReady(ctx, record)
+				networkReady, err := e.currentPodNetworkReady(ctx, &record)
 				if err != nil {
 					return nil, status.Errorf(codes.Internal, "check AgentENV pod network: %v", err)
 				}
@@ -438,7 +533,17 @@ func (e *Engine) stopPodSandboxLocked(ctx context.Context, req *runtime.StopPodS
 		return &runtime.StopPodSandboxResponse{}, nil
 	}
 	if record.NativeSandboxID == "" {
-		_ = e.deletePod(criID)
+		if record.CreateOperationID != "" {
+			// 创建可能仍在 Runtime 中完成，保留操作记录供对账。
+			if record.State != criStateCleanupPending {
+				record.State = criStateCleanupPending
+				if err := e.putPod(record); err != nil {
+					return nil, status.Errorf(codes.Internal, "persist pending AgentENV cleanup: %v", err)
+				}
+			}
+		} else if err := e.deletePod(criID); err != nil {
+			return nil, status.Errorf(codes.Internal, "remove incomplete AgentENV sandbox: %v", err)
+		}
 		return &runtime.StopPodSandboxResponse{}, nil
 	}
 	if err := e.ensureClients(); err != nil {
@@ -488,6 +593,9 @@ func (e *Engine) RemovePodSandbox(ctx context.Context, req *runtime.RemovePodSan
 	}
 	if _, err := e.stopPodSandboxLocked(ctx, &runtime.StopPodSandboxRequest{PodSandboxId: criID}); err != nil {
 		return nil, err
+	}
+	if record, found := e.getPod(criID); found && record.State == criStateCleanupPending && record.NativeSandboxID == "" {
+		return &runtime.RemovePodSandboxResponse{}, nil
 	}
 	var errs []error
 	if err := e.deletePod(criID); err != nil {
@@ -567,32 +675,54 @@ func (record podRecord) kubeletManaged() bool {
 	return kubeletPodLogDirectory(record.LogDirectory, record.Namespace, record.Name, record.PodUID)
 }
 
-func (e *Engine) runtimeSandboxExists(ctx context.Context, nativeID string) (bool, error) {
-	if nativeID == "" {
-		return false, nil
-	}
-	_, err := e.lifecycle.Get(ctx, &runtimeapi.SandboxGetRequest{NativeSandboxId: nativeID})
+func (e *Engine) getRuntimeSandbox(ctx context.Context, nativeID string) (*runtimeapi.SandboxInfo, error) {
+	info, err := e.lifecycle.Get(ctx, &runtimeapi.SandboxGetRequest{NativeSandboxId: nativeID})
 	if err == nil {
-		return true, nil
+		if info == nil {
+			return nil, status.Error(codes.Internal, "AgentENV Runtime returned no sandbox")
+		}
+		return info, nil
 	}
 	mapped := e.mapRuntimeError(err)
 	if status.Code(mapped) == codes.NotFound {
-		return false, nil
+		return nil, nil
 	}
-	return false, mapped
+	return nil, mapped
 }
 
-func (e *Engine) deleteRuntimeSandbox(ctx context.Context, criID, nativeID string) error {
+func (e *Engine) resumePodSandbox(ctx context.Context, record *podRecord) error {
+	// 恢复后可能分配新的网络槽位。先持久化空地址，确保响应丢失后仍可重新读取。
+	record.State = criStateNotReady
+	record.RuntimeNetwork = &runtimeNetworkRecord{Mode: runtimeManagedNetworkMode}
+	if err := e.putPod(*record); err != nil {
+		return status.Errorf(codes.Internal, "persist resuming AgentENV sandbox: %v", err)
+	}
+	response, err := e.admin.Resume(ctx, &runtimeapi.SandboxResumeRequest{NativeSandboxId: record.NativeSandboxID})
+	if err != nil {
+		return e.mapRuntimeError(err)
+	}
+	if sandbox := response.GetSandbox(); sandbox.GetNativeSandboxId() != record.NativeSandboxID || sandbox.GetPhase() != runtimeapi.SandboxPhase_RUNNING {
+		return status.Error(codes.Internal, "AgentENV Runtime did not resume the requested sandbox")
+	}
+	return nil
+}
+
+func (e *Engine) deleteRuntimeSandbox(ctx context.Context, nativeID string) error {
 	if nativeID == "" {
 		return nil
 	}
-	_, err := e.lifecycle.Delete(ctx, &runtimeapi.SandboxDeleteRequest{
-		OperationId:     "cri-rollback:" + criID + ":" + nativeID,
+	// Runtime 按原生 ID 串行处理幂等删除。新操作可重试上一次已落盘的失败。
+	operationID := "cri-rollback-v2:" + rand.Text()
+	operation, err := e.lifecycle.Delete(ctx, &runtimeapi.SandboxDeleteRequest{
+		OperationId:     operationID,
 		NativeSandboxId: nativeID,
 		TimeoutSeconds:  defaultCRIDeleteTimeoutSeconds,
 	})
 	if err != nil && status.Code(e.mapRuntimeError(err)) != codes.NotFound {
 		return e.mapRuntimeError(err)
+	}
+	if err == nil {
+		return validateDeleteOperationStatus(operationID, operation)
 	}
 	return nil
 }
@@ -679,8 +809,16 @@ func (e *Engine) refreshRuntimeNetwork(ctx context.Context, record *podRecord) e
 	if record.RuntimeNetwork.PodIP != "" && (record.RuntimeNetwork.PodIP != ip || record.RuntimeNetwork.NetNSPath != path) {
 		return status.Error(codes.FailedPrecondition, "Runtime network identity changed")
 	}
-	record.RuntimeNetwork = &runtimeNetworkRecord{Mode: runtimeManagedNetworkMode, PodIP: ip, NetNSPath: path}
-	return e.ensurePodNetworkFacts(*record)
+	if record.RuntimeNetwork.PodIP == ip && record.RuntimeNetwork.NetNSPath == path {
+		return e.ensurePodNetworkFacts(*record)
+	}
+	candidate := *record
+	candidate.RuntimeNetwork = &runtimeNetworkRecord{Mode: runtimeManagedNetworkMode, PodIP: ip, NetNSPath: path}
+	if err := e.ensurePodNetworkFacts(candidate); err != nil {
+		return err
+	}
+	record.RuntimeNetwork = candidate.RuntimeNetwork
+	return nil
 }
 func (e *Engine) ensurePodNetworkFacts(record podRecord) error {
 	ready, err := e.podNetworkReady(record)
@@ -695,19 +833,19 @@ func validRuntimePodIP(value string) bool {
 }
 
 // currentPodNetworkReady 核对活实例归属，不能把被复用的原生 slot 当成旧网络。
-func (e *Engine) currentPodNetworkReady(ctx context.Context, record podRecord) (bool, error) {
+func (e *Engine) currentPodNetworkReady(ctx context.Context, record *podRecord) (bool, error) {
 	if record.RuntimeNetwork != nil {
 		if record.RuntimeDeleted {
 			return false, nil
 		}
-		if err := e.refreshRuntimeNetwork(ctx, &record); err != nil {
+		if err := e.refreshRuntimeNetwork(ctx, record); err != nil {
 			if status.Code(err) == codes.FailedPrecondition || status.Code(err) == codes.NotFound {
 				return false, nil
 			}
 			return false, err
 		}
 	}
-	return e.podNetworkReady(record)
+	return e.podNetworkReady(*record)
 }
 
 // ExecSync 不提供 CRI 命令执行；业务命令统一通过 SDK 调用。

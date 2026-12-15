@@ -26,10 +26,12 @@
   - [4.2 修改配置文件](#42-修改配置文件)
   - [4.3 关闭 SELinux](#43-关闭-selinux)
   - [4.4 组件下载](#44-组件下载)
+    - [4.4.5 Python SDK 源码安装](#445-python-sdk-源码安装)
   - [4.5 Mooncake 配置（可选）](#45-mooncake-配置可选)
   - [4.6 组件开关（可选）](#46-组件开关可选)
   - [4.7 Orchestrator 承载方式（可选）](#47-orchestrator-承载方式可选)
   - [4.8 模板存储压缩配置（可选）](#48-模板存储压缩配置可选)
+  - [4.9 关闭大页内存（可选）](#49-关闭大页内存可选)
 - [5. 部署：Nomad 模式（单机）](#5-部署nomad-模式单机)
   - [5.1 下载组件](#51-下载组件)
   - [5.2 安装](#52-安装)
@@ -38,7 +40,7 @@
   - [5.5 验证](#55-验证)
 - [6. 部署：K8S 模式（生产）](#6-部署k8s-模式生产)
   - [6.1 前置条件](#61-前置条件)
-  - [6.2 集群部署](#62-集群部署)
+  - [6.2 已有集群检查](#62-已有集群检查)
   - [6.3 Master 节点部署](#63-master-节点部署)
   - [6.4 Worker 节点部署](#64-worker-节点部署)
   - [6.5 配置域名访问](#65-配置域名访问)
@@ -51,9 +53,11 @@
   - [7.3 构建模板](#73-构建模板)
 - [8. 创建沙箱](#8-创建沙箱)
   - [8.1 方式一：SDK 创建](#81-方式一sdk-创建)
+    - [8.1.5 SDK 常用接口](#815-sdk-常用接口)
   - [8.2 方式二：K8S 沙箱 Pod 创建](#82-方式二k8s-沙箱-pod-创建)
   - [8.3 环境变量说明](#83-环境变量说明)
   - [8.4 认证信息](#84-认证信息)
+  - [8.5 Checkpoint 创建与恢复](#85-checkpoint-创建与恢复)
 - [9. E2B 插件部署](#9-e2b-插件部署)
   - [9.1 部署插件](#91-部署插件)
   - [9.2 插件部署流程](#92-插件部署流程)
@@ -145,9 +149,9 @@ client-proxy / migrator / seed-db / fc-netns-exec）已迁至 e2b-infra 包，�
 Mooncake 的编译已不在本仓进行：
 
 - 运行时库（`mooncake`、`spdiag`、`spdiag-devel` 等）由 KASandbox RPM 的独立子包提供，源码与预编译产物随打包仓库分发；
-- 带 Mooncake 存储后端的 `orchestrator` 由 e2b-infra 包在 aarch64 上以 `-tags mooncake` 重编，镜像配方随包安装为 `/opt/e2b-infra/bin/orchestrator.Dockerfile`。
+- 带 Mooncake 存储后端的 `orchestrator` 由 e2b-infra 包在 aarch64 上以 `-tags mooncake` 重编，直接运行在宿主机。
 
-因此本仓的 `./build.sh -m` 仅为历史兼容保留，**不再影响产物**（脚本会打印提示）。仍需在 K8S 模式使用 Mooncake 时，按 [4.5.1](#451-k8s-模式orchestrator-镜像构建前置复制-rpm-包) 把 `umdk-urma-*.rpm` 放到 `/opt/e2b-infra/bin/`，供 orchestrator 镜像构建时安装。
+因此本仓的 `./build.sh -m` 仅为历史兼容保留，**不再影响产物**（脚本会打印提示）。使用 Mooncake 时，按 [4.5.1](#451-orchestrator-宿主机运行依赖) 在每个 orchestrator 节点安装运行时依赖。
 
 ### 1.5 构建 RPM 安装包
 
@@ -177,7 +181,7 @@ rpm -ivh e2b-infra-*.aarch64.rpm
 
 ### 1.6 构建 Docker 镜像（可选）
 
-本仓只产出 e2b-webhook 镜像；api / orchestrator / client-proxy / db-migrator 的镜像由 e2b-infra 包提供 `bin/*.Dockerfile`，在部署阶段由 `deploy.sh` 统一构建并推送到 Harbor。
+本仓只产出 e2b-webhook 镜像；api / client-proxy / db-migrator 的镜像由 e2b-infra 包提供 `bin/*.Dockerfile`，在部署阶段由 `deploy.sh` 统一构建并推送到 Harbor。Orchestrator 直接运行宿主机二进制，不构建或推送容器镜像。
 
 ```bash
 ./build.sh -i            # 仅构建 e2b-webhook 镜像
@@ -235,8 +239,10 @@ vi .env
 # 6. 启动
 ./build.sh --start
 
-# 7. 制作并上传沙箱镜像到 Harbor（必须，详见 7.1/7.2）
-./build.sh --make ubuntu:22.04
+# 7. 按 7.1 手动准备 ubuntu:22.04-custom，再上传 Harbor（详见 7.2）
+docker login <SERVER_IP>:2900 -u admin
+docker tag ubuntu:22.04-custom <SERVER_IP>:2900/e2b-orchestration/ubuntu:22.04-custom
+docker push <SERVER_IP>:2900/e2b-orchestration/ubuntu:22.04-custom
 
 # 8. 构建模板（--server-ip / --harbor-ip 与 .env 中 SERVER_IP 保持一致，
 #    默认基于镜像 ubuntu:22.04-custom 构建，产出模板别名 ubuntu-22-04-custom-1）
@@ -250,6 +256,8 @@ python3 create_sandbox.py --server-ip <SERVER_IP>
 
 ### 2.3 K8S 模式快速上手
 
+**前提**：用户需自行安装并配置 Kubernetes 集群、containerd 和集群 CNI，使目标节点处于 `Ready` 状态，并在部署机器上安装 `kubectl`、配置可用的 kubeconfig。本文从已有集群上的 KASandbox 部署开始，集群检查见 [6.2](#62-已有集群检查)。
+
 ```bash
 # 1. 安装 RPM 包（KASandbox 与 e2b-infra 两个包，顺序不能反；或从源码构建，见第 1 章「源码编译」）
 #    KASandbox：部署脚本、.env、helm、nomad、cri-multiplex、e2b-webhook
@@ -262,27 +270,27 @@ cd /opt/e2b-infra
 # 2. 修改 .env：SERVER_IP 为本机 IP，DEPLOY_MODE=k8s
 vi .env
 
-# 3. 生成集群配置并创建集群（自动部署 ingress-nginx、配置域名）
-./k8s-deploy.sh prep && ./k8s-deploy.sh create
-
-# 4. 下载组件、安装并启动 Master 节点
+# 3. 下载组件、安装并启动 KASandbox Master 节点组件
 ./build.sh --download
 ./build.sh --k8s <节点名> --install --start
 
-# 5. 部署 Worker 节点（可多个）
+# 4. 在已加入集群的 Worker 节点上部署 KASandbox 组件（可多个）
+#    未指定 CNI 选项时沿用 Master .env 的 CNI 设置；需要时按 6.4 添加 --cni-subnets 参数
 ./deploy-worker.sh worker1 worker2
 
-# 6. 配置 *.e2b.app 域名访问
+# 5. 按 6.5 准备 Ingress Controller 后，配置 *.e2b.app 域名访问
 ./k8s-deploy.sh configure-domain
 
-# 7. 制作并上传沙箱镜像到 Harbor（必须，详见 7.1/7.2；K8S 模式使用 HTTPS 端口 30443）
-./build.sh --make ubuntu:22.04
+# 6. 按 7.1 手动准备 ubuntu:22.04-custom，再上传 Harbor（详见 7.2）
+docker login <SERVER_IP>:30443 -u admin
+docker tag ubuntu:22.04-custom <SERVER_IP>:30443/e2b-orchestration/ubuntu:22.04-custom
+docker push <SERVER_IP>:30443/e2b-orchestration/ubuntu:22.04-custom
 
-# 8. 构建模板（--server-ip / --harbor-ip 与 .env 中 SERVER_IP 保持一致，
+# 7. 构建模板（--server-ip / --harbor-ip 与 .env 中 SERVER_IP 保持一致，
 #    默认基于镜像 ubuntu:22.04-custom 构建，产出模板别名 ubuntu-22-04-custom-1）
 python3 create_template.py --server-ip <SERVER_IP> --harbor-ip <SERVER_IP>
 
-# 9. 创建沙箱（默认模板即上一步产出的 ubuntu-22-04-custom-1，可用 --template 指定其他别名）
+# 8. 创建沙箱（默认模板即上一步产出的 ubuntu-22-04-custom-1，可用 --template 指定其他别名）
 python3 create_sandbox.py --server-ip <SERVER_IP>
 ```
 
@@ -369,6 +377,7 @@ systemctl restart e2b-orchestrator cri-multiplex
 | Harbor | 2900（HTTP）/ 30443（HTTPS） | 镜像仓库，协议由 `HARBOR_PROTOCOL` 控制 |
 | cri-multiplex | `/run/cri-multiplex.sock` | CRI gRPC 多路复用（K8S 模式可选） |
 | envd | 49983（沙箱内） | 沙箱内守护进程，供 SDK 操作沙箱 |
+| Checkpoint API | 49984（逻辑路由端口） | 由宿主 orchestrator 处理，经沙箱域名访问，见 [8.5](#85-checkpoint-创建与恢复) |
 
 ### 3.3 目录结构
 
@@ -386,11 +395,27 @@ systemctl restart e2b-orchestrator cri-multiplex
 
 | 项目 | 要求 |
 |------|------|
-| 操作系统 | openEuler2403sp3 |
+| 操作系统 | openEuler2403sp3/openEuler2403sp5 |
 | 架构 | x86_64 / arm64 |
 | 内存 | ≥ 16GB（推荐 32GB） |
-| 磁盘 | ≥ 100GB |
+| 磁盘 | ≥ 100GB，不支持机械盘 |
 | 网络 | 可访问外网（下载依赖包时） |
+| 网络后端 | 必须使用 `iptables-nft`（nf_tables 后端），禁用 `iptables-legacy` |
+
+> **⚠️ 网络后端要求（iptables-nft）**：Firecracker 微VM 与 cri-multiplex 会通过 `iptables` 下发 DNAT / MASQUERADE / FORWARD 等转发规则；cri-multiplex 的孤儿规则清理则是用 `nft list ruleset` 读取并删除。如果主机 `iptables` 落在 legacy（xtables）后端，这些规则与 K8s 网络栈 / nftables 不互通，会导致 HostPort 端口转发、沙箱外网访问失败。因此**必须让 `iptables` 使用 nf_tables 后端（iptables-nft）**。
+>
+> 检查当前后端：
+> ```bash
+> iptables -V                 # 应显示 ... (nf_tables)；若显示 (legacy) 则是 legacy 后端
+> alternatives --display iptables
+> ```
+>
+> 切换为 nft 后端（openEuler / RHEL 系）：
+> ```bash
+> alternatives --set iptables  /usr/sbin/iptables-nft
+> alternatives --set ip6tables /usr/sbin/ip6tables-nft
+> # 同时确保 iptables-save / iptables-restore / ip6tables-save / ip6tables-restore 也指向 -nft 变体
+> ```
 
 > **提示**：安装前建议先运行 `./check-env.sh` 检查前置条件（支持 `--install` / `--start` 分别检查），任何 FAIL 项均会给出修复提示。
 
@@ -484,7 +509,6 @@ setenforce 0
 | Docker Compose | 2.40.2 | https://github.com/docker/compose/releases/download/v2.40.2/docker-compose-linux-x86_64 | https://github.com/docker/compose/releases/download/v2.40.2/docker-compose-linux-aarch64 |
 | Nomad | 1.10.4 | https://releases.hashicorp.com/nomad/1.10.4/nomad_1.10.4_linux_amd64.zip | https://releases.hashicorp.com/nomad/1.10.4/nomad_1.10.4_linux_arm64.zip |
 | Consul | 1.21.4 | https://releases.hashicorp.com/consul/1.21.4/consul_1.21.4_linux_amd64.zip | https://releases.hashicorp.com/consul/1.21.4/consul_1.21.4_linux_arm64.zip |
-| Firecracker | 1.13.1 | https://github.com/firecracker-microvm/firecracker/releases/download/v1.13.1/firecracker-v1.13.1-x86_64.tgz | https://github.com/firecracker-microvm/firecracker/releases/download/v1.13.1/firecracker-v1.13.1-aarch64.tgz |
 | Harbor | 2.13.0 | https://github.com/goharbor/harbor/releases/download/v2.13.0/harbor-offline-installer-v2.13.0.tgz | https://github.com/wise2c-devops/build-harbor-aarch64/releases/download/v2.13.0/harbor-offline-installer-aarch64-v2.13.0.tgz |
 
 **K8S 模式额外组件**
@@ -493,13 +517,13 @@ K8S 模式包含 Nomad 模式的全部组件（除 Docker / Docker Compose 外�
 
 | 组件 | 说明 | 安装方式 |
 |------|------|----------|
-| Kubernetes | K8S 集群（kubelet, kubectl, kubeadm） | 需预先安装，脚本不负责部署 |
-| Nginx Ingress Controller | Ingress 路由控制器 | 内置清单 `dep/ingress-nginx.yaml`，未安装时手动 apply（见 [6.1 前置条件](#61-前置条件)） |
-| containerd | 容器运行时 | K8S 节点自带 |
+| Kubernetes | 已就绪的集群、节点 kubelet 与部署机器上的 kubectl | 用户自行安装并配置，本文不提供集群安装步骤 |
+| Nginx Ingress Controller | Ingress 路由控制器 | 内置清单 `dep/ingress-nginx.yaml`，未安装时手动 apply（见 [6.5 配置域名访问](#65-配置域名访问)） |
+| containerd | 容器运行时 | 用户在安装 Kubernetes 时自行准备并配置 |
 | nerdctl | containerd CLI | 替代 Docker 命令 |
 | helm | K8S 包管理器 | 用于卸载 e2b-api |
 
-> **注意**：K8S 集群、kubectl 需在运行脚本前自行安装配置。Ingress Controller 可使用内置清单部署。
+> **注意**：Kubernetes、containerd、集群 CNI 和 kubectl 需由用户在运行 KASandbox 部署脚本前自行安装配置。Ingress Controller 可使用内置清单部署，见 [6.5 配置域名访问](#65-配置域名访问)。
 
 #### 4.4.3 容器镜像
 
@@ -522,7 +546,7 @@ K8S 模式包含 Nomad 模式的全部组件（除 Docker / Docker Compose 外�
 
 ```bash
 ./build.sh       # 编译 bin/e2b-webhook（含其他组件二进制）
-./build.sh -i    # 构建 api / orchestrator / client-proxy / e2b-webhook 镜像
+./build.sh -i    # 构建 e2b-webhook 镜像
 ```
 
 > **说明**：
@@ -533,10 +557,12 @@ K8S 模式包含 Nomad 模式的全部组件（除 Docker / Docker Compose 外�
 
 **Python 依赖**
 
-| 包 | 版本 | 安装命令 |
-|-----|------|----------|
-| e2b | 2.20.0 | `pip install e2b==2.20.0` |
-| e2b_code_interpreter | 2.4.1 | `pip install e2b_code_interpreter==2.4.1` |
+| 包 | 版本 | 安装命令 | 用途 |
+|-----|------|----------|------|
+| e2b | 2.20.0（PyPI） | `python -m pip install e2b==2.20.0` | 标准沙箱操作；使用本仓 SDK 时按下节源码安装 |
+| e2b_code_interpreter | 2.4.1 | `python -m pip install e2b_code_interpreter==2.4.1` | 可选，仅调用 `run_code()` 等代码解释器接口时需要 |
+
+PyPI 发布包与本仓 SDK 的功能、版本号可能不同。使用本仓 SDK 时，请按 [4.4.5](#445-python-sdk-源码安装) 安装并确认导入来源。
 
 **系统依赖**
 
@@ -551,7 +577,66 @@ K8S 模式包含 Nomad 模式的全部组件（除 Docker / Docker Compose 外�
 | openssl | SSL 证书 | `yum install -y openssl` |
 | python3 / pip | E2B SDK | `yum install -y python3 python3-pip` |
 | socat | 端口转发 | `yum install -y socat` |
-| websocat | WebSocket 代理 | https://github.com/vi/websocat/releases/latest/download/websocat.aarch64-unknown-linux-musl |
+| websocat | WebSocket 代理（沙箱内 SSH 连接） | 本工具不提供下载，需自行获取与架构相符的静态可执行文件（musl 版本），见 7.1 制作沙箱镜像 |
+
+#### 4.4.5 Python SDK 源码安装
+
+本仓的 `py-sdk/` 提供同步 `Sandbox`、异步 `AsyncSandbox` 和模板构建等接口。需要 Python **3.10 及以上、低于 4.0**，并具备 `pip`、`venv`。以下命令在 [1.2 获取源码](#12-获取源码) 得到的 **KASandbox 仓库根目录**执行：
+
+```bash
+python3 --version
+python3 -m venv ~/.venvs/kasandbox-sdk
+source ~/.venvs/kasandbox-sdk/bin/activate
+python -m pip install --upgrade pip
+
+# 开发安装：后续修改 py-sdk/ 中的 Python 源码会直接生效
+python -m pip install -e ./py-sdk
+python -m pip check
+```
+
+安装时 `pip` 会根据 `py-sdk/pyproject.toml` 安装运行依赖，并在隔离构建环境中安装 `poetry-core`；无需预先安装 Poetry 命令行。服务器无法联网时，需提前准备构建依赖和运行依赖。
+
+验证版本、导入来源和基础接口（不连接服务端）：
+
+```bash
+python - <<'PY'
+from importlib.metadata import version
+import e2b
+from e2b import Sandbox, AsyncSandbox, Template
+
+print("e2b version:", version("e2b"))
+print("e2b source:", e2b.__file__)
+assert callable(Sandbox.create), "同步 SDK 缺少创建沙箱接口"
+assert callable(AsyncSandbox.create), "异步 SDK 缺少创建沙箱接口"
+assert callable(Template.build), "SDK 缺少模板构建接口"
+print("KASandbox SDK ready")
+PY
+```
+
+开发安装后，`e2b source` 应指向当前仓库的 `py-sdk/e2b/__init__.py`。版本号取自 `pyproject.toml`，不能仅凭版本号判断是否包含本仓扩展。
+
+不需要联动源码修改时，可以改用普通安装：
+
+```bash
+python -m pip install ./py-sdk
+```
+
+也可以先构建 wheel，再分发到其他机器安装：
+
+```bash
+# 在仓库根目录构建；产物位于 py-sdk/dist/
+bash py-sdk/scripts/build-wheel.sh
+
+# 在目标虚拟环境中安装 wheel，仍需满足其运行依赖
+python -m pip install py-sdk/dist/e2b-*.whl
+python -m pip check
+```
+
+只分发一个 wheel 不包含全部依赖；离线安装还需准备对应 Python 版本和架构的依赖包。仅设置 `PYTHONPATH=.../py-sdk` 也不能替代安装，因为依赖和 `e2b` 包元数据仍然需要安装。
+
+后续运行示例时使用同一虚拟环境中的 `python`。基础沙箱操作只需安装 `e2b`；
+安装或升级 `e2b_code_interpreter` 可能根据依赖约束替换 `e2b`，操作后应重新检查导入路径、基础接口及 `python -m pip check` 结果。
+安装完成后，配置认证信息并使用 [8.1 SDK 创建](#81-方式一sdk-创建) 中的示例和接口说明。
 
 ### 4.5 Mooncake 配置（可选）
 
@@ -574,12 +659,12 @@ export STORAGE_PROVIDER=MooncakeBucket
 
 **自动获取（无需手动配置）**
 
-以下变量由调度平台自动获取节点 IP，**无需在 `.env` 中设置**：
+以下变量自动获取节点 IP；systemd 多网卡场景可通过 `.env` 中的 `NODE_LOCAL_IP` 指定地址：
 
-| 变量 | Nomad 模式 | K8S 模式 |
+| 变量 | Nomad raw_exec | systemd（K8S / Nomad） |
 |------|-----------|----------|
-| `MOONCAKE_LOCAL_HOSTNAME` | `$${attr.unique.network.ip-address}` | `status.hostIP`（Downward API） |
-| `MC_TCP_BIND_ADDRESS` | `$${attr.unique.network.ip-address}` | `status.hostIP`（Downward API） |
+| `MOONCAKE_LOCAL_HOSTNAME` | `$${attr.unique.network.ip-address}` | `orchestrator-run.sh` 解析本机 IP |
+| `MC_TCP_BIND_ADDRESS` | `$${attr.unique.network.ip-address}` | `orchestrator-run.sh` 解析本机 IP |
 
 **可选配置**
 
@@ -617,26 +702,28 @@ export MOONCAKE_METADATA_SERVER="http://10.10.10.10:8015"   # 改为元数据服
 export MOONCAKE_UPLOAD_PUBLIC_ENDPOINT="http://$SERVER_IP:5008"  # 须为客户端可达的 template-manager 地址，端口同 TEMPLATE_MANAGER_PORT
 ```
 
-> **注意**：`MOONCAKE_LOCAL_HOSTNAME` 和 `MC_TCP_BIND_ADDRESS` 在 Nomad 模式下通过 Nomad 属性自动获取节点 IP，在 K8S 模式下通过 Downward API 获取 `status.hostIP`，均无需手动配置。
+> **注意**：`MOONCAKE_LOCAL_HOSTNAME` 和 `MC_TCP_BIND_ADDRESS` 在 Nomad raw_exec 下通过 Nomad 属性获取节点 IP；systemd 下由 wrapper 获取本机 IP，并允许 `.env` 显式覆盖。
 
 > **注意**：层文件上传 URL 由 `MOONCAKE_LOCAL_HOSTNAME`（节点 IP）与 `GRPC_PORT`（template-manager 端口）自动拼接后返回给 `e2b` CLI，由 CLI 直接请求，因此该节点地址必须是 CLI 所在机器可达的。构建节点池为多节点时，每个节点会签出各自可达的地址，无需额外配置；仅当多节点共用同一入口时才需显式配置各节点一致的 `MOONCAKE_UPLOAD_SIGNING_SECRET`。
 
-#### 4.5.1 K8S 模式：orchestrator 镜像构建前置（复制 RPM 包）
+#### 4.5.1 Orchestrator 宿主机运行依赖
 
-K8S 模式启用 Mooncake 时，orchestrator 镜像使用 `deploy/dockerfiles/orchestrator-mooncake.Dockerfile` 构建。该 Dockerfile 会将构建上下文（`/opt/e2b-infra/bin`）下的 `*.rpm` 复制进镜像并 `rpm -ivh` 安装，因此**构建镜像前**需先把 Mooncake 与 spdiag 的 RPM 包复制到 `/opt/e2b-infra/bin/`：
+Orchestrator 仅支持宿主机运行。启用 Mooncake 时，每个运行 orchestrator 的节点都需安装与编排二进制匹配的 Mooncake、spdiag 及 UMDK/URMA 依赖，不能仅把 RPM 复制到 `bin/` 目录。
 
 ```bash
 # RPM 包下载地址（KASandbox 及 mooncake / spdiag 依赖包均在 Releases 页面发布）：
 #   https://gitcode.com/src-openeuler/KASandbox/releases
 
 # 示例：包名与版本以实际获取的为准（aarch64 / x86_64 与部署架构一致）
-cp mooncake-*.rpm spdiag-*.rpm /opt/e2b-infra/bin/
+dnf install ./mooncake-*.rpm ./spdiag-*.rpm
+ldconfig
+ldd /opt/e2b-infra/bin/orchestrator | grep 'not found' # 正常时无输出
 
 ```
 
 > **注意**：
-> - RPM 包版本需与编排二进制编译时链接的库一致（`build.sh -m` 链接 `-lmooncake_store -lmooncake_common -lspdiag`，见 [4.5 Mooncake 配置（可选）](#45-mooncake-配置可选)）；版本不匹配会导致容器内 orchestrator 启动失败。
-> - 若 `/opt/e2b-infra/bin` 下没有任何 `.rpm`，Dockerfile 会打印 `No RPM packages found, skipping` 跳过安装——镜像可构建成功，但容器启动时会因缺少 `libmooncake_store.so` / `libspdiag.so` 等库而失败，务必确认包已就位再构建。
+> - RPM 的架构、系统版本和库版本需与 e2b-infra 编排二进制编译时链接的 Mooncake/spdiag 库匹配，UMDK/URMA 版本以对应发布包依赖为准；缺少库或版本不匹配会导致宿主机上的 orchestrator 启动失败。
+> - 启动服务前确认 `ldd` 没有缺失库，尤其是 `libmooncake_store.so` 与 `libspdiag.so`；systemd 日志可通过 `journalctl -u e2b-orchestrator` 查看。
 
 ### 4.6 组件开关（可选）
 
@@ -670,28 +757,38 @@ export ENABLE_API=true
 
 ### 4.7 Orchestrator 承载方式（可选）
 
-Orchestrator（与 Template Manager 同一二进制）默认容器化承载，也可改由节点 systemd 直接管理，通过 `.env` 的 `ORCHESTRATOR_TYPE` 控制：
+Orchestrator（与 Template Manager 同一二进制）仅支持宿主机进程，通过 `.env` 的 `ORCHESTRATOR_TYPE` 选择管理方式。K8S 模式只支持 systemd，Nomad 模式也可使用 raw_exec Job：
 
 | 取值 | 承载方式 | API 节点发现 |
 |------|----------|--------------|
 | `nomad`（Nomad 模式默认） | Nomad system job（raw_exec） | Nomad Nodes API |
-| `k8s`（K8S 模式默认） | DaemonSet hostNetwork 容器 | K8S API 按 `app=template-manager` 列 Pod |
 | `systemd` | 节点 `e2b-orchestrator.service` 直跑二进制 | StaticDiscovery（静态清单 + gRPC 探活） |
 
 ```bash
 # .env 示例：启用 systemd 承载
 export ORCHESTRATOR_TYPE=systemd
 # API 静态发现清单（systemd 模式必填）：
-# 格式 "nodeName1=InternalIP1,nodeName2=InternalIP2"，nodeName 必须与节点名一致
+# 格式 "nodeName1=InternalIP1,nodeName2=InternalIP2"，key 必须与 orchestrator 的 NODE_ID 一致
 export ORCHESTRATOR_STATIC_NODES="node1=10.0.0.11,node2=10.0.0.12"
+```
+
+单机部署时同样需要填写清单，例如 `export ORCHESTRATOR_STATIC_NODES="nomad-node1=$SERVER_IP"`；先设置实际 `SERVER_IP`，并将 `nomad-node1` 替换为该节点的 `NODE_ID`：
+
+- Nomad 模式：未显式设置 `NODE_ID` 时，wrapper 查询本机 Nomad agent `/v1/agent/self` 的 `.config.NodeName`（不是 `.config.Name`），并携带配置的 `NOMAD_ACL_TOKEN`。可用下面的命令确认节点名。查询失败时回退到 `hostname -s` 并在服务日志中告警；此时清单 key 也须与回退值一致。
+- K8s 模式：使用 K8s Node 名。wrapper 默认使用 `hostname`；若 kubelet 配置了 `--hostname-override` 等导致两者不同，须在该节点 `.env` 中显式设置 `NODE_ID`。
+- 两种模式均以节点 `.env` 中显式配置的 `NODE_ID` 为最高优先级，静态清单 key 应使用这个值。
+
+```bash
+curl -fsS -H "X-Nomad-Token: ${NOMAD_ACL_TOKEN:-}" \
+  "${NOMAD_ADDR:-http://127.0.0.1:4646}/v1/agent/self" | jq -r '.config.NodeName'
 ```
 
 要点：
 
-- 未设置 `ORCHESTRATOR_TYPE` 时按部署模式取默认值（`nomad` / `k8s`）；合法取值仅 `systemd` / `k8s` / `nomad`，部署启动即校验，非法值直接报错退出。
-- `DEPLOY_MODE` 与 `ORCHESTRATOR_TYPE` 组合受白名单约束：`k8s:systemd`、`k8s:k8s`、`nomad:nomad`、`nomad:systemd`，其余组合报错退出。
-- systemd 模式下 K8S 不渲染 template-manager DaemonSet、Nomad 不提交 template-manager job，改由 `build.sh` 在节点安装并启动 `e2b-orchestrator.service`（崩溃自动拉起、SIGTERM 后 10 分钟排空沙箱、日志进 journald）。
-- systemd 模式必须配置 `ORCHESTRATOR_STATIC_NODES`，清单即节点真相；新增/下线节点后需手动更新该项并重跑 `./build.sh --deploy`。StaticDiscovery 默认周期 gRPC 探活（连续 2 次失败摘除、1 次成功加回，周期可通过 API 侧 `E2B_STATIC_DISCOVERY_INTERVAL` 调整；`E2B_STATIC_DISCOVERY_HEALTHCHECK=false` 时退化为纯静态模式不探活）。
+- 仓库 `.env` 预置 `systemd`。未设置该变量时，K8S 默认 `systemd`，Nomad 默认 `nomad`（raw_exec）；旧值 `k8s` 已移除，部署启动即校验并报错。
+- `DEPLOY_MODE` 与 `ORCHESTRATOR_TYPE` 组合仅支持 `k8s:systemd`、`nomad:nomad`、`nomad:systemd`。
+- systemd 模式由 `build.sh` 在节点安装并启动 `e2b-orchestrator.service`（崩溃自动拉起、SIGTERM 后 10 分钟排空沙箱、日志进 journald）；Nomad 不提交 template-manager job。K8S Chart 不再包含 orchestrator 工作负载。
+- systemd 模式部署 API 前必须配置 `ORCHESTRATOR_STATIC_NODES`，空值或仅空白会在构建、推送镜像及提交部署资源前报错退出。仅构建镜像、生成 API Key 或独立部署 webhook 不要求清单；K8s 的 `ENABLE_API=false` 不部署内置 API，也不要求填写（Nomad 的 API 不受此开关控制）。清单即节点真相，新增/下线节点后需手动更新该项并重跑 `./build.sh --deploy`。StaticDiscovery 默认周期 gRPC 探活（连续 2 次失败摘除、1 次成功加回，周期可通过 API 侧 `E2B_STATIC_DISCOVERY_INTERVAL` 调整；`E2B_STATIC_DISCOVERY_HEALTHCHECK=false` 时退化为纯静态模式不探活）。
 
 ### 4.8 模板存储压缩配置（可选）
 
@@ -727,7 +824,6 @@ pgrep -c firecracker        # 输出应为 0
 | 部署与承载方式 | 生效命令（在 `/opt/e2b-infra` 下执行） |
 |----------------|----------------------------------------|
 | `ORCHESTRATOR_TYPE=systemd`（K8S / Nomad 均适用） | `systemctl restart e2b-orchestrator`（`orchestrator-run.sh` 启动时自动重读本机 `.env`，无需重跑部署脚本；多节点部署需在每个运行该服务的节点同步修改 `.env` 并重启） |
-| K8S + DaemonSet（`ORCHESTRATOR_TYPE=k8s`） | `bash deploy.sh --type k8s`，再执行 `kubectl rollout status ds/template-manager -n e2b` 等待滚动重建完成；若集群启用了 `ENABLE_WEBHOOK=true`，执行后再补跑 `kubectl -n e2b rollout restart deployment e2b-webhook`（重跑 `deploy.sh` 会轮换 webhook 证书） |
 | Nomad（`ORCHESTRATOR_TYPE=nomad`） | `bash deploy.sh --type nomad` |
 
 3. 服务重启就绪后（约等待 1–2 分钟待 API 重新发现节点），可在运行 `orchestrator` / `template-manager` 的节点上确认进程已读取新配置：
@@ -746,6 +842,117 @@ tr '\0' '\n' < "/proc/${pid}/environ" | grep '^COMPRESS_'
 - 开启压缩并写入压缩对象后，不可将服务回退到不支持压缩的旧版本。
 - 全 0 区域在原始格式下本身不占用存储空间，随机或已压缩数据的压缩率有限，评估压缩效果以常规系统或业务镜像为准。
 - 多节点部署时，`template-manager` 与各 `orchestrator` 节点的压缩配置应保持一致。
+
+### 4.9 关闭大页内存（可选）
+
+宿主机未预留 HugeTLB 大页，或希望使用普通内存页构建模板和运行沙箱时，应在构建模板前关闭大页。本节中的大页指 Firecracker 的 2 MiB HugeTLB 内存，不是透明大页（THP）；关闭 THP 不能代替本节配置。
+
+API 与构建端的编排二进制均需支持 `E2B_USE_HUGE_PAGES`。
+
+#### 4.9.1 配置位置与优先级
+
+| 配置位置 | 作用 | 关闭大页时的处理 |
+|----------|------|----------------|
+| `/opt/e2b-infra/.env` | 部署配置来源 | 将 `E2B_USE_HUGE_PAGES` 明确设为 `false` |
+| API 进程环境 | 决定模板构建请求、沙箱创建请求及 `/sandboxes/transform` 返回的大页参数 | 确认实际注入 `E2B_USE_HUGE_PAGES=false`，重新部署 API |
+| Template Manager 构建进程环境 | 决定构建 VM 和模板内存文件的页大小 | 在所有构建节点同步注入 `E2B_USE_HUGE_PAGES=false`，按承载方式重启或重新部署 |
+| 宿主机大页池 | 预留物理内存，与 VM 是否使用大页分别配置 | 仅关闭 VM 大页时可以保留；如需释放预留内存，按 [4.9.4](#494-可选释放宿主机预留大页) 单独处理 |
+
+优先级与生效范围：
+
+- **进程环境中的有效布尔值优先于 Firecracker 版本判断**：`false` 强制关闭，`true` 强制开启；未设置、留空或非法值则退回版本判断，支持大页的版本（通常为 1.7 及以上）仍可能开启。关闭时使用字面值 `false`，不要写 `off`、`no` 或留空。
+- `.env` 中是固定赋值。部署脚本或 systemd wrapper 加载它时会覆盖同名外部环境变量，因此应直接修改 `.env` 中原有的配置行，而不是只在当前终端执行 `export`。
+- 修改文件不会改变已运行进程的环境；API 和构建端需分别使配置生效。**只修改 API 或只修改构建端都不足以保持模板与沙箱配置一致**。
+- 已运行沙箱、已有模板和内存快照不会自动转换为普通页。切换之后需重新构建模板，不能仅修改请求参数来转换旧模板；直接调用 orchestrator/CRI 接口的客户端也需使用与新模板一致的大页参数。
+
+#### 4.9.2 修改配置并使服务生效
+
+已有部署先停止提交新构建，等待现有构建、运行中的沙箱及后台快照上传完成，再重启相关服务。在部署机器及每个构建节点的 `/opt/e2b-infra/.env` 中修改原有配置行：
+
+```bash
+export E2B_USE_HUGE_PAGES=false
+```
+
+**Kubernetes 部署 API**：随包 `helm/values-template.yaml` 的 `useHugePages` 会传入 API Pod。修改 `.env` 后重新部署，并等待 API 就绪：
+
+```bash
+cd /opt/e2b-infra
+bash deploy.sh --type k8s
+kubectl -n e2b rollout status deployment/api
+```
+
+若直接用 Helm 管理 Chart，也可在持久化的 values 文件中设置 `useHugePages: "false"`，升级同一 release；随后用部署脚本重新生成 values 时仍以 `.env` 为准。关闭内置 API（`ENABLE_API=false`）的部署，需在外部 API 的启动配置中设置同名环境变量。
+
+**systemd 承载构建端（Kubernetes / Nomad 均适用）**：`orchestrator-run.sh` 启动时读取本机 `.env`，在每个构建节点执行：
+
+```bash
+systemctl restart e2b-orchestrator
+systemctl is-active e2b-orchestrator
+```
+
+只重启 API 不会重启此宿主机服务；只重启宿主机服务也不会更新 API 容器的环境。
+
+**Nomad 部署 API 或 raw_exec 构建端**：`deploy.sh` 的渲染变量列表已包含 `E2B_USE_HUGE_PAGES`，`nomad/api.hcl` 和 `nomad/template-manager.hcl` 会将它注入各自的 `task "start"`。修改 `.env` 后重新渲染并提交 Job：
+
+```bash
+cd /opt/e2b-infra
+bash deploy.sh --type nomad
+nomad job status api
+# 仅 ORCHESTRATOR_TYPE=nomad 时检查此 Job
+nomad job status template-manager
+```
+
+`ORCHESTRATOR_TYPE=nomad` 时构建端由 raw_exec Job 承载，重新提交 Job 会更新其环境；`ORCHESTRATOR_TYPE=systemd` 时不提交该 Job，构建端仍需按上文修改本机 `.env` 并重启服务。
+
+在 `rendered/api.hcl` 以及适用时的 `rendered/template-manager.hcl` 中，确认最终为 `E2B_USE_HUGE_PAGES = "false"`，而不是未替换的 `${E2B_USE_HUGE_PAGES}`。不要只编辑 `rendered/` 文件，下次部署会覆盖它们。
+
+#### 4.9.3 重新构建模板
+
+API 与构建端都确认生效后，按 [7.3 构建模板](#73-构建模板) 从原始镜像重新构建模板，并使用新 build 创建沙箱。不要以旧的大页模板为父模板，也不要用旧内存快照恢复来验证普通页模式；旧模板和快照中的内存页布局不会被环境变量重写。
+
+修改配置后发起的 API 沙箱创建和 transform 请求会重新计算大页参数，因此也不能在切换期间继续混用旧大页模板。需要继续运行旧模板的环境应保留原配置，待模板迁移完成后再切换使用入口。
+
+#### 4.9.4 可选：释放宿主机预留大页
+
+`E2B_USE_HUGE_PAGES=false` 只控制 VM 用页方式，**不会释放已经预留的 HugeTLB 大页池**。`init-client.sh` 还会分配大页、生成 `setup-hugepages.sh` 并启用 `e2b-hugepages.service`，`start-client.sh` 也包含独立的大页分配逻辑。
+
+仅当节点上所有使用大页的工作负载都已退出、且不再需要大页池时，在每个节点处理：
+
+1. 停用开机配置服务，并将 `init-client.sh`、适用时的 `start-client.sh` 中大页分配和服务生成段从实际初始化流程中移除或跳过，保留其他初始化步骤。当前这些段不读取 `E2B_USE_HUGE_PAGES`；`build.sh --start` 会调用 `init-client.sh`，重新运行可能再次预留大页或启用服务。
+
+   ```bash
+   systemctl disable --now e2b-hugepages.service
+   ```
+
+2. 检查 `/etc/sysctl.conf`、`/etc/sysctl.d/`、启动参数和节点初始化配置，移除为 E2B 设置的非零大页预留；若配置了多个页大小或 NUMA 节点池，需分别检查。修改内核启动参数中的预留配置后，还需更新引导配置并在维护窗口重启节点，再检查实际值。不要改动其他工作负载需要的配置。
+3. 对默认页大小的大页池，先关闭超额分配，再释放空闲预留页：
+
+   ```bash
+   sysctl -w vm.nr_overcommit_hugepages=0
+   sysctl -w vm.nr_hugepages=0
+   grep -E 'HugePages_(Total|Free|Rsvd|Surp)|Hugepagesize|Hugetlb' /proc/meminfo
+   ```
+
+   以上 `sysctl -w` 只修改当前运行值，持久化取决于前两步；使用中的大页不会被强制释放，`HugePages_Total` 仍非零时需先检查占用。若曾为 E2B 在 `/etc/fstab` 中增加 hugetlbfs 挂载，且已无使用者，可另行取消该挂载；hugetlbfs 挂载本身并不等于预留了大页。
+
+#### 4.9.5 验证
+
+**检查进程环境**，不能只查看 `.env`：
+
+```bash
+# Kubernetes API：应输出 false
+kubectl -n e2b exec deployment/api -c api -- printenv E2B_USE_HUGE_PAGES
+
+# systemd 构建端：应输出 E2B_USE_HUGE_PAGES=false；每个构建节点都需检查
+builder_pid=$(systemctl show -p MainPID --value e2b-orchestrator)
+tr '\0' '\n' < "/proc/${builder_pid}/environ" | grep '^E2B_USE_HUGE_PAGES='
+```
+
+Nomad API 可使用 `nomad alloc exec -task start API_ALLOC_ID printenv E2B_USE_HUGE_PAGES` 检查，`API_ALLOC_ID` 替换为当前运行的 API allocation ID。raw_exec 构建端需在对应节点检查实际进程的 `/proc/PID/environ`。
+
+**验证新模板**：启用了链路追踪时，构建 span 的 `env.huge_pages` 应为 `false`；支持 `/sandboxes/transform` 的 API 可用新模板调用该接口，确认返回的 `sandbox.hugePages` 为 `false`。该接口只反映 API 计算出的参数，还需从新模板实际创建沙箱，确认成功且没有大页分配错误。
+
+若没有释放宿主机大页池，`HugePages_Total` 非零并不代表 VM 仍使用大页；反过来，池为空也不代表 API 或构建端已关闭大页。以进程配置、新模板构建结果和实际创建结果共同确认。
 
 ---
 
@@ -791,6 +998,8 @@ tr '\0' '\n' < "/proc/${pid}/environ" | grep '^COMPRESS_'
 - Nomad 客户端配置追加
 - E2B 业务服务部署（API, Template Manager, Redis 等；按 [4.6 组件开关](#46-组件开关可选) 裁剪，redis/edge 关闭时不提交对应 job）
 - `ORCHESTRATOR_TYPE=systemd` 时：不提交 template-manager job，改为安装并启动 `e2b-orchestrator.service`（见 [4.7 Orchestrator 承载方式](#47-orchestrator-承载方式可选)）
+
+**数据库初始化**：`deploy.sh` 在容器和 Kubernetes 模式下执行 `seed-db` 前，最多等待 180 秒，确认 `public.teams` 存在且 `bin/migrations/*.sql` 对应的迁移均已应用。仅创建 `teams` 表不会提前放行；迁移文件由 e2b-infra 包提供。超时会打印最后一次数据库检查结果并停止初始化；检查数据库连接和 `db-migrator` 日志、完成迁移后可重新执行部署或 `./deploy.sh createapikey --db-mode container`（Kubernetes 使用 `--db-mode k8s`）。`ENABLE_POSTGRES=false` 时仍跳过内置数据库初始化。
 
 ### 5.4 Harbor 协议配置
 
@@ -858,98 +1067,33 @@ curl -sk http://<SERVER_IP>:2900/api/v2.0/health | jq .
 
 ## 6. 部署：K8S 模式（生产）
 
-适用于多节点/生产环境，使用 Kubernetes + containerd + nerdctl。
+适用于多节点/生产环境，在已有 Kubernetes 集群上部署 KASandbox，使用 containerd + nerdctl。**Kubernetes 集群由用户自行安装、扩容和维护，本文不包含集群安装步骤。**
 
 > **可选组件**：ingress-nginx（`*.e2b.app` 域名访问，通过 E2B SDK 执行沙箱命令时需要，见 [6.5 配置域名访问](#65-配置域名访问)）、cri-multiplex 与 e2b-webhook 均为 K8S 模式下的可选组件，分别见 [6.7 可选组件：cri-multiplex](#67-可选组件cri-multiplex) 与 [6.8 可选组件：e2b-webhook](#68-可选组件e2b-webhook)。如不需要 K8S 原生调度沙箱 Pod，可直接跳过。
 
 ### 6.1 前置条件
 
-- K8S 集群已就绪
-- kubectl 可正常访问集群
-- 启用 Mooncake（`STORAGE_PROVIDER=MooncakeBucket`）时：构建 orchestrator 镜像前需将 Mooncake / spdiag 的 RPM 包复制到 `/opt/e2b-infra/bin/`，见 [4.5.1 K8S 模式：orchestrator 镜像构建前置（复制 RPM 包）](#451-k8s-模式orchestrator-镜像构建前置复制-rpm-包)
+- 用户已自行安装 Kubernetes 集群，目标节点已加入集群且处于 `Ready` 状态
+- 节点的 containerd、集群 CNI 与 DNS 已配置并正常运行
+- 部署机器已安装 kubectl、配置 kubeconfig，当前上下文指向目标集群，并具有部署所需权限
+- 配置 `ORCHESTRATOR_TYPE=systemd` 和 `ORCHESTRATOR_STATIC_NODES`（见 [4.7](#47-orchestrator-承载方式可选)）；启用 Mooncake 时，在每个 orchestrator 节点安装[宿主机运行依赖](#451-orchestrator-宿主机运行依赖)。
 
-### 6.2 集群部署
+### 6.2 已有集群检查
 
-> **说明**：本节仅给出一种参考方案（通过 `k8s-deploy.sh` + KubeKey）用于 K8S 集群安装，并非强制要求。建议根据实际环境自行安装开源版本的 Kubernetes 集群。集群已就绪时可直接从 [6.3 Master 节点部署](#63-master-节点部署) 开始。
-
-以下参考方案通过 `k8s-deploy.sh` 使用 KubeKey 部署 K8S 集群（支持 x86_64 / arm64）。
-
-**前置条件**：
-
-- 系统：openEuler2403sp3（或兼容发行版）
-- 已安装 RPM 包（`k8s-deploy.sh` 位于 `/opt/e2b-infra/`）
-- 可访问外网（下载 KubeKey、CNI 插件）
-- 多节点时需在配置文件中配置节点 SSH 密码
-
-**步骤一：生成集群配置**（`prep`：安装依赖、下载 kk/CNI、生成配置）
+在运行 KASandbox 部署脚本前，确认当前 kubectl 上下文和集群状态：
 
 ```bash
-./k8s-deploy.sh prep
+kubectl config current-context
+kubectl cluster-info
+kubectl get nodes -o wide
+kubectl get pods -n kube-system -o wide
 ```
 
-`prep` 会自动：
-
-- 安装系统依赖（conntrack, socat, ipvsadm, ipset, curl, tar）
-- 下载 KubeKey（默认 v3.1.10，可用 `KUBEKEY_VERSION` 指定）
-- 下载 CNI 插件（默认 v1.6.2，可用 `CNI_PLUGINS_VERSION` 指定）
-- 生成集群配置文件 `config-k8s-arm64.yaml`（自动填充本机 IP）
-
-多节点时可通过环境变量指定 IP 和 SSH 密码：
-
-```bash
-HOST_IP=10.0.0.5 NODE_PASSWORD=secret ./k8s-deploy.sh prep
-```
-
-**步骤二：编辑配置文件**
-
-编辑生成的 `config-k8s-arm64.yaml`，按需修改节点列表、SSH 密码、K8S 版本等。
-
-**步骤三：创建集群**（`create`：创建集群、验证状态、部署 ingress-nginx、配置域名）
-
-```bash
-./k8s-deploy.sh create
-```
-
-或使用 `all` 一步完成（需通过 `CONFIG_FILE` 指定已编辑的配置）：
-
-```bash
-CONFIG_FILE=config-k8s-arm64.yaml ./k8s-deploy.sh all
-```
-
-**可用的子命令**：
-
-| 命令 | 说明 |
-|------|------|
-| `prep` | 安装依赖、下载 kk/CNI、生成集群配置 |
-| `create` | 根据配置创建集群、验证状态、部署 ingress-nginx、配置域名 |
-| `all` | prep + create（需通过 `CONFIG_FILE` 指定已编辑配置） |
-| `configure-domain` | 单独配置 `*.e2b.app` 域名访问（见 [6.5 配置域名访问](#65-配置域名访问)） |
-| `cri-multiplex` | 部署 cri-multiplex（见 [6.7 可选组件：cri-multiplex](#67-可选组件cri-multiplex)） |
-| `buildkit` | 安装并启用 buildkit |
-| `download-cni` | 单独下载并安装 CNI 插件到 `/opt/cni/bin` |
-
-**常用环境变量**：
-
-| 变量 | 说明 | 默认值 |
-|------|------|--------|
-| `KUBEKEY_VERSION` | KubeKey 版本 | v3.1.10 |
-| `K8S_VERSION` | K8S 版本 | v1.32.5 |
-| `CNI_PLUGINS_VERSION` | CNI 插件版本 | v1.6.2 |
-| `CLUSTER_NAME` | 集群名 | k8s |
-| `CONFIG_FILE` | 配置文件路径（create/all 使用） | - |
-| `HOST_IP` | 本机 IP | 自动探测 |
-| `NODE_PASSWORD` | 节点 SSH 密码（必须提供） | - |
-
-**验证集群**：
-
-```bash
-kubectl get nodes
-kubectl get pods -A
-```
+确认目标节点为 `Ready`，集群网络与 DNS 组件正常运行。若未满足上述条件，请先按所用 Kubernetes 发行版的文档自行完成安装或修复，再继续 [6.3 Master 节点部署](#63-master-节点部署)。
 
 ### 6.3 Master 节点部署
 
-依次执行组件下载、安装与启动三步。
+在已有集群上依次执行 KASandbox 组件下载、安装与启动三步。
 
 **步骤一：组件下载**
 
@@ -980,43 +1124,75 @@ kubectl get pods -A
 - Harbor 根据 `HARBOR_PROTOCOL` 配置协议（默认 both）
 - HTTPS 启用时配置 containerd 证书和仓库
 - Kubelet 重启应用大页配置
-- 节点标签设置（如 `sandbox=true`；`ORCHESTRATOR_TYPE=systemd` 时跳过 sandbox/build 标签，节点池改走静态清单；`ENABLE_POSTGRES=false` 时不打 postgres 标签）
+- 为 API 和内置 PostgreSQL 设置节点调度标签（`ENABLE_POSTGRES=false` 时不打 postgres 标签）；orchestrator 节点通过静态清单发现
 - K8S Deployment 部署
-- `ORCHESTRATOR_TYPE=systemd` 时：不渲染 template-manager DaemonSet，改为安装并启动 `e2b-orchestrator.service`（见 [4.7 Orchestrator 承载方式](#47-orchestrator-承载方式可选)）
+- 安装并启动宿主机 `e2b-orchestrator.service`（见 [4.7 Orchestrator 承载方式](#47-orchestrator-承载方式可选)）
 
 ### 6.4 Worker 节点部署
 
 **前置条件确认**
 
-Worker 部署依赖 Master 节点生成的安装包与证书，执行前请确认以下产物已就绪。脚本启动时会自动执行预检（`preflight_check`），任一缺失即报错退出：
+在 Master 执行 `deploy-worker.sh`。目标节点须由用户预先加入 Kubernetes 集群并处于 `Ready` 状态，具备 containerd、kubelet、crictl 和可用的 RPM 软件源；脚本负责部署已有节点上的 orchestrator 与 cri-multiplex，不负责节点入群。worker 上的 `curl`、`jq` 用于部署后健康与 CRI 校验（`verify_worker`），脚本会在安装依赖阶段通过 dnf/yum 自动安装。Master 需具备 kubectl 集群管理权限以及 root SSH 访问权限。worker 无需管理员 kubeconfig。
+
+部署行为通过命令行参数控制，不读取旧的部署环境变量；Master `.env` 仅提供存储、Harbor、Redis 等服务运行配置。执行 `bash ./deploy-worker.sh --help` 查看全部选项。执行前请确认以下安装包、证书和工具已就绪；脚本启动时会自动执行预检（`preflight_check`），任一缺失即报错退出：
 
 | 项目 | 默认路径 | 说明 |
 |------|----------|------|
-| 安装包与 firecracker | `/home/e2b`（`E2B_INFRA_SRC` 可覆盖） | 待分发的 `KASandbox-*.rpm`、`e2b-infra-*.rpm` 与 `firecracker` 二进制。远端会先 `rpm -ivh /home/e2b/*.rpm --force` 装齐两个包，再执行 `build.sh --install-client` 与 `init-client.sh`，因此两个 RPM 缺一不可 |
-| containerd 证书 | `/etc/containerd/certs.d/<SERVER_IP>:30443` | containerd 拉取 Harbor 私有仓库所需，由 [6.3 Master 节点部署](#63-master-节点部署) 步骤三生成 |
-| Harbor 证书 | `/etc/harbor/certs/harbor.crt` | Harbor SSL 证书，由 [6.3 Master 节点部署](#63-master-节点部署) 步骤三生成 |
-| E2B API Token | `/root/.e2b/config.json` | E2B API 访问令牌，由 [6.3 Master 节点部署](#63-master-节点部署) 步骤三生成 |
-| SSH 私钥 | `~/.ssh/id_rsa` | 免密登录目标节点（不存在时脚本自动生成） |
-| 本地工具 | `kubectl` / `ssh` / `scp` | 本地环境依赖 |
+| Master 运行配置 | `/opt/e2b-infra/.env`（`--env-file` 可覆盖） | 必须配置 `SERVER_IP`；继承存储、Harbor、Mooncake、组件开关等设置 |
+| 安装包 | `/home/e2b`（`--infra-src` 可覆盖） | 仅保留一个 `KASandbox` RPM 与一个 `e2b-infra` RPM（或 android 变体）；可同时放入依赖 RPM。两种运行栈变体不能同时提供，整批节点须匹配安装包架构 |
+| containerd 仓库证书 | `/etc/containerd/certs.d/<HARBOR_HOST>` | `--cert-src` 可覆盖；默认 Harbor 地址为 `<SERVER_IP>:30443` |
+| Harbor CA | `/etc/harbor/certs/harbor.crt` | `--harbor-cert` 可覆盖 |
+| E2B API Token | `/root/.e2b/config.json` | `--api-token` 可覆盖 |
+| 本地工具 | `kubectl`、`ssh`、`scp`、`rpm`、`timeout`、`jq` | 同步 Local 模板时另需 `rsync` |
 
 ```bash
-# 单节点部署
-./deploy-worker.sh worker1
+# 不指定 CNI 参数：worker 沿用 Master .env 的 CNI 设置（.env 未设置则默认不启用）
+bash ./deploy-worker.sh worker1
+bash ./deploy-worker.sh --parallel worker1 worker2
 
-# 多节点部署
-./deploy-worker.sh worker1 worker2 worker3
+# 单节点显式启用 CNI；默认保留 kubelet 当前 endpoint
+bash ./deploy-worker.sh --cni-subnet 10.240.4.0/22 worker1
 
-# 并行部署
-./deploy-worker.sh --parallel worker1 worker2 worker3
+# 同时将 kubelet 接入 cri-multiplex
+bash ./deploy-worker.sh --switch-kubelet --cni-subnet 10.240.4.0/22 worker1
+
+# 多节点并行部署
+bash ./deploy-worker.sh --parallel \
+  --cni-subnets 'worker1=10.240.4.0/22,worker2=10.240.8.0/22' worker1 worker2
+
+# 节点已手工配置 CNI（见 6.7）：已有配置保留；配置目录为空则回落默认子网并告警
+bash ./deploy-worker.sh --cni-enabled true worker1
 ```
 
-Worker 节点部署内容：
+脚本会检查 Master `.env` 的 `ORCHESTRATOR_STATIC_NODES`，目标节点缺失时输出告警，仍允许完成节点安装。请将新节点以 `nodeName=InternalIP` 加入 Master 清单（保留已有节点），并确认 key 与该节点实际 `NODE_ID` 一致，然后执行 `./build.sh --deploy` 更新 API 配置。只启动 worker 上的服务不会让 API 自动发现新节点；详见 [4.7 Orchestrator 承载方式](#47-orchestrator-承载方式可选)。
 
-- 分发两个 RPM 安装包与 firecracker
-- 复制 containerd/Harbor 证书
-- 复制 E2B API Token
-- 远程执行安装和初始化
-- 设置节点标签
+`--cni-subnet` 和 `--cni-subnets` 均为可选参数，两者互斥。未通过命令行指定任何 CNI 选项时，worker 沿用 Master `.env` 的 `CRI_MULTIPLEX_CNI_ENABLED` / `E2B_CNI_SUBNET`；`.env` 未设置时 worker 默认不启用 cri-multiplex CNI（不安装 CNI 插件、不生成配置，已有配置保留但不启用）。需要 CNI 时，单节点使用 `--cni-subnet` 或映射，多节点使用 `--cni-subnets` 为所有目标节点指定不同子网。显式提供参数后，脚本检查映射完整性、CIDR 格式、节点子网之间及与 E2B 原生网段的重叠，错误时仍会报错。映射仅用于首次生成配置，已有配置保留；更改已有节点子网须手动迁移，见 [6.7](#67-可选组件cri-multiplex)。Pod/Service CIDR 与宿主网段仍需按实际集群规划。
+
+已在节点上手工配置 CNI（见 [6.7](#67-可选组件cri-multiplex)）时，使用 `--cni-enabled true` 启用而不指定子网：已有 conflist 原样保留（不生成、不改写），仅安装/校验 CNI 插件并以 `-cni-enabled=true` 启动 cri-multiplex；若节点 CNI 配置目录为空，脚本会回落生成默认子网 `10.240.0.0/22` 并输出告警，多节点请改用 `--cni-subnets` 为各节点显式规划互不重叠的子网。`--cni-enabled false` 可强制禁用（不可与子网参数同时使用）。
+
+部署按以下顺序执行：
+
+1. Master 校验包和配置、解析 Redis Endpoints，并创建 RuntimeClass。
+2. 使用节点独立暂存目录传输 RPM、当前部署脚本、证书和专用配置。`SERVER_IP` 保留控制面地址，`NODE_ID` 使用 Kubernetes 节点名，`NODE_LOCAL_IP` 与 Mooncake 本机地址使用节点 InternalIP。
+3. worker 备份原 `.env`，安装 RPM，再写入当前脚本和专用配置，防止 RPM 覆盖它们；android 变体自动桥接运行栈目录。缺少必需二进制、内核或 OC 动态库时报错退出。
+4. 执行一次初始化，保留已挂载的 snapshot-cache/hugepages；systemd 模式安装并重启 OC，确保升级生效。启用 CNI（`.env` 中启用、显式指定子网或 `--cni-enabled true`）时安装插件并生成缺失配置，已有配置保留；未启用时跳过 CNI，随后启动 cri-multiplex。
+5. 按需切换 kubelet endpoint，随后检查 OC `/health`、cri-multiplex CRI 接口及节点 Ready；任一步失败，该节点计为失败。
+
+`--ready-timeout` 控制单项就绪等待，默认 180 秒。K8S worker 仅支持宿主机 systemd 承载 OC，旧的 `ORCHESTRATOR_TYPE=k8s` 配置会被拒绝；worker 脚本不会创建整套控制面或构建 OC 镜像。
+
+**Local 存储与沙箱验收**
+
+Local 模板数据需在目标 worker 可访问。可以预先挂载共享目录，也可以明确指定 Master 上的模板和构建缓存目录进行一次同步：
+
+```bash
+# 以实际存储配置为准；默认目录通常为 /tmp/templates、/tmp/build-cache
+# 同步在 worker 安装依赖之后、沙箱冒烟检查之前执行，不删除远端文件。
+bash ./deploy-worker.sh --cni-subnet 10.240.4.0/22 \
+  --local-storage-dirs '/tmp/templates,/tmp/build-cache' \
+  --smoke-pod-config /root/e2b-pod.json worker1
+```
+
+`--smoke-pod-config` 指定可用于 `crictl runp --runtime e2b` 的 PodSandbox JSON，须包含实际模板、build ID 等注解。脚本为每个 worker 生成独立 UID，创建沙箱、检查 Ready，再停止并删除；检查失败时也执行清理。未提供该文件时只检查服务和节点就绪，并明确提示未执行沙箱创建测试。Local 同步是部署时的数据副本，之后新构建的模板仍需再次同步或使用共享存储。
 
 ### 6.5 配置域名访问
 
@@ -1110,7 +1286,7 @@ kubectl rollout restart deployment coredns -n kube-system
 
 ### 6.6 验证
 
-验证 K8S 是否部署成功，检查以下组件是否正常运行。
+验证 KASandbox 在已有 K8S 集群中是否部署成功，检查以下组件是否正常运行。
 
 **核心组件（必须正常运行，位于 `e2b` 命名空间）**
 
@@ -1126,9 +1302,8 @@ kubectl get pods -n e2b -o wide
 | `redis-*` | 缓存 / 会话存储；`ENABLE_REDIS=false` 时不部署，见 [4.6 组件开关（可选）](#46-组件开关可选) |
 | `api-*` | API 服务（端口 3000），运行在控制节点池 |
 | `edge-*` | 客户端代理（端口 3002），运行在控制节点池；`ENABLE_EDGE=false` 时不部署 |
-| `template-manager-*` | 模板构建（gRPC 5008），DaemonSet，运行在构建节点池（`.env` 中 `BUILD_NODE_POOL` 指定的节点池）；`ORCHESTRATOR_TYPE=systemd` 时不渲染 |
 
-> `ORCHESTRATOR_TYPE=systemd` 时 template-manager/orchestrator 由节点 systemd 承载，验证命令：`systemctl status e2b-orchestrator`、`journalctl -u e2b-orchestrator -f`（见 [4.7 Orchestrator 承载方式（可选）](#47-orchestrator-承载方式可选)）。
+> Template Manager / Orchestrator 由每个沙箱节点上的 systemd 承载，验证命令：`systemctl status e2b-orchestrator`、`journalctl -u e2b-orchestrator -f`（见 [4.7 Orchestrator 承载方式（可选）](#47-orchestrator-承载方式可选)）。
 
 
 **可选组件（按需启用/部署）**
@@ -1152,21 +1327,26 @@ Kubelet ──Unix socket──▶ cri-multiplex
 
 **前置条件**：K8S 集群已就绪、kubelet 通过 kubeadm 初始化、containerd 运行中、orchestrator 可达（默认 `localhost:5008`）、二进制已随 RPM 安装至 `/opt/e2b-infra/bin/cri-multiplex`。
 
-**部署流程**（拆分为两步，每个节点依次执行）：
+**部署流程**（拆分为三步，每个节点依次执行）：
 
-**步骤一：部署 cri-multiplex 服务**（检查二进制、创建 systemd 服务、创建 RuntimeClass）：
+**步骤一：安装 CNI 插件并规划子网**：执行 `./k8s-deploy.sh download-cni`（已通过 `prep` 安装则可跳过），按节点规划不重叠的子网及跨节点路由。部署时会自动生成缺失的 CNI 配置，无需手动创建配置文件。
+
+**步骤二：部署 cri-multiplex 服务**（检查二进制、创建 systemd 服务、创建 RuntimeClass）：
 
 ```bash
 ./k8s-deploy.sh cri-multiplex
+# 多节点时为每个节点指定各自的子网，例如：
+# E2B_CNI_SUBNET=10.240.4.0/22 ./k8s-deploy.sh cri-multiplex
 ```
 
 | 步骤 | 操作 |
 |------|------|
-| 1 | 检查二进制 `/opt/e2b-infra/bin/cri-multiplex`，不存在则跳过 |
-| 2 | 创建 systemd 服务：开机自启 + 崩溃自动重启，等待 `/run/cri-multiplex.sock` 就绪 |
-| 3 | 创建 RuntimeClass：`android`、`e2b`，Pod 通过 `runtimeClassName` 选择后端 |
+| 1 | 检查二进制 `/opt/e2b-infra/bin/cri-multiplex` 与 CNI 插件，缺少则报错 |
+| 2 | 缺少 CNI 配置时原子生成 `e2b-bridge.conflist`（临时文件写入后 `mv`，中断不会留下半截文件）；默认 `10.240.0.0/22`，可通过 `E2B_CNI_SUBNET` 指定。未指定子网时输出告警：多节点逐机部署须各节点显式指定互不重叠的子网。已有非空 `.conflist` / `.conf` / `.json` 配置保留；空文件视为写入中断残留，报错要求删除后重跑 |
+| 3 | 创建 systemd 服务：开机自启 + 崩溃自动重启，等待 `/run/cri-multiplex.sock` 就绪 |
+| 4 | 创建 RuntimeClass：`android`、`e2b`、`cube`，Pod 通过 `runtimeClassName` 选择后端 |
 
-**步骤二：切换 kubelet endpoint**（把 kubelet 从 `containerd.sock` 切到 `cri-multiplex.sock` 并重启，使调度走 cri-multiplex）：
+**步骤三：切换 kubelet endpoint**（确认服务及 socket 就绪后，把 kubelet 从 `containerd.sock` 切到 `cri-multiplex.sock` 并重启，使调度走 cri-multiplex）：
 
 ```bash
 ./k8s-deploy.sh kubelet-endpoint
@@ -1182,15 +1362,24 @@ Kubelet ──Unix socket──▶ cri-multiplex
 > 1. kubelet 启动方式不同，配置位置/参数形式可能不同——kubeadm 初始化的一般是 `/var/lib/kubelet/kubeadm-flags.env`（默认路径）；若是自定义 systemd unit 或其它方式启动，runtime-endpoint 可能写在启动参数或独立配置文件中。脚本默认处理 kubeadm 方式，其它场景需按实际启动方式调整，也可用 `KUBELET_FLAGS_FILE` 指定配置文件路径。
 > 2. `cri-multiplex` 只负责部署服务，不切换 endpoint；`kubelet-endpoint` 幂等，若已指向 `cri-multiplex.sock` 则跳过修改。两者配合使用即为完整的 cri-multiplex 接入。也可通过 SSH 将 `kubelet-endpoint` 单独分发给其它节点执行。
 
-**CNI 网络配置（bridge）**
+**CNI 网络配置（bridge，自动生成）**
 
-cri-multiplex 的 systemd 单元已内置 `-cni-enabled`，沙箱 Pod 网络由 CNI 插件链配置，与集群 CNI（calico 等）相互独立：
+单独运行 `k8s-deploy.sh cri-multiplex` 时默认启用 `-cni-enabled=true`；`deploy-worker.sh` 默认沿用 Master `.env` 的 CNI 设置（`.env` 未设置则 worker 不启用），显式指定 CNI 子网参数或 `--cni-enabled true`（用于已手工配置 CNI 的节点）时启用。启用时沙箱 Pod 网络由 CNI 插件链配置，与集群 CNI（calico 等）相互独立：
 
 - 启动时从 `-cni-conf-dir` 加载**文件名排序第一个**的 CNI 配置（优先 `.conflist`，无则退化 `.conf`/`.json`）；配置仅在启动时加载一次，修改后须 `systemctl restart cri-multiplex` 生效。
-- 配置目录使用 e2b 专有路径 `/etc/cni/net-e2b.d`（systemd 单元内置），与集群 CNI 的 `/etc/cni/net.d`（calico 等）隔离，不会误用集群 CNI 插件链；`./k8s-deploy.sh cri-multiplex` 部署时自动生成默认配置 `e2b-bridge.conflist`（bridge + host-local，子网 `10.12.0.0/22`，可用环境变量 `E2B_CNI_SUBNET` 覆盖；文件已存在则跳过，不覆盖自定义配置）。
-- 沙箱创建时执行配置中的插件链，已验证的组合为 `bridge` + `host-local`（IPAM）；插件二进制通过 `./k8s-deploy.sh download-cni` 安装到 `/opt/cni/bin`（版本由 `CNI_PLUGINS_VERSION` 控制，默认 v1.6.2）。
+- 配置目录使用 e2b 专有路径 `/etc/cni/net-e2b.d`（systemd 单元内置），与集群 CNI 的 `/etc/cni/net.d`（calico 等）隔离。部署脚本仅在目录内没有 `.conflist` / `.conf` / `.json` 配置时创建目录并生成 `e2b-bridge.conflist`；自定义文件名的配置也会保留。
+- 沙箱创建时执行配置中的插件链，已验证的组合为 `bridge` + `host-local`（IPAM）；插件二进制通过 `./k8s-deploy.sh download-cni` 安装到 `/opt/cni/bin`（版本由 `CNI_PLUGINS_VERSION` 控制，默认 v1.9.1）。
 
-默认生成的 `/etc/cni/net-e2b.d/e2b-bridge.conflist` 内容如下（多节点时按下文修改各节点子网）：
+在每个节点上，以 root 身份执行；默认子网为 `10.240.0.0/22`，下面以另一节点的子网为例：
+
+```bash
+./k8s-deploy.sh download-cni
+E2B_CNI_SUBNET=10.240.4.0/22 ./k8s-deploy.sh cri-multiplex
+```
+
+默认生成的配置如下。脚本在生成前校验 IPv4 CIDR，并拒绝与 E2B 原生网络重叠的子网；原生网络默认占用 `10.11.0.0/16`（Host）和 `10.12.0.0/16`（VRT）。若 orchestrator 调整过 `SANDBOXES_HOST_NETWORK_CIDR` 或 `SANDBOXES_VRT_NETWORK_CIDR`，运行部署脚本时也须传入实际值。Pod/Service CIDR 和主机网段需按实际网络规划自行避让，多节点子网须互不重叠（见下文）。
+
+**升级已有节点**：旧版本生成的 `10.12.0.0/22` 配置会原样保留，升级脚本或设置 `E2B_CNI_SUBNET` 不会自动修正。迁移前先停止并删除使用旧 CNI 网络的沙箱，确认对应 netns/IPAM 分配已释放，再备份、编辑 conflist 的子网，并按实际情况调整旧 `e2b0` 网桥地址及跨节点路由，最后重启 cri-multiplex 并重新创建沙箱。不要在仍有沙箱使用该网桥时直接替换子网。
 
 ```json
 {
@@ -1206,7 +1395,7 @@ cri-multiplex 的 systemd 单元已内置 `-cni-enabled`，沙箱 Pod 网络由 
       "ipam": {
         "type": "host-local",
         "ranges": [
-          [ { "subnet": "10.12.0.0/22" } ]
+          [ { "subnet": "10.240.0.0/22" } ]
         ],
         "routes": [
           { "dst": "0.0.0.0/0" }
@@ -1224,25 +1413,25 @@ cri-multiplex 的 systemd 单元已内置 `-cni-enabled`，沙箱 Pod 网络由 
 | `isGateway` | 网桥配置子网网关 IP，作为沙箱默认网关 |
 | `ipMasq` | 沙箱出网流量 SNAT 为节点 IP（访问节点外网络必需） |
 | `hairpinMode` | 允许沙箱经网桥回环访问映射到自身的端口/服务 |
-| `ipam.ranges` | 沙箱 IP 池。**须与集群 Pod CIDR（KubeKey 默认 10.233.64.0/18）及主机网段错开**；host-local 为节点本地分配，多节点时各节点划分不重叠子段（见下文多节点配置） |
+| `ipam.ranges` | 沙箱 IP 池。**须与 E2B 原生网络（默认 `10.11.0.0/16`、`10.12.0.0/16`）、已有集群实际使用的 Pod CIDR、Service CIDR 及主机网段错开**；host-local 为节点本地分配，多节点时各节点划分不重叠子段（见下文多节点配置） |
 | `ipam.routes` | 注入沙箱网络命名空间的路由，默认路由指向网桥网关 |
 | `ipam.dataDir` | host-local 分配记录目录（按网络名分目录）；示例显式设为 e2b 专有路径，与集群 CNI 的默认 `/var/lib/cni/networks` 隔离 |
 
 **多节点配置**
 
-`bridge + host-local` 无跨节点协调机制：每个节点独立一份 conflist，**仅 `ipam.ranges` 子网不同**，节点间子网必须互不重叠。部署脚本默认每节点生成相同的 `10.12.0.0/22`，多节点部署时须在各节点部署前指定各自子网（如 `E2B_CNI_SUBNET=10.12.4.0/22 ./k8s-deploy.sh cri-multiplex`），或部署后编辑 conflist 并 `systemctl restart cri-multiplex`。以 3 节点（主机网段 192.168.1.0/24）为例：
+`bridge + host-local` 无跨节点协调机制：每个节点独立一份 conflist，**仅 `ipam.ranges` 子网不同**，节点间子网必须互不重叠。逐节点运行时通过 `E2B_CNI_SUBNET` 指定；使用 `deploy-worker.sh` 批量部署时通过 `--cni-subnets` 指定各节点映射（见 6.4）。以 3 节点（主机网段 192.168.1.0/24）为例：
 
 | 节点 | 节点 IP | e2b 子网（ranges） | 网桥网关 IP |
 |------|---------|--------------------|-------------|
-| node1 | 192.168.1.11 | `10.12.0.0/22` | 10.12.0.1 |
-| node2 | 192.168.1.12 | `10.12.4.0/22` | 10.12.4.1 |
-| node3 | 192.168.1.13 | `10.12.8.0/22` | 10.12.8.1 |
+| node1 | 192.168.1.11 | `10.240.0.0/22` | 10.240.0.1 |
+| node2 | 192.168.1.12 | `10.240.4.0/22` | 10.240.4.1 |
+| node3 | 192.168.1.13 | `10.240.8.0/22` | 10.240.8.1 |
 
 各节点 conflist 与上文单节点示例一致，仅替换 ranges（以 node2 为例）：
 
 ```json
         "ranges": [
-          [ { "subnet": "10.12.4.0/22" } ]
+          [ { "subnet": "10.240.4.0/22" } ]
         ],
 ```
 
@@ -1253,8 +1442,8 @@ cri-multiplex 的 systemd 单元已内置 `-cni-enabled`，沙箱 Pod 网络由 
 
 ```bash
 # node1 上（添加到 node2 / node3 子网的路由，网关为对端节点 IP）
-ip route add 10.12.4.0/22 via 192.168.1.12
-ip route add 10.12.8.0/22 via 192.168.1.13
+ip route add 10.240.4.0/22 via 192.168.1.12
+ip route add 10.240.8.0/22 via 192.168.1.13
 # node2 / node3 上同理，指向其余两个节点的子网
 ```
 
@@ -1277,7 +1466,7 @@ sysctl -w net.ipv4.ip_forward=1
 | CNI 子网可用 IP 数 | ≈ 2^(32-前缀) − 3（减网络地址、广播地址、网桥网关）；`/22` = 1021、`/20` = 4093、`/18` = 16381 | 创建报 CNI ADD `no IP addresses available` |
 | 节点 CPU / 内存 | 按沙箱模板规格实测 | 沙箱启动失败或节点资源告警 |
 
-按上文 `/22` 规划时 IP 容量（1021）先到达，即**单节点默认最多约 1021 个沙箱**；需更多时扩大子网即可（`/20` = 4093、`/18` = 16381），当子网容量超过 10000 后软件上限重新成为瓶颈。注意 `max-sandboxes-per-node` 走 LaunchDarkly feature flag，离线部署下固定为默认值，无环境变量可调——需超过 10000 时须修改源码 `packages/shared/pkg/feature-flags/flags.go` 中的 fallback 并重新编译。另外 `MAX_STARTING_INSTANCES_PER_NODE`（默认 30，环境变量可调）只限制**同时启动中**的沙箱并发数，不影响总容量。
+按上文示例 `/22` 规划时 IP 容量（1021）先到达，即**每节点最多约 1021 个沙箱**；需更多时扩大子网即可（`/20` = 4093、`/18` = 16381），当子网容量超过 10000 后软件上限重新成为瓶颈。注意 `max-sandboxes-per-node` 走 LaunchDarkly feature flag，离线部署下固定为默认值，无环境变量可调——需超过 10000 时须修改源码 `packages/shared/pkg/feature-flags/flags.go` 中的 fallback 并重新编译。另外 `MAX_STARTING_INSTANCES_PER_NODE`（默认 30，环境变量可调）只限制**同时启动中**的沙箱并发数，不影响总容量。
 
 已分配 IP 数量可查 host-local 记录：`ls /var/lib/e2b/cni/networks/e2b-bridge/ | wc -l`。
 
@@ -1291,7 +1480,7 @@ ls /var/lib/e2b/cni/networks/e2b-bridge/  # host-local 已分配 IP 记录
 journalctl -u cri-multiplex | grep -i cni # 配置加载与插件执行日志
 ```
 
-> **注意**：`/etc/cni/net-e2b.d` 下无任何 CNI 配置时 cri-multiplex 启动即失败（`NoConfigsFoundError`），沙箱无法创建；普通 Pod 的 containerd/calico 链路独立，不受影响。
+> **注意**：服务和 socket 就绪不代表 CNI 可用。master 中 E2B 初始化 CNI 失败只打印告警，创建 E2B 沙箱时报 `cni manager is not initialized`；Android 在创建时加载 CNI，缺失或无效配置会使创建失败。自定义配置须保证有效，修改后重启 cri-multiplex；Cube 的 TAP 网络由 Cubelet 管理，不依赖 E2B CNI。
 
 **验证**：
 
@@ -1388,28 +1577,11 @@ bash ./deploy.sh deploy-webhook
 - 已执行 `docker login` 或 containerd 已配置 Harbor 证书
 - 本地或镜像仓库中已有基础镜像（如 `ubuntu:22.04`）
 
-#### 7.1.1 方式一：脚本制作（推荐）
+如果已有安装好必要组件的镜像，可直接进入 [7.2 上传镜像到 Harbor](#72-上传镜像到-harbor)。需要自定义镜像时，请按以下手动流程准备。
 
-如果已有安装好必要组件的镜像，可跳过本步，直接进入 [7.2 上传镜像到 Harbor](#72-上传镜像到-harbor)。
+#### 7.1.1 方式一：手动制作
 
-沙箱镜像需包含以下组件：systemd、openssh-server、websocat、socat、curl 等。以下以 `ubuntu:22.04` 为例。
-
-```bash
-# 自动完成安装组件、导出、推送全流程
-./build.sh --make ubuntu:22.04
-```
-
-脚本内部流程：
-
-1. 保存原镜像的 ENTRYPOINT 和 CMD
-2. 启动临时容器，安装 systemd、openssh-server、websocat 等组件
-3. 导出容器并恢复原始 ENTRYPOINT/CMD
-4. 推送到 Harbor：`<HARBOR_URL>/e2b-orchestration/ubuntu:22.04`
-5. 验证并清理临时容器
-
-#### 7.1.2 方式二：手动制作
-
-手动流程与脚本一致（保存 ENTRYPOINT/CMD → 启动临时容器 → 安装组件 → websocat → 导出恢复 → 清理），仅安装命令因发行版而异。以下给出 Ubuntu 与 openEuler 两个示例。
+沙箱镜像需包含 systemd、openssh-server、websocat、socat、curl 等组件。请自行准备与镜像架构相符的 websocat 静态可执行文件（musl 版本）。以下给出 Ubuntu 与 openEuler 两个示例。
 
 **Ubuntu 示例**
 
@@ -1439,10 +1611,9 @@ docker exec temp-images bash -c " \
 
 ```bash
 # 4. 安装 websocat（用于 SSH 代理连接沙箱）
-docker exec temp-images bash -c ' \
-    wget -O /usr/local/bin/websocat https://github.com/vi/websocat/releases/latest/download/websocat.aarch64-unknown-linux-musl && \
-    chmod a+x /usr/local/bin/websocat && \
-    websocat --version'
+# websocat 需自行获取与镜像架构相符的静态可执行文件（musl 版本），此处假定其位于当前目录的 ./websocat
+docker cp ./websocat temp-images:/usr/local/bin/websocat
+docker exec temp-images bash -c 'chmod a+x /usr/local/bin/websocat && websocat --version'
 ```
 
 ```bash
@@ -1486,10 +1657,9 @@ docker exec temp-images bash -c " \
 
 ```bash
 # 4. 安装 websocat（用于 SSH 代理连接沙箱）
-docker exec temp-images bash -c ' \
-    wget -O /usr/local/bin/websocat https://github.com/vi/websocat/releases/latest/download/websocat.aarch64-unknown-linux-musl && \
-    chmod a+x /usr/local/bin/websocat && \
-    websocat --version'
+# websocat 需自行获取与镜像架构相符的静态可执行文件（musl 版本），此处假定其位于当前目录的 ./websocat
+docker cp ./websocat temp-images:/usr/local/bin/websocat
+docker exec temp-images bash -c 'chmod a+x /usr/local/bin/websocat && websocat --version'
 ```
 
 ```bash
@@ -1508,7 +1678,7 @@ docker rm -f temp-images
 
 > **提示**：除安装命令外，两示例其余步骤完全一致，仅替换基础镜像名与最终镜像标签即可。
 
-#### 7.1.3 方式三：直接使用测试镜像
+#### 7.1.2 方式二：直接使用测试镜像
 
 如果仅用于测试，可直接使用基础镜像跳过制作步骤。`--download` 阶段已拉取 `ubuntu:22.04`，可直接上传到 Harbor 使用：
 
@@ -1550,8 +1720,6 @@ docker push <SERVER_IP>:30443/e2b-orchestration/ubuntu:22.04-custom
 docker tag ubuntu:22.04-custom <SERVER_IP>:2900/e2b-orchestration/ubuntu:22.04-custom
 docker push <SERVER_IP>:2900/e2b-orchestration/ubuntu:22.04-custom
 ```
-
-> `--make` 脚本已自动完成登录和推送，无需手动执行。
 
 **验证镜像已上传**
 
@@ -1662,7 +1830,7 @@ Template.build(
 #### 8.1.1 前提条件
 
 - API 服务已启动（见 [5. 部署：Nomad 模式（单机）](#5-部署nomad-模式单机) / [6. 部署：K8S 模式（生产）](#6-部署k8s-模式生产)）
-- 已安装 Python SDK：`pip install e2b==2.20.0 e2b_code_interpreter==2.4.1`
+- 已安装 Python SDK：本仓 SDK 按 [4.4.5 源码安装](#445-python-sdk-源码安装) 操作；标准操作也可使用 `python -m pip install e2b==2.20.0`
 - 认证信息已写入 `/root/.e2b/config.json`（部署时自动生成，见 [8.4 认证信息](#84-认证信息)）
 
 #### 8.1.2 一键脚本
@@ -1706,7 +1874,8 @@ os.environ["E2B_DOMAIN"] = "e2b.app"
 # 2. 读取认证信息
 with open("/root/.e2b/config.json") as f:
     data = json.load(f)
-os.environ["E2B_ACCESS_TOKEN"] = data["accessToken"]
+if data.get("accessToken"):
+    os.environ["E2B_ACCESS_TOKEN"] = data["accessToken"]
 os.environ["E2B_API_KEY"] = data["teamApiKey"]
 
 # 3. 创建沙箱（模板名替换为实际已构建的别名，默认镜像构建产出 ubuntu-22-04-custom-1）
@@ -1721,7 +1890,7 @@ sbx.kill()
 
 通过 websocat 代理连接沙箱的 SSH 服务。
 
-**前提**：沙箱镜像包含 openssh-server 且镜像内已设置用户密码（[7.1.2 手动制作](#712-方式二手动制作) 示例已安装 openssh-server 与 passwd，构建镜像时可通过 `passwd <user>` 设置密码）；使用 [7.1.3 测试镜像](#713-方式三直接使用测试镜像) 的沙箱无法 SSH 连接。
+**前提**：沙箱镜像包含 openssh-server 且镜像内已设置用户密码（[7.1.1 手动制作](#711-方式一手动制作) 示例已安装 openssh-server 与 passwd，构建镜像时可通过 `passwd <user>` 设置密码）；使用 [7.1.2 测试镜像](#712-方式二直接使用测试镜像) 的沙箱无法 SSH 连接。
 
 ```bash
 # 设置沙箱 ID
@@ -1736,6 +1905,27 @@ ssh -o "ProxyCommand=websocat --binary -B 65536 ws://8081-${SANDBOX_ID}.e2b.app"
     -o "UserKnownHostsFile=/dev/null" \
     user@8081-${SANDBOX_ID}.e2b.app
 ```
+
+#### 8.1.5 SDK 常用接口
+
+以下为同步接口的常用形式，省略可选参数；`sbx` 为 `Sandbox.create()` 或 `Sandbox.connect()` 返回的对象。
+
+| 接口 | 返回值 | 说明 |
+|------|--------|------|
+| `Sandbox.create(template, timeout=..., request_timeout=...)` | `Sandbox` | 基于已构建的模板创建沙箱；`timeout` 为存活时间，`request_timeout` 为客户端请求超时，单位均为秒 |
+| `Sandbox.connect(sandbox_id)` | `Sandbox` | 连接已有沙箱；接收沙箱 ID |
+| `sbx.get_info()` | `SandboxInfo` | 查询沙箱及模板、存活时间等信息 |
+| `sbx.set_timeout(timeout)` | `None` | 从当前时间起重设沙箱剩余存活时间（秒） |
+| `sbx.commands.run(cmd)` | `CommandResult` | 前台执行命令，结果包含 `stdout`、`stderr` 和 `exit_code` |
+| `sbx.files.write(path, data)` | `WriteInfo` | 写入单个文件，`data` 可为文本或字节 |
+| `sbx.files.read(path)` | `str` | 读取文本；二进制读取使用 `format="bytes"`，返回 `bytearray` |
+| `sbx.files.list(path)` | `List[EntryInfo]` | 列出目录内容 |
+| `sbx.kill()` | `bool` | 销毁沙箱并释放资源 |
+
+异步调用使用 `AsyncSandbox`，对应的网络操作需要 `await`，例如
+`sbx = await AsyncSandbox.create(template)`、`await sbx.commands.run("whoami")` 和 `await sbx.kill()`。
+认证配置见 [8.3](#83-环境变量说明) 和 [8.4](#84-认证信息)，模板构建见 [7.3](#73-构建模板)，
+状态保存与回滚接口见 [8.5](#85-checkpoint-创建与恢复)。接口错误会抛出异常，示例程序应使用 `try/finally` 释放沙箱。
 
 ### 8.2 方式二：K8S 沙箱 Pod 创建
 
@@ -1801,7 +1991,7 @@ kubectl get pod -l batch-sandbox.sandbox.opensandbox.io/pod-index \
 | `E2B_API_URL` | E2B API 地址 | `http://<IP>:3000` |
 | `E2B_HTTP_SSL` | 是否启用 SSL | `false`（本地部署） |
 | `E2B_DOMAIN` | E2B 域名 | `e2b.app` |
-| `E2B_ACCESS_TOKEN` | 访问令牌 | 从 `/root/.e2b/config.json` 获取 |
+| `E2B_ACCESS_TOKEN` | 可选的访问令牌；部署仅提供 API Key 时不设置 | 从 `/root/.e2b/config.json` 获取非空的 `accessToken` |
 | `E2B_API_KEY` | 团队 API Key | 从 `/root/.e2b/config.json` 获取 |
 
 ### 8.4 认证信息
@@ -1814,6 +2004,185 @@ kubectl get pod -l batch-sandbox.sandbox.opensandbox.io/pod-index \
     "teamApiKey": "e2b_xxxxx"
 }
 ```
+
+部分 e2b-infra 版本只提供 `teamApiKey`，`accessToken` 为空或不存在；此时设置 `E2B_API_KEY` 即可，不要把空值或 `None` 写入 `os.environ`。
+
+### 8.5 Checkpoint 创建与恢复
+
+`sandbox.checkpoint` 用于保存运行中沙箱的内存、vCPU、设备和沙箱磁盘状态，并在**同一个沙箱内回滚**。创建期间虚机会短暂暂停，完成后继续运行；恢复会丢弃目标 checkpoint 之后的沙箱内部修改。
+
+#### 8.5.1 前置条件与请求链路
+
+- 按 [4.4.5](#445-python-sdk-源码安装) 安装本仓 SDK，并准备已构建的模板、API 地址和团队 API Key；
+  可先用 `hasattr(Sandbox, "checkpoint")` 和 `hasattr(AsyncSandbox, "checkpoint")` 检查当前 SDK 是否提供接口。
+- 宿主上的 e2b-infra orchestrator 及 Firecracker 需要支持 checkpoint / 原地恢复；只安装 SDK 不会给旧服务端增加该能力。
+- SDK 所在机器应能访问 API 服务，以及 `*.e2b.app` 对应的沙箱代理入口。K8S 模式见 [6.5 配置域名访问](#65-配置域名访问)；在远程机器运行 SDK 时，也要在该机器配置解析和访问路由。
+
+SDK 默认使用形如 `http://49984-<sandbox_id>.e2b.app` 的地址，实际域名以部署返回值为准。请求经代理到达宿主 orchestrator，由它执行 checkpoint，**沙箱内部不需要启动 checkpointd 进程**；沙箱内的 envd 仍用于命令执行和文件操作，默认端口为 49983。
+
+这里的 49984 是沙箱地址中的逻辑路由端口，不表示服务器对外监听 `SERVER_IP:49984`。SDK 自动携带路由头和沙箱流量令牌。`is_available()` 返回 `True` 只说明宿主 checkpoint 接口应答，完整功能还需通过创建、恢复和状态校验确认。
+
+#### 8.5.2 创建、恢复与清理示例
+
+激活源码 SDK 虚拟环境，将下面代码保存为 `checkpoint_example.py`，替换 `SERVER_IP` 和 `TEMPLATE` 后执行 `python checkpoint_example.py`。认证文件路径也可按实际部署修改。示例会创建沙箱，并在结束或异常时销毁它。
+
+```python
+import json
+import os
+from time import perf_counter
+
+from e2b import Sandbox
+
+SERVER_IP = "<SERVER_IP>"
+TEMPLATE = "ubuntu-22-04-custom-1"
+CONFIG_PATH = "/root/.e2b/config.json"
+
+os.environ["E2B_API_URL"] = f"http://{SERVER_IP}:3000"
+os.environ["E2B_HTTP_SSL"] = "false"
+os.environ["E2B_DOMAIN"] = "e2b.app"
+with open(CONFIG_PATH, encoding="utf-8") as f:
+    config = json.load(f)
+os.environ["E2B_API_KEY"] = config["teamApiKey"]
+if config.get("accessToken"):
+    os.environ["E2B_ACCESS_TOKEN"] = config["accessToken"]
+
+# timeout 是沙箱存活时间；request_timeout 是客户端请求超时，单位均为秒。
+sbx = Sandbox.create(TEMPLATE, timeout=3600, request_timeout=120)
+try:
+    sandbox_id = sbx.sandbox_id
+    print("sandbox_id:", sandbox_id)
+    if not sbx.checkpoint.is_available(request_timeout=10):
+        raise RuntimeError("checkpoint 接口未就绪，请检查服务端及代理")
+
+    # 1. 创建基线，供后续 checkpoint 建立增量链。
+    root = sbx.checkpoint.create(name="root", request_timeout=120)
+    print("root:", root.checkpoint_id, "mem_mode:", root.mem_mode)
+
+    # 2. 在 tmpfs 写入并保留 8 MiB 数据，同时准备文件标记。
+    # /dev/shm 需要有足够空间；此例用于功能校验，不用于精确测量脏页量。
+    payload = b"A" * (8 * 1024 * 1024)
+    sbx.files.write("/dev/shm/checkpoint-payload.bin", payload)
+    sbx.files.write("/tmp/checkpoint-state.txt", "snapshot-1")
+    sbx.commands.run("sync")
+
+    start = perf_counter()
+    target = sbx.checkpoint.create(name="snapshot-1", request_timeout=120)
+    print("create wall ms:", (perf_counter() - start) * 1000)
+    print("target:", target.checkpoint_id, "mem_mode:", target.mem_mode)
+
+    # 3. 修改状态，再回滚到 snapshot-1。restore 接收 ID，而不是名称。
+    sbx.files.write("/dev/shm/checkpoint-payload.bin", b"B" * len(payload))
+    sbx.files.write("/tmp/checkpoint-state.txt", "after-snapshot")
+    sbx.commands.run("sync")
+
+    start = perf_counter()
+    restored = sbx.checkpoint.restore(target.checkpoint_id, request_timeout=120)
+    print("restore wall ms:", (perf_counter() - start) * 1000)
+    if not restored:
+        raise RuntimeError("服务端未确认恢复成功")
+
+    # 4. 校验仍为原沙箱，且内存文件与文件标记均回到目标状态。
+    assert sbx.sandbox_id == sandbox_id
+    assert sbx.files.read("/tmp/checkpoint-state.txt") == "snapshot-1"
+    assert bytes(sbx.files.read("/dev/shm/checkpoint-payload.bin", format="bytes")) == payload
+    print("restore verified")
+
+    for item in sbx.checkpoint.list(request_timeout=30):
+        print(item.checkpoint_id, item.name, item.created_at, item.mem_mode)
+
+    # 5. 用 ID 删除 checkpoint；先删目标，再删基线。
+    if not sbx.checkpoint.delete(target.checkpoint_id, request_timeout=30):
+        raise RuntimeError("目标 checkpoint 删除未成功")
+    if not sbx.checkpoint.delete(root.checkpoint_id, request_timeout=30):
+        raise RuntimeError("基线 checkpoint 删除未成功")
+finally:
+    sbx.kill()
+```
+
+流程为：创建沙箱 → 创建 root → 写入 8 MiB 和文件标记 → 创建 snapshot-1 → 修改状态 → 恢复 snapshot-1 → 校验 → 删除 checkpoint → 销毁沙箱。
+
+`create wall ms` 和 `restore wall ms` 只包围各自的 SDK 调用，不包含前面的写入、`sync`、沙箱创建及后面的校验和删除；它们包含网络往返、代理、服务端处理及恢复接口的就绪等待，不能直接等同于 Firecracker 的底层快照或回滚耗时。写入 8 MiB 也不意味着实际脏页恰好为 8 MiB，guest 的文件服务和后台进程同样会修改内存。
+
+#### 8.5.3 API 与返回信息
+
+同步接口通过 `sbx.checkpoint` 调用：
+
+| 方法 | 返回值 | 说明 |
+|------|--------|------|
+| `create(name=None, request_timeout=None)` | `CheckpointInfo` | 保存当前状态，`name` 为可选标签 |
+| `restore(checkpoint_id, request_timeout=None)` | `bool` | 将当前沙箱回滚到指定 ID；失败也可能抛异常 |
+| `list(request_timeout=None)` | `List[CheckpointInfo]` | 列出当前沙箱可见的 checkpoint |
+| `delete(checkpoint_id, request_timeout=None)` | `bool` | 删除指定 ID；失败也可能抛异常 |
+| `is_available(request_timeout=None)` | `bool` | 检查宿主 checkpoint 接口是否应答 |
+| `is_running(request_timeout=None)` | `bool` | `is_available()` 的兼容名称 |
+
+`CheckpointInfo` 包含 `checkpoint_id`、可选的 `name`、`created_at` 和 `mem_mode`。当前 SDK 的 `create()` 不填充 `created_at`，可通过 `list()` 获取服务端返回的创建时间戳（秒）。`mem_mode` 的含义见 [8.5.5](#855-增量与生命周期)。
+
+健康检查收到 HTTP 502 时返回 `False`；请求超时会抛出 `httpx.TimeoutException`，认证错误或其他服务端错误也会抛异常，不会统一转成 `False`。
+
+#### 8.5.4 异步调用
+
+沿用上例的环境变量和认证配置，将沙箱操作部分改为 `AsyncSandbox`，checkpoint 方法需要 `await`：
+
+```python
+import asyncio
+from e2b import AsyncSandbox
+
+
+async def main():
+    sbx = await AsyncSandbox.create(
+        "ubuntu-22-04-custom-1", timeout=3600, request_timeout=120
+    )
+    try:
+        if not await sbx.checkpoint.is_available(request_timeout=10):
+            raise RuntimeError("checkpoint 接口未就绪")
+        await sbx.files.write("/tmp/checkpoint-async.txt", "before")
+        await sbx.commands.run("sync")
+        target = await sbx.checkpoint.create(name="async-demo", request_timeout=120)
+        await sbx.files.write("/tmp/checkpoint-async.txt", "after")
+        if not await sbx.checkpoint.restore(target.checkpoint_id, request_timeout=120):
+            raise RuntimeError("服务端未确认恢复成功")
+        assert await sbx.files.read("/tmp/checkpoint-async.txt") == "before"
+        for item in await sbx.checkpoint.list(request_timeout=30):
+            print(item.checkpoint_id, item.mem_mode)
+        if not await sbx.checkpoint.delete(target.checkpoint_id, request_timeout=30):
+            raise RuntimeError("checkpoint 删除未成功")
+    finally:
+        await sbx.kill()
+
+
+asyncio.run(main())
+```
+
+#### 8.5.5 增量与生命周期
+
+- `mem_mode="incremental"` 表示内存镜像按脏页保存；`"full"` 表示保存完整 guest 内存；`None` 表示服务端未上报该字段。它描述的是内存保存方式，不能据此推断磁盘保存方式。
+- 首个 checkpoint 通常需要完整基线，具体取决于服务端的根快照策略。后续 checkpoint 若持续为 `full`，应检查 Firecracker 脏页跟踪配置和服务端日志，也可能涉及基线或增量链重建；不能仅凭一个字段断定唯一原因。
+- checkpoint 属于当前沙箱，存储于宿主本地；销毁沙箱会清理其 checkpoint。不要把它用作跨节点迁移、宿主重启后的持久备份，也不要把 `checkpoint_id` 传给 `Sandbox.create()`。
+- 删除可能涉及增量链依赖处理，应以 `list()` 的可见结果为准，不应假设返回成功就立即释放所有关联磁盘空间。
+- 回滚前停止并发写入和并行的 checkpoint / restore，按应用需要刷新缓冲。外部数据库、对象存储、挂载的外部卷和远端服务不会随沙箱一起回滚；网络连接和客户端流可能需要重新建立。
+
+本仓同时提供另一套持久化快照 API，两者的 ID 和恢复方式不同：
+
+| 场景 | 保存接口 | 恢复方式 | 生命周期 |
+|------|----------|----------|----------|
+| 当前沙箱内回滚 | `sbx.checkpoint.create()` | `sbx.checkpoint.restore(checkpoint_id)`，沙箱 ID 保持不变 | 随当前沙箱清理 |
+| 保存为持久化快照，创建新沙箱 | `sbx.create_snapshot()` | `Sandbox.create(snapshot.snapshot_id)` | 成功持久化后可独立于源沙箱保留，需单独删除快照 |
+
+#### 8.5.6 超时与故障排查
+
+SDK 默认请求超时为 60 秒；可通过 `request_timeout=120` 覆盖某次请求，或在 `Sandbox.create(..., request_timeout=120)` 中设置返回对象的默认值。`request_timeout=0` 表示客户端不设超时，但代理和服务端仍可能设置独立超时。`Sandbox.create(timeout=3600)` 设置的是沙箱存活时间，不会把 checkpoint 请求超时改成一小时。
+
+| 现象 | 检查与处理 |
+|------|------------|
+| `Sandbox` 没有 `checkpoint` 属性 | 检查当前解释器和 `e2b.__file__`，按 4.4.5 在同一环境重新安装源码；确认后续安装其他包没有替换它 |
+| 健康检查超时、502 或域名无法解析 | 检查沙箱仍然存活、SDK 所在机器的域名解析、代理入口及 orchestrator；仅 API 端口 3000 可达不足以完成 checkpoint 调用 |
+| 健康检查成功，但 create / restore 失败 | 查看同一 sandbox ID 的宿主 orchestrator 和 Firecracker 日志，确认服务端能力、存储空间和快照链；健康检查不验证这些条件 |
+| restore 长时间不返回，日志出现 `rollback succeeded but the guest's envd never answered` | 说明底层回滚已经成功，后续 envd 就绪检查失败；分别检查 guest 是否运行、envd 状态、网络与代理可达性 |
+| 日志出现 `syncing took too long` | 结合前后的 envd 重试和超时日志判断；此信息可能来自等待 envd 的超时，不代表示例中的 shell `sync` 命令耗时过长 |
+| 已设置较长 `request_timeout`，仍然提前失败 | 检查服务端就绪等待和代理超时；客户端参数不能延长服务端内部截止时间 |
+
+恢复报错或客户端超时后，沙箱可能已经完成回滚，不能据此判断它还停留在调用前的状态。先保存日志并检查沙箱状态，避免自动反复 restore；区分底层回滚耗时与 envd 就绪等待，才能判断性能瓶颈所在。
 
 ---
 
@@ -2086,7 +2455,7 @@ curl --unix-socket /run/cri-multiplex.sock http://localhost/version
 **更新 Orchestrator（仅 systemd 承载模式，`ORCHESTRATOR_TYPE=systemd`）**
 
 ```bash
-# 推荐直接用新包升级（e2b-infra 提供 bin/orchestrator 与 bin/orchestrator.Dockerfile）
+# 推荐直接用新包升级（e2b-infra 提供 bin/orchestrator）
 rpm -Uvh e2b-infra-*.aarch64.rpm
 systemctl daemon-reload
 systemctl restart e2b-orchestrator.service
@@ -2106,8 +2475,11 @@ journalctl -u e2b-orchestrator.service -f              # 查看日志
 模板与沙箱镜像更新通过 Harbor + create_template.py 完成，不影响控制面组件：
 
 ```bash
-# 1. 制作并上传新沙箱镜像
-./build.sh --make ubuntu:22.04
+# 1. 按 7.1 手动准备新沙箱镜像，再按 7.2 上传 Harbor
+#    以下为 K8S 模式；Nomad 模式将端口改为 2900
+docker login <SERVER_IP>:30443 -u admin
+docker tag ubuntu:22.04-custom <SERVER_IP>:30443/e2b-orchestration/ubuntu:22.04-custom
+docker push <SERVER_IP>:30443/e2b-orchestration/ubuntu:22.04-custom
 
 # 2. 构建新模板（模板别名递增，不覆盖旧模板）
 python3 create_template.py --server-ip <SERVER_IP> --harbor-ip <SERVER_IP>
@@ -2283,7 +2655,6 @@ kubectl get svc ingress-nginx-controller -n ingress-nginx
 | 启动 | `./build.sh --start` | `./build.sh --k8s <node> --start` |
 | 停止 | `./build.sh --stop` | `./build.sh --stop` |
 | 部署 Worker | - | `./deploy-worker.sh worker1` |
-| 制作沙箱镜像 | `./build.sh --make <image>` | `./build.sh --make <image>` |
 | 上传镜像到 Harbor | `docker push <IP>:2900/...` | `docker push <IP>:30443/...` |
 | 构建模板 | `python3 create_template.py` | `python3 create_template.py` |
 | 创建沙箱（SDK） | `python3 create_sandbox.py --server-ip <IP>` | `python3 create_sandbox.py --server-ip <IP>` |
@@ -2348,6 +2719,12 @@ kubectl get svc ingress-nginx-controller -n ingress-nginx
 | `COMPRESS_TYPE` | 压缩算法（`lz4` / `zstd`，区分大小写） | `lz4` |
 | `COMPRESS_LEVEL` | 压缩档位（整数；仅 `zstd` 生效，必须显式设为 `1`–`4`） | `2`（`.env` 预置） |
 
+**大页内存**（见 [4.9 关闭大页内存（可选）](#49-关闭大页内存可选)）
+
+| 变量 | 说明 | 默认值 |
+|------|------|--------|
+| `E2B_USE_HUGE_PAGES` | 有效布尔值覆盖 Firecracker 版本判断；关闭时在 API 与构建进程均设置 `false`，旧模板需重建 | 空（按版本判断） |
+
 **组件开关**（见 [4.6 组件开关（可选）](#46-组件开关可选)）
 
 | 变量 | 说明 | 默认值 |
@@ -2361,7 +2738,7 @@ kubectl get svc ingress-nginx-controller -n ingress-nginx
 
 | 变量 | 说明 | 默认值 |
 |------|------|--------|
-| `ORCHESTRATOR_TYPE` | Orchestrator 承载方式（`systemd` / `k8s` / `nomad`），与 `DEPLOY_MODE` 组合受白名单约束 | 按部署模式：Nomad 模式为 `nomad`，K8S 模式为 `k8s` |
+| `ORCHESTRATOR_TYPE` | 宿主机 Orchestrator 的管理方式（`systemd` / `nomad` raw_exec）；K8S 仅支持 `systemd` | `.env` 预置 `systemd`；未设置时 K8S 为 `systemd`，Nomad 为 `nomad` |
 | `ORCHESTRATOR_STATIC_NODES` | systemd 模式静态发现清单，格式 `node1=ip1,node2=ip2` | 空（systemd 模式必填） |
 
 **Mooncake（仅 `STORAGE_PROVIDER=MooncakeBucket` 时需要）**
@@ -2370,7 +2747,7 @@ kubectl get svc ingress-nginx-controller -n ingress-nginx
 |------|------|--------|
 | `MOONCAKE_MASTER_ADDR` | 集群 Master 地址（固定节点） | 无（必填） |
 | `MOONCAKE_METADATA_SERVER` | 元数据服务地址（固定节点） | 无（必填） |
-| `MOONCAKE_LOCAL_HOSTNAME` | 本地节点 IP（自动获取，无需设置） | Nomad：`$${attr.unique.network.ip-address}`；K8S：`status.hostIP` |
+| `MOONCAKE_LOCAL_HOSTNAME` | 本地节点 IP（自动获取，可显式覆盖） | Nomad raw_exec：`$${attr.unique.network.ip-address}`；systemd：wrapper 解析本机 IP |
 | `MC_TCP_BIND_ADDRESS` | 本地绑定地址（自动获取，无需设置） | 同上 |
 | `MOONCAKE_LOCAL_BUFFER_SIZE` | 本地缓冲区大小 | `536870912`（512MB） |
 | `MOONCAKE_GLOBAL_SEGMENT_SIZE` | 全局段大小 | `0` |
@@ -2389,17 +2766,11 @@ kubectl get svc ingress-nginx-controller -n ingress-nginx
 | `MOONCAKE_UPLOAD_SIGNING_SECRET` | 上传 URL 的 HMAC 密钥（多副本共用同一入口时必填） | 空（进程内随机生成） |
 | `MOONCAKE_UPLOAD_MAX_BYTES` | 单次上传体积上限（字节） | `10737418240`（10GiB） |
 
-**K8S 集群（k8s-deploy.sh）**
+**已有 K8S 集群上的 KASandbox 组件配置**
 
 | 变量 | 说明 | 默认值 |
 |------|------|--------|
-| `KUBEKEY_VERSION` | KubeKey 版本 | `v3.1.10` |
-| `K8S_VERSION` | K8S 版本 | `v1.32.5` |
-| `CNI_PLUGINS_VERSION` | CNI 插件版本 | `v1.6.2` |
-| `CLUSTER_NAME` | 集群名 | `k8s` |
-| `CONFIG_FILE` | 集群配置文件路径（create/all） | - |
-| `HOST_IP` | 本机 IP | 自动探测 |
-| `NODE_PASSWORD` | 节点 SSH 密码（必须提供） | - |
+| `CNI_PLUGINS_VERSION` | cri-multiplex 沙箱使用的 CNI 插件版本（`k8s-deploy.sh download-cni`） | `v1.9.1` |
 | `KUBELET_FLAGS_FILE` | kubelet 配置文件路径（cri-multiplex 用） | `/var/lib/kubelet/kubeadm-flags.env` |
 | `ENABLE_WEBHOOK` | 是否启用 e2b-webhook | `false` |
 | `WEBHOOK_REQUIRE_API_POOL` | webhook Deployment 是否强制 `node-role.kubernetes.io/<API_NODE_POOL>` | `false` |
@@ -2443,6 +2814,7 @@ kubectl get svc ingress-nginx-controller -n ingress-nginx
 | cri-multiplex | `/run/cri-multiplex.sock` | K8S 可选 | CRI gRPC 多路复用器 socket |
 | e2b-webhook Service | `443 → 8443` | K8S 可选 | 准入控制器 Service |
 | envd | `49983`（沙箱内） | 通用 | 沙箱内守护进程，供 SDK 操作沙箱 |
+| Checkpoint API | `49984`（逻辑路由端口） | 通用 | 经沙箱域名代理，由宿主 orchestrator 应答；无需在 guest 内监听 |
 | Mooncake Master | `50055` | 可选 | 分布式内存语义层 Master（`MOONCAKE_MASTER_ADDR`） |
 | Mooncake Metadata | `8015` | 可选 | 元数据服务（`MOONCAKE_METADATA_SERVER`） |
 | dnsmasq | `5353` | 通用 | 本地 DNS（`DNS_PORT`） |
@@ -2457,7 +2829,7 @@ kubectl get svc ingress-nginx-controller -n ingress-nginx
 deploy/
 ├── .env                      # 环境变量配置（必须修改 SERVER_IP）
 ├── build.sh                  # 主部署脚本（安装/启动/停止/卸载/部署）
-├── k8s-deploy.sh             # K8S 集群部署脚本（KubeKey / cri-multiplex / 域名）
+├── k8s-deploy.sh             # 已有集群上的辅助配置（cri-multiplex / 域名等）
 ├── deploy-worker.sh          # K8S Worker 节点部署脚本
 ├── remote-worker-setup.sh    # Worker 远程初始化脚本（deploy-worker.sh 调用）
 ├── check-env.sh              # 部署前环境检查脚本
@@ -2469,8 +2841,6 @@ deploy/
 ├── e2b-orchestrator.service  # Orchestrator systemd unit（ORCHESTRATOR_TYPE=systemd 时安装）
 ├── orchestrator-run.sh       # Orchestrator systemd wrapper 脚本
 ├── common.sh                 # 公共函数（日志输出等）
-├── dockerfiles/              # 扩展 Dockerfile
-│   └── orchestrator-mooncake.Dockerfile  # Mooncake 版 orchestrator 镜像配方
 ├── dep/                      # 部署依赖资源
 │   ├── harbor.cnf            # Harbor SSL 证书配置模板
 │   ├── ingress-nginx.yaml    # Nginx Ingress Controller 离线部署清单
@@ -2491,7 +2861,7 @@ deploy/
 /opt/e2b-infra/
 ├── .env                      # 环境变量配置（必须修改 SERVER_IP）
 ├── build.sh                  # 主部署脚本
-├── k8s-deploy.sh             # K8S 集群部署脚本
+├── k8s-deploy.sh             # 已有集群上的辅助配置（cri-multiplex / 域名等）
 ├── deploy.sh                 # K8S 部署执行脚本
 ├── deploy-worker.sh          # Worker 节点部署脚本
 ├── deploy-e2b-plugin.sh      # E2B 插件部署脚本
@@ -2519,7 +2889,6 @@ deploy/
 ├── bin/                      # 二进制与 Dockerfile（根 build.sh 打包）
 │   ├── api.Dockerfile        # API 服务镜像构建文件
 │   ├── client-proxy.Dockerfile
-│   ├── orchestrator.Dockerfile
 │   ├── e2b-webhook.Dockerfile
 │   ├── db-migrator.Dockerfile
 │   ├── migrations/           # PostgreSQL 迁移 SQL 文件
@@ -2547,9 +2916,7 @@ deploy/
 │       ├── api.yaml          # API 服务 Deployment
 │       ├── edge.yaml         # Edge/Client-Proxy Deployment
 │       ├── postgres.yaml     # PostgreSQL Deployment
-│       ├── redis.yaml        # Redis Deployment
-│       ├── template-manager.yaml  # Template Manager DaemonSet
-│       └── rbac-orchestrator.yaml # Orchestrator RBAC
+│       └── redis.yaml        # Redis Deployment
 └── nomad/                    # Nomad 任务定义
     ├── api.hcl / edge.hcl / redis.hcl / template-manager.hcl
 ```

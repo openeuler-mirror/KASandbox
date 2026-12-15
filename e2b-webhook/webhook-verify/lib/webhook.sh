@@ -435,6 +435,7 @@ webhook_deploy_via_chart() (
         return 1
     fi
     if ! helm template e2b-api "${chart}" -f "${values}" \
+        --set apiEnabled=false \
         --show-only templates/e2b-webhook.yaml --set webhook.registerAdmission=false \
         --set-file "webhook.caBundle=${WV_TMP}/webhook-ca-bundle" > "${manifest}" 2>>"${log_file}"; then
         log_error "helm template 失败，日志: ${log_file}"
@@ -451,6 +452,7 @@ webhook_deploy_via_chart() (
         return 1
     fi
     if ! helm template e2b-api "${chart}" -f "${values}" \
+        --set apiEnabled=false \
         --show-only templates/e2b-webhook.yaml --set webhook.registerAdmission=true \
         --set-file "webhook.caBundle=${WV_TMP}/webhook-ca-bundle" > "${manifest}" 2>>"${log_file}"; then
         return 1

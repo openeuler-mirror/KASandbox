@@ -20,7 +20,6 @@ DEFAULT_DEPLOYMENT_FILES = (
     Path("/opt/e2b-infra/standard/nomad/template-manager.hcl"),
     Path("/opt/e2b-infra/dep/.env"),
     Path("/opt/e2b-infra/dep/template-manager.hcl"),
-    Path("/opt/e2b-infra/dep/template-manager.yaml"),
     Path("/opt/e2b-infra/rendered/template-manager.hcl"),
 )
 IMAGE_KEY_PATTERN = re.compile(

@@ -476,7 +476,6 @@ deploy-worker.sh worker1 worker2 ...
 | `--stop` | - | 停止服务 |
 | `--deploy <组件>` | nomad/consul/postgres/harbor/all | 单独部署指定组件 |
 | `--deploy-plugin` | [target] [template] [selector] [ns] | 部署 E2B 插件 |
-| `--make <target>` | 镜像名 | 制作并推送镜像 |
 | `--k8s [node]` | 节点名（可选） | 启用 K8S 模式 |
 | `-h / --help` | - | 显示帮助 |
 
@@ -511,9 +510,6 @@ deploy-worker.sh worker1 worker2 ...
 
 # 下载离线包
 ./build.sh --download
-
-# 制作镜像
-./build.sh --make api:latest
 
 # 部署 E2B 插件
 ./build.sh --deploy-plugin
@@ -590,27 +586,6 @@ GET /api/v2.0/health
 | x86_64 | swr.cn-north-4.myhuaweicloud.com/.../postgres:latest | postgres:latest |
 | arm64 | ...-linuxarm64 | 同上 + busybox:latest, ubuntu:24.04 |
 
-### 8.2 镜像制作流程（--make）
-
-```
-原始镜像 (如 api:latest)
-    │
-    ▼
-启动临时容器 (temp-images, --privileged, entrypoint=tail)
-    │
-    ▼
-安装系统组件 (systemd, openssh, socat, websocat...)
-    │
-    ▼
-导出容器 → 重新导入 (保留原始 ENTRYPOINT/CMD)
-    │
-    ▼
-推送到 Harbor (<IP>:<PORT>/e2b-orchestration/<image>)
-    │
-    ▼
-清理临时容器
-```
-
 ## 9. 网络配置
 
 ### 9.1 DNS 配置
@@ -642,6 +617,8 @@ kubectl get svc ingress-nginx-controller -n ingress-nginx -o jsonpath='{.spec.cl
 ```bash
 # HTTP 80 → 3002 重定向（本地访问）
 iptables -t nat -A OUTPUT -p tcp -d 127.0.0.1 --dport 80 -j REDIRECT --to-port 3002
+# HTTP 80 → 3002 重定向（外部访问本机）：只限定发往 SERVER_IP 的请求，不能劫持沙箱访问外网的 HTTP
+iptables -t nat -A PREROUTING -p tcp -d <SERVER_IP> --dport 80 -j REDIRECT --to-port 3002
 ```
 
 ### 9.3 端口映射

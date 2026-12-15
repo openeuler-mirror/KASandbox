@@ -228,6 +228,122 @@ func TestAdminPauseOrchestratorErrorRecordsFailed(t *testing.T) {
 	}
 }
 
+func TestAdminPauseRejectsSourceBuild(t *testing.T) {
+	client := &fakeSandboxServiceClient{}
+	e := newAdminOpsTestEngine(t, client)
+
+	op := adminOp("op-src")
+	op.BuildID = "build-a" // 沙箱源 build
+
+	if _, _, err := e.AdminPause(context.Background(), op, 0); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("code = %v, want FailedPrecondition", status.Code(err))
+	}
+	if client.pauseCalls != 0 {
+		t.Fatalf("pause calls = %d, want 0", client.pauseCalls)
+	}
+	rec := loadOp(t, e, "op-src")
+	if rec.State != OperationStateFailed {
+		t.Fatalf("op record = %+v, want Failed", rec)
+	}
+}
+
+// Failed 记录必须允许用修正后的预分配 build 重试；否则首次误传源 build 后，
+// 固定 operation_id 的调用方会被 operationReuseError 永久卡住。
+func TestAdminPauseRetryAfterSourceBuildRejected(t *testing.T) {
+	client := &fakeSandboxServiceClient{}
+	e := newAdminOpsTestEngine(t, client)
+
+	bad := adminOp("op-retry")
+	bad.BuildID = "build-a"
+	if _, _, err := e.AdminPause(context.Background(), bad, 0); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("first code = %v, want FailedPrecondition", status.Code(err))
+	}
+
+	good := bad
+	good.BuildID = "build-snap"
+	if _, _, err := e.AdminPause(context.Background(), good, 0); err != nil {
+		t.Fatalf("retry with preallocated build: %v", err)
+	}
+	if client.pauseCalls != 1 {
+		t.Fatalf("pause calls = %d, want 1", client.pauseCalls)
+	}
+	if client.lastPause.GetBuildId() != "build-snap" || client.lastPause.GetTemplateId() != "tmpl-snap" {
+		t.Fatalf("pause request = %+v", client.lastPause)
+	}
+	if rec := loadOp(t, e, "op-retry"); rec.State != OperationStateSucceeded {
+		t.Fatalf("op record = %+v, want Succeeded", rec)
+	}
+}
+
+func TestAdminCheckpointRetryAfterSourceBuildRejected(t *testing.T) {
+	client := &fakeSandboxServiceClient{}
+	e := newAdminOpsTestEngine(t, client)
+
+	bad := adminOp("op-ckpt-retry")
+	bad.TemplateID = ""
+	bad.BuildID = "build-a"
+	if _, _, _, err := e.AdminCheckpoint(context.Background(), bad, 0); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("first code = %v, want FailedPrecondition", status.Code(err))
+	}
+	if client.checkpointCalls != 0 {
+		t.Fatalf("checkpoint calls = %d, want 0", client.checkpointCalls)
+	}
+
+	good := bad
+	good.BuildID = "build-snap"
+	vmResumed, _, _, err := e.AdminCheckpoint(context.Background(), good, 0)
+	if err != nil {
+		t.Fatalf("retry with preallocated build: %v", err)
+	}
+	if !vmResumed {
+		t.Fatal("vmResumed should be true on retry")
+	}
+	if client.checkpointCalls != 1 || client.lastCheckpoint.GetBuildId() != "build-snap" {
+		t.Fatalf("checkpoint calls=%d request=%+v", client.checkpointCalls, client.lastCheckpoint)
+	}
+	if rec := loadOp(t, e, "op-ckpt-retry"); rec.State != OperationStateSucceeded {
+		t.Fatalf("op record = %+v, want Succeeded", rec)
+	}
+}
+
+func TestAdminPauseSucceededRecordReuseRejected(t *testing.T) {
+	tests := []struct {
+		name    string
+		reqID   string
+		recID   string
+		wantErr codes.Code
+	}{
+		{name: "recorded source build", reqID: "build-a", recID: "build-a", wantErr: codes.FailedPrecondition},
+		{name: "recorded empty build", reqID: "build-snap", recID: "", wantErr: codes.FailedPrecondition},
+		{name: "old op new build", reqID: "build-new", recID: "build-old", wantErr: codes.FailedPrecondition},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &fakeSandboxServiceClient{}
+			e := newAdminOpsTestEngine(t, client)
+
+			op := adminOp("op-old")
+			op.BuildID = tc.reqID
+			rec := op
+			rec.Action = "Pause"
+			rec.State = OperationStateSucceeded
+			rec.BuildID = tc.recID
+			rec.StartedAt = time.Now()
+			rec.FinishedAt = time.Now()
+			if err := e.persistOperation(rec); err != nil {
+				t.Fatal(err)
+			}
+
+			if _, _, err := e.AdminPause(context.Background(), op, 0); status.Code(err) != tc.wantErr {
+				t.Fatalf("code = %v, want %v", status.Code(err), tc.wantErr)
+			}
+			if client.pauseCalls != 0 {
+				t.Fatalf("pause calls = %d, want 0", client.pauseCalls)
+			}
+		})
+	}
+}
+
 func TestAdminCheckpointSuccess(t *testing.T) {
 	client := &fakeSandboxServiceClient{}
 	e := newAdminOpsTestEngine(t, client)

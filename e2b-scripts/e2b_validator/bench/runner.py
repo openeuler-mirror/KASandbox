@@ -82,6 +82,8 @@ def _bench_param_sets(cfg: dict, warmup: int) -> dict[str, list[dict]]:
             dict(
                 tiers=bench_config.scale_tiers(cfg),
                 rounds=int(cfg["scale"].get("rounds", 3)),
+                launch=str(cfg["scale"].get("launch", "burst")),
+                round_interval=float(cfg["scale"].get("round_interval", 0)),
                 warmup=warmup,
                 mem_threshold_pct=mem_threshold_pct,
                 breakdown=cfg.get("breakdown"),

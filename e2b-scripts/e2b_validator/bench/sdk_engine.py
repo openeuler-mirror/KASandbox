@@ -11,11 +11,18 @@ SDK `Sandbox.create(template, timeout=3600)`、ThreadPoolExecutor 每批 ≤600 
 - barrier 同步起跑（E2B_CREATE_BARRIER，默认开）：批内全部线程在 barrier 处等待，
   主线程放行后同一瞬间发出请求，wall 从放行瞬间起算，消除线程池 ramp-up 抖动；
   设为 0/false/off 可关闭。
+
+齐发方式（batch_create 的 burst=True，scale 默认使用）：请求内容取自 SDK 实际要发出的
+创建请求，先建好全部连接，再由一个线程连续写出，全部请求在约 1ms 内到达 API，
+不受线程调度与解释器锁影响。
 """
 
 from __future__ import annotations
 
+import json
 import os
+import selectors
+import socket
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -65,6 +72,166 @@ def _ensure_shared_api_client() -> None:
         pass
     _shared_api_client = client
     sandbox_api_module.get_api_client = lambda *args, **kwargs: client
+
+
+class _BurstCaptured(Exception):
+    """齐发取请求内容时用来中止 SDK 发送的内部异常。"""
+
+
+class _BurstSandbox:
+    """齐发创建出的沙箱句柄：只保留销毁所需的 sandbox_id 与 kill()。"""
+
+    def __init__(self, sandbox_id: str) -> None:
+        self.sandbox_id = sandbox_id
+
+    def kill(self) -> bool:
+        return Sandbox.kill(self.sandbox_id, **sdk_options())
+
+
+_burst_requests: dict[tuple[str, int], dict[str, Any] | None] = {}
+
+
+def _burst_request(template: str, timeout: int) -> dict[str, Any] | None:
+    """取 SDK 创建沙箱时要发出的 HTTP 请求（在发出前截住，不会真的创建），供齐发复用。
+
+    只支持明文 HTTP；取不到或 API 为 HTTPS 时返回 None，调用方退回线程方式。
+    """
+    key = (template, timeout)
+    if key in _burst_requests:
+        return _burst_requests[key]
+
+    client = _shared_api_client or _original_get_api_client(ConnectionConfig())
+    httpx_client = client.get_httpx_client()
+    captured: dict[str, Any] = {}
+
+    def _hook(request) -> None:
+        if request.method == "POST" and request.url.path.rstrip("/").endswith("/sandboxes"):
+            request.read()
+            captured.update(
+                scheme=request.url.scheme,
+                host=request.url.host,
+                port=request.url.port or 80,
+                target=request.url.raw_path,
+                headers=list(request.headers.raw),
+                body=request.content,
+            )
+            raise _BurstCaptured
+
+    patched = sandbox_api_module.get_api_client
+    sandbox_api_module.get_api_client = lambda *args, **kwargs: client
+    httpx_client.event_hooks["request"].append(_hook)
+    try:
+        # 正常情况下请求在钩子里被截住；万一真的建出了沙箱，立即销毁
+        Sandbox.create(template, timeout=timeout, **sdk_options()).kill()
+    except Exception:
+        pass
+    finally:
+        httpx_client.event_hooks["request"].remove(_hook)
+        sandbox_api_module.get_api_client = patched
+
+    request = None
+    if captured.get("scheme") == "http":
+        skip = {b"connection", b"accept-encoding", b"content-length", b"host"}
+        head = [
+            b"POST " + captured["target"] + b" HTTP/1.1",
+            f"Host: {captured['host']}:{captured['port']}".encode(),
+            b"Connection: close",
+            b"Accept-Encoding: identity",
+            f"Content-Length: {len(captured['body'])}".encode(),
+        ]
+        head += [name + b": " + value for name, value in captured["headers"] if name.lower() not in skip]
+        request = {
+            "address": (captured["host"], captured["port"]),
+            "raw": b"\r\n".join(head) + b"\r\n\r\n" + captured["body"],
+        }
+    _burst_requests[key] = request
+    return request
+
+
+def _burst_sandbox_id(response: bytes) -> str:
+    """从一条完整的 HTTP 响应里取 sandboxID；状态码非 2xx 或内容不合法时抛异常。"""
+    head, _, body = response.partition(b"\r\n\r\n")
+    status = head.split(b" ", 2)[1:2]
+    if b"transfer-encoding: chunked" in head.lower():
+        body = body[body.find(b"{") : body.rfind(b"}") + 1]
+    if not status or not status[0].startswith(b"2"):
+        raise RuntimeError(f"HTTP {status[0].decode(errors='replace') if status else '?'}: {body[:200]!r}")
+    return json.loads(body)["sandboxID"]
+
+
+def _burst_launch(request: dict[str, Any], count: int, batch_num: int) -> tuple[list[dict[str, Any]], float, float]:
+    """齐发一批创建请求，返回（各请求结果、起跑的 perf_counter、起跑的墙钟时刻）。
+
+    连接在计时前建好；起跑后由当前线程连续写出全部请求，再用一个选择器收响应，
+    单个请求的耗时为起跑到该响应收完。
+    """
+    socks = []
+    for _ in range(count):
+        sock = socket.create_connection(request["address"], timeout=60)
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        socks.append(sock)
+    time.sleep(0.2)  # 等服务端接受完全部连接
+
+    release_wall = time.time()
+    batch_start = time.perf_counter()
+    for sock in socks:
+        sock.sendall(request["raw"])
+
+    selector = selectors.DefaultSelector()
+    buffers: dict[socket.socket, bytes] = {}
+    task_ids = {sock: batch_num * 1000 + index for index, sock in enumerate(socks)}
+    for sock in socks:
+        sock.setblocking(False)
+        selector.register(sock, selectors.EVENT_READ)
+        buffers[sock] = b""
+
+    items: list[dict[str, Any]] = []
+    deadline = time.monotonic() + 600
+    while buffers and time.monotonic() < deadline:
+        for key, _ in selector.select(timeout=1):
+            sock = key.fileobj
+            try:
+                chunk = sock.recv(65536)
+            except BlockingIOError:
+                continue
+            except OSError:
+                chunk = b""
+            if chunk:
+                buffers[sock] += chunk
+                continue
+            # 请求带 Connection: close，服务端关闭连接即响应收完
+            elapsed = time.perf_counter() - batch_start
+            selector.unregister(sock)
+            response = buffers.pop(sock)
+            try:
+                sandbox_id = _burst_sandbox_id(response)
+                items.append({
+                    "ok": True,
+                    "task_id": task_ids[sock],
+                    "sandbox_id": sandbox_id,
+                    "create_time_s": elapsed,
+                    "request_wall": release_wall,
+                    "instance": _BurstSandbox(sandbox_id),
+                })
+            except Exception as exc:
+                items.append({
+                    "ok": False,
+                    "task_id": task_ids[sock],
+                    "error": f"{type(exc).__name__}: {exc}",
+                    "total_time_s": elapsed,
+                    "instance": None,
+                })
+    for sock in buffers:
+        items.append({
+            "ok": False,
+            "task_id": task_ids[sock],
+            "error": "TimeoutError: 等待响应超时",
+            "total_time_s": time.perf_counter() - batch_start,
+            "instance": None,
+        })
+    for sock in socks:
+        sock.close()
+    return items, batch_start, release_wall
 
 
 def percentile(sorted_values: list[float], pct: float) -> float | None:
@@ -152,8 +319,11 @@ def batch_create(
     target_num: int,
     *,
     concurrency: int,
+    burst: bool = False,
 ) -> dict[str, Any]:
     """分批并发创建 target_num 个沙箱，失败自动补充（与脚本 batch_create_sandboxes 一致）。
+
+    burst=True 时用齐发方式发起（见模块说明），取不到请求内容时退回线程方式。
 
     每批并发 min(BATCH_SIZE, concurrency, 剩余数)，批内失败数在下一批自动补充，
     最多 MAX_RETRY_ROUNDS 轮；默认 barrier 同步起跑（E2B_CREATE_BARRIER=0 关闭），
@@ -163,6 +333,9 @@ def batch_create(
     服务端创建耗时样本（server_ms = startedAt - 请求发出时刻，要求与 API 同机时钟）。
     """
     _ensure_shared_api_client()
+    burst_request = _burst_request(template, CREATE_TIMEOUT) if burst else None
+    if burst and burst_request is None:
+        ctx.note("齐发方式取不到 SDK 请求内容（API 非明文 HTTP 或请求未发出），本批改用线程方式发起")
 
     results: list[dict[str, Any]] = []
     instances: list[Any] = []
@@ -207,39 +380,49 @@ def batch_create(
                     pass
             return create_one(template, batch_num * 1000 + index)
 
-        with ThreadPoolExecutor(max_workers=current_batch) as executor:
-            futures = [executor.submit(_task, i) for i in range(current_batch)]
-            if barrier is not None:
-                try:
-                    barrier.wait(timeout=600)
-                except threading.BrokenBarrierError:
-                    pass
-            # wall 从 barrier 放行瞬间起算，消除线程池 ramp-up 抖动
-            batch_start = time.perf_counter()
-            release_wall = time.time()
-            for future in as_completed(futures):
-                item = future.result()
-                results.append(item)
-                batch_items.append(item)
-                if item["ok"]:
-                    batch_success += 1
-                    success_count += 1
-                    instances.append(item["instance"])
-                    create_times_ms.append(item["create_time_s"] * 1000)
-                    ctx.track(item["sandbox_id"])
-                    print(
-                        f"[成功] 任务 {item['task_id']:4d} | "
-                        f"启动耗时: {item['create_time_s']:.2f}s | "
-                        f"沙箱ID: {item['sandbox_id'][:8]}..."
-                    )
-                else:
-                    batch_failed += 1
-                    errors.append(item["error"])
-                    print(
-                        f"[失败] 任务 {item['task_id']:4d} | "
-                        f"耗时: {item['total_time_s']:.2f}s | "
-                        f"原因: {item['error'][:50]}"
-                    )
+        def _record(item: dict[str, Any]) -> None:
+            nonlocal batch_success, batch_failed, success_count
+            results.append(item)
+            batch_items.append(item)
+            if item["ok"]:
+                batch_success += 1
+                success_count += 1
+                instances.append(item["instance"])
+                create_times_ms.append(item["create_time_s"] * 1000)
+                ctx.track(item["sandbox_id"])
+                print(
+                    f"[成功] 任务 {item['task_id']:4d} | "
+                    f"启动耗时: {item['create_time_s']:.2f}s | "
+                    f"沙箱ID: {item['sandbox_id'][:8]}..."
+                )
+            else:
+                batch_failed += 1
+                errors.append(item["error"])
+                print(
+                    f"[失败] 任务 {item['task_id']:4d} | "
+                    f"耗时: {item['total_time_s']:.2f}s | "
+                    f"原因: {item['error'][:50]}"
+                )
+
+        if burst_request is not None:
+            prepare_start = time.perf_counter()
+            burst_items, batch_start, release_wall = _burst_launch(burst_request, current_batch, batch_num)
+            start_time += batch_start - prepare_start  # 建连接在起跑之前，不计入整批耗时
+            for item in burst_items:
+                _record(item)
+        else:
+            with ThreadPoolExecutor(max_workers=current_batch) as executor:
+                futures = [executor.submit(_task, i) for i in range(current_batch)]
+                if barrier is not None:
+                    try:
+                        barrier.wait(timeout=600)
+                    except threading.BrokenBarrierError:
+                        pass
+                # wall 从 barrier 放行瞬间起算，消除线程池 ramp-up 抖动
+                batch_start = time.perf_counter()
+                release_wall = time.time()
+                for future in as_completed(futures):
+                    _record(future.result())
 
         batch_duration = time.perf_counter() - batch_start
         for item in batch_items:

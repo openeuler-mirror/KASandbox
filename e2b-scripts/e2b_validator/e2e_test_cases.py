@@ -40,7 +40,7 @@ def build_cases(
 
     # Create sandbox: valid combinations, client boundaries, server error, and lifecycle.
     add("SB-001", Business.CREATE_SANDBOX, "指定模板创建共享沙箱", "验证 openclaw 模板可创建并返回真实 sandbox ID", {"template": template, "timeout": 3600, "context_key": "main"}, "创建成功且可执行命令", "create_sandbox", tags=("smoke", "cross-business"))
-    add("SB-002", Business.CREATE_SANDBOX, "metadata 与 envs 组合", "验证 metadata 和环境变量组合传递", {"template": template, "timeout": 120, "metadata": {"env": "test", "owner": "automation", "run_id": run_id}, "envs": {"APP_ENV": "test", "E2E_RUN_ID": run_id}}, "创建成功，环境变量可在沙箱内读取", "create_sandbox", tags=("pairwise",))
+    add("SB-002", Business.CREATE_SANDBOX, "metadata 与 envs 组合", "验证 metadata 和环境变量组合传递", {"template": template, "timeout": 3600, "metadata": {"env": "test", "owner": "automation", "run_id": run_id}, "envs": {"APP_ENV": "test", "E2E_RUN_ID": run_id}}, "创建成功，环境变量可在沙箱内读取", "create_sandbox", tags=("pairwise",))
     add("SB-003", Business.CREATE_SANDBOX, "secure 模式安全语义", "验证 secure 参数不仅透传，而且返回或访问链路暴露可观察的安全属性", {"template": template, "timeout": 120, "secure": True}, "创建成功，并能观察到 secure 属性或安全访问凭据", "create_sandbox", tags=("pairwise", "capability"))
     add("SB-004", Business.CREATE_SANDBOX, "最短生命周期 10 秒", "验证 timeout=10 的真实过期行为", {"template": template, "timeout": 10, "grace_seconds": 35}, "创建后短暂可用，随后在宽限期内不可连接", "sandbox_lifecycle", tags=("boundary", "lifecycle"))
     add("SB-005", Business.CREATE_SANDBOX, "timeout 为 0", "验证客户端拒绝非正 timeout", {"argv": ["create-sandbox", "--template", template, "--timeout", "0"]}, "请求在客户端边界被拒绝", "expect_cli_error", tags=("boundary", "expected-error"))

@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	runtimeapi "github.com/cri-multiplex/pkg/agentenv/runtime/v1"
+	"github.com/cri-multiplex/pkg/engine"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	runtime "k8s.io/cri-api/pkg/apis/runtime/v1"
@@ -125,6 +126,79 @@ func TestRuntimeManagedContainerPortDoesNotCreateHostPort(t *testing.T) {
 	}
 }
 
+func TestRunPodSandboxResumesDirectSandboxWithNewNetwork(t *testing.T) {
+	t.Run("success", func(t *testing.T) { testDirectSandboxResume(t, false) })
+	t.Run("response-lost", func(t *testing.T) { testDirectSandboxResume(t, true) })
+}
+
+func testDirectSandboxResume(t *testing.T, loseResponse bool) {
+	t.Helper()
+	ctx := context.Background()
+	e, lifecycle, admin, _ := newRuntimeNetworkTestEngine(t)
+	req := criRunRequest(map[string]string{annTemplate: "template"})
+	first, err := e.RunPodSandbox(ctx, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := first.GetPodSandboxId()
+	record, _ := e.getPod(id)
+	info := &runtimeapi.SandboxInfo{NativeSandboxId: record.NativeSandboxID, Phase: runtimeapi.SandboxPhase_RUNNING}
+	lifecycle.get = func(context.Context, *runtimeapi.SandboxGetRequest) (*runtimeapi.SandboxInfo, error) {
+		return info, nil
+	}
+	lifecycle.create = func(context.Context, *runtimeapi.SandboxCreateRequest) (*runtimeapi.SandboxCreateResponse, error) {
+		t.Fatal("恢复不应再次创建实例")
+		return nil, nil
+	}
+	admin.pause = func(_ context.Context, request *runtimeapi.SandboxPauseRequest) (*runtimeapi.SandboxPauseResponse, error) {
+		info.Phase = runtimeapi.SandboxPhase_PAUSED
+		return &runtimeapi.SandboxPauseResponse{Sandbox: info, Operation: &runtimeapi.OperationStatus{
+			OperationId: request.GetOperationId(), Action: "pause", State: "SUCCEEDED",
+		}}, nil
+	}
+	pause, err := e.AdminPauseSandbox(ctx, engine.SandboxRef{CRISandboxID: id}, engine.AdminOpOptions{OperationID: "pause"})
+	if err != nil || pause.SnapshotPersisted {
+		t.Fatalf("pause = %+v, err = %v", pause, err)
+	}
+	resumes := 0
+	admin.resume = func(_ context.Context, request *runtimeapi.SandboxResumeRequest) (*runtimeapi.SandboxResumeResponse, error) {
+		resumes++
+		if request.GetNativeSandboxId() != record.NativeSandboxID {
+			t.Fatalf("resume targeted %q", request.GetNativeSandboxId())
+		}
+		info.Phase = runtimeapi.SandboxPhase_RUNNING
+		if loseResponse {
+			// Runtime 已恢复，但客户端未收到本次响应。
+			return nil, status.Error(codes.DeadlineExceeded, "resume response timed out")
+		}
+		return &runtimeapi.SandboxResumeResponse{Sandbox: info}, nil
+	}
+	getRuntime := admin.getRuntime
+	admin.getRuntime = func(ctx context.Context, request *runtimeapi.SandboxGetRuntimeRequest) (*runtimeapi.SandboxRuntimeInfo, error) {
+		facts, err := getRuntime(ctx, request)
+		facts.Network["pod_ip"] = "10.11.0.17"
+		return facts, err
+	}
+	if loseResponse {
+		if _, err := e.RunPodSandbox(ctx, req); status.Code(err) != codes.DeadlineExceeded {
+			t.Fatalf("resume error = %v", err)
+		}
+		e = newWithClients(Config{}, e.store, lifecycle, admin)
+		if err := e.restorePods(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	result, err := e.RunPodSandbox(ctx, req)
+	if err != nil || result.GetPodSandboxId() != id || resumes != 1 {
+		t.Fatalf("retry = %v, err = %v, resume calls = %d", result, err, resumes)
+	}
+	after, _ := e.getPod(id)
+	if after.NativeSandboxID != record.NativeSandboxID || after.CreateOperationID != record.CreateOperationID ||
+		after.State != criStateReady || after.RuntimeNetwork.PodIP != "10.11.0.17" {
+		t.Fatalf("restored record = %+v", after)
+	}
+}
+
 func TestRuntimeManagedRejectsHostPortBeforeCreatingVM(t *testing.T) {
 	e, lifecycle, _, _ := newRuntimeNetworkTestEngine(t)
 	defer e.Close()
@@ -185,5 +259,80 @@ func TestRuntimeManagedStatusAndPortForwardRejectReusedSlot(t *testing.T) {
 	}
 	if _, err = e.PortForward(context.Background(), &runtime.PortForwardRequest{PodSandboxId: "cri-1", Port: []int32{8080}}); status.Code(err) != codes.Unimplemented {
 		t.Fatalf("不能转发到复用IP: %v", err)
+	}
+}
+
+func TestRuntimeManagedCreateKeepsVMOnTemporaryNetworkReadFailure(t *testing.T) {
+	ctx := context.Background()
+	e, lifecycle, admin, _ := newRuntimeNetworkTestEngine(t)
+	defer e.Close()
+	create, getRuntime := lifecycle.create, admin.getRuntime
+	creates := 0
+	lifecycle.create = func(ctx context.Context, req *runtimeapi.SandboxCreateRequest) (*runtimeapi.SandboxCreateResponse, error) {
+		creates++
+		return create(ctx, req)
+	}
+	lifecycle.delete = func(context.Context, *runtimeapi.SandboxDeleteRequest) (*runtimeapi.OperationStatus, error) {
+		t.Fatal("temporary network read failure deleted the VM")
+		return nil, nil
+	}
+	admin.getRuntime = func(context.Context, *runtimeapi.SandboxGetRuntimeRequest) (*runtimeapi.SandboxRuntimeInfo, error) {
+		return nil, status.Error(codes.Unavailable, "temporary network read failure")
+	}
+	req := criRunRequest(map[string]string{annTemplate: "template"})
+	if _, err := e.RunPodSandbox(ctx, req); status.Code(err) != codes.Unavailable {
+		t.Fatalf("first create: %v", err)
+	}
+	pending, ok := e.getPod("cri-1")
+	if !ok || pending.State != criStateCreating || pending.NativeSandboxID == "" || pending.CreateOperationID == "" {
+		t.Fatalf("pending record: %+v", pending)
+	}
+	admin.getRuntime = getRuntime
+	restored := newWithClients(Config{}, e.store, lifecycle, admin)
+	defer restored.Close()
+	if err := restored.restorePods(); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := restored.RunPodSandbox(ctx, req)
+	record, _ := restored.getPod("cri-1")
+	if err != nil || resp.GetPodSandboxId() != "cri-1" || record.State != criStateReady ||
+		record.NativeSandboxID != pending.NativeSandboxID || record.CreateOperationID != pending.CreateOperationID || creates != 1 {
+		t.Fatalf("retry: response=%v error=%v record=%+v creates=%d", resp, err, record, creates)
+	}
+}
+
+func TestRuntimeManagedStatusPersistsNetworkAfterResume(t *testing.T) {
+	ctx := context.Background()
+	e, lifecycle, admin, _ := newRuntimeNetworkTestEngine(t)
+	defer e.Close()
+	if _, err := e.RunPodSandbox(ctx, criRunRequest(map[string]string{annTemplate: "template"})); err != nil {
+		t.Fatal(err)
+	}
+	// 模拟 Resume 清空旧地址后，Runtime 已恢复但 mux 尚未取回网络。
+	record, _ := e.getPod("cri-1")
+	record.State = criStateNotReady
+	record.RuntimeNetwork = &runtimeNetworkRecord{Mode: runtimeManagedNetworkMode}
+	if err := e.putPod(record); err != nil {
+		t.Fatal(err)
+	}
+	getRuntime := admin.getRuntime
+	admin.getRuntime = func(ctx context.Context, req *runtimeapi.SandboxGetRuntimeRequest) (*runtimeapi.SandboxRuntimeInfo, error) {
+		info, err := getRuntime(ctx, req)
+		info.Network["pod_ip"] = "10.11.0.10"
+		return info, err
+	}
+	resp, err := e.PodSandboxStatus(ctx, &runtime.PodSandboxStatusRequest{PodSandboxId: "cri-1"})
+	if err != nil || resp.GetStatus().GetState() != runtime.PodSandboxState_SANDBOX_READY ||
+		resp.GetStatus().GetNetwork().GetIp() != "10.11.0.10" {
+		t.Fatalf("status after resume: response=%v error=%v", resp, err)
+	}
+	restored := newWithClients(Config{}, e.store, lifecycle, admin)
+	defer restored.Close()
+	if err := restored.restorePods(); err != nil {
+		t.Fatal(err)
+	}
+	saved, _ := restored.getPod("cri-1")
+	if saved.State != criStateReady || podIPFromRecord(saved) != "10.11.0.10" {
+		t.Fatalf("restored record: %+v", saved)
 	}
 }

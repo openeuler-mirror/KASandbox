@@ -3,6 +3,8 @@ package agentenv
 import (
 	"context"
 	"fmt"
+	"log"
+	"strings"
 	"sync"
 	"time"
 
@@ -26,8 +28,10 @@ type lifecycleAPI interface {
 
 type adminAPI interface {
 	Pause(context.Context, *v1.SandboxPauseRequest, ...grpc.CallOption) (*v1.SandboxPauseResponse, error)
+	Resume(context.Context, *v1.SandboxResumeRequest, ...grpc.CallOption) (*v1.SandboxResumeResponse, error)
 	Checkpoint(context.Context, *v1.SandboxCheckpointRequest, ...grpc.CallOption) (*v1.CheckpointResult, error)
 	GetRuntime(context.Context, *v1.SandboxGetRuntimeRequest, ...grpc.CallOption) (*v1.SandboxRuntimeInfo, error)
+	GetOperation(context.Context, *v1.SandboxOperationGetRequest, ...grpc.CallOption) (*v1.OperationStatus, error)
 	Capabilities(context.Context, *emptypb.Empty, ...grpc.CallOption) (*v1.SandboxCapabilities, error)
 }
 
@@ -37,6 +41,7 @@ type Config struct {
 	DialOptions    []grpc.DialOption
 	NodeName       string
 	NodeIP         string
+	HideLabel      string
 }
 
 // Engine 是 KASandbox 到 AgentENV Runtime 的内部 adapter。
@@ -46,6 +51,8 @@ type Engine struct {
 	store  engine.StateStore
 
 	containerLogDir string
+	hideLabelKey    string
+	hideLabelValue  string
 
 	// sandboxOps 按 sandbox ID 加锁，不同 sandbox 的创建/清理可以并行。
 	sandboxOps keyedLockSet
@@ -75,7 +82,25 @@ func New(config Config, deps engine.Deps) (*Engine, error) {
 		pods:            make(map[string]*podRecord),
 		containers:      make(map[string]*containerRecord),
 	}
+	if label := strings.TrimSpace(config.HideLabel); label != "" {
+		key, value, found := strings.Cut(label, "=")
+		if !found || key == "" {
+			log.Printf("[AgentENV] invalid hide-sandbox-label %q (want key=value), disabled", label)
+		} else {
+			instance.hideLabelKey, instance.hideLabelValue = key, value
+		}
+	}
 	return instance, nil
+}
+
+func (e *Engine) hidesFromCRIList(pod podRecord) bool {
+	value, found := pod.Labels[e.hideLabelKey]
+	return e.hideLabelKey != "" && found && value == e.hideLabelValue && !pod.kubeletManaged()
+}
+
+func (e *Engine) revealsFromCRIList(selector map[string]string) bool {
+	value, found := selector[e.hideLabelKey]
+	return e.hideLabelKey != "" && found && value == e.hideLabelValue
 }
 
 func (e *Engine) lockContainer(containerID string) func() {

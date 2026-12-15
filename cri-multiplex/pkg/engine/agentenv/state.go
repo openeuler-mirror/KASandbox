@@ -27,27 +27,28 @@ type runtimeNetworkRecord struct {
 
 type podRecord struct {
 	// RuntimeNetwork 仅记录 Runtime 所有的网络，绝不能传给 CNI DEL。
-	RuntimeNetwork     *runtimeNetworkRecord `json:"runtime_network,omitempty"`
-	CRISandboxID       string                `json:"cri_sandbox_id"`
-	NativeSandboxID    string                `json:"native_sandbox_id,omitempty"`
-	RuntimeDeleted     bool                  `json:"runtime_deleted,omitempty"`
-	PodUID             string                `json:"pod_uid"`
-	Attempt            uint32                `json:"attempt,omitempty"`
-	Name               string                `json:"name"`
-	Namespace          string                `json:"namespace"`
-	LogDirectory       string                `json:"log_directory,omitempty"`
-	TemplateID         string                `json:"template_id"`
-	Labels             map[string]string     `json:"labels,omitempty"`
-	Annotations        map[string]string     `json:"annotations,omitempty"`
-	CNIRecord          json.RawMessage       `json:"cni_record,omitempty"`
-	HostPorts          json.RawMessage       `json:"host_ports,omitempty"`
-	CreateOperationID  string                `json:"create_operation_id,omitempty"`
-	RequestFingerprint string                `json:"request_fingerprint,omitempty"`
-	CreateStartedAt    time.Time             `json:"create_started_at,omitempty"`
-	LastError          string                `json:"last_error,omitempty"`
-	State              string                `json:"state"`
-	CreatedAt          time.Time             `json:"created_at"`
-	UpdatedAt          time.Time             `json:"updated_at,omitempty"`
+	RuntimeNetwork        *runtimeNetworkRecord `json:"runtime_network,omitempty"`
+	CRISandboxID          string                `json:"cri_sandbox_id"`
+	NativeSandboxID       string                `json:"native_sandbox_id,omitempty"`
+	RuntimeDeleted        bool                  `json:"runtime_deleted,omitempty"`
+	PodUID                string                `json:"pod_uid"`
+	Attempt               uint32                `json:"attempt,omitempty"`
+	Name                  string                `json:"name"`
+	Namespace             string                `json:"namespace"`
+	LogDirectory          string                `json:"log_directory,omitempty"`
+	TemplateID            string                `json:"template_id"`
+	Labels                map[string]string     `json:"labels,omitempty"`
+	Annotations           map[string]string     `json:"annotations,omitempty"`
+	CNIRecord             json.RawMessage       `json:"cni_record,omitempty"`
+	HostPorts             json.RawMessage       `json:"host_ports,omitempty"`
+	CreateOperationID     string                `json:"create_operation_id,omitempty"`
+	RequestFingerprintHex string                `json:"request_fingerprint_hex,omitempty"`
+	LegacyFingerprint     string                `json:"request_fingerprint,omitempty"`
+	CreateStartedAt       time.Time             `json:"create_started_at,omitempty"`
+	LastError             string                `json:"last_error,omitempty"`
+	State                 string                `json:"state"`
+	CreatedAt             time.Time             `json:"created_at"`
+	UpdatedAt             time.Time             `json:"updated_at,omitempty"`
 }
 
 const (

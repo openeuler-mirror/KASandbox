@@ -59,7 +59,7 @@ func requestFromPod(pod *corev1.Pod) provider.Request {
 		req.RuntimeClass = *pod.Spec.RuntimeClassName
 	}
 	req.SandboxID = sandboxIDFromAnnotations(req.Annotations)
-	req.Template = req.Env["TEMPLATE_NAME"]
+	req.Template = firstNonEmpty(annotationValue(req.Annotations, provider.AnnTemplate), req.Env["TEMPLATE_NAME"])
 	return req
 }
 
@@ -82,9 +82,13 @@ func requestFromBatchSandbox(obj *unstructured.Unstructured) (provider.Request, 
 	req.Annotations = getNestedStringMap(obj, "spec", "template", "metadata", "annotations")
 	req.Labels = getNestedStringMap(obj, "spec", "template", "metadata", "labels")
 	req.Env = batchSandboxEnv(obj)
-	if template, err := extractTemplateNameFromBatchSandbox(obj); err == nil {
-		req.Template = template
+	template := annotationValue(req.Annotations, provider.AnnTemplate)
+	if template == "" {
+		if fromEnv, err := extractTemplateNameFromBatchSandbox(obj); err == nil {
+			template = fromEnv
+		}
 	}
+	req.Template = template
 	req.SandboxID = sandboxIDFromAnnotations(req.Annotations)
 	return req, nil
 }
@@ -92,6 +96,22 @@ func requestFromBatchSandbox(obj *unstructured.Unstructured) (provider.Request, 
 // sandboxIDFromAnnotations 读取对象上已有的 e2b.dev/sandbox-id。
 func sandboxIDFromAnnotations(annotations map[string]string) string {
 	return annotations["e2b.dev/sandbox-id"]
+}
+
+func annotationValue(annotations map[string]string, key string) string {
+	if annotations == nil {
+		return ""
+	}
+	return strings.TrimSpace(annotations[key])
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, value := range values {
+		if strings.TrimSpace(value) != "" {
+			return strings.TrimSpace(value)
+		}
+	}
+	return ""
 }
 
 func podEnv(pod *corev1.Pod) map[string]string {
@@ -183,7 +203,13 @@ func admitObject(ar *admissionv1.AdmissionReview, matcher *provider.Matcher, req
 				req.Kind, req.Namespace, req.Name, explicit)
 			return allowResponse(ar.Request.UID)
 		}
-		// 没有 runtimeClass 时才走旧版默认选路：ANDROID_SANDBOX=true → android，否则 e2b。
+		// Explicit sandbox.cri/backend must not fall through to the e2b default.
+		if backend := annotationValue(req.Annotations, provider.AnnBackend); backend != "" {
+			klog.Warningf("%s %s/%s requests sandbox.cri/backend %q but no provider is registered; passing through without mutation",
+				req.Kind, req.Namespace, req.Name, backend)
+			return allowResponse(ar.Request.UID)
+		}
+		// 没有 runtimeClass / backend 时才走旧版默认选路：ANDROID_SANDBOX=true → android，否则 e2b。
 		fallback, found := defaultProvider(matcher, req)
 		if !found {
 			return allowResponse(ar.Request.UID)

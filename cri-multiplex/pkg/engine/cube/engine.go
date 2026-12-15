@@ -41,6 +41,9 @@ const (
 	annSnapshotAttachedAt    = "cube.master.runtime.snapshot.attached_at"
 	annDeleteTombstone       = "cube.pause.delete_tombstone"
 	annEnvdAccessToken       = "cube.dev/envd-access-token"
+	// Cubelet posts /init itself when this annotation is set. The body is env
+	// vars, not an access token. Native CubeMaster uses the same key.
+	annCreateTimeEnvVars = "cube.master.internal.create_time_env_vars"
 
 	podRunning = "running"
 	podPaused  = "paused"
@@ -100,9 +103,11 @@ type Engine struct {
 	hideLabelKey   string
 	hideLabelValue string
 
-	// Background persist coalesces whole-map snapshots. Create/Resume wait for
-	// durability (KASandbox #71); Pause/Destroy/Close also wait. Other updates
-	// may schedule without waiting.
+	// Background persist coalesces whole-map snapshots. Create, Resume, Pause,
+	// Destroy, and Close wait for that flush. Resume and Pause still fail the
+	// RPC when the flush fails. Create logs the flush error and returns success,
+	// matching the E2B engine: the record is in memory, and a disk error does
+	// not tear down the sandbox.
 	persistMu    sync.Mutex
 	persistCond  *sync.Cond
 	persistDirty bool
@@ -117,6 +122,17 @@ type Engine struct {
 	// record, so Reconcile can honor GracePeriod before destroying them.
 	orphanMu   sync.Mutex
 	orphanSeen map[string]time.Time
+	// missingSince tracks running CRI records whose Cubelet sandbox was absent
+	// from a successful List. The sandbox id is part of the mark: a cold create
+	// that replaces the native starts the grace window over. A dial failure does
+	// not count: that is reachability, not proof the native sandbox is gone.
+	missingSince map[string]missingWatch
+}
+
+// missingWatch is the first successful List that omitted one native sandbox.
+type missingWatch struct {
+	sandbox string
+	at      time.Time
 }
 
 var _ engine.RuntimeEngine = (*Engine)(nil)
@@ -152,14 +168,15 @@ func normalizeConfig(cfg Config) Config {
 func newEngine(cfg Config, client cubeClient) *Engine {
 	cfg = normalizeConfig(cfg)
 	e := &Engine{
-		cfg:         cfg,
-		client:      client,
-		inflight:    map[string]struct{}{},
-		pods:        map[string]*CubePodState{},
-		persistCh:   make(chan struct{}, 1),
-		persistStop: make(chan struct{}),
-		persistDone: make(chan struct{}),
-		orphanSeen:  map[string]time.Time{},
+		cfg:          cfg,
+		client:       client,
+		inflight:     map[string]struct{}{},
+		pods:         map[string]*CubePodState{},
+		persistCh:    make(chan struct{}, 1),
+		persistStop:  make(chan struct{}),
+		persistDone:  make(chan struct{}),
+		orphanSeen:   map[string]time.Time{},
+		missingSince: map[string]missingWatch{},
 	}
 	if hide := strings.TrimSpace(cfg.HideLabel); hide != "" {
 		key, value, found := strings.Cut(hide, "=")
@@ -291,9 +308,9 @@ func (e *Engine) RunPodSandbox(ctx context.Context, req *runtime.RunPodSandboxRe
 
 	switch {
 	case pod != nil && pod.State == podRunning:
-		if strings.TrimSpace(pod.EnvdAccessToken) == "" && strings.TrimSpace(pod.SandboxIP) != "" {
-			token := resolveEnvdAccessToken(req.GetConfig().GetAnnotations(), "")
-			if err := e.ensureEnvdAccessToken(ctx, pod.SandboxIP, token); err != nil {
+		if token := explicitEnvdAccessToken(req.GetConfig().GetAnnotations(), pod.EnvdAccessToken); token != "" &&
+			strings.TrimSpace(pod.EnvdAccessToken) == "" && strings.TrimSpace(pod.SandboxIP) != "" {
+			if err := e.postEnvdInit(ctx, pod.SandboxIP, token); err != nil {
 				return nil, err
 			}
 			pod.EnvdAccessToken = token
@@ -336,10 +353,15 @@ func (e *Engine) coldCreate(ctx context.Context, req *runtime.RunPodSandboxReque
 		}
 		return nil, status.Error(codes.Internal, "cubelet create returned empty sandbox id or ip")
 	}
-	token := resolveEnvdAccessToken(req.GetConfig().GetAnnotations(), "")
-	if err := e.ensureEnvdAccessToken(ctx, result.SandboxIP, token); err != nil {
-		_ = e.client.Destroy(ctx, result.SandboxID, nil)
-		return nil, err
+	// Default matches native Cubelet: no access-token /init. Env-var /init,
+	// when requested via create_time_env_vars, happens inside cubelet.Create.
+	// An explicit cube.dev/envd-access-token still installs the token (#69).
+	token := explicitEnvdAccessToken(req.GetConfig().GetAnnotations(), "")
+	if token != "" {
+		if err := e.postEnvdInit(ctx, result.SandboxIP, token); err != nil {
+			_ = e.client.Destroy(ctx, result.SandboxID, nil)
+			return nil, err
+		}
 	}
 	buildStart := time.Now()
 	now := time.Now()
@@ -364,11 +386,12 @@ func (e *Engine) coldCreate(ctx context.Context, req *runtime.RunPodSandboxReque
 		CreatedAt:       now,
 	}
 	buildMs := time.Since(buildStart).Milliseconds()
+	// Same policy as E2B persistPodState: the index write finishes before the
+	// RPC returns. A write error is a warning. The in-memory record stays, and
+	// the cubelet VM is not destroyed.
 	commitStart := time.Now()
 	if err := e.commitSync(pod); err != nil {
-		_ = e.client.Destroy(ctx, result.SandboxID, destroyAnnotations(podRunning))
-		_ = e.forget(id)
-		return nil, status.Errorf(codes.Internal, "persist cube sandbox state: %v", err)
+		log.Printf("[CubeEngine] WARNING: persist cube sandbox state cri=%s: %v", id, err)
 	}
 	commitMs := time.Since(commitStart).Milliseconds()
 	totalMs := time.Since(totalStart).Milliseconds()
@@ -400,11 +423,17 @@ func (e *Engine) resume(ctx context.Context, pod *CubePodState) (*runtime.RunPod
 	if result.SandboxIP == "" {
 		return nil, status.Error(codes.Internal, "cubelet resume returned empty sandbox ip")
 	}
-	token := resolveEnvdAccessToken(pod.Annotations, pod.EnvdAccessToken)
-	if err := e.ensureEnvdAccessToken(ctx, result.SandboxIP, token); err != nil {
-		return nil, err
+	token := explicitEnvdAccessToken(pod.Annotations, pod.EnvdAccessToken)
+	// Always POST /init on resume: with a token when the caller set one, or
+	// timestamp-only so guest clock can catch up after the pause.
+	if err := e.postEnvdInit(ctx, result.SandboxIP, token); err != nil {
+		if token != "" {
+			return nil, err
+		}
+		log.Printf("[CubeEngine] WARNING: resume envd clock sync cri=%s: %v", pod.CRISandboxID, err)
 	}
 	pod.State = podRunning
+	pod.ParkedAt = time.Time{}
 	pod.SandboxIP = result.SandboxIP
 	pod.EnvdAccessToken = token
 	if result.SandboxUUID != "" {
@@ -504,8 +533,11 @@ func (e *Engine) destroy(ctx context.Context, id string) error {
 		if pod.State == podParked && !pod.ParkedAt.IsZero() && time.Since(pod.ParkedAt) >= pauseDetachGrace {
 			return e.hardDestroy(ctx, pod)
 		}
+		// A new pause starts its own detach window. Reusing the previous
+		// ParkedAt makes the agent's immediate Remove look like a later delete.
+		freshPause := pod.State == podPaused
 		pod.State = podParked
-		if pod.ParkedAt.IsZero() {
+		if freshPause || pod.ParkedAt.IsZero() {
 			pod.ParkedAt = time.Now()
 		}
 		log.Printf("[CubeEngine] parked paused sandbox cri=%s snap=%s", id, pod.PauseSnapshotID)
@@ -611,9 +643,9 @@ func (e *Engine) dropExpiredStopped() {
 }
 
 func coldSpecFromAnnotations(annotations map[string]string) (coldSpec, error) {
-	templateID := strings.TrimSpace(annotations[annTemplateID])
+	templateID := firstAnnotation(annotations, annTemplateID, "sandbox.cri/template")
 	if templateID == "" {
-		return coldSpec{}, status.Error(codes.InvalidArgument, "cube.dev/template-id is required")
+		return coldSpec{}, status.Error(codes.InvalidArgument, "cube.dev/template-id or sandbox.cri/template is required")
 	}
 	if strings.HasPrefix(templateID, "csnap-") {
 		return coldSpec{}, status.Errorf(codes.InvalidArgument,
@@ -622,30 +654,42 @@ func coldSpecFromAnnotations(annotations map[string]string) (coldSpec, error) {
 	if !strings.HasPrefix(templateID, "tpl-") && !strings.HasPrefix(templateID, "snap-") {
 		return coldSpec{}, status.Errorf(codes.InvalidArgument, "template id %q must start with tpl- or snap-", templateID)
 	}
-	cpu := strings.TrimSpace(annotations[annVCPU])
+	cpu := firstAnnotation(annotations, annVCPU, "sandbox.cri/vcpu")
 	if cpu == "" {
-		return coldSpec{}, status.Error(codes.InvalidArgument, "cube.dev/vcpu is required")
+		return coldSpec{}, status.Error(codes.InvalidArgument, "cube.dev/vcpu or sandbox.cri/vcpu is required")
 	}
-	mem, err := memoryQuantity(annotations[annRAMMB], "cube.dev/ram-mb")
+	memKey := annRAMMB
+	memRaw := strings.TrimSpace(annotations[annRAMMB])
+	if memRaw == "" {
+		memKey = "sandbox.cri/memory-mb"
+		memRaw = strings.TrimSpace(annotations[memKey])
+	}
+	mem, err := memoryQuantity(memRaw, memKey)
 	if err != nil {
 		return coldSpec{}, err
 	}
 	disk := defaultDiskLimit
-	if raw := strings.TrimSpace(annotations[annDiskMB]); raw != "" {
-		disk, err = memoryQuantity(raw, "cube.dev/disk-mb")
+	diskRaw := firstAnnotation(annotations, annDiskMB, "sandbox.cri/disk-mb")
+	if diskRaw != "" {
+		diskKey := annDiskMB
+		if strings.TrimSpace(annotations[annDiskMB]) == "" {
+			diskKey = "sandbox.cri/disk-mb"
+		}
+		disk, err = memoryQuantity(diskRaw, diskKey)
 		if err != nil {
 			return coldSpec{}, err
 		}
 	}
 	spec := coldSpec{
-		TemplateID:   templateID,
-		CPU:          cpu,
-		Memory:       mem,
-		DiskLimit:    disk,
-		Container:    strings.TrimSpace(annotations[annContainer]),
-		VolumeName:   strings.TrimSpace(annotations[annVolumeName]),
-		Image:        strings.TrimSpace(annotations[annImage]),
-		StorageMedia: strings.TrimSpace(annotations[annStorageMedia]),
+		TemplateID:        templateID,
+		CPU:               cpu,
+		Memory:            mem,
+		DiskLimit:         disk,
+		Container:         strings.TrimSpace(annotations[annContainer]),
+		VolumeName:        strings.TrimSpace(annotations[annVolumeName]),
+		Image:             strings.TrimSpace(annotations[annImage]),
+		StorageMedia:      strings.TrimSpace(annotations[annStorageMedia]),
+		CreateTimeEnvVars: strings.TrimSpace(annotations[annCreateTimeEnvVars]),
 	}
 	for k, v := range annotations {
 		if strings.HasPrefix(k, "cube.master.rootfs.") || k == "cube.master.template.spec_fingerprint" {
@@ -695,6 +739,15 @@ func memoryQuantity(raw, key string) (string, error) {
 		return raw + "Mi", nil
 	}
 	return raw, nil
+}
+
+func firstAnnotation(annotations map[string]string, keys ...string) string {
+	for _, key := range keys {
+		if value := strings.TrimSpace(annotations[key]); value != "" {
+			return value
+		}
+	}
+	return ""
 }
 
 func (e *Engine) begin(id string) (*CubePodState, error) {
@@ -753,8 +806,9 @@ func (e *Engine) commit(pod CubePodState) error {
 	return nil
 }
 
-// commitSync is commit + wait for the coalesced persist worker. Create/Resume
-// and Pause use this so a successful RPC implies durable local state (#71).
+// commitSync is commit + wait for the coalesced persist worker. Resume and
+// Pause fail the RPC when this returns an error so the snap id is durable.
+// Create waits too, then treats a flush error as a warning.
 func (e *Engine) commitSync(pod CubePodState) error {
 	cp := clonePod(pod)
 	e.mu.Lock()

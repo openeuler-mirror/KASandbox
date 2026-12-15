@@ -372,8 +372,9 @@ def _next_commands(case: TestCase, result_dir: Path) -> list[str]:
         ])
     if case.scenario in {"create_template", "extended-template"}:
         commands.extend([
-            "kubectl -n e2b get pods -l app=template-manager -o wide",
-            "kubectl -n e2b logs daemonset/template-manager --since=15m | grep -Ei 'error|fail|timeout|build|pull' | tail -n 100",
+            "systemctl status e2b-orchestrator --no-pager",
+            "journalctl -u e2b-orchestrator --since '15 min ago' --no-pager | grep -Ei 'error|fail|timeout|build|pull' | tail -n 100",
+            "nomad job status template-manager",
             "docker images --digests",
         ])
     if case.scenario in {"run_command", "upload_file", "download_file", "extended-command", "extended-filesystem"}:

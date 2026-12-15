@@ -49,6 +49,11 @@ pre_wait = 180  # 同上：高并发档前等待池恢复，避免创建失败�
 # 向后兼容：旧的 sizes = [1, 100, 200] 写法仍可用（等价于无 pre_wait 的 tiers）
 [scale]
 rounds = 3  # 每档正式测量轮数（默认 3）
+# 发起方式：burst = 齐发（先建好全部连接，再连续写出全部请求，约 1ms 内到达 API）；
+# sdk = 每个请求一个线程调用 SDK 的 Sandbox.create，在 barrier 处同步放行
+launch = "burst"
+# 同一档位相邻两轮之间的等待秒数，不计入测量（默认 0）
+round_interval = 0
 
 [[scale.tiers]]
 size = 1    # 该档沙箱数
@@ -192,6 +197,8 @@ orchestrator_log = ""
 
 # 达标标准：scale 某档位的整批耗时（「本轮耗时」）上限。每一轮都小于上限且没有创建失败才算达标；
 # 默认只在报告里标出，加 --enforce-criteria 时不达标以非零退出码结束。
+# 把 wall_ms_max 换成 server_span_ms_max 则按服务端整批跨度判定：从最早一个请求到达 API 算到最晚一个请求
+# 从 API 返回，取自服务端 [PerfTrace] 记录。
 [[criteria.scale]]
 size = 100
 wall_ms_max = 1000

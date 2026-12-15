@@ -144,12 +144,16 @@ class OpenFuyaoStub:
         check(not self.runtime_sandboxes(), "无效创建产生了沙箱")
         self.passed("C1 缺少必填模板被拒绝且未创建")
         pod["annotations"] = annotations
+        direct = {"flux-sandbox.io/direct": "true"}
+        pod["labels"] = direct
         # 请求可能已执行但响应未返回，清理始终使用预先生成的唯一 ID。
         self.created = True
         for _ in range(2):
             response = self.cri("RunPodSandbox", request, timeout=90)
             check(response["podSandboxId"] == self.sandbox_id, "首次创建或重试未返回相同 CRI ID")
-        items = self.cri("ListPodSandbox", {"filter": {"id": self.sandbox_id}})["items"]
+        items = self.cri("ListPodSandbox", {
+            "filter": {"id": self.sandbox_id, "labelSelector": direct},
+        })["items"]
         check(len(items) == 1 and items[0]["id"] == self.sandbox_id, "幂等重试产生多条实例记录")
         ready = self.cri("PodSandboxStatus", {"podSandboxId": self.sandbox_id})["status"]
         check(ready["state"] == "SANDBOX_READY", "沙箱未 Ready")
@@ -194,6 +198,12 @@ class OpenFuyaoStub:
         check(state["paused"] and state["build_id"] == last["build_id"] == self.pause["build_id"],
               "暂停状态与快照元数据不匹配")
         self.passed("S2 暂停预分配、执行、回调和查询")
+        resumed = self.cri("RunPodSandbox", request, timeout=90)
+        check(resumed["podSandboxId"] == self.sandbox_id, "恢复后 CRI ID 发生变化")
+        running = self.admin("GetSandboxRuntime", self.target)["runtime"]
+        check(running["runtimeState"] == "Running" and running["extra"]["native_sandbox_id"] == native,
+              "恢复未使用原生 Sandbox")
+        self.passed("S3 原节点同 ID 恢复")
         return {"cri_sandbox_id": self.sandbox_id, "native_sandbox_id": native, "pod_ip": str(pod_ip)}
 
     def snapshot(self, endpoint, method, metadata):
@@ -210,9 +220,11 @@ class OpenFuyaoStub:
         rpc_data = dict(self.target, operationId=operation, timeoutSeconds="90")
         for _ in range(2):
             result = self.admin(method, rpc_data, timeout=100)
-            check(result.get("snapshotPersisted"), f"{method} 未持久化")
             if method == "CheckpointSandbox":
+                check(result.get("snapshotPersisted"), "检查点未发布快照")
                 check(result.get("vmResumed"), "检查点结束后源 VM 未恢复运行")
+            else:
+                check(not result.get("snapshotPersisted"), "本机暂停不应报告已发布快照")
         callback = f"/internal/builds/{quote(record['build_id'], safe='')}/status"
         self.internal("POST", callback, {"operation_id": operation, "status": "success"})
         self.completed_builds.add(record["build_id"])

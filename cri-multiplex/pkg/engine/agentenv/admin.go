@@ -46,7 +46,8 @@ func (e *Engine) AdminPauseSandbox(ctx context.Context, ref engine.SandboxRef, o
 	if err := validatePauseOperationStatus(operationID, response.GetOperation()); err != nil {
 		return nil, err
 	}
-	result := &engine.AdminOpResult{SnapshotPersisted: true}
+	// 原生 Pause 只保存当前实例的本机暂停状态。可独立恢复的快照由 Checkpoint 发布。
+	result := &engine.AdminOpResult{}
 	if startedAt := response.GetOperation().GetStartedAt(); startedAt != nil {
 		result.StartedAt = startedAt.AsTime()
 	}

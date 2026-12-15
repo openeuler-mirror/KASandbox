@@ -10,6 +10,7 @@ import tomllib
 import urllib.request
 import uuid
 from pathlib import Path
+from urllib.error import HTTPError
 
 
 def main():
@@ -100,13 +101,30 @@ def main():
         sandboxes = api('/sandboxes')
         assert len(sandboxes) == 1, '预期隔离验收中仅有本次 Sandbox'
         native_id = sandboxes[0]['sandboxID']
+        envd_token = api('/sandboxes/' + native_id).get('envdAccessToken')
+        assert envd_token, 'Kubernetes Sandbox 应签发独立的 envd token'
+        proxy_headers = {'E2b-Sandbox-Id': native_id, 'E2b-Sandbox-Port': '49983'}
+        for headers in (proxy_headers, {**proxy_headers, 'X-Access-Token': 'invalid'}):
+            request = urllib.request.Request('http://127.0.0.1:8000/proxy/health', headers=headers)
+            try:
+                with opener.open(request, timeout=10):
+                    raise AssertionError('envd 接受了缺失或无效的 token')
+            except HTTPError as error:
+                with error:
+                    assert error.code == 401
+        request = urllib.request.Request(
+            'http://127.0.0.1:8000/proxy/health',
+            headers={**proxy_headers, 'X-Access-Token': envd_token},
+        )
+        with opener.open(request, timeout=10) as response:
+            assert response.status == 204
         # 业务命令通过 AgentENV 兼容的 E2B SDK 执行，不依赖 CRI Exec。
         sandbox = Sandbox.connect(
             native_id,
             api_key=key,
             api_url='http://127.0.0.1:8000',
             sandbox_url='http://127.0.0.1:8000/proxy',
-            headers={'E2b-Sandbox-Id': native_id, 'E2b-Sandbox-Port': '49983'},
+            headers=proxy_headers,
             request_timeout=30,
         )
         assert sandbox.commands.run('printf NATIVE_INSTALLED_EXEC_OK', timeout=30).stdout == 'NATIVE_INSTALLED_EXEC_OK'
@@ -142,7 +160,7 @@ def main():
                     'x-agentenv-sandbox-id': native_id, 'x-agentenv-target-port': '18080'})
         with opener.open(request, timeout=10) as response: assert response.status == 200 and response.read() == body.encode()
         save('live-result.json', {'uid': uid, 'native_id': native_id, 'pod_ip': ip, 'webhook': True,
-                                 'sdk_exec': True, 'exit37': True, 'stats': True,
+                                 'envd_token_auth': True, 'sdk_exec': True, 'exit37': True, 'stats': True,
                                  'pod_ip_http': True, 'native_proxy_http': True, 'portforward_supported': False})
         print('PASS native installed functional checks', flush=True)
     finally:

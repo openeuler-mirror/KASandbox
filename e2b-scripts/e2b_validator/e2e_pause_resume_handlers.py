@@ -8,7 +8,7 @@ import time
 
 from .e2e_api_client import E2BApiClient, sandbox_id_from, sandbox_state_from
 from .e2e_models import CaseStatus
-from .e2e_sdk_common import evidence, run_path, sdk_sandbox
+from .e2e_sdk_common import evidence, persistent_run_path, run_path, sdk_sandbox
 
 
 def _record_sandbox(owner, sandbox_id: str, case_id: str) -> None:
@@ -46,6 +46,31 @@ def _auto_resume_unavailable(value: object) -> bool:
         "auto resume is disabled",
     )
     return any(marker in text for marker in markers)
+
+
+def _read_marker(sandbox, path: str) -> str | None:
+    """Read a marker file, None when it no longer exists after the resume."""
+    try:
+        return sandbox.files.read(path)
+    except Exception as exc:
+        text = str(exc).lower()
+        if "notfound" in type(exc).__name__.lower() or "does not exist" in text or "not found" in text:
+            return None
+        raise
+
+
+def _lifecycle_auto_resume(client: E2BApiClient, sandbox_id: str) -> bool | None:
+    """lifecycle.autoResume of the sandbox info, None when the API does not report it."""
+    response = client.get_sandbox(sandbox_id)
+    lifecycle = response.data.get("lifecycle") if isinstance(response.data, dict) else None
+    value = lifecycle.get("autoResume") if isinstance(lifecycle, dict) else None
+    return value if isinstance(value, bool) else None
+
+
+def _data_plane_gone(value: object) -> bool:
+    """The data plane timed out or no longer finds the paused sandbox, as without auto-resume."""
+    text = str(value).lower()
+    return "timeout" in type(value).__name__.lower() or "timed out" in text or "not found" in text
 
 
 def _filesystem_capability(result: dict[str, object]) -> str:
@@ -319,7 +344,7 @@ def handle(case, context: dict[str, object], owner):
     if mode == "filesystem-resume":
         client, sandbox_id = _create(owner, case.case_id)
         sandbox = sdk_sandbox(owner, sandbox_id, refresh=True)
-        marker = run_path(context, "pause-resume", "filesystem-only-marker.txt")
+        marker = persistent_run_path(context, "pause-resume", "filesystem-only-marker.txt")
         sandbox.files.write(marker, "filesystem-only")
         boot_before = _run_text(sandbox, "cat /proc/sys/kernel/random/boot_id", user="root")
         handle = sandbox.commands.run("sleep 300", background=True)
@@ -330,7 +355,7 @@ def handle(case, context: dict[str, object], owner):
         running, _, run_observations = _wait_state(client, sandbox_id, "running")
         sandbox = sdk_sandbox(owner, sandbox_id, refresh=True)
         boot_after = _run_text(sandbox, "cat /proc/sys/kernel/random/boot_id", user="root")
-        content = sandbox.files.read(marker)
+        content = _read_marker(sandbox, marker)
         process_state = _run_text(
             sandbox,
             f"if kill -0 {handle.pid} 2>/dev/null; then printf alive; else printf missing; fi",
@@ -367,14 +392,14 @@ def handle(case, context: dict[str, object], owner):
     if mode == "filesystem-connect":
         client, sandbox_id = _create(owner, case.case_id)
         sandbox = sdk_sandbox(owner, sandbox_id, refresh=True)
-        marker = run_path(context, "pause-resume", "filesystem-connect.txt")
+        marker = persistent_run_path(context, "pause-resume", "filesystem-connect.txt")
         sandbox.files.write(marker, "connect-cold-boot")
         paused = client.pause(sandbox_id, memory=False)
         pause_ready, _, pause_observations = _wait_state(client, sandbox_id, "paused")
         connected = client.connect(sandbox_id, timeout=300)
         running, _, run_observations = _wait_state(client, sandbox_id, "running")
         sandbox = sdk_sandbox(owner, sandbox_id, refresh=True)
-        content = sandbox.files.read(marker)
+        content = _read_marker(sandbox, marker)
         passed = (
             paused.status == 204
             and pause_ready
@@ -428,6 +453,12 @@ def handle(case, context: dict[str, object], owner):
                     continue
                 raise
 
+            # A payload style the API does not take is accepted silently with auto-resume off.
+            auto_resume_on = _lifecycle_auto_resume(client, sandbox_id)
+            if auto_resume_on is False:
+                attempts.append(f"style={style}, lifecycle.autoResume=false")
+                continue
+
             sandbox = sdk_sandbox(owner, sandbox_id, refresh=True)
             paused_response = client.pause(sandbox_id, memory=True)
             paused, _, pause_observations = _wait_state(client, sandbox_id, "paused")
@@ -445,7 +476,7 @@ def handle(case, context: dict[str, object], owner):
                 result = sandbox.commands.run("printf auto-resume-data-plane")
             except Exception as exc:
                 attempts.append(f"style={style}, data_plane_error={type(exc).__name__}: {exc}")
-                if _auto_resume_unavailable(exc):
+                if _auto_resume_unavailable(exc) or (auto_resume_on is None and _data_plane_gone(exc)):
                     continue
                 raise
 

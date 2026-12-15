@@ -49,6 +49,7 @@ job "template-manager" {
         ORCHESTRATOR_SERVICES         = "orchestrator,template-manager"
         LOGS_COLLECTOR_PUBLIC_IP      = "${LOGS_COLLECTOR_PUBLIC_IP}"
         ALLOW_SANDBOX_INTERNET        = "${ALLOW_SANDBOX_INTERNET}"
+        E2B_USE_HUGE_PAGES             = "${E2B_USE_HUGE_PAGES}"
         SHARED_CHUNK_CACHE_PATH       = "${SHARED_CHUNK_CACHE_PATH}"
         COMPRESS_ENABLED              = "${COMPRESS_ENABLED}"
         COMPRESS_TYPE                 = "${COMPRESS_TYPE}"

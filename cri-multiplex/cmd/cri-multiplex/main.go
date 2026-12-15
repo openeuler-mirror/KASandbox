@@ -41,23 +41,49 @@ func logRegistrySnapshot(reg *engine.Registry) {
 	}
 }
 
-// autoNodeIP 返回本机第一个非 lo 的 IPv4 地址，用于自动填充 --node-ip
+// autoNodeIP 返回本机第一个可用的 IPv4，用于 -node-ip / -android-node-ip 留空时的自动填充。
+// 显式传入的地址不经过这里。
 func autoNodeIP() string {
-	// 虚拟网卡前缀黑名单
-	virtualPrefixes := []string{"veth", "docker", "br-", "tun", "virbr", "vnet", "flannel", "cali", "cni", "kube"}
-
 	interfaces, err := net.Interfaces()
 	if err != nil {
 		return ""
 	}
-
+	items := make([]nodeIface, 0, len(interfaces))
 	for _, iface := range interfaces {
-		// 跳过 down 状态和回环
+		item := nodeIface{Name: iface.Name, Flags: iface.Flags}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, addr := range addrs {
+			ipnet, ok := addr.(*net.IPNet)
+			if !ok || ipnet.IP == nil {
+				continue
+			}
+			item.IPs = append(item.IPs, ipnet.IP)
+		}
+		items = append(items, item)
+	}
+	return selectNodeIP(items)
+}
+
+type nodeIface struct {
+	Name  string
+	Flags net.Flags
+	IPs   []net.IP
+}
+
+// selectNodeIP 跳过 down、回环、常见虚拟网卡，以及 Cube 自己的 cube-dns / cube-dev。
+// 地址跳过非 IPv4 和 169.254.0.0/16，避免把 cube-dns0 的 link-local 当成节点 IP。
+func selectNodeIP(ifaces []nodeIface) string {
+	virtualPrefixes := []string{
+		"veth", "docker", "br-", "tun", "virbr", "vnet", "flannel", "cali", "cni", "kube",
+		"cube-dns", "cube-dev",
+	}
+	for _, iface := range ifaces {
 		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
 			continue
 		}
-
-		// 跳过虚拟网卡
 		skip := false
 		for _, prefix := range virtualPrefixes {
 			if strings.HasPrefix(iface.Name, prefix) {
@@ -68,18 +94,12 @@ func autoNodeIP() string {
 		if skip {
 			continue
 		}
-
-		addrs, err := iface.Addrs()
-		if err != nil {
-			continue
-		}
-
-		for _, addr := range addrs {
-			if ipnet, ok := addr.(*net.IPNet); ok {
-				if ip := ipnet.IP.To4(); ip != nil {
-					return ip.String()
-				}
+		for _, ip := range iface.IPs {
+			v4 := ip.To4()
+			if v4 == nil || v4.IsLinkLocalUnicast() {
+				continue
 			}
+			return v4.String()
 		}
 	}
 	return ""
@@ -117,7 +137,7 @@ func main() {
 	orphanGracePeriod := flag.Duration("orphan-grace-period", 120*time.Second, "Grace period before reclaiming orphan resources")
 	cleanupMaxRetries := flag.Int("cleanup-max-retries", 10, "Maximum cleanup retry attempts")
 	cleanupDryRun := flag.Bool("cleanup-dry-run", false, "Log orphan cleanup actions without deleting resources")
-	hideSandboxLabel := flag.String("hide-sandbox-label", "", "Hide E2B/Cube sandboxes carrying this label (key=value, e.g. flux-sandbox.io/direct=true) from ListPodSandbox/ListContainers, so kubelet does not garbage-collect them as orphans; empty keeps them visible")
+	hideSandboxLabel := flag.String("hide-sandbox-label", "", "Hide direct E2B/Cube/AgentENV sandboxes carrying this label (key=value, e.g. flux-sandbox.io/direct=true) from ListPodSandbox/ListContainers, so kubelet does not garbage-collect them as orphans; empty keeps them visible")
 	cubeEnabled := flag.Bool("cube-enabled", false, "Enable the Cube runtime (Cubelet CubeboxMgr)")
 	cubeletAddress := flag.String("cubelet-address", "127.0.0.1:9999", "Local Cubelet CubeboxMgr gRPC address")
 	unknownHandlerPolicy := flag.String("unknown-handler-policy", string(server.UnknownHandlerPassthrough), "Behaviour for an unregistered runtime handler: passthrough (fall back to the default backend) or reject")
@@ -158,6 +178,7 @@ func main() {
 			RuntimeAddress: *agentenvRuntimeAddress,
 			NodeName:       *nodeName,
 			NodeIP:         *nodeIP,
+			HideLabel:      *hideSandboxLabel,
 		}, deps)
 		if err != nil {
 			log.Fatalf("initialize agentenv backend: %v", err)

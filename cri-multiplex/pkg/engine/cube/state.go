@@ -11,8 +11,10 @@ type CubePodState struct {
 	SandboxID    string `json:"sandbox_id"`
 	SandboxUUID  string `json:"sandbox_uuid,omitempty"`
 	SandboxIP    string `json:"sandbox_ip,omitempty"`
-	// EnvdAccessToken is installed into guest envd via POST /init and sent on
-	// ExecSync as X-Access-Token (KASandbox #69). Never log the raw value.
+	// EnvdAccessToken is installed into guest envd via POST /init only when the
+	// caller sets cube.dev/envd-access-token. Native Cubelet create does not
+	// generate a token. When set, ExecSync sends X-Access-Token. Never log the
+	// raw value.
 	EnvdAccessToken string `json:"envd_access_token,omitempty"`
 	OriginNode      string `json:"origin_node,omitempty"`
 	TemplateID      string `json:"template_id,omitempty"`

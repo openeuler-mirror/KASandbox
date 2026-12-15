@@ -46,8 +46,8 @@ func TestAgentENVProviderResolveKeepsTemplateAlias(t *testing.T) {
 	if result.RuntimeClass != agentENVProviderName {
 		t.Fatalf("runtimeClass = %q", result.RuntimeClass)
 	}
-	if len(result.Annotations) != 0 {
-		t.Fatalf("annotations = %v, want no mutation", result.Annotations)
+	if result.Annotations[provider.AnnBackend] != agentENVProviderName || result.Annotations[provider.AnnTemplate] != "tpl-canonical" {
+		t.Fatalf("unified annotations = %v", result.Annotations)
 	}
 }
 
@@ -63,8 +63,8 @@ func TestAgentENVProviderResolveKeepsCanonicalTemplate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Resolve: %v", err)
 	}
-	if len(result.Annotations) != 0 {
-		t.Fatalf("annotations = %v, want no mutation", result.Annotations)
+	if result.Annotations[provider.AnnBackend] != agentENVProviderName || result.Annotations[provider.AnnTemplate] != "tpl-canonical" {
+		t.Fatalf("unified annotations = %v", result.Annotations)
 	}
 }
 
