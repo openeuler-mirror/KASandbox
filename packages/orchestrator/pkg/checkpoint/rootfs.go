@@ -14,13 +14,11 @@ import (
 )
 
 // rootfsState is the sandbox's live disk-view bookkeeping: the merged header
-// describing "template base + every sealed layer so far" and the layer files
-// backing it. It is the disk-side sibling of the memory base — internal,
-// per-sandbox, and reset by restores.
+// describing "template base + every sealed layer so far". It is the disk-side
+// sibling of the memory base — internal, per-sandbox, and reset by restores.
 type rootfsState struct {
 	meta    *header.Metadata
 	mapping []header.BuildMap
-	layers  []RootfsLayer
 	builds  map[uuid.UUID]header.BuildData
 
 	// poisoned is set when the in-memory stack and the bookkeeping can no
@@ -88,7 +86,6 @@ func (s *Store) AppendLayer(sandboxID string, base *header.Header, layerID uuid.
 
 	st.meta = st.meta.NextGeneration(layerID)
 	st.mapping = merged
-	st.layers = append(st.layers, RootfsLayer{BuildID: layerID.String(), Path: layer.Path})
 
 	// The sidecar records which blocks the layer holds, so a restore can
 	// reopen the raw layer file with the same knowledge the live cache had.
@@ -118,12 +115,11 @@ func (s *Store) AppendLayer(sandboxID string, base *header.Header, layerID uuid.
 		return nil, fmt.Errorf("failed to sync rootfs header: %w", err)
 	}
 
-	layers := make([]RootfsLayer, len(st.layers))
-	copy(layers, st.layers)
-
+	// The view records only the layer this checkpoint appended; the full
+	// stack is rebuilt from the ancestor chain when a restore needs it.
 	return &RootfsView{
 		HeaderPath: headerOutPath,
-		Layers:     layers,
+		LayerID:    layerID.String(),
 	}, nil
 }
 
@@ -137,16 +133,13 @@ func (s *Store) SetRootfsToEntry(e *Entry) error {
 
 	data, err := os.ReadFile(e.Rootfs.HeaderPath)
 	if err != nil {
-		return fmt.Errorf("failed to read rootfs header: %w", err)
+		return fmt.Errorf("failed to read rootfs header of checkpoint %s: %w", e.ID, err)
 	}
 
 	h, err := header.DeserializeBytes(data)
 	if err != nil {
-		return fmt.Errorf("failed to deserialize rootfs header: %w", err)
+		return fmt.Errorf("failed to deserialize rootfs header of checkpoint %s: %w", e.ID, err)
 	}
-
-	layers := make([]RootfsLayer, len(e.Rootfs.Layers))
-	copy(layers, e.Rootfs.Layers)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -155,7 +148,6 @@ func (s *Store) SetRootfsToEntry(e *Entry) error {
 		meta:    h.Metadata,
 		mapping: h.Mapping.Slice(),
 		builds:  maps.Clone(h.Builds),
-		layers:  layers,
 	}
 
 	return nil
@@ -163,14 +155,23 @@ func (s *Store) SetRootfsToEntry(e *Entry) error {
 
 // DiskViewForEntry loads the restore-side disk view of a checkpoint: its
 // sealed layers bottom to top, each with the block offsets it holds (from the
-// layer sidecars written at seal time).
+// layer sidecars written at seal time). The stack is rebuilt from the
+// ancestor chain — one layer per checkpoint on it — because each entry only
+// records the layer it appended itself.
 func (s *Store) DiskViewForEntry(e *Entry) ([]sandbox.RestoreLayer, error) {
 	if e.Rootfs == nil {
 		return nil, nil
 	}
 
-	layers := make([]sandbox.RestoreLayer, 0, len(e.Rootfs.Layers))
-	for _, l := range e.Rootfs.Layers {
+	s.mu.Lock()
+	stack, err := s.layerStackLocked(e)
+	s.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+
+	layers := make([]sandbox.RestoreLayer, 0, len(stack))
+	for _, l := range stack {
 		offsets, err := readLayerMeta(l.Path)
 		if err != nil {
 			return nil, fmt.Errorf("failed to read sidecar of layer %s: %w", l.Path, err)
