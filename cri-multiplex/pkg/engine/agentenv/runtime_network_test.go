@@ -153,11 +153,12 @@ func testDirectSandboxResume(t *testing.T, loseResponse bool) {
 	admin.pause = func(_ context.Context, request *runtimeapi.SandboxPauseRequest) (*runtimeapi.SandboxPauseResponse, error) {
 		info.Phase = runtimeapi.SandboxPhase_PAUSED
 		return &runtimeapi.SandboxPauseResponse{Sandbox: info, Operation: &runtimeapi.OperationStatus{
-			OperationId: request.GetOperationId(), Action: "pause", State: "SUCCEEDED",
+			OperationId: request.GetOperationId(), Action: "pause-publish", State: "SUCCEEDED",
+			Result: map[string]string{"snapshot_ref": "published-snapshot"},
 		}}, nil
 	}
 	pause, err := e.AdminPauseSandbox(ctx, engine.SandboxRef{CRISandboxID: id}, engine.AdminOpOptions{OperationID: "pause"})
-	if err != nil || pause.SnapshotPersisted {
+	if err != nil || !pause.SnapshotPersisted {
 		t.Fatalf("pause = %+v, err = %v", pause, err)
 	}
 	resumes := 0

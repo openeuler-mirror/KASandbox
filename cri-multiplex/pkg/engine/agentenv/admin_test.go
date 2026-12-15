@@ -132,8 +132,9 @@ func TestAdminPauseUsesNativeIDAndValidatesSucceededOperation(t *testing.T) {
 		captured = req
 		return &runtimeapi.SandboxPauseResponse{Operation: &runtimeapi.OperationStatus{
 			OperationId: req.GetOperationId(),
-			Action:      "pause",
+			Action:      "pause-publish",
 			State:       "SUCCEEDED",
+			Result:      map[string]string{"snapshot_ref": "019a0000-0000-7000-8000-000000000723"},
 		}}, nil
 	}}
 	instance, _ := newTestEngine(t, &fakeLifecycle{}, admin)
@@ -151,11 +152,29 @@ func TestAdminPauseUsesNativeIDAndValidatesSucceededOperation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AdminPauseSandbox: %v", err)
 	}
-	if result.SnapshotPersisted || result.VMResumed {
+	if !result.SnapshotPersisted || result.VMResumed {
 		t.Fatalf("pause result mismatch: %+v", result)
 	}
-	if captured.GetNativeSandboxId() != nativeID || captured.GetOperationId() != "pause-op-1" || captured.GetTimeoutSeconds() != 2 {
+	if captured.GetNativeSandboxId() != nativeID || captured.GetOperationId() != "pause-op-1" ||
+		captured.GetTimeoutSeconds() != 2 || !captured.GetPersistSnapshot() {
 		t.Fatalf("pause request mismatch: %+v", captured)
+	}
+}
+
+func TestAdminPauseRejectsSuccessfulLocalPauseWithoutPublishedSnapshot(t *testing.T) {
+	admin := &fakeAdmin{pause: func(_ context.Context, req *runtimeapi.SandboxPauseRequest) (*runtimeapi.SandboxPauseResponse, error) {
+		return &runtimeapi.SandboxPauseResponse{Operation: &runtimeapi.OperationStatus{
+			OperationId: req.GetOperationId(), State: "SUCCEEDED",
+		}}, nil
+	}}
+	instance, _ := newTestEngine(t, &fakeLifecycle{}, admin)
+	if err := instance.putPod(podRecord{CRISandboxID: "pause-local", NativeSandboxID: "native"}); err != nil {
+		t.Fatal(err)
+	}
+	result, err := instance.AdminPauseSandbox(context.Background(), core.SandboxRef{CRISandboxID: "pause-local"},
+		core.AdminOpOptions{OperationID: "op-local"})
+	if result != nil || status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("pause = %+v, err = %v", result, err)
 	}
 }
 

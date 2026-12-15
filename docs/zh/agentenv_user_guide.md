@@ -618,7 +618,9 @@ AgentENV 的 Admin v2 能力如下。其他后端的能力以各自的用户指�
 
 OpenFuyao 直连 CRI 创建时，在 PodSandbox 的 **labels** 中传入 `flux-sandbox.io/direct=true`。mux 配置 `-hide-sandbox-label flux-sandbox.io/direct=true` 后，kubelet 的普通列表看不到这些直连实例。OpenFuyao 可用相同的 label selector 查询。
 
-AgentENV 的 Admin Pause 保存原节点的暂停状态，并返回 `snapshotPersisted=false`。要恢复同一个 Sandbox，暂停后保留实例及 CRI 映射，直到恢复完成。执行 `StopPodSandbox` 或 `RemovePodSandbox` 会清理该实例的暂停状态。需要独立快照时，使用 `CheckpointSandbox`。
+AgentENV 的 Admin Pause 将直连 Sandbox 暂停，并发布可独立启动的快照。只有制品发布和登记成功后，才返回 `snapshotPersisted=true`。调用方应在收到该结果后再清理原 Sandbox。快照发布失败时，应保留原实例及 CRI 映射。
+
+恢复时，通过 `GET /internal/sandboxes/{sandboxID}/last-snapshot` 查询快照，将返回的 `template_id` 填到新的 `RunPodSandbox` 请求的 `sandbox.cri/template` 注解中。如果原实例已清理，可继续使用原 CRI Sandbox ID，Runtime 会按快照重建原生实例。需要保持源实例运行时，可以使用 `CheckpointSandbox`。
 | 流式 `Exec`、`Attach`、`PortForward`、`ReopenContainerLog` | 返回 `Unimplemented`。通过 SDK 或 AgentENV proxy 访问 VM。 |
 
 如果创建请求超时，使用原请求重试，mux 会继续使用已记录的创建操作 ID。启用 mux 的 `-orphan-reconcile-enabled` 并更新 Runtime 后，超过创建等待上限和 `-orphan-grace-period` 的未完成记录会参加对账。mux 按 Runtime 返回的原生实例 ID 确认归属后回收，已确认 Ready 的实例继续由其调用方管理。
