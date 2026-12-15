@@ -20,10 +20,9 @@
   - [4.2 设置前提（安装前必做）](#42-设置前提安装前必做)
   - [4.3 控制面依赖（MySQL / Redis / MinIO）](#43-控制面依赖mysql--redis--minio)
 - [5. 部署 CubeSandbox](#5-部署-cubesandbox)
-  - [5.1 上游 one-click（无本仓补丁）](#51-上游-one-click无本仓补丁)
-  - [5.2 RPM 安装（src-openeuler/CubeSandbox）](#52-rpm-安装src-openeulercubesandbox)
-  - [5.2.1 安装失败排查与恢复](#521-安装失败排查与恢复)
-  - [5.3 验证控制面](#53-验证控制面)
+  - [5.1 RPM 安装（src-openeuler/CubeSandbox）](#51-rpm-安装src-openeulercubesandbox)
+  - [5.1.1 安装失败排查与恢复](#511-安装失败排查与恢复)
+  - [5.2 验证控制面](#52-验证控制面)
 - [6. 模板管理](#6-模板管理)
   - [6.1 与 E2B 的差异](#61-与-e2b-的差异摘要)
   - [6.2 自构建 OCI 镜像](#62-自构建-oci-镜像)
@@ -87,18 +86,18 @@ Cube-only 最少：`cubesandbox` + 带 `-cube-enabled` 的 cri-multiplex；CRI �
 
 | 场景 | 推荐路径 | 说明 |
 |------|----------|------|
-| 单机冒烟 | [7.2](#72-启动与生命周期冒烟) | [5.2](#52-rpm-安装src-openeulercubesandbox) 的 RPM 落盘后跑 `install.sh`，再跑 `cube-verify/run_all.sh`（默认 01+02） |
+| 单机冒烟 | [7.2](#72-启动与生命周期冒烟) | [5.1](#51-rpm-安装src-openeulercubesandbox) 的 RPM 落盘后跑 `install.sh`，再跑 `cube-verify/run_all.sh`（默认 01+02） |
 | 单机压测 | [7.3](#73-压测脚本) | 单独跑 `run_stability.sh`。它不在 `run_all.sh` 里 |
 | K8S 节点生产形态 | [8. 部署：K8S 模式](#8-部署k8s-模式) | 节点装 Cubelet + `k8s-deploy.sh cri-multiplex` |
 | SDK / REST 建沙箱 | [9.1](#91-cubesandbox--e2b-兼容-sdk) | CubeAPI `:3000`，模板需 READY |
 
 ### 2.2 本机验证快速上手
 
-主路径：OCI → Harbor（§6.3）→ `tpl create-from-image`（§6）。前提见第 4 章；装机用 [5.2](#52-rpm-安装src-openeulercubesandbox)，不要用 §5.1 上游脚本。
+主路径：OCI → Harbor（§6.3）→ `tpl create-from-image`（§6）。前提见第 4 章；装机用 [5.1](#51-rpm-安装src-openeulercubesandbox)。
 
 ```bash
 sudo /usr/local/services/cubetoolbox/one-click/install.sh
-# 验收口径同 §5.3（勿加 || true）
+# 验收口径同 §5.2（勿加 || true）
 ss -lntp | grep -E ':(9999|3000|3010|8089)\b' || { echo "FAIL: 控制面端口未齐"; exit 1; }
 curl -sfS http://127.0.0.1:3000/health | grep -q . || { echo "FAIL: /health"; exit 1; }
 systemctl is-active --quiet cube-sandbox-cubelet || { echo "FAIL: cubelet inactive"; exit 1; }
@@ -196,7 +195,7 @@ kubectl get runtimeclass cube
 | **`KASandbox`**（[src-openeuler/KASandbox](https://atomgit.com/src-openeuler/KASandbox)，24.03 LTS SP5 及之后） | cri-multiplex、e2b-webhook、`k8s-deploy.sh` 等 | **`/opt/e2b-infra`** | **否** |
 | **`e2b-infra`**（[src-openeuler/e2b-infra](https://atomgit.com/src-openeuler/e2b-infra)） | E2B 编排（可选） | 同一 `/opt/e2b-infra` | **否** |
 
-基线上游 [CubeSandbox](https://github.com/TencentCloud/CubeSandbox) **v0.7.2**；src-openeuler RPM 另含 resolve / CRI 护栏等补丁（§5.1 在线脚本没有）。`rpm -i` 只落盘，须再跑 `install.sh` / `install-compute.sh`。
+基线上游 [CubeSandbox](https://github.com/TencentCloud/CubeSandbox) **v0.7.2**；src-openeuler RPM 另含 resolve / CRI 护栏等补丁（上游在线脚本没有）。`rpm -i` 只落盘，须再跑 `install.sh` / `install-compute.sh`。
 
 ---
 
@@ -356,27 +355,7 @@ docker compose version
 
 ## 5. 部署 CubeSandbox
 
-### 5.1 上游 one-click（无本仓补丁）
-
-这一节装的是上游发行包，版本不固定在 0.7.2，也不含 src-openeuler 打包补丁。接 KASandbox webhook / CRI 时用 [5.2](#52-rpm-安装src-openeulercubesandbox)。
-
-**x86_64（有网）：**
-
-```bash
-curl -sL https://cnb.cool/CubeSandbox/CubeSandbox/-/git/raw/master/deploy/one-click/online-install.sh | MIRROR=cn bash
-# 若走 PVM：附加 CUBE_PVM_ENABLE=1
-```
-
-**aarch64 / 离线：** 从 [Releases](https://github.com/TencentCloud/CubeSandbox/releases) 或 CNB 下载 `cube-sandbox-one-click-*-arm64.tar.gz`，解压后：
-
-```bash
-cd cube-sandbox-one-click-<version>-arm64
-# 可选：cp env.example .env 后编辑外部依赖
-sudo ./install.sh                 # 控制面 / 单机
-# 计算节点：sudo ./install-compute.sh
-```
-
-### 5.2 RPM 安装（src-openeuler/CubeSandbox）
+### 5.1 RPM 安装（src-openeuler/CubeSandbox）
 
 推荐装 [src-openeuler/CubeSandbox](https://atomgit.com/src-openeuler/CubeSandbox) 的 `cubesandbox-0.7.2`（含 resolve / CRI 护栏补丁）。EulerMaker 出正式包；本地编包把 Source/patch 放入 `~/rpmbuild/SOURCES` 后 `rpmbuild -ba cubesandbox.spec`。
 
@@ -390,6 +369,14 @@ sudo ./install.sh
 
 首次 `install.sh` 会拉 MySQL 等镜像并初始化，可能要数分钟。看最近日志：`journalctl -u cube-sandbox-mysql -n 80 --no-pager`。要跟着刷再用 `-f`。
 
+> **镜像源（国内网络必读）**  
+> `minio` / `cube-proxy` / `cube-egress` / `cube-lifecycle-manager` 四个组件镜像默认从 `cube-sandbox-int.tencentcloudcr.com` 拉取，由 `MIRROR` 选择仓库；该值会写入 `.one-click.env`，后续 systemd 启动沿用。MySQL / Redis 固定走 `cube-sandbox-image.tencentcloudcr.com`，不受 `MIRROR` 影响。
+>
+> - **x86_64**：`sudo MIRROR=cn ./install.sh` 切到 `cube-sandbox-cn.tencentcloudcr.com`。
+> - **aarch64 不要设 `MIRROR=cn`**：CN 仓库的 cube-proxy / cube-egress / cube-lifecycle-manager 目前只有 amd64 镜像。arm64 机器上 `docker pull` 本身不会报错，但拉下来的是 amd64 层，容器启动即 `exec format error`；只能保持默认源（已在 aarch64 + `cubesandbox-0.7.2-5` 上实测）。
+> - 也可用 `CUBE_SANDBOX_MINIO_IMAGE` / `CUBE_SANDBOX_CUBE_PROXY_IMAGE` / `CUBE_SANDBOX_CUBE_EGRESS_IMAGE` / `CUBE_SANDBOX_CUBE_LCM_IMAGE` 显式指定完整镜像名。
+> - 拉取慢导致单元反复重启时，先手工 `docker pull` 上述镜像再重跑 `install.sh`；排查见 [§5.1.1](#511-安装失败排查与恢复)。
+
 > **同版本号（Version）升级注意**  
 > 若只升高 `Release`（例如 `0.7.2-3` → `0.7.2-4`），`install.sh` 仍按版本键 `v0.7.2` 管理 guest inventory：目标目录已存在时会跳过刷新，RPM 新带入的 guest / agent **不会**自动覆盖 `/data/cubelet/root/component_versions` 下的旧树。此后建沙箱可能失败（日志中可见 `reset guest time`、`MappingPastEof` 等），易被误判为安装未成功。  
 > 请勿仅执行 `rpm -U` 后直接复用旧 inventory。下列三种方式**任选其一**：  
@@ -401,9 +388,9 @@ sudo ./install.sh
 >
 > 无论采用哪种方式，升级后验收须包含「新模板达到 READY 并可成功创建沙箱」，不能只依赖 quickcheck。另见 [§11 常见问题](#11-常见问题)。
 
-### 5.2.1 安装失败排查与恢复
+### 5.1.1 安装失败排查与恢复
 
-`install.sh` 卡在依赖容器、`cube-sandbox-mysql` 反复重启、或 §5.3 验收全挂时，先区分「还在拉镜像/初始化」与「已被健康检查打断留下半初始化卷」。直接重跑 **不会** 自愈半初始化卷。
+`install.sh` 卡在依赖容器、`cube-sandbox-mysql` 反复重启、或 §5.2 验收全挂时，先区分「还在拉镜像/初始化」与「已被健康检查打断留下半初始化卷」。直接重跑 **不会** 自愈半初始化卷。
 
 | 现象 | 自查 | 处置 | 清卷 |
 |------|------|------|------|
@@ -411,6 +398,7 @@ sudo ./install.sh
 | `cube-sandbox-mysql` 每几秒重启；journal 有 `waited=` / `last_status=starting` | `journalctl -u cube-sandbox-mysql \| grep wait_for_container_health` | 健康预算内未就绪被 stop，卷常已半初始化 | **是** |
 | 重跑 `install.sh` 仍失败，日志停在 InnoDB / 初始化 | `docker volume ls \| grep mysql` | 必须先删容器与数据卷再装 | **是** |
 | Redis / MinIO 同类卡死 | 对应 `cube-sandbox-*` unit 的 journal + `docker ps` | 同 MySQL：半初始化则清对应 volume 再 `install.sh` | 视情况 |
+| `cube-sandbox-minio` / `cube-proxy` / `cube-egress` 反复重启，journal 有 `TLS handshake timeout` 或 `wait_for_tcp_port timeout` | `journalctl -u <unit> -n 80 --no-pager` | 镜像拉取超过 unit 启动预算（`cubesandbox-0.7.2` 包：minio / cube-proxy / cube-lifecycle-manager `TimeoutStartSec=180s`，cube-egress 未设、取默认 90s；以本机 unit 文件为准），每次重试都从头拉。先按 §5.1 手工预拉镜像，或 x86_64 改用 `MIRROR=cn` 后重跑 | 否 |
 
 清卷后重装（会丢掉该依赖库数据，仅用于装机失败恢复）：
 
@@ -425,7 +413,7 @@ sudo ./install.sh
 
 健康等待在 RPM 的 `mysql-postcheck.sh`（较新包约 **300s**，旧包可能仍是 80s）；改文件后重装 RPM 会被覆盖。
 
-### 5.3 验证控制面
+### 5.2 验证控制面
 
 判据与 §2.2 相同。**不要**给验收命令加 `|| true`。
 
@@ -948,7 +936,7 @@ cd /usr/local/services/cubetoolbox/one-click
 sudo ./down.sh && sudo ./install.sh
 ```
 
-`rpm -e cubesandbox` 不清 `/data/cubelet`。仅升高 Release、Version 不变时的升级限制见 [§5.2](#52-rpm-安装src-openeulercubesandbox)。
+`rpm -e cubesandbox` 不清 `/data/cubelet`。仅升高 Release、Version 不变时的升级限制见 [§5.1](#51-rpm-安装src-openeulercubesandbox)。
 
 ---
 
@@ -959,7 +947,7 @@ sudo ./down.sh && sudo ./install.sh
 | `rpm -i cubesandbox` 后无进程 | 正常；必须再跑 `one-click/install.sh` |
 | Cubelet 起不来 / reflink 错误 | 确认 `/data/cubelet` 为 XFS（见 [4.2.2](#422-datacubelet-必须是-xfs)） |
 | `install.sh` 预检失败（无 KVM / 非 XFS / Docker 过旧） | 按 [4.2](#42-设置前提安装前必做) 补齐后再跑 |
-| `install.sh` 卡依赖容器 / mysql 反复重启 / 重跑仍失败 | 见 [5.2.1](#521-安装失败排查与恢复)；半初始化须删 `support_cube-sandbox-mysql-data` 再装 |
+| `install.sh` 卡依赖容器 / mysql 反复重启 / 重跑仍失败 | 见 [5.1.1](#511-安装失败排查与恢复)；半初始化须删 `support_cube-sandbox-mysql-data` 再装 |
 | 模板一直非 READY | `tpl watch`；检查镜像拉取、probe 端口是否监听并返回 2xx、CubeOps 是否有 Healthy 节点 |
 | `DISTRIBUTING` / `no healthy nodes` | `cubeopscli node list`；确认 Cubelet 已向 CubeOps `:3010` 注册且 Ready |
 | Harbor HTTPS x509 / 拉镜像失败 | docker push 成功不够；给 CubeMaster/TemplateCenter 配 `SSL_CERT_FILE`（§6.3.5）。**勿指望** `http://` 镜像前缀绕过 |
@@ -983,7 +971,7 @@ sudo ./down.sh && sudo ./install.sh
 | Resume 失败 | 仅本机 origin；无跨节点 CRI Resume |
 | 推了 Harbor 建模板失败 | 用 `tpl create-from-image`；自签配 §6.3.5 |
 | Docker 过旧 / snap | §4.2.3 |
-| 同 Version 仅升 Release 后建沙箱失败 | guest inventory 按版本键跳过刷新；处理见 [§5.2](#52-rpm-安装src-openeulercubesandbox) |
+| 同 Version 仅升 Release 后建沙箱失败 | guest inventory 按版本键跳过刷新；处理见 [§5.1](#51-rpm-安装src-openeulercubesandbox) |
 
 引擎限制：`ExecSync` 已走 guest envd（有 stdout/stderr/exit）；流式 Exec/Attach/PortForward、`UpdateContainerResources`、`ReopenContainerLog`、`GetContainerEvents` 返回 `Unimplemented`；`ContainerStats` / `ListContainerStats` 无真实指标时返回空结果；`crictl pull` 不带 runtime 时会回退默认 containerd，不适用于 Cube 模板镜像；Resume 未完整回放 network/expose ports。
 
