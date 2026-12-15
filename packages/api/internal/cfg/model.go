@@ -39,6 +39,11 @@ const (
 // run as systemd services on their nodes.
 const OrchestratorTypeSystemd = "systemd"
 
+// OrchestratorTypeAgentpod is the KASandbox ORCHESTRATOR_TYPE of AgentPod
+// deployments: several orchestrator containers per node, each in its own pod,
+// discovered through the Kubernetes API and addressed by pod IP.
+const OrchestratorTypeAgentpod = "agentpod"
+
 type Config struct {
 	AdminToken string `env:"ADMIN_TOKEN"`
 

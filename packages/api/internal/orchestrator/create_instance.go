@@ -190,6 +190,16 @@ func (o *Orchestrator) CreateSandbox(
 	ctx, childSpan := tracer.Start(ctx, "create-sandbox")
 	defer childSpan.End()
 
+	// In template-only mode (AgentPod deployments) the sandbox lifecycle is
+	// managed outside the API; only template builds are served here.
+	if o.templateOnly {
+		return sandbox.Sandbox{}, &api.APIError{
+			Code:      http.StatusServiceUnavailable,
+			ClientMsg: "API runs in template-only mode, sandbox lifecycle is managed outside the API",
+			Err:       errors.New("api runs in template-only mode"),
+		}
+	}
+
 	// Calculate total concurrent instances including addons
 	totalConcurrentInstances := team.Limits.SandboxConcurrency
 

@@ -37,6 +37,14 @@ type k8sDiscovery struct {
 	// pod IP. One lister, two wirings.
 	port        uint16
 	preferPodIP bool
+
+	// podAsNodeID identifies instances by pod name instead of node name.
+	// It stays off in every shared constructor: Instance.NodeID documents
+	// the machine facet, and only deployments that run several orchestrator
+	// pods per machine (AgentPod) may trade it for pod identity — via the
+	// explicit NewPodsByPodIdentity below, never as a side effect of
+	// addressing.
+	podAsNodeID bool
 }
 
 // NewPods creates a Kubernetes-backed servicediscovery.Discoverer.
@@ -60,6 +68,24 @@ func NewPodsOnPort(client kubernetes.Interface, namespace, labelSelector string,
 		labelSelector: labelSelector,
 		port:          port,
 		preferPodIP:   !preferHostIP,
+	}
+}
+
+// NewPodsByPodIdentity addresses pods by pod IP and identifies each instance
+// by pod name. It exists for AgentPod deployments, where several orchestrator
+// pods share one machine: build assignments and build status/log lookups
+// resolve the builder by NodeID, and the machine name would collapse every
+// builder on a node into one and route to an arbitrary pod. Callers that do
+// not have this topology must keep NewPods / NewPodsOnPort, whose NodeID
+// stays the machine name as servicediscovery.Instance documents.
+func NewPodsByPodIdentity(client kubernetes.Interface, namespace, labelSelector string, port uint16) servicediscovery.Discoverer {
+	return &k8sDiscovery{
+		client:        client,
+		namespace:     namespace,
+		labelSelector: labelSelector,
+		port:          port,
+		preferPodIP:   true,
+		podAsNodeID:   true,
 	}
 }
 
@@ -91,9 +117,14 @@ func (d *k8sDiscovery) ListInstances(ctx context.Context) ([]servicediscovery.In
 		// into a single discovery key and silently drop all but one. The
 		// Nomad backends' 8-char width is therefore not an invariant of
 		// servicediscovery.Instance.ID.
+		nodeID := p.Spec.NodeName
+		if d.podAsNodeID {
+			nodeID = p.Name
+		}
+
 		out = append(out, servicediscovery.Instance{
 			WorkloadID: p.Name,
-			NodeID:     p.Spec.NodeName,
+			NodeID:     nodeID,
 			IPAddress:  ip,
 			Port:       d.port,
 			Backend:    servicediscovery.BackendKubernetes,

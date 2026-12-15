@@ -102,6 +102,60 @@ func TestKubernetesDiscovery_PodsWithSharedPrefix(t *testing.T) {
 	assert.Equal(t, net.JoinHostPort("10.0.0.2", port), byID[pod2.Name].Address())
 }
 
+// AgentPod pods of one machine are identified by pod name: build
+// assignments resolve the builder by NodeID, and the shared machine name
+// would collapse them into one and route to an arbitrary pod.
+func TestKubernetesDiscovery_PodIdentityModeIdentifiesByPodName(t *testing.T) {
+	t.Parallel()
+
+	// One machine, two pods: the scenario the identity switch exists for.
+	pod1 := newOrchestratorPod("agentpod-abcde-fghij", "10.0.0.1", corev1.PodRunning)
+	pod2 := newOrchestratorPod("agentpod-abcde-klmno", "10.0.0.1", corev1.PodRunning)
+	pod1.Spec.NodeName = "shared-node"
+	pod2.Spec.NodeName = "shared-node"
+	pod1.Status.PodIP = "10.1.0.1"
+	pod2.Status.PodIP = "10.1.0.2"
+
+	client := fake.NewSimpleClientset(pod1, pod2)
+	d := NewPodsByPodIdentity(client, testNamespace, testLabelSelector, consts.OrchestratorAPIPort)
+
+	nodes, err := d.ListInstances(t.Context())
+	require.NoError(t, err)
+	require.Len(t, nodes, 2)
+
+	byID := map[string]servicediscovery.Instance{}
+	for _, n := range nodes {
+		byID[n.WorkloadID] = n
+	}
+
+	require.Contains(t, byID, pod1.Name)
+	require.Contains(t, byID, pod2.Name)
+	assert.Equal(t, pod1.Name, byID[pod1.Name].NodeID, "pod-identity instances must be identified by pod name, not machine")
+	assert.Equal(t, "10.1.0.1", byID[pod1.Name].IPAddress)
+	assert.Equal(t, pod2.Name, byID[pod2.Name].NodeID)
+	assert.Equal(t, "10.1.0.2", byID[pod2.Name].IPAddress)
+	assert.NotEqual(t, byID[pod1.Name].NodeID, byID[pod2.Name].NodeID,
+		"pods on the same machine must keep distinct NodeIDs")
+}
+
+// The shared constructors keep the documented machine facet as NodeID even
+// when addressing by pod IP; pod identity is opt-in via NewPodsByPodIdentity.
+func TestKubernetesDiscovery_PodIPModeKeepsMachineNodeID(t *testing.T) {
+	t.Parallel()
+
+	pod1 := newOrchestratorPod("orchestrator-abcde-fghij", "10.0.0.1", corev1.PodRunning)
+	pod1.Status.PodIP = "10.1.0.1"
+
+	client := fake.NewSimpleClientset(pod1)
+	d := NewPodsOnPort(client, testNamespace, testLabelSelector, consts.OrchestratorAPIPort, false)
+
+	nodes, err := d.ListInstances(t.Context())
+	require.NoError(t, err)
+	require.Len(t, nodes, 1)
+	assert.Equal(t, pod1.Spec.NodeName, nodes[0].NodeID, "addressing must not change the documented NodeID facet")
+	assert.Equal(t, "10.1.0.1", nodes[0].IPAddress)
+}
+
 // An instance that reports itself unhealthy, or has not been probed yet, is
 // exactly what the operations targeting it need to reach. A terminating pod
 // most of all: it is drained through, not abandoned.

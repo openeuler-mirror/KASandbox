@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -24,6 +25,7 @@ import (
 	"github.com/e2b-dev/infra/packages/api/internal/sandbox/storage/disabled"
 	redisbackend "github.com/e2b-dev/infra/packages/api/internal/sandbox/storage/redis"
 	sqlcdb "github.com/e2b-dev/infra/packages/db/client"
+	"github.com/e2b-dev/infra/packages/shared/pkg/env"
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	e2bcatalog "github.com/e2b-dev/infra/packages/shared/pkg/sandbox-catalog"
@@ -64,6 +66,11 @@ type Orchestrator struct {
 	accessTokenGenerator          *sandbox.AccessTokenGenerator
 	createdCounter                metric.Int64Counter
 	snapshotCache                 SnapshotCacheInvalidator
+
+	// templateOnly reports whether the API serves templates only: in AgentPod
+	// deployments the sandbox lifecycle is managed by the per-pod
+	// orchestrators outside the API, so CreateSandbox is refused.
+	templateOnly bool
 
 	snapshotUpsertSem *utils.AdjustableSemaphore
 	redisStorage      *redisbackend.Storage
@@ -177,6 +184,16 @@ func New(
 	// resolved provider builds a node plane nothing ever consults.
 	skipNomadSync := localRegistryOwnsOrchestrators
 
+	// AgentPod deployments default to template-only; E2B_API_TEMPLATE_ONLY
+	// overrides the default either way. An unparsable value falls back to
+	// the default rather than silently opening the sandbox gate.
+	templateOnly := config.OrchestratorType == cfg.OrchestratorTypeAgentpod
+	if v := env.GetEnv("E2B_API_TEMPLATE_ONLY", ""); v != "" {
+		if parsed, err := strconv.ParseBool(v); err == nil {
+			templateOnly = parsed
+		}
+	}
+
 	o := Orchestrator{
 		httpClient:           httpClient,
 		analytics:            analyticsInstance,
@@ -192,6 +209,7 @@ func New(
 		tel:                  tel,
 		clusters:             clusters,
 		redisStorage:         redisStorage,
+		templateOnly:         templateOnly,
 
 		createdCounter: createdCounter,
 
@@ -228,7 +246,12 @@ func New(
 
 	o.teamMetricsObserver = teamMetricsObserver
 
-	go o.keepInSync(ctx, o.sandboxStore, skipNomadSync)
+	// Template-only deployments serve builds exclusively through the cluster
+	// pool; syncing the node plane would dial the same pods a second time and
+	// poll sandboxes the API does not manage.
+	if !templateOnly {
+		go o.keepInSync(ctx, o.sandboxStore, skipNomadSync)
+	}
 
 	if err := o.setupMetrics(tel.MeterProvider); err != nil {
 		logger.L().Error(ctx, "Failed to setup metrics", zap.Error(err))
@@ -240,6 +263,12 @@ func New(
 	go o.updateBestOfKConfig(ctx)
 
 	return &o, nil
+}
+
+// TemplateOnly reports whether the API refuses sandbox creation and serves
+// templates only (AgentPod). The node plane is not synced in this mode.
+func (o *Orchestrator) TemplateOnly() bool {
+	return o.templateOnly
 }
 
 func (o *Orchestrator) startStatusLogging(ctx context.Context) {
