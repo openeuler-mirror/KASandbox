@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"path/filepath"
 
 	"github.com/google/uuid"
 
@@ -84,6 +85,13 @@ func (s *Store) AppendLayer(sandboxID string, base *header.Header, layerID uuid.
 		return nil, fmt.Errorf("merged rootfs mappings failed validation: %w", err)
 	}
 
+	// The disk parent is the top of the live stack before this append: the
+	// previous checkpoint's layer, or the template base build id for the
+	// first layer. Recording it lets a restore rebuild the disk view from
+	// the disk chain itself (layerStackLocked) rather than from the
+	// in-memory checkpoint tree, which can be shaped differently.
+	layerParentID := st.meta.BuildId
+
 	st.meta = st.meta.NextGeneration(layerID)
 	st.mapping = merged
 
@@ -115,11 +123,14 @@ func (s *Store) AppendLayer(sandboxID string, base *header.Header, layerID uuid.
 		return nil, fmt.Errorf("failed to sync rootfs header: %w", err)
 	}
 
-	// The view records only the layer this checkpoint appended; the full
-	// stack is rebuilt from the ancestor chain when a restore needs it.
+	// The view records the layer this checkpoint appended and the layer it
+	// stacked on. The full stack is rebuilt by walking those disk parents
+	// when a restore needs it — never from the checkpoint tree, which may
+	// root the target's subtree in a way the disk did not.
 	return &RootfsView{
-		HeaderPath: headerOutPath,
-		LayerID:    layerID.String(),
+		HeaderPath:    headerOutPath,
+		LayerID:       layerID.String(),
+		LayerParentID: layerParentID.String(),
 	}, nil
 }
 
@@ -155,18 +166,26 @@ func (s *Store) SetRootfsToEntry(e *Entry) error {
 
 // DiskViewForEntry loads the restore-side disk view of a checkpoint: its
 // sealed layers bottom to top, each with the block offsets it holds (from the
-// layer sidecars written at seal time). The stack is rebuilt from the
-// ancestor chain — one layer per checkpoint on it — because each entry only
-// records the layer it appended itself.
+// layer sidecars written at seal time). The stack is rebuilt by walking the
+// recorded disk parents (see layerStackLocked), then cross-checked against the
+// checkpoint's own merged header so a stack the disk cannot back fails loudly
+// instead of restoring stale blocks.
 func (s *Store) DiskViewForEntry(e *Entry) ([]sandbox.RestoreLayer, error) {
 	if e.Rootfs == nil {
 		return nil, nil
+	}
+	if e.Rootfs.LayerID == "" {
+		return nil, fmt.Errorf("checkpoint %s has no recorded layer; its disk view cannot be rebuilt (created before layer recording)", e.ID)
 	}
 
 	s.mu.Lock()
 	stack, err := s.layerStackLocked(e)
 	s.mu.Unlock()
 	if err != nil {
+		return nil, err
+	}
+
+	if err := s.crossCheckLayerStack(e, stack); err != nil {
 		return nil, err
 	}
 
@@ -184,6 +203,79 @@ func (s *Store) DiskViewForEntry(e *Entry) ([]sandbox.RestoreLayer, error) {
 	}
 
 	return layers, nil
+}
+
+// crossCheckLayerStack verifies a rebuilt disk stack against the checkpoint's
+// own merged header, which records every build the disk view references. A
+// layer the header references but the walk did not reach means a disk-parent
+// link was lost — for example an entry pruned while a new-root descendant
+// still needs its layer — and restoring would silently serve stale blocks for
+// everything that layer covered. A layer the walk reached that the header does
+// not know means the walk crossed into a stack the checkpoint never had. Both
+// fail loudly.
+func (s *Store) crossCheckLayerStack(e *Entry, stack []RootfsLayer) error {
+	data, err := os.ReadFile(e.Rootfs.HeaderPath)
+	if err != nil {
+		return fmt.Errorf("failed to read rootfs header of checkpoint %s: %w", e.ID, err)
+	}
+
+	h, err := header.DeserializeBytes(data)
+	if err != nil {
+		return fmt.Errorf("failed to deserialize rootfs header of checkpoint %s: %w", e.ID, err)
+	}
+
+	// V3 headers do not serialize Builds; restore reconstructs them from the
+	// mapping-referenced builds (see LoadHeader), so the cross-check must too.
+	// V4+ headers carry the full appended build set.
+	if h.Metadata.Version < header.MetadataVersionV4 {
+		for _, bid := range h.Mapping.Builds() {
+			if _, ok := h.Builds[bid]; ok {
+				continue
+			}
+			if h.Builds == nil {
+				h.Builds = make(map[uuid.UUID]header.BuildData)
+			}
+			h.Builds[bid] = header.BuildData{}
+		}
+	}
+
+	onStack := make(map[string]bool, len(stack))
+	for _, l := range stack {
+		onStack[l.BuildID] = true
+	}
+
+	for id := range h.Builds {
+		idStr := id.String()
+		if onStack[idStr] {
+			continue
+		}
+
+		// Only this sandbox's sealed write layers carry a sidecar under the
+		// layers directory; template builds do not, so a header build with no
+		// sidecar here is not expected on the stack.
+		if _, statErr := os.Stat(filepath.Join(s.root, e.SandboxID, layersDirName, "layer-"+idStr+layerMetaSuffix)); statErr != nil {
+			continue
+		}
+
+		return fmt.Errorf("checkpoint %s header references layer %s that the disk-parent walk did not reach; refusing to restore an incomplete disk stack", e.ID, idStr)
+	}
+
+	// V4+ headers record the full set of appended layers, so the walk must
+	// stay inside it. V3's mapping-derived set can drop a layer whose blocks
+	// were all overwritten, so only the forward check applies there.
+	if h.Metadata.Version >= header.MetadataVersionV4 {
+		for _, l := range stack {
+			id, err := uuid.Parse(l.BuildID)
+			if err != nil {
+				return fmt.Errorf("checkpoint %s records an invalid layer id %q: %w", e.ID, l.BuildID, err)
+			}
+			if _, ok := h.Builds[id]; !ok {
+				return fmt.Errorf("checkpoint %s disk-parent walk reached layer %s that its header does not reference; refusing to restore an inconsistent disk stack", e.ID, l.BuildID)
+			}
+		}
+	}
+
+	return nil
 }
 
 const layerMetaSuffix = ".meta"

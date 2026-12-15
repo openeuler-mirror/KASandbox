@@ -1,3 +1,5 @@
+//go:build linux
+
 package checkpoint
 
 import (
@@ -287,5 +289,130 @@ func TestRescuedEpochKeepsLayerForSuccessor(t *testing.T) {
 		t.Fatalf("rescued layer = %q, want %q", view[1].Path, want)
 	}
 
-	_ = id0
+	// The root checkpoint's layer sits at the bottom of the stack.
+	root := filepath.Join(layersDir, "layer-"+id0)
+	if view[0].Path != root {
+		t.Fatalf("root layer = %q, want %q", view[0].Path, root)
+	}
+}
+
+// TestFullRootCheckpointKeepsOlderLayers is the regression test for rebuilding
+// a checkpoint's disk stack from the in-memory tree. A checkpoint that roots a
+// fresh subtree — a full capture taken without dirty tracking, or a broken
+// chain healing with one — has ParentID "" while the sandbox's disk stack
+// keeps growing. Rebuilding from the ancestor chain would return only its own
+// layer and a restore would silently serve stale blocks for everything below.
+func TestFullRootCheckpointKeepsOlderLayers(t *testing.T) {
+	const n = 3
+
+	store, base, _ := makeStoreAndBase(t, n+1)
+	sandboxID := "sbx-full-root"
+	layersDir, err := store.LayersDir(sandboxID)
+	if err != nil {
+		t.Fatalf("LayersDir: %v", err)
+	}
+
+	ids := make([]string, 0, n+1)
+	for i := 0; i < n; i++ {
+		_, id := appendCheckpoint(t, store, base, layersDir, sandboxID, i)
+		ids = append(ids, id)
+	}
+
+	// A full capture roots a new subtree: ParentID "" but the disk stack still
+	// holds every earlier layer and the new layer stacks on top.
+	full, err := store.Prepare(sandboxID, "full-root", "")
+	if err != nil {
+		t.Fatalf("Prepare(full): %v", err)
+	}
+	fullID := uuid.New()
+	fullPath := filepath.Join(layersDir, "layer-"+fullID.String())
+	view, err := store.AppendLayer(sandboxID, base, fullID, &rootfs.SealedLayer{
+		Path:         fullPath,
+		Size:         int64(base.Metadata.Size),
+		BlockSize:    int64(base.Metadata.BlockSize),
+		DirtyOffsets: []int64{int64(n) * int64(base.Metadata.BlockSize)},
+	}, full.RootfsHeaderPath())
+	if err != nil {
+		t.Fatalf("AppendLayer(full): %v", err)
+	}
+	writeTempArtifacts(t, full)
+	if err := store.Commit(full, MemModeFull, view); err != nil {
+		t.Fatalf("Commit(full): %v", err)
+	}
+	ids = append(ids, fullID.String())
+
+	if full.ParentID != "" {
+		t.Fatalf("full checkpoint ParentID = %q, want root", full.ParentID)
+	}
+
+	got, err := store.DiskViewForEntry(full)
+	if err != nil {
+		t.Fatalf("DiskViewForEntry(full): %v", err)
+	}
+	if len(got) != n+1 {
+		t.Fatalf("DiskViewForEntry(full): %d layers, want %d", len(got), n+1)
+	}
+	for i := range ids {
+		want := filepath.Join(layersDir, "layer-"+ids[i])
+		if got[i].Path != want {
+			t.Fatalf("DiskViewForEntry(full)[%d].Path = %q, want %q", i, got[i].Path, want)
+		}
+	}
+}
+
+// TestDiskViewRejectsEntryWithoutLayer covers the upgrade path: a manifest
+// written before per-entry layer recording has no Rootfs.LayerID, so its disk
+// stack cannot be rebuilt. That must fail loudly instead of returning an empty
+// view a restore would treat as "no layers on top of the template".
+func TestDiskViewRejectsEntryWithoutLayer(t *testing.T) {
+	store, _, _ := makeStoreAndBase(t, 1)
+
+	legacy := &Entry{
+		ID:        "ckpt_legacy",
+		SandboxID: "sbx-legacy",
+		Rootfs:    &RootfsView{HeaderPath: "/nonexistent/rootfs.header"},
+	}
+
+	if _, err := store.DiskViewForEntry(legacy); err == nil {
+		t.Fatalf("DiskViewForEntry accepted an entry with no recorded layer")
+	}
+}
+
+// TestDiskViewRejectsIncompleteStack covers a disk-parent link lost to pruning
+// (an entry hidden for long enough to be removed while a new-root descendant
+// still needs its layer). The walk cannot tell that hole from the template
+// base; the header cross-check must turn it into an error instead of a partial
+// restore that silently drops the missing layer's blocks.
+func TestDiskViewRejectsIncompleteStack(t *testing.T) {
+	const n = 3
+
+	store, base, _ := makeStoreAndBase(t, n)
+	sandboxID := "sbx-hole"
+	layersDir, err := store.LayersDir(sandboxID)
+	if err != nil {
+		t.Fatalf("LayersDir: %v", err)
+	}
+
+	for i := 0; i < n; i++ {
+		appendCheckpoint(t, store, base, layersDir, sandboxID, i)
+	}
+
+	entries := store.List(sandboxID)
+	if len(entries) != n {
+		t.Fatalf("List: %d entries, want %d", len(entries), n)
+	}
+	last, ok := store.Get(sandboxID, entries[n-1].ID)
+	if !ok {
+		t.Fatalf("Get last: not found")
+	}
+
+	// Simulate the middle entry having been pruned out of the in-memory tree;
+	// its layer file and the last checkpoint's header still reference it.
+	store.mu.Lock()
+	delete(store.bySandbox[sandboxID], entries[1].ID)
+	store.mu.Unlock()
+
+	if _, err := store.DiskViewForEntry(last); err == nil {
+		t.Fatalf("DiskViewForEntry accepted an incomplete disk stack")
+	}
 }

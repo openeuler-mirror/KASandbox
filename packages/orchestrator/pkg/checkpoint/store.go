@@ -38,7 +38,12 @@ import (
 )
 
 const (
-	indexFileName     = "index.json"
+	// indexFileName is a sandbox's append-only event log (JSONL): one line
+	// per publish/hide/remove. It is a debugging and inspection aid, never
+	// state the store depends on. It used to be a single JSON document named
+	// index.json, so an environment upgraded in place may still have a legacy
+	// index.json next to the new .jsonl file — replay tools must handle both.
+	indexFileName     = "index.jsonl"
 	manifestFileName  = "manifest.json"
 	snapfileFileName  = "snapfile"
 	memDiffFileName   = "mem_diff"
@@ -92,13 +97,23 @@ type RootfsLayer struct {
 // RootfsView describes the disk state at checkpoint time: the serialized
 // merged header (template base plus every sealed layer up to this point) and
 // the one sealed layer this checkpoint appended. Each entry records only its
-// own layer id; the full stack for a restore is rebuilt from the ancestor
-// chain (see layerStackLocked). Keeping the view O(1) is what makes the
-// checkpoint index O(n) instead of O(n²) — every entry used to carry the
-// whole cumulative layer list.
+// own layer id and the layer it stacked on; the full stack for a restore is
+// rebuilt by walking those recorded disk parents (see layerStackLocked).
+// Keeping the view O(1) is what makes the checkpoint index O(n) instead of
+// O(n²) — every entry used to carry the whole cumulative layer list.
 type RootfsView struct {
 	HeaderPath string `json:"header_path"`
 	LayerID    string `json:"layer_id,omitempty"`
+	// LayerParentID is the disk parent of the layer this checkpoint
+	// appended: the top of the live layer stack just before the append (the
+	// template base build id for the first layer). The restore-side disk
+	// view is rebuilt by walking these disk parents — not the in-memory
+	// checkpoint tree — so a checkpoint that roots a fresh subtree (full
+	// capture without dirty tracking, or a broken chain healing with a full
+	// capture) still stacks every layer the sandbox's disk actually
+	// accumulated, instead of silently dropping the layers older than the
+	// new root.
+	LayerParentID string `json:"layer_parent_id,omitempty"`
 }
 
 // Entry is one checkpoint of one sandbox — one node of the sandbox's
@@ -353,7 +368,7 @@ func (s *Store) CommitHidden(e *Entry, memMode string, rootfs *RootfsView) error
 	e.Hidden = true
 	// Keep the layer this create appended: a rescued epoch can be the base of
 	// a later checkpoint, and layerStackLocked rebuilds that checkpoint's
-	// stack by walking this entry's parent chain.
+	// stack by walking the recorded disk parents.
 	e.Rootfs = rootfs
 
 	if err := commitFiles(e, memMode, false); err != nil {
@@ -472,28 +487,54 @@ func ancestorChainLocked(entries map[string]*Entry, target *Entry) ([]*Entry, er
 }
 
 // layerStackLocked returns the sealed layers a checkpoint's disk view stacks,
-// bottom to top. Every committed checkpoint appends exactly one layer, so the
-// stack at a target is one layer per checkpoint on its ancestor chain,
-// reconstructed from each entry's own view. Entries with no recorded layer
-// (a rescued epoch whose create failed before the layer was recorded) are
-// skipped; committed entries always have one.
+// bottom to top. It rebuilds the stack by walking the recorded *disk* parents —
+// each entry records the layer it appended and the layer that layer stacked
+// on — not the in-memory checkpoint tree. The two agree only while every
+// checkpoint is a diff against its tree parent. A checkpoint that roots a
+// fresh subtree (a full capture without dirty tracking, or a broken chain
+// healing with a full capture) still stacks the layers the sandbox's disk
+// actually accumulated; walking the ancestor chain instead would silently drop
+// every layer older than the new root and serve stale blocks on restore.
+//
+// The walk ends at the template base build: the first layer records a disk
+// parent that no checkpoint appended. A link lost to pruning looks the same to
+// the walk as that base, so the caller cross-checks the result against the
+// checkpoint's own header (see DiskViewForEntry).
 func (s *Store) layerStackLocked(e *Entry) ([]RootfsLayer, error) {
-	chain, err := ancestorChainLocked(s.bySandbox[e.SandboxID], e)
-	if err != nil {
-		return nil, err
+	byLayer := make(map[string]*Entry, len(s.bySandbox[e.SandboxID]))
+	for _, cur := range s.bySandbox[e.SandboxID] {
+		if cur.Rootfs != nil && cur.Rootfs.LayerID != "" {
+			byLayer[cur.Rootfs.LayerID] = cur
+		}
 	}
 
-	layers := make([]RootfsLayer, 0, len(chain))
-	for i := len(chain) - 1; i >= 0; i-- {
-		cur := chain[i]
+	var topDown []RootfsLayer
+	for cur := e; ; {
 		if cur.Rootfs == nil || cur.Rootfs.LayerID == "" {
-			continue
+			return nil, fmt.Errorf("checkpoint %s has no recorded layer to rebuild the disk view from", cur.ID)
 		}
 
-		layers = append(layers, RootfsLayer{
+		topDown = append(topDown, RootfsLayer{
 			BuildID: cur.Rootfs.LayerID,
 			Path:    filepath.Join(s.root, e.SandboxID, layersDirName, "layer-"+cur.Rootfs.LayerID),
 		})
+
+		parent := cur.Rootfs.LayerParentID
+		if parent == "" {
+			return nil, fmt.Errorf("checkpoint %s records no disk parent for layer %s", cur.ID, cur.Rootfs.LayerID)
+		}
+
+		next, ok := byLayer[parent]
+		if !ok {
+			// No checkpoint appended this build: it is the template base.
+			break
+		}
+		cur = next
+	}
+
+	layers := make([]RootfsLayer, len(topDown))
+	for i, l := range topDown {
+		layers[len(topDown)-1-i] = l
 	}
 
 	return layers, nil
@@ -1341,7 +1382,8 @@ func (s *Store) Delete(sandboxID string, id string) error {
 		// rootfs header file go; the diff and its sidecar stay, because
 		// descendants resolve pages through them. The rootfs view stays too:
 		// the layer this entry appended is part of every descendant's disk
-		// stack, and layerStackLocked rebuilds those stacks from it.
+		// stack, and layerStackLocked rebuilds those stacks by walking the
+		// recorded disk parents.
 		e.Hidden = true
 		os.Remove(e.Snapfile)
 		os.Remove(e.RootfsHeaderPath())
@@ -1439,13 +1481,19 @@ func (s *Store) appendIndex(sandboxID string, line indexLine) error {
 	path := filepath.Join(s.root, sandboxID, indexFileName)
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
-		return err
+		return fmt.Errorf("failed to open checkpoint index: %w", err)
 	}
-	defer f.Close()
 
-	_, err = f.Write(data)
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		return fmt.Errorf("failed to append checkpoint index line: %w", err)
+	}
 
-	return err
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("failed to close checkpoint index: %w", err)
+	}
+
+	return nil
 }
 
 func syncFile(path string) error {
