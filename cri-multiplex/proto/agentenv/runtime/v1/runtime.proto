@@ -212,6 +212,14 @@ message SandboxCreateRequest {
 message SandboxCreateResponse {
   SandboxInfo sandbox = 1;
   OperationStatus operation = 2;
+  // 当前 Running 实例的原生网络。旧 Runtime 不返回此字段。
+  SandboxLiveNetwork network = 3;
+}
+
+message SandboxLiveNetwork {
+  string mode = 1;
+  string pod_ip = 2;
+  string netns_path = 3;
 }
 
 message SandboxGetRequest {

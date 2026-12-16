@@ -1601,9 +1601,11 @@ func (x *SandboxCreateRequest) GetTimeoutSeconds() uint64 {
 }
 
 type SandboxCreateResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Sandbox       *SandboxInfo           `protobuf:"bytes,1,opt,name=sandbox,proto3" json:"sandbox,omitempty"`
-	Operation     *OperationStatus       `protobuf:"bytes,2,opt,name=operation,proto3" json:"operation,omitempty"`
+	state     protoimpl.MessageState `protogen:"open.v1"`
+	Sandbox   *SandboxInfo           `protobuf:"bytes,1,opt,name=sandbox,proto3" json:"sandbox,omitempty"`
+	Operation *OperationStatus       `protobuf:"bytes,2,opt,name=operation,proto3" json:"operation,omitempty"`
+	// 当前 Running 实例的原生网络。旧 Runtime 不返回此字段。
+	Network       *SandboxLiveNetwork `protobuf:"bytes,3,opt,name=network,proto3" json:"network,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1652,6 +1654,73 @@ func (x *SandboxCreateResponse) GetOperation() *OperationStatus {
 	return nil
 }
 
+func (x *SandboxCreateResponse) GetNetwork() *SandboxLiveNetwork {
+	if x != nil {
+		return x.Network
+	}
+	return nil
+}
+
+type SandboxLiveNetwork struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Mode          string                 `protobuf:"bytes,1,opt,name=mode,proto3" json:"mode,omitempty"`
+	PodIp         string                 `protobuf:"bytes,2,opt,name=pod_ip,json=podIp,proto3" json:"pod_ip,omitempty"`
+	NetnsPath     string                 `protobuf:"bytes,3,opt,name=netns_path,json=netnsPath,proto3" json:"netns_path,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SandboxLiveNetwork) Reset() {
+	*x = SandboxLiveNetwork{}
+	mi := &file_agentenv_runtime_v1_runtime_proto_msgTypes[18]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SandboxLiveNetwork) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SandboxLiveNetwork) ProtoMessage() {}
+
+func (x *SandboxLiveNetwork) ProtoReflect() protoreflect.Message {
+	mi := &file_agentenv_runtime_v1_runtime_proto_msgTypes[18]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SandboxLiveNetwork.ProtoReflect.Descriptor instead.
+func (*SandboxLiveNetwork) Descriptor() ([]byte, []int) {
+	return file_agentenv_runtime_v1_runtime_proto_rawDescGZIP(), []int{18}
+}
+
+func (x *SandboxLiveNetwork) GetMode() string {
+	if x != nil {
+		return x.Mode
+	}
+	return ""
+}
+
+func (x *SandboxLiveNetwork) GetPodIp() string {
+	if x != nil {
+		return x.PodIp
+	}
+	return ""
+}
+
+func (x *SandboxLiveNetwork) GetNetnsPath() string {
+	if x != nil {
+		return x.NetnsPath
+	}
+	return ""
+}
+
 type SandboxGetRequest struct {
 	state           protoimpl.MessageState `protogen:"open.v1"`
 	NativeSandboxId string                 `protobuf:"bytes,1,opt,name=native_sandbox_id,json=nativeSandboxId,proto3" json:"native_sandbox_id,omitempty"`
@@ -1661,7 +1730,7 @@ type SandboxGetRequest struct {
 
 func (x *SandboxGetRequest) Reset() {
 	*x = SandboxGetRequest{}
-	mi := &file_agentenv_runtime_v1_runtime_proto_msgTypes[18]
+	mi := &file_agentenv_runtime_v1_runtime_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1673,7 +1742,7 @@ func (x *SandboxGetRequest) String() string {
 func (*SandboxGetRequest) ProtoMessage() {}
 
 func (x *SandboxGetRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_agentenv_runtime_v1_runtime_proto_msgTypes[18]
+	mi := &file_agentenv_runtime_v1_runtime_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1686,7 +1755,7 @@ func (x *SandboxGetRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SandboxGetRequest.ProtoReflect.Descriptor instead.
 func (*SandboxGetRequest) Descriptor() ([]byte, []int) {
-	return file_agentenv_runtime_v1_runtime_proto_rawDescGZIP(), []int{18}
+	return file_agentenv_runtime_v1_runtime_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *SandboxGetRequest) GetNativeSandboxId() string {
@@ -1708,7 +1777,7 @@ type SandboxListRequest struct {
 
 func (x *SandboxListRequest) Reset() {
 	*x = SandboxListRequest{}
-	mi := &file_agentenv_runtime_v1_runtime_proto_msgTypes[19]
+	mi := &file_agentenv_runtime_v1_runtime_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1720,7 +1789,7 @@ func (x *SandboxListRequest) String() string {
 func (*SandboxListRequest) ProtoMessage() {}
 
 func (x *SandboxListRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_agentenv_runtime_v1_runtime_proto_msgTypes[19]
+	mi := &file_agentenv_runtime_v1_runtime_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1733,7 +1802,7 @@ func (x *SandboxListRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SandboxListRequest.ProtoReflect.Descriptor instead.
 func (*SandboxListRequest) Descriptor() ([]byte, []int) {
-	return file_agentenv_runtime_v1_runtime_proto_rawDescGZIP(), []int{19}
+	return file_agentenv_runtime_v1_runtime_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *SandboxListRequest) GetProductSandboxId() string {
@@ -1759,7 +1828,7 @@ type SandboxListResponse struct {
 
 func (x *SandboxListResponse) Reset() {
 	*x = SandboxListResponse{}
-	mi := &file_agentenv_runtime_v1_runtime_proto_msgTypes[20]
+	mi := &file_agentenv_runtime_v1_runtime_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1771,7 +1840,7 @@ func (x *SandboxListResponse) String() string {
 func (*SandboxListResponse) ProtoMessage() {}
 
 func (x *SandboxListResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_agentenv_runtime_v1_runtime_proto_msgTypes[20]
+	mi := &file_agentenv_runtime_v1_runtime_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1784,7 +1853,7 @@ func (x *SandboxListResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SandboxListResponse.ProtoReflect.Descriptor instead.
 func (*SandboxListResponse) Descriptor() ([]byte, []int) {
-	return file_agentenv_runtime_v1_runtime_proto_rawDescGZIP(), []int{20}
+	return file_agentenv_runtime_v1_runtime_proto_rawDescGZIP(), []int{21}
 }
 
 func (x *SandboxListResponse) GetSandboxes() []*SandboxInfo {
@@ -1805,7 +1874,7 @@ type SandboxUpdateRequest struct {
 
 func (x *SandboxUpdateRequest) Reset() {
 	*x = SandboxUpdateRequest{}
-	mi := &file_agentenv_runtime_v1_runtime_proto_msgTypes[21]
+	mi := &file_agentenv_runtime_v1_runtime_proto_msgTypes[22]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1817,7 +1886,7 @@ func (x *SandboxUpdateRequest) String() string {
 func (*SandboxUpdateRequest) ProtoMessage() {}
 
 func (x *SandboxUpdateRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_agentenv_runtime_v1_runtime_proto_msgTypes[21]
+	mi := &file_agentenv_runtime_v1_runtime_proto_msgTypes[22]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1830,7 +1899,7 @@ func (x *SandboxUpdateRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SandboxUpdateRequest.ProtoReflect.Descriptor instead.
 func (*SandboxUpdateRequest) Descriptor() ([]byte, []int) {
-	return file_agentenv_runtime_v1_runtime_proto_rawDescGZIP(), []int{21}
+	return file_agentenv_runtime_v1_runtime_proto_rawDescGZIP(), []int{22}
 }
 
 func (x *SandboxUpdateRequest) GetNativeSandboxId() string {
@@ -1865,7 +1934,7 @@ type SandboxDeleteRequest struct {
 
 func (x *SandboxDeleteRequest) Reset() {
 	*x = SandboxDeleteRequest{}
-	mi := &file_agentenv_runtime_v1_runtime_proto_msgTypes[22]
+	mi := &file_agentenv_runtime_v1_runtime_proto_msgTypes[23]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1877,7 +1946,7 @@ func (x *SandboxDeleteRequest) String() string {
 func (*SandboxDeleteRequest) ProtoMessage() {}
 
 func (x *SandboxDeleteRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_agentenv_runtime_v1_runtime_proto_msgTypes[22]
+	mi := &file_agentenv_runtime_v1_runtime_proto_msgTypes[23]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1890,7 +1959,7 @@ func (x *SandboxDeleteRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SandboxDeleteRequest.ProtoReflect.Descriptor instead.
 func (*SandboxDeleteRequest) Descriptor() ([]byte, []int) {
-	return file_agentenv_runtime_v1_runtime_proto_rawDescGZIP(), []int{22}
+	return file_agentenv_runtime_v1_runtime_proto_rawDescGZIP(), []int{23}
 }
 
 func (x *SandboxDeleteRequest) GetOperationId() string {
@@ -1927,7 +1996,7 @@ type SandboxPauseRequest struct {
 
 func (x *SandboxPauseRequest) Reset() {
 	*x = SandboxPauseRequest{}
-	mi := &file_agentenv_runtime_v1_runtime_proto_msgTypes[23]
+	mi := &file_agentenv_runtime_v1_runtime_proto_msgTypes[24]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1939,7 +2008,7 @@ func (x *SandboxPauseRequest) String() string {
 func (*SandboxPauseRequest) ProtoMessage() {}
 
 func (x *SandboxPauseRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_agentenv_runtime_v1_runtime_proto_msgTypes[23]
+	mi := &file_agentenv_runtime_v1_runtime_proto_msgTypes[24]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1952,7 +2021,7 @@ func (x *SandboxPauseRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SandboxPauseRequest.ProtoReflect.Descriptor instead.
 func (*SandboxPauseRequest) Descriptor() ([]byte, []int) {
-	return file_agentenv_runtime_v1_runtime_proto_rawDescGZIP(), []int{23}
+	return file_agentenv_runtime_v1_runtime_proto_rawDescGZIP(), []int{24}
 }
 
 func (x *SandboxPauseRequest) GetOperationId() string {
@@ -1993,7 +2062,7 @@ type SandboxPauseResponse struct {
 
 func (x *SandboxPauseResponse) Reset() {
 	*x = SandboxPauseResponse{}
-	mi := &file_agentenv_runtime_v1_runtime_proto_msgTypes[24]
+	mi := &file_agentenv_runtime_v1_runtime_proto_msgTypes[25]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2005,7 +2074,7 @@ func (x *SandboxPauseResponse) String() string {
 func (*SandboxPauseResponse) ProtoMessage() {}
 
 func (x *SandboxPauseResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_agentenv_runtime_v1_runtime_proto_msgTypes[24]
+	mi := &file_agentenv_runtime_v1_runtime_proto_msgTypes[25]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2018,7 +2087,7 @@ func (x *SandboxPauseResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SandboxPauseResponse.ProtoReflect.Descriptor instead.
 func (*SandboxPauseResponse) Descriptor() ([]byte, []int) {
-	return file_agentenv_runtime_v1_runtime_proto_rawDescGZIP(), []int{24}
+	return file_agentenv_runtime_v1_runtime_proto_rawDescGZIP(), []int{25}
 }
 
 func (x *SandboxPauseResponse) GetSandbox() *SandboxInfo {
@@ -2048,7 +2117,7 @@ type SandboxResumeRequest struct {
 
 func (x *SandboxResumeRequest) Reset() {
 	*x = SandboxResumeRequest{}
-	mi := &file_agentenv_runtime_v1_runtime_proto_msgTypes[25]
+	mi := &file_agentenv_runtime_v1_runtime_proto_msgTypes[26]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2060,7 +2129,7 @@ func (x *SandboxResumeRequest) String() string {
 func (*SandboxResumeRequest) ProtoMessage() {}
 
 func (x *SandboxResumeRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_agentenv_runtime_v1_runtime_proto_msgTypes[25]
+	mi := &file_agentenv_runtime_v1_runtime_proto_msgTypes[26]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2073,7 +2142,7 @@ func (x *SandboxResumeRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SandboxResumeRequest.ProtoReflect.Descriptor instead.
 func (*SandboxResumeRequest) Descriptor() ([]byte, []int) {
-	return file_agentenv_runtime_v1_runtime_proto_rawDescGZIP(), []int{25}
+	return file_agentenv_runtime_v1_runtime_proto_rawDescGZIP(), []int{26}
 }
 
 func (x *SandboxResumeRequest) GetNativeSandboxId() string {
@@ -2107,7 +2176,7 @@ type SandboxResumeResponse struct {
 
 func (x *SandboxResumeResponse) Reset() {
 	*x = SandboxResumeResponse{}
-	mi := &file_agentenv_runtime_v1_runtime_proto_msgTypes[26]
+	mi := &file_agentenv_runtime_v1_runtime_proto_msgTypes[27]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2119,7 +2188,7 @@ func (x *SandboxResumeResponse) String() string {
 func (*SandboxResumeResponse) ProtoMessage() {}
 
 func (x *SandboxResumeResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_agentenv_runtime_v1_runtime_proto_msgTypes[26]
+	mi := &file_agentenv_runtime_v1_runtime_proto_msgTypes[27]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2132,7 +2201,7 @@ func (x *SandboxResumeResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SandboxResumeResponse.ProtoReflect.Descriptor instead.
 func (*SandboxResumeResponse) Descriptor() ([]byte, []int) {
-	return file_agentenv_runtime_v1_runtime_proto_rawDescGZIP(), []int{26}
+	return file_agentenv_runtime_v1_runtime_proto_rawDescGZIP(), []int{27}
 }
 
 func (x *SandboxResumeResponse) GetSandbox() *SandboxInfo {
@@ -2161,7 +2230,7 @@ type SandboxCheckpointRequest struct {
 
 func (x *SandboxCheckpointRequest) Reset() {
 	*x = SandboxCheckpointRequest{}
-	mi := &file_agentenv_runtime_v1_runtime_proto_msgTypes[27]
+	mi := &file_agentenv_runtime_v1_runtime_proto_msgTypes[28]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2173,7 +2242,7 @@ func (x *SandboxCheckpointRequest) String() string {
 func (*SandboxCheckpointRequest) ProtoMessage() {}
 
 func (x *SandboxCheckpointRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_agentenv_runtime_v1_runtime_proto_msgTypes[27]
+	mi := &file_agentenv_runtime_v1_runtime_proto_msgTypes[28]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2186,7 +2255,7 @@ func (x *SandboxCheckpointRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SandboxCheckpointRequest.ProtoReflect.Descriptor instead.
 func (*SandboxCheckpointRequest) Descriptor() ([]byte, []int) {
-	return file_agentenv_runtime_v1_runtime_proto_rawDescGZIP(), []int{27}
+	return file_agentenv_runtime_v1_runtime_proto_rawDescGZIP(), []int{28}
 }
 
 func (x *SandboxCheckpointRequest) GetOperationId() string {
@@ -2226,7 +2295,7 @@ type SandboxGetRuntimeRequest struct {
 
 func (x *SandboxGetRuntimeRequest) Reset() {
 	*x = SandboxGetRuntimeRequest{}
-	mi := &file_agentenv_runtime_v1_runtime_proto_msgTypes[28]
+	mi := &file_agentenv_runtime_v1_runtime_proto_msgTypes[29]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2238,7 +2307,7 @@ func (x *SandboxGetRuntimeRequest) String() string {
 func (*SandboxGetRuntimeRequest) ProtoMessage() {}
 
 func (x *SandboxGetRuntimeRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_agentenv_runtime_v1_runtime_proto_msgTypes[28]
+	mi := &file_agentenv_runtime_v1_runtime_proto_msgTypes[29]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2251,7 +2320,7 @@ func (x *SandboxGetRuntimeRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SandboxGetRuntimeRequest.ProtoReflect.Descriptor instead.
 func (*SandboxGetRuntimeRequest) Descriptor() ([]byte, []int) {
-	return file_agentenv_runtime_v1_runtime_proto_rawDescGZIP(), []int{28}
+	return file_agentenv_runtime_v1_runtime_proto_rawDescGZIP(), []int{29}
 }
 
 func (x *SandboxGetRuntimeRequest) GetNativeSandboxId() string {
@@ -2270,7 +2339,7 @@ type SandboxOperationGetRequest struct {
 
 func (x *SandboxOperationGetRequest) Reset() {
 	*x = SandboxOperationGetRequest{}
-	mi := &file_agentenv_runtime_v1_runtime_proto_msgTypes[29]
+	mi := &file_agentenv_runtime_v1_runtime_proto_msgTypes[30]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2282,7 +2351,7 @@ func (x *SandboxOperationGetRequest) String() string {
 func (*SandboxOperationGetRequest) ProtoMessage() {}
 
 func (x *SandboxOperationGetRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_agentenv_runtime_v1_runtime_proto_msgTypes[29]
+	mi := &file_agentenv_runtime_v1_runtime_proto_msgTypes[30]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2295,7 +2364,7 @@ func (x *SandboxOperationGetRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SandboxOperationGetRequest.ProtoReflect.Descriptor instead.
 func (*SandboxOperationGetRequest) Descriptor() ([]byte, []int) {
-	return file_agentenv_runtime_v1_runtime_proto_rawDescGZIP(), []int{29}
+	return file_agentenv_runtime_v1_runtime_proto_rawDescGZIP(), []int{30}
 }
 
 func (x *SandboxOperationGetRequest) GetOperationId() string {
@@ -2321,7 +2390,7 @@ type SandboxCapabilities struct {
 
 func (x *SandboxCapabilities) Reset() {
 	*x = SandboxCapabilities{}
-	mi := &file_agentenv_runtime_v1_runtime_proto_msgTypes[30]
+	mi := &file_agentenv_runtime_v1_runtime_proto_msgTypes[31]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2333,7 +2402,7 @@ func (x *SandboxCapabilities) String() string {
 func (*SandboxCapabilities) ProtoMessage() {}
 
 func (x *SandboxCapabilities) ProtoReflect() protoreflect.Message {
-	mi := &file_agentenv_runtime_v1_runtime_proto_msgTypes[30]
+	mi := &file_agentenv_runtime_v1_runtime_proto_msgTypes[31]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2346,7 +2415,7 @@ func (x *SandboxCapabilities) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SandboxCapabilities.ProtoReflect.Descriptor instead.
 func (*SandboxCapabilities) Descriptor() ([]byte, []int) {
-	return file_agentenv_runtime_v1_runtime_proto_rawDescGZIP(), []int{30}
+	return file_agentenv_runtime_v1_runtime_proto_rawDescGZIP(), []int{31}
 }
 
 func (x *SandboxCapabilities) GetRuntimeContractVersion() string {
@@ -2584,10 +2653,16 @@ const file_agentenv_runtime_v1_runtime_proto_rawDesc = "" +
 	"\foperation_id\x18\x01 \x01(\tR\voperationId\x12/\n" +
 	"\x13request_fingerprint\x18\x02 \x01(\fR\x12requestFingerprint\x124\n" +
 	"\x04spec\x18\x03 \x01(\v2 .agentenv.runtime.v1.SandboxSpecR\x04spec\x12'\n" +
-	"\x0ftimeout_seconds\x18\x04 \x01(\x04R\x0etimeoutSeconds\"\x97\x01\n" +
+	"\x0ftimeout_seconds\x18\x04 \x01(\x04R\x0etimeoutSeconds\"\xda\x01\n" +
 	"\x15SandboxCreateResponse\x12:\n" +
 	"\asandbox\x18\x01 \x01(\v2 .agentenv.runtime.v1.SandboxInfoR\asandbox\x12B\n" +
-	"\toperation\x18\x02 \x01(\v2$.agentenv.runtime.v1.OperationStatusR\toperation\"?\n" +
+	"\toperation\x18\x02 \x01(\v2$.agentenv.runtime.v1.OperationStatusR\toperation\x12A\n" +
+	"\anetwork\x18\x03 \x01(\v2'.agentenv.runtime.v1.SandboxLiveNetworkR\anetwork\"^\n" +
+	"\x12SandboxLiveNetwork\x12\x12\n" +
+	"\x04mode\x18\x01 \x01(\tR\x04mode\x12\x15\n" +
+	"\x06pod_ip\x18\x02 \x01(\tR\x05podIp\x12\x1d\n" +
+	"\n" +
+	"netns_path\x18\x03 \x01(\tR\tnetnsPath\"?\n" +
 	"\x11SandboxGetRequest\x12*\n" +
 	"\x11native_sandbox_id\x18\x01 \x01(\tR\x0fnativeSandboxId\"i\n" +
 	"\x12SandboxListRequest\x12,\n" +
@@ -2691,7 +2766,7 @@ func file_agentenv_runtime_v1_runtime_proto_rawDescGZIP() []byte {
 }
 
 var file_agentenv_runtime_v1_runtime_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
-var file_agentenv_runtime_v1_runtime_proto_msgTypes = make([]protoimpl.MessageInfo, 43)
+var file_agentenv_runtime_v1_runtime_proto_msgTypes = make([]protoimpl.MessageInfo, 44)
 var file_agentenv_runtime_v1_runtime_proto_goTypes = []any{
 	(SandboxPhase)(0),                  // 0: agentenv.runtime.v1.SandboxPhase
 	(RuntimeNetworkMode)(0),            // 1: agentenv.runtime.v1.RuntimeNetworkMode
@@ -2713,106 +2788,108 @@ var file_agentenv_runtime_v1_runtime_proto_goTypes = []any{
 	(*HostPort)(nil),                   // 17: agentenv.runtime.v1.HostPort
 	(*SandboxCreateRequest)(nil),       // 18: agentenv.runtime.v1.SandboxCreateRequest
 	(*SandboxCreateResponse)(nil),      // 19: agentenv.runtime.v1.SandboxCreateResponse
-	(*SandboxGetRequest)(nil),          // 20: agentenv.runtime.v1.SandboxGetRequest
-	(*SandboxListRequest)(nil),         // 21: agentenv.runtime.v1.SandboxListRequest
-	(*SandboxListResponse)(nil),        // 22: agentenv.runtime.v1.SandboxListResponse
-	(*SandboxUpdateRequest)(nil),       // 23: agentenv.runtime.v1.SandboxUpdateRequest
-	(*SandboxDeleteRequest)(nil),       // 24: agentenv.runtime.v1.SandboxDeleteRequest
-	(*SandboxPauseRequest)(nil),        // 25: agentenv.runtime.v1.SandboxPauseRequest
-	(*SandboxPauseResponse)(nil),       // 26: agentenv.runtime.v1.SandboxPauseResponse
-	(*SandboxResumeRequest)(nil),       // 27: agentenv.runtime.v1.SandboxResumeRequest
-	(*SandboxResumeResponse)(nil),      // 28: agentenv.runtime.v1.SandboxResumeResponse
-	(*SandboxCheckpointRequest)(nil),   // 29: agentenv.runtime.v1.SandboxCheckpointRequest
-	(*SandboxGetRuntimeRequest)(nil),   // 30: agentenv.runtime.v1.SandboxGetRuntimeRequest
-	(*SandboxOperationGetRequest)(nil), // 31: agentenv.runtime.v1.SandboxOperationGetRequest
-	(*SandboxCapabilities)(nil),        // 32: agentenv.runtime.v1.SandboxCapabilities
-	nil,                                // 33: agentenv.runtime.v1.AccessDescriptor.RoutingHeadersEntry
-	nil,                                // 34: agentenv.runtime.v1.SandboxSpec.EnvVarsEntry
-	nil,                                // 35: agentenv.runtime.v1.SandboxSpec.MetadataEntry
-	nil,                                // 36: agentenv.runtime.v1.SandboxSpec.ExtraEntry
-	nil,                                // 37: agentenv.runtime.v1.SandboxInfo.ExtraEntry
-	nil,                                // 38: agentenv.runtime.v1.OperationStatus.ResultEntry
-	nil,                                // 39: agentenv.runtime.v1.CheckpointResult.CompatibilityEntry
-	nil,                                // 40: agentenv.runtime.v1.SandboxRuntimeInfo.NetworkEntry
-	nil,                                // 41: agentenv.runtime.v1.SandboxRuntimeInfo.StorageEntry
-	nil,                                // 42: agentenv.runtime.v1.SandboxRuntimeInfo.VersionsEntry
-	nil,                                // 43: agentenv.runtime.v1.SandboxRuntimeInfo.ExtraEntry
-	nil,                                // 44: agentenv.runtime.v1.SandboxCheckpointRequest.MetadataEntry
-	(*timestamppb.Timestamp)(nil),      // 45: google.protobuf.Timestamp
-	(*emptypb.Empty)(nil),              // 46: google.protobuf.Empty
+	(*SandboxLiveNetwork)(nil),         // 20: agentenv.runtime.v1.SandboxLiveNetwork
+	(*SandboxGetRequest)(nil),          // 21: agentenv.runtime.v1.SandboxGetRequest
+	(*SandboxListRequest)(nil),         // 22: agentenv.runtime.v1.SandboxListRequest
+	(*SandboxListResponse)(nil),        // 23: agentenv.runtime.v1.SandboxListResponse
+	(*SandboxUpdateRequest)(nil),       // 24: agentenv.runtime.v1.SandboxUpdateRequest
+	(*SandboxDeleteRequest)(nil),       // 25: agentenv.runtime.v1.SandboxDeleteRequest
+	(*SandboxPauseRequest)(nil),        // 26: agentenv.runtime.v1.SandboxPauseRequest
+	(*SandboxPauseResponse)(nil),       // 27: agentenv.runtime.v1.SandboxPauseResponse
+	(*SandboxResumeRequest)(nil),       // 28: agentenv.runtime.v1.SandboxResumeRequest
+	(*SandboxResumeResponse)(nil),      // 29: agentenv.runtime.v1.SandboxResumeResponse
+	(*SandboxCheckpointRequest)(nil),   // 30: agentenv.runtime.v1.SandboxCheckpointRequest
+	(*SandboxGetRuntimeRequest)(nil),   // 31: agentenv.runtime.v1.SandboxGetRuntimeRequest
+	(*SandboxOperationGetRequest)(nil), // 32: agentenv.runtime.v1.SandboxOperationGetRequest
+	(*SandboxCapabilities)(nil),        // 33: agentenv.runtime.v1.SandboxCapabilities
+	nil,                                // 34: agentenv.runtime.v1.AccessDescriptor.RoutingHeadersEntry
+	nil,                                // 35: agentenv.runtime.v1.SandboxSpec.EnvVarsEntry
+	nil,                                // 36: agentenv.runtime.v1.SandboxSpec.MetadataEntry
+	nil,                                // 37: agentenv.runtime.v1.SandboxSpec.ExtraEntry
+	nil,                                // 38: agentenv.runtime.v1.SandboxInfo.ExtraEntry
+	nil,                                // 39: agentenv.runtime.v1.OperationStatus.ResultEntry
+	nil,                                // 40: agentenv.runtime.v1.CheckpointResult.CompatibilityEntry
+	nil,                                // 41: agentenv.runtime.v1.SandboxRuntimeInfo.NetworkEntry
+	nil,                                // 42: agentenv.runtime.v1.SandboxRuntimeInfo.StorageEntry
+	nil,                                // 43: agentenv.runtime.v1.SandboxRuntimeInfo.VersionsEntry
+	nil,                                // 44: agentenv.runtime.v1.SandboxRuntimeInfo.ExtraEntry
+	nil,                                // 45: agentenv.runtime.v1.SandboxCheckpointRequest.MetadataEntry
+	(*timestamppb.Timestamp)(nil),      // 46: google.protobuf.Timestamp
+	(*emptypb.Empty)(nil),              // 47: google.protobuf.Empty
 }
 var file_agentenv_runtime_v1_runtime_proto_depIdxs = []int32{
 	3,  // 0: agentenv.runtime.v1.SandboxSource.template:type_name -> agentenv.runtime.v1.TemplateSource
 	4,  // 1: agentenv.runtime.v1.SandboxSource.image:type_name -> agentenv.runtime.v1.ImageSource
 	1,  // 2: agentenv.runtime.v1.RuntimeNetworkConfig.mode:type_name -> agentenv.runtime.v1.RuntimeNetworkMode
-	33, // 3: agentenv.runtime.v1.AccessDescriptor.routing_headers:type_name -> agentenv.runtime.v1.AccessDescriptor.RoutingHeadersEntry
+	34, // 3: agentenv.runtime.v1.AccessDescriptor.routing_headers:type_name -> agentenv.runtime.v1.AccessDescriptor.RoutingHeadersEntry
 	2,  // 4: agentenv.runtime.v1.SandboxSpec.source:type_name -> agentenv.runtime.v1.SandboxSource
 	5,  // 5: agentenv.runtime.v1.SandboxSpec.resources:type_name -> agentenv.runtime.v1.ResourceSpec
 	6,  // 6: agentenv.runtime.v1.SandboxSpec.auto_resume:type_name -> agentenv.runtime.v1.AutoResumeConfig
-	34, // 7: agentenv.runtime.v1.SandboxSpec.env_vars:type_name -> agentenv.runtime.v1.SandboxSpec.EnvVarsEntry
-	35, // 8: agentenv.runtime.v1.SandboxSpec.metadata:type_name -> agentenv.runtime.v1.SandboxSpec.MetadataEntry
+	35, // 7: agentenv.runtime.v1.SandboxSpec.env_vars:type_name -> agentenv.runtime.v1.SandboxSpec.EnvVarsEntry
+	36, // 8: agentenv.runtime.v1.SandboxSpec.metadata:type_name -> agentenv.runtime.v1.SandboxSpec.MetadataEntry
 	7,  // 9: agentenv.runtime.v1.SandboxSpec.volume_mounts:type_name -> agentenv.runtime.v1.VolumeMount
 	9,  // 10: agentenv.runtime.v1.SandboxSpec.network:type_name -> agentenv.runtime.v1.NetworkPolicy
-	36, // 11: agentenv.runtime.v1.SandboxSpec.extra:type_name -> agentenv.runtime.v1.SandboxSpec.ExtraEntry
+	37, // 11: agentenv.runtime.v1.SandboxSpec.extra:type_name -> agentenv.runtime.v1.SandboxSpec.ExtraEntry
 	8,  // 12: agentenv.runtime.v1.SandboxSpec.attached_drives:type_name -> agentenv.runtime.v1.AttachedDrive
-	45, // 13: agentenv.runtime.v1.SandboxSpec.expires_at:type_name -> google.protobuf.Timestamp
+	46, // 13: agentenv.runtime.v1.SandboxSpec.expires_at:type_name -> google.protobuf.Timestamp
 	10, // 14: agentenv.runtime.v1.SandboxSpec.runtime_network:type_name -> agentenv.runtime.v1.RuntimeNetworkConfig
 	0,  // 15: agentenv.runtime.v1.SandboxInfo.phase:type_name -> agentenv.runtime.v1.SandboxPhase
-	45, // 16: agentenv.runtime.v1.SandboxInfo.created_at:type_name -> google.protobuf.Timestamp
-	45, // 17: agentenv.runtime.v1.SandboxInfo.expires_at:type_name -> google.protobuf.Timestamp
+	46, // 16: agentenv.runtime.v1.SandboxInfo.created_at:type_name -> google.protobuf.Timestamp
+	46, // 17: agentenv.runtime.v1.SandboxInfo.expires_at:type_name -> google.protobuf.Timestamp
 	5,  // 18: agentenv.runtime.v1.SandboxInfo.actual_resources:type_name -> agentenv.runtime.v1.ResourceSpec
 	11, // 19: agentenv.runtime.v1.SandboxInfo.access:type_name -> agentenv.runtime.v1.AccessDescriptor
-	37, // 20: agentenv.runtime.v1.SandboxInfo.extra:type_name -> agentenv.runtime.v1.SandboxInfo.ExtraEntry
-	45, // 21: agentenv.runtime.v1.OperationStatus.started_at:type_name -> google.protobuf.Timestamp
-	45, // 22: agentenv.runtime.v1.OperationStatus.finished_at:type_name -> google.protobuf.Timestamp
-	38, // 23: agentenv.runtime.v1.OperationStatus.result:type_name -> agentenv.runtime.v1.OperationStatus.ResultEntry
+	38, // 20: agentenv.runtime.v1.SandboxInfo.extra:type_name -> agentenv.runtime.v1.SandboxInfo.ExtraEntry
+	46, // 21: agentenv.runtime.v1.OperationStatus.started_at:type_name -> google.protobuf.Timestamp
+	46, // 22: agentenv.runtime.v1.OperationStatus.finished_at:type_name -> google.protobuf.Timestamp
+	39, // 23: agentenv.runtime.v1.OperationStatus.result:type_name -> agentenv.runtime.v1.OperationStatus.ResultEntry
 	0,  // 24: agentenv.runtime.v1.CheckpointResult.source_phase:type_name -> agentenv.runtime.v1.SandboxPhase
-	39, // 25: agentenv.runtime.v1.CheckpointResult.compatibility:type_name -> agentenv.runtime.v1.CheckpointResult.CompatibilityEntry
+	40, // 25: agentenv.runtime.v1.CheckpointResult.compatibility:type_name -> agentenv.runtime.v1.CheckpointResult.CompatibilityEntry
 	0,  // 26: agentenv.runtime.v1.SandboxRuntimeInfo.phase:type_name -> agentenv.runtime.v1.SandboxPhase
 	17, // 27: agentenv.runtime.v1.SandboxRuntimeInfo.hostports:type_name -> agentenv.runtime.v1.HostPort
 	14, // 28: agentenv.runtime.v1.SandboxRuntimeInfo.active_operations:type_name -> agentenv.runtime.v1.OperationStatus
-	40, // 29: agentenv.runtime.v1.SandboxRuntimeInfo.network:type_name -> agentenv.runtime.v1.SandboxRuntimeInfo.NetworkEntry
-	41, // 30: agentenv.runtime.v1.SandboxRuntimeInfo.storage:type_name -> agentenv.runtime.v1.SandboxRuntimeInfo.StorageEntry
-	42, // 31: agentenv.runtime.v1.SandboxRuntimeInfo.versions:type_name -> agentenv.runtime.v1.SandboxRuntimeInfo.VersionsEntry
-	43, // 32: agentenv.runtime.v1.SandboxRuntimeInfo.extra:type_name -> agentenv.runtime.v1.SandboxRuntimeInfo.ExtraEntry
+	41, // 29: agentenv.runtime.v1.SandboxRuntimeInfo.network:type_name -> agentenv.runtime.v1.SandboxRuntimeInfo.NetworkEntry
+	42, // 30: agentenv.runtime.v1.SandboxRuntimeInfo.storage:type_name -> agentenv.runtime.v1.SandboxRuntimeInfo.StorageEntry
+	43, // 31: agentenv.runtime.v1.SandboxRuntimeInfo.versions:type_name -> agentenv.runtime.v1.SandboxRuntimeInfo.VersionsEntry
+	44, // 32: agentenv.runtime.v1.SandboxRuntimeInfo.extra:type_name -> agentenv.runtime.v1.SandboxRuntimeInfo.ExtraEntry
 	12, // 33: agentenv.runtime.v1.SandboxCreateRequest.spec:type_name -> agentenv.runtime.v1.SandboxSpec
 	13, // 34: agentenv.runtime.v1.SandboxCreateResponse.sandbox:type_name -> agentenv.runtime.v1.SandboxInfo
 	14, // 35: agentenv.runtime.v1.SandboxCreateResponse.operation:type_name -> agentenv.runtime.v1.OperationStatus
-	13, // 36: agentenv.runtime.v1.SandboxListResponse.sandboxes:type_name -> agentenv.runtime.v1.SandboxInfo
-	45, // 37: agentenv.runtime.v1.SandboxUpdateRequest.expires_at:type_name -> google.protobuf.Timestamp
-	9,  // 38: agentenv.runtime.v1.SandboxUpdateRequest.egress:type_name -> agentenv.runtime.v1.NetworkPolicy
-	13, // 39: agentenv.runtime.v1.SandboxPauseResponse.sandbox:type_name -> agentenv.runtime.v1.SandboxInfo
-	14, // 40: agentenv.runtime.v1.SandboxPauseResponse.operation:type_name -> agentenv.runtime.v1.OperationStatus
-	13, // 41: agentenv.runtime.v1.SandboxResumeResponse.sandbox:type_name -> agentenv.runtime.v1.SandboxInfo
-	14, // 42: agentenv.runtime.v1.SandboxResumeResponse.operation:type_name -> agentenv.runtime.v1.OperationStatus
-	44, // 43: agentenv.runtime.v1.SandboxCheckpointRequest.metadata:type_name -> agentenv.runtime.v1.SandboxCheckpointRequest.MetadataEntry
-	18, // 44: agentenv.runtime.v1.SandboxLifecycleService.Create:input_type -> agentenv.runtime.v1.SandboxCreateRequest
-	20, // 45: agentenv.runtime.v1.SandboxLifecycleService.Get:input_type -> agentenv.runtime.v1.SandboxGetRequest
-	21, // 46: agentenv.runtime.v1.SandboxLifecycleService.List:input_type -> agentenv.runtime.v1.SandboxListRequest
-	23, // 47: agentenv.runtime.v1.SandboxLifecycleService.Update:input_type -> agentenv.runtime.v1.SandboxUpdateRequest
-	24, // 48: agentenv.runtime.v1.SandboxLifecycleService.Delete:input_type -> agentenv.runtime.v1.SandboxDeleteRequest
-	25, // 49: agentenv.runtime.v1.SandboxAdminService.Pause:input_type -> agentenv.runtime.v1.SandboxPauseRequest
-	27, // 50: agentenv.runtime.v1.SandboxAdminService.Resume:input_type -> agentenv.runtime.v1.SandboxResumeRequest
-	29, // 51: agentenv.runtime.v1.SandboxAdminService.Checkpoint:input_type -> agentenv.runtime.v1.SandboxCheckpointRequest
-	30, // 52: agentenv.runtime.v1.SandboxAdminService.GetRuntime:input_type -> agentenv.runtime.v1.SandboxGetRuntimeRequest
-	31, // 53: agentenv.runtime.v1.SandboxAdminService.GetOperation:input_type -> agentenv.runtime.v1.SandboxOperationGetRequest
-	46, // 54: agentenv.runtime.v1.SandboxAdminService.Capabilities:input_type -> google.protobuf.Empty
-	19, // 55: agentenv.runtime.v1.SandboxLifecycleService.Create:output_type -> agentenv.runtime.v1.SandboxCreateResponse
-	13, // 56: agentenv.runtime.v1.SandboxLifecycleService.Get:output_type -> agentenv.runtime.v1.SandboxInfo
-	22, // 57: agentenv.runtime.v1.SandboxLifecycleService.List:output_type -> agentenv.runtime.v1.SandboxListResponse
-	13, // 58: agentenv.runtime.v1.SandboxLifecycleService.Update:output_type -> agentenv.runtime.v1.SandboxInfo
-	14, // 59: agentenv.runtime.v1.SandboxLifecycleService.Delete:output_type -> agentenv.runtime.v1.OperationStatus
-	26, // 60: agentenv.runtime.v1.SandboxAdminService.Pause:output_type -> agentenv.runtime.v1.SandboxPauseResponse
-	28, // 61: agentenv.runtime.v1.SandboxAdminService.Resume:output_type -> agentenv.runtime.v1.SandboxResumeResponse
-	15, // 62: agentenv.runtime.v1.SandboxAdminService.Checkpoint:output_type -> agentenv.runtime.v1.CheckpointResult
-	16, // 63: agentenv.runtime.v1.SandboxAdminService.GetRuntime:output_type -> agentenv.runtime.v1.SandboxRuntimeInfo
-	14, // 64: agentenv.runtime.v1.SandboxAdminService.GetOperation:output_type -> agentenv.runtime.v1.OperationStatus
-	32, // 65: agentenv.runtime.v1.SandboxAdminService.Capabilities:output_type -> agentenv.runtime.v1.SandboxCapabilities
-	55, // [55:66] is the sub-list for method output_type
-	44, // [44:55] is the sub-list for method input_type
-	44, // [44:44] is the sub-list for extension type_name
-	44, // [44:44] is the sub-list for extension extendee
-	0,  // [0:44] is the sub-list for field type_name
+	20, // 36: agentenv.runtime.v1.SandboxCreateResponse.network:type_name -> agentenv.runtime.v1.SandboxLiveNetwork
+	13, // 37: agentenv.runtime.v1.SandboxListResponse.sandboxes:type_name -> agentenv.runtime.v1.SandboxInfo
+	46, // 38: agentenv.runtime.v1.SandboxUpdateRequest.expires_at:type_name -> google.protobuf.Timestamp
+	9,  // 39: agentenv.runtime.v1.SandboxUpdateRequest.egress:type_name -> agentenv.runtime.v1.NetworkPolicy
+	13, // 40: agentenv.runtime.v1.SandboxPauseResponse.sandbox:type_name -> agentenv.runtime.v1.SandboxInfo
+	14, // 41: agentenv.runtime.v1.SandboxPauseResponse.operation:type_name -> agentenv.runtime.v1.OperationStatus
+	13, // 42: agentenv.runtime.v1.SandboxResumeResponse.sandbox:type_name -> agentenv.runtime.v1.SandboxInfo
+	14, // 43: agentenv.runtime.v1.SandboxResumeResponse.operation:type_name -> agentenv.runtime.v1.OperationStatus
+	45, // 44: agentenv.runtime.v1.SandboxCheckpointRequest.metadata:type_name -> agentenv.runtime.v1.SandboxCheckpointRequest.MetadataEntry
+	18, // 45: agentenv.runtime.v1.SandboxLifecycleService.Create:input_type -> agentenv.runtime.v1.SandboxCreateRequest
+	21, // 46: agentenv.runtime.v1.SandboxLifecycleService.Get:input_type -> agentenv.runtime.v1.SandboxGetRequest
+	22, // 47: agentenv.runtime.v1.SandboxLifecycleService.List:input_type -> agentenv.runtime.v1.SandboxListRequest
+	24, // 48: agentenv.runtime.v1.SandboxLifecycleService.Update:input_type -> agentenv.runtime.v1.SandboxUpdateRequest
+	25, // 49: agentenv.runtime.v1.SandboxLifecycleService.Delete:input_type -> agentenv.runtime.v1.SandboxDeleteRequest
+	26, // 50: agentenv.runtime.v1.SandboxAdminService.Pause:input_type -> agentenv.runtime.v1.SandboxPauseRequest
+	28, // 51: agentenv.runtime.v1.SandboxAdminService.Resume:input_type -> agentenv.runtime.v1.SandboxResumeRequest
+	30, // 52: agentenv.runtime.v1.SandboxAdminService.Checkpoint:input_type -> agentenv.runtime.v1.SandboxCheckpointRequest
+	31, // 53: agentenv.runtime.v1.SandboxAdminService.GetRuntime:input_type -> agentenv.runtime.v1.SandboxGetRuntimeRequest
+	32, // 54: agentenv.runtime.v1.SandboxAdminService.GetOperation:input_type -> agentenv.runtime.v1.SandboxOperationGetRequest
+	47, // 55: agentenv.runtime.v1.SandboxAdminService.Capabilities:input_type -> google.protobuf.Empty
+	19, // 56: agentenv.runtime.v1.SandboxLifecycleService.Create:output_type -> agentenv.runtime.v1.SandboxCreateResponse
+	13, // 57: agentenv.runtime.v1.SandboxLifecycleService.Get:output_type -> agentenv.runtime.v1.SandboxInfo
+	23, // 58: agentenv.runtime.v1.SandboxLifecycleService.List:output_type -> agentenv.runtime.v1.SandboxListResponse
+	13, // 59: agentenv.runtime.v1.SandboxLifecycleService.Update:output_type -> agentenv.runtime.v1.SandboxInfo
+	14, // 60: agentenv.runtime.v1.SandboxLifecycleService.Delete:output_type -> agentenv.runtime.v1.OperationStatus
+	27, // 61: agentenv.runtime.v1.SandboxAdminService.Pause:output_type -> agentenv.runtime.v1.SandboxPauseResponse
+	29, // 62: agentenv.runtime.v1.SandboxAdminService.Resume:output_type -> agentenv.runtime.v1.SandboxResumeResponse
+	15, // 63: agentenv.runtime.v1.SandboxAdminService.Checkpoint:output_type -> agentenv.runtime.v1.CheckpointResult
+	16, // 64: agentenv.runtime.v1.SandboxAdminService.GetRuntime:output_type -> agentenv.runtime.v1.SandboxRuntimeInfo
+	14, // 65: agentenv.runtime.v1.SandboxAdminService.GetOperation:output_type -> agentenv.runtime.v1.OperationStatus
+	33, // 66: agentenv.runtime.v1.SandboxAdminService.Capabilities:output_type -> agentenv.runtime.v1.SandboxCapabilities
+	56, // [56:67] is the sub-list for method output_type
+	45, // [45:56] is the sub-list for method input_type
+	45, // [45:45] is the sub-list for extension type_name
+	45, // [45:45] is the sub-list for extension extendee
+	0,  // [0:45] is the sub-list for field type_name
 }
 
 func init() { file_agentenv_runtime_v1_runtime_proto_init() }
@@ -2826,14 +2903,14 @@ func file_agentenv_runtime_v1_runtime_proto_init() {
 	}
 	file_agentenv_runtime_v1_runtime_proto_msgTypes[7].OneofWrappers = []any{}
 	file_agentenv_runtime_v1_runtime_proto_msgTypes[10].OneofWrappers = []any{}
-	file_agentenv_runtime_v1_runtime_proto_msgTypes[21].OneofWrappers = []any{}
+	file_agentenv_runtime_v1_runtime_proto_msgTypes[22].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_agentenv_runtime_v1_runtime_proto_rawDesc), len(file_agentenv_runtime_v1_runtime_proto_rawDesc)),
 			NumEnums:      2,
-			NumMessages:   43,
+			NumMessages:   44,
 			NumExtensions: 0,
 			NumServices:   2,
 		},

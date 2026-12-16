@@ -272,7 +272,22 @@ func (e *Engine) completePodCreate(ctx context.Context, plan *createPlan, record
 	if err := ctx.Err(); err != nil {
 		return nil, e.keepPendingCreate(record, status.FromContextError(err).Err())
 	}
-	if networkErr := e.refreshRuntimeNetwork(ctx, &record); networkErr != nil {
+	networkStarted := time.Now()
+	networkSource := "create_response"
+	var networkErr error
+	if network := response.GetNetwork(); network != nil {
+		if info.GetNativeSandboxId() != nativeID || info.GetPhase() != runtimeapi.SandboxPhase_RUNNING {
+			networkErr = status.Error(codes.FailedPrecondition, "Runtime returned network for a different or non-running sandbox")
+		} else {
+			networkErr = e.applyRuntimeNetworkFacts(&record, network.GetMode(), network.GetPodIp(), network.GetNetnsPath())
+		}
+	} else {
+		// 旧 Runtime 可能省略网络字段，兼容路径仍在创建返回前补齐网络。
+		networkSource = "get_runtime"
+		networkErr = e.refreshRuntimeNetwork(ctx, &record)
+	}
+	networkRefreshUs := time.Since(networkStarted).Microseconds()
+	if networkErr != nil {
 		if ctx.Err() != nil {
 			return nil, e.keepPendingCreate(record, status.FromContextError(ctx.Err()).Err())
 		}
@@ -294,9 +309,9 @@ func (e *Engine) completePodCreate(ctx context.Context, plan *createPlan, record
 			status.Errorf(codes.Internal, "persist AgentENV CRI sandbox state: %v", err))
 	}
 	persistMs := time.Since(persistStarted).Milliseconds()
-	log.Printf("[PerfTrace] sandbox=%s native=%s runtime_create_ms=%d persist_ms=%d adapter_total_ms=%d",
+	log.Printf("[PerfTrace] sandbox=%s native=%s runtime_create_ms=%d network_source=%s network_refresh_us=%d persist_ms=%d adapter_total_ms=%d",
 		plan.criID, nativeID, runtimeCreateMs,
-		persistMs, time.Since(adapterStarted).Milliseconds())
+		networkSource, networkRefreshUs, persistMs, time.Since(adapterStarted).Milliseconds())
 	return &runtime.RunPodSandboxResponse{PodSandboxId: plan.criID}, nil
 }
 
@@ -798,19 +813,27 @@ func (e *Engine) refreshRuntimeNetwork(ctx context.Context, record *podRecord) e
 	if err != nil {
 		return e.mapRuntimeError(err)
 	}
-	if info.GetNativeSandboxId() != record.NativeSandboxID || info.GetPhase() != runtimeapi.SandboxPhase_RUNNING || info.GetNetwork()["mode"] != runtimeManagedNetworkMode {
+	if info.GetNativeSandboxId() != record.NativeSandboxID || info.GetPhase() != runtimeapi.SandboxPhase_RUNNING {
 		return status.Error(codes.FailedPrecondition, "Runtime does not expose a live runtime-managed network")
 	}
-	ip, path := info.GetNetwork()["pod_ip"], info.GetNetnsPath()
+	return e.applyRuntimeNetworkFacts(record, info.GetNetwork()["mode"], info.GetNetwork()["pod_ip"], info.GetNetnsPath())
+}
+
+func (e *Engine) applyRuntimeNetworkFacts(record *podRecord, mode, ip, path string) error {
+	if mode != runtimeManagedNetworkMode {
+		return status.Error(codes.FailedPrecondition, "Runtime does not expose a live runtime-managed network")
+	}
 	if !validRuntimePodIP(ip) || !filepath.IsAbs(path) {
 		return status.Error(codes.FailedPrecondition, "Runtime returned an invalid Pod IP or netns path")
 	}
 	// 活实例身份改变时拒绝旧地址，避免 slot 复用误路由。
-	if record.RuntimeNetwork.PodIP != "" && (record.RuntimeNetwork.PodIP != ip || record.RuntimeNetwork.NetNSPath != path) {
-		return status.Error(codes.FailedPrecondition, "Runtime network identity changed")
-	}
-	if record.RuntimeNetwork.PodIP == ip && record.RuntimeNetwork.NetNSPath == path {
-		return e.ensurePodNetworkFacts(*record)
+	if previous := record.RuntimeNetwork; previous != nil {
+		if previous.PodIP == ip && previous.NetNSPath == path {
+			return e.ensurePodNetworkFacts(*record)
+		}
+		if previous.PodIP != "" {
+			return status.Error(codes.FailedPrecondition, "Runtime network identity changed")
+		}
 	}
 	candidate := *record
 	candidate.RuntimeNetwork = &runtimeNetworkRecord{Mode: runtimeManagedNetworkMode, PodIP: ip, NetNSPath: path}
