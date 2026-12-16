@@ -134,7 +134,7 @@ E2B Infra 是一个基于沙箱（Sandbox）的代码执行平台，支持在隔
 ├── .env                             # 环境变量配置
 └── dep/                             # 依赖资源目录（镜像包/证书/配置）
     ├── harbor.cnf                   # Harbor SSL 证书配置
-    ├── ingress-nginx.yaml           # Ingress-NGINX 部署清单
+    ├── ingress-nginx.yaml           # Ingress Controller 手动安装参考清单
     ├── wildcard-ingress.yaml        # K8S 通配 Ingress 配置
     ├── openclaw.yaml                # OpenClaw 部署配置
     ├── *.tar / *.tar.gz             # 离线镜像包
@@ -291,6 +291,8 @@ install_nginx                   deploy.sh --type k8s
 
 K8S 模式下，宿主机需要通过 `*.e2b.app` 域名访问 API 服务，涉及三层配置：Ingress Controller 端口监听、CoreDNS 域名重写、Ingress 路由规则。
 
+Ingress Controller 由用户根据集群版本、节点架构和镜像源手动安装并验证就绪，部署脚本（包括 `k8s-deploy.sh create/all`）不负责安装。具体步骤及镜像拉取失败排查见[用户指南 6.5](../docs/zh/e2b_user_guide.md#65-配置域名访问)；`dep/ingress-nginx.yaml` 仅作为手动安装的参考清单。
+
 #### 5.3.1 Ingress Controller 监听 80 端口
 
 默认 Ingress Nginx Controller 的 Service 可能未映射 HTTP 80 端口，需手动添加：
@@ -414,7 +416,7 @@ API Pod
 
 #### 5.3.6 部署步骤汇总
 
-1. 确保 K8S 集群已安装 Nginx Ingress Controller
+1. 用户手动安装 Nginx Ingress Controller，并确认 Controller 就绪、证书 Job 完成
 2. 检查 Ingress Controller Service 是否监听 80 端口，未监听则手动添加
 3. 修改 CoreDNS ConfigMap 添加 `*.e2b.app` 重写规则并重启
 4. 创建 `e2b` 命名空间：`kubectl create namespace e2b`

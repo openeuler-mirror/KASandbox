@@ -14,7 +14,7 @@
 开始使用前：
 
 1. 复制并填写部署环境配置：`.env`
-2. 按用户指南中的部署模式选择 Nomad 或 Kubernetes 流程；Kubernetes 模式要求集群及目标节点已就绪，部署机器上的 kubectl 可正常访问集群
+2. 按用户指南中的部署模式选择 Nomad 或 Kubernetes 流程；Kubernetes 模式要求集群及目标节点已就绪，部署机器上的 kubectl 可正常访问集群。使用 `*.e2b.app` 域名访问前，由用户手动安装并验证 Ingress Controller，见[手动安装说明](../docs/zh/e2b_user_guide.md#65-配置域名访问)；部署脚本不安装该组件
 3. 不要将包含密码、Token 或 API Key 的本地配置提交到仓库
 
 Orchestrator 仅支持直接运行宿主机二进制：Kubernetes 模式使用 `e2b-orchestrator.service`；Nomad 模式可选 systemd 或 `raw_exec` Job。Kubernetes 模式需配置 `ORCHESTRATOR_TYPE=systemd` 和 `ORCHESTRATOR_STATIC_NODES`，不构建或部署 orchestrator 容器镜像。
@@ -66,7 +66,7 @@ deploy/
 ├── nomad/                    # Nomad Job 定义
 └── dep/                      # 部署资源（镜像包/证书/Ingress 配置）
     ├── harbor.cnf
-    ├── ingress-nginx.yaml
+    ├── ingress-nginx.yaml     # Ingress Controller 手动安装参考清单
     ├── wildcard-ingress.yaml
     └── openclaw.yaml
 ```

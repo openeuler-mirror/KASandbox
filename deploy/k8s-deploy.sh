@@ -13,6 +13,7 @@ set -euo pipefail
 #   ./k8s-deploy.sh kubelet-endpoint  # 显式切换 kubelet endpoint 并重启
 #   ./k8s-deploy.sh buildkit        # 安装并启用 buildkit
 #   ./k8s-deploy.sh download-cni    # 单独下载 CNI 插件
+# Ingress Controller 由用户手动安装，见 docs/zh/e2b_user_guide.md 第 6.5 节
 # 完整说明执行: ./k8s-deploy.sh help
 
 DEFAULT_KUBEKEY_VERSION=v4.0.8
@@ -276,38 +277,6 @@ verify_cluster() {
     success "集群验证完成"
 }
 
-# 部署 ingress-nginx 控制器（K8S 集群创建后执行）
-deploy_ingress() {
-    local ingress_yaml="$SCRIPT_DIR/dep/ingress-nginx.yaml"
-    if [ ! -f "$ingress_yaml" ]; then
-        warn "未找到 $ingress_yaml，跳过 ingress-nginx 部署"
-        return
-    fi
-    if ! command -v kubectl >/dev/null 2>&1; then
-        warn "kubectl 未安装，跳过 ingress-nginx 部署"
-        return
-    fi
-    info "部署 ingress-nginx ..."
-    # 已安装则跳过（幂等）
-    if kubectl get namespace ingress-nginx >/dev/null 2>&1 \
-       && kubectl get deployment -n ingress-nginx ingress-nginx-controller >/dev/null 2>&1; then
-        success "ingress-nginx 已部署，跳过"
-        return
-    fi
-    kubectl apply -f "$ingress_yaml"
-    # 等待 controller 就绪（裸金属环境 LoadBalancer 无外部 IP 时会卡住，故仅等待 Pod Running）
-    info "等待 ingress-nginx-controller Pod 就绪（超时 180s）..."
-    if kubectl wait --namespace ingress-nginx \
-        --for=condition=ready pod \
-        --selector=app.kubernetes.io/component=controller \
-        --timeout=180s >/dev/null 2>&1; then
-        success "ingress-nginx 部署完成"
-        kubectl get pods -n ingress-nginx -o wide
-    else
-        warn "ingress-nginx Pod 未在 180s 内就绪，请检查: kubectl get pods -n ingress-nginx"
-    fi
-}
-
 # 配置 *.e2b.app 域名访问（三层配置）
 # ① 验证 ingress-nginx-controller 暴露 80 端口
 # ② CoreDNS rewrite 规则：*.e2b.app -> edge-api.e2b.svc.cluster.local
@@ -329,7 +298,7 @@ configure_domain_access() {
         -o jsonpath='{.spec.ports[?(@.name=="http")]}' 2>/dev/null | grep -q "80"; then
         success "ingress-nginx-controller 已暴露 80 端口"
     else
-        warn "ingress-nginx-controller 未暴露 80 端口，请手动检查"
+        warn "ingress-nginx-controller 不存在或未暴露 80 端口，请先按用户指南 6.5 手动安装并检查"
     fi
 
     # ② CoreDNS rewrite 规则
@@ -682,7 +651,6 @@ main() {
         create)
             create_cluster
             verify_cluster
-            deploy_ingress
             configure_domain_access
             ;;
         all)
@@ -697,7 +665,6 @@ main() {
             fi
             create_cluster
             verify_cluster
-            deploy_ingress
             configure_domain_access
             ;;
         configure-domain)
@@ -732,8 +699,9 @@ main() {
             echo "用法: $0 <prep|create|all|configure-domain|cri-multiplex|cri-multiplex-uninstall|kubelet-endpoint|runtimeclasses|buildkit|download-cni>"
             echo ""
             echo "  prep              安装依赖、下载 kk 和 CNI 插件、生成集群配置（需手动编辑节点信息）"
-            echo "  create            根据配置文件创建集群、验证状态、部署 ingress-nginx、配置域名访问"
+            echo "  create            根据配置文件创建集群、验证状态、配置域名访问"
             echo "  all               prep + create（需通过 CONFIG_FILE 指定已编辑的配置）"
+            echo "                    Ingress Controller 由用户手动安装，见用户指南第 6.5 节"
             echo "  configure-domain  单独配置 *.e2b.app 域名访问（CoreDNS rewrite + wildcard Ingress）"
             echo "                    （e2b 部署后执行以补建 wildcard Ingress）"
             echo "  cri-multiplex     部署 cri-multiplex、创建 RuntimeClass（默认不切换 kubelet endpoint）"
