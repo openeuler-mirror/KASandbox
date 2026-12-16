@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """模拟扶摇调用，通过统一 Webhook、CRI、Admin v2 和 AgentENV 元数据 API 验证沙箱生命周期。"""
 import argparse
-from datetime import datetime, timezone
 from http.client import HTTPConnection, HTTPSConnection
 import ipaddress
 import json
@@ -13,7 +12,6 @@ import subprocess
 import tomllib
 from urllib.parse import quote, urlencode, urlsplit
 from uuid import uuid4
-
 
 PROTO_DIR = Path(__file__).resolve().parents[2] / "proto"
 RUNTIME_PROTO = PROTO_DIR / "agentenv/runtime/v1/runtime.proto"
@@ -37,15 +35,11 @@ class OpenFuyaoStub:
         self.webhook_tls = ssl.create_default_context(cafile=str(args.webhook_ca))
         self.sandbox_id = str(uuid4())
         self.name = "openfuyao-probe-" + self.sandbox_id[:8]
-        self.team_id = str(uuid4())
-        self.team_query = urlencode({"team_id": self.team_id})
         self.catalog = f"/internal/sandboxes/{self.sandbox_id}"
         self.target = {"backend": "agentenv", "criSandboxId": self.sandbox_id}
         self.created = False
         self.pause = None
         self.checkpoint = None
-        self.operations = []
-        self.completed_builds = set()
         self.cases = []
         self.requests = []
 
@@ -175,61 +169,73 @@ class OpenFuyaoStub:
               "缺少操作 ID 的暂停请求改变了运行状态")
         self.passed("A2 暂停缺少操作 ID 被拒绝")
 
-        # 模拟业务侧透传的元数据，使用本次沙箱和模板的实际身份。
-        metadata = {
-            "team_id": self.team_id, "base_template_id": self.args.template_id,
-            "source_pod_uid": self.sandbox_id, "source_node_name": runtime["nodeName"],
-            "sandbox_started_at": datetime.fromtimestamp(int(ready["createdAt"]) // 10**9, timezone.utc).isoformat(),
-            "vcpu": self.args.vcpu, "ram_mb": self.args.ram_mb, "total_disk_size_mb": 0,
-            "kernel_version": "stub", "firecracker_version": "stub", "envd_version": "stub", "secure": False,
-        }
-        self.snapshot("snapshot-templates", "CheckpointSandbox", metadata)
+        transform = self.http(
+            "POST", self.api_url.rstrip("/") + "/sandboxes/transform",
+            {"X-API-Key": self.api_key}, {"templateName": self.args.template},
+        )
+        self.team_id = transform["sandbox"]["teamId"]
+        self.team_query = urlencode({"team_id": self.team_id})
+        checkpoint_request = {"team_id": self.team_id, "operation_id": str(uuid4())}
+        checkpoint_path = self.catalog + "/snapshot-templates"
+        self.checkpoint = self.internal("POST", checkpoint_path, checkpoint_request)
+        check(self.internal("POST", checkpoint_path, checkpoint_request) == self.checkpoint,
+              "检查点重试产生新制品")
+        check(self.admin("GetSandboxRuntime", self.target)["runtime"]["runtimeState"] == "Running",
+              "检查点结束后源 VM 未继续运行")
         checkpoint_id = self.checkpoint["snapshot_id"]
         resolve = f"/internal/snapshots/{quote(checkpoint_id, safe='')}/resolve?{self.team_query}"
         check(self.internal("GET", resolve)["build_id"] == self.checkpoint["build_id"],
               "检查点元数据解析到了不同构建")
         base = quote(self.args.template_id, safe="")
         self.internal("DELETE", f"/internal/templates/{base}?{self.team_query}", expected=(409,))
-        self.passed("S1 检查点预分配、执行、回调和解析")
+        self.passed("S1 检查点发布、幂等和解析")
 
-        self.snapshot("pause-snapshot", "PauseSandbox", metadata)
+        marker = str(uuid4())
+        marker_path = "/tmp/agentenv-issue25-" + marker
+        self.connect(native).files.write(marker_path, marker)
+        pause_request = {"team_id": self.team_id, "operation_id": str(uuid4())}
+        for _ in range(2):
+            result = self.admin(
+                "PauseSandbox", dict(self.target, operationId=pause_request["operation_id"],
+                                     timeoutSeconds="90"), timeout=100,
+            )
+            check(result.get("snapshotPersisted"), "暂停未发布可恢复快照")
+        pause_path = self.catalog + "/pause-snapshot"
+        self.pause = self.internal("POST", pause_path, pause_request)
         state = self.internal("GET", self.catalog + "/snapshot-state")
         last = self.internal("GET", self.catalog + "/last-snapshot")
-        check(state["paused"] and state["build_id"] == last["build_id"] == self.pause["build_id"],
+        check(state["paused"] and state["build_id"] == last["build_id"] == self.pause["build_id"]
+              and last["template_id"] == self.pause["template_id"],
               "暂停状态与快照元数据不匹配")
-        self.passed("S2 暂停预分配、执行、回调和查询")
+        self.passed("S2 Admin Pause 发布快照，重试和 HTTP 查询返回同一制品")
+
+        pod_ref = {"podSandboxId": self.sandbox_id}
+        self.cri("StopPodSandbox", pod_ref)
+        self.cri("RemovePodSandbox", pod_ref)
+        check(not self.runtime_sandboxes(), "暂停后原生 Sandbox 未删除")
+        check(self.internal("POST", pause_path, pause_request) == self.pause, "清理后重试未返回已有快照")
+        snapshot_ref = quote(last["template_id"], safe="")
+        snapshot = self.internal("GET", f"/internal/snapshots/{snapshot_ref}/resolve?{self.team_query}")
+        check(snapshot["build_id"] == self.pause["build_id"], "清理后无法解析已发布快照")
+        pod["annotations"] = {TEMPLATE: snapshot["template_id"], "sandbox.cri/snapshot": "true"}
         resumed = self.cri("RunPodSandbox", request, timeout=90)
         check(resumed["podSandboxId"] == self.sandbox_id, "恢复后 CRI ID 发生变化")
         running = self.admin("GetSandboxRuntime", self.target)["runtime"]
-        check(running["runtimeState"] == "Running" and running["extra"]["native_sandbox_id"] == native,
-              "恢复未使用原生 Sandbox")
-        self.passed("S3 原节点同 ID 恢复")
-        return {"cri_sandbox_id": self.sandbox_id, "native_sandbox_id": native, "pod_ip": str(pod_ip)}
+        restored = running["extra"]["native_sandbox_id"]
+        check(running["runtimeState"] == "Running" and restored != native, "原生沙箱没有从快照重建")
+        check(self.connect(restored).files.read(marker_path) == marker, "未恢复暂停前写入的数据")
+        self.passed("S3 删除原实例后从快照重建，保持 CRI ID 并读回业务数据")
+        return {"cri_sandbox_id": self.sandbox_id, "native_sandbox_id": restored, "pod_ip": str(pod_ip)}
 
-    def snapshot(self, endpoint, method, metadata):
-        operation = str(uuid4())
-        payload = dict(metadata, operation_id=operation)
-        path = f"{self.catalog}/{endpoint}"
-        record = self.internal("POST", path, payload)
-        if method == "CheckpointSandbox":
-            self.checkpoint = record
-        else:
-            self.pause = record
-        self.operations.append((operation, method, record["build_id"]))
-        check(self.internal("POST", path, payload) == record, f"{endpoint} 重试产生新分配")
-        rpc_data = dict(self.target, operationId=operation, timeoutSeconds="90")
-        for _ in range(2):
-            result = self.admin(method, rpc_data, timeout=100)
-            if method == "CheckpointSandbox":
-                check(result.get("snapshotPersisted"), "检查点未发布快照")
-                check(result.get("vmResumed"), "检查点结束后源 VM 未恢复运行")
-            else:
-                check(not result.get("snapshotPersisted"), "本机暂停不应报告已发布快照")
-        callback = f"/internal/builds/{quote(record['build_id'], safe='')}/status"
-        self.internal("POST", callback, {"operation_id": operation, "status": "success"})
-        self.completed_builds.add(record["build_id"])
-        state = self.admin("GetSandboxRuntime", self.target)["runtime"]["runtimeState"]
-        check(state == ("Running" if method == "CheckpointSandbox" else "Paused"), f"{method} 后状态为 {state}")
+    def connect(self, native_id):
+        from e2b import Sandbox
+
+        return Sandbox.connect(
+            native_id, api_key=self.api_key, api_url=self.api_url,
+            sandbox_url=self.api_url.rstrip("/") + "/proxy",
+            headers={"E2b-Sandbox-Id": native_id, "E2b-Sandbox-Port": "49983"},
+            request_timeout=30,
+        )
 
     def cleanup(self):
         errors = []
@@ -249,26 +255,16 @@ class OpenFuyaoStub:
             attempt(self.admin, "GetSandboxRuntime", self.target, "NotFound")
             if attempt(self.runtime_sandboxes):
                 errors.append("清理后仍有本次 Runtime Sandbox")
-        for operation, method, build in self.operations:
-            callback = f"/internal/builds/{quote(build, safe='')}/status"
-            if build not in self.completed_builds:
-                attempt(self.internal, "POST", callback, {"operation_id": operation, "status": "failed"}, (200, 409))
-            if method == "CheckpointSandbox":
-                # 通过本次唯一操作查询真实快照引用，只清理该快照。
-                info = attempt(self.runtime, "SandboxAdminService", "GetOperation", {"operationId": operation})
-                ref = (info or {}).get("result", {}).get("snapshot_ref")
-                if ref:
-                    attempt(self.http, "DELETE", self.api_url.rstrip("/") + f"/snapshots/{quote(ref, safe='')}",
-                            {"X-API-Key": self.api_key}, expected=(204, 404))
-                elif build in self.completed_builds:
-                    errors.append("已完成的 Checkpoint 缺少原生快照引用")
-        if self.pause:
+        if self.created:
             attempt(self.internal, "DELETE", self.catalog + "/snapshot", expected=(204, 404))
             attempt(self.internal, "GET", self.catalog + "/last-snapshot", expected=(404,))
         if self.checkpoint:
             ref = quote(self.checkpoint["snapshot_id"], safe="")
             attempt(self.internal, "DELETE", f"/internal/snapshot-templates/{ref}?{self.team_query}", expected=(204, 404))
             attempt(self.internal, "GET", f"/internal/snapshots/{ref}/resolve?{self.team_query}", expected=(404,))
+            template = quote(self.checkpoint["template_id"], safe="")
+            attempt(self.http, "DELETE", self.api_url.rstrip("/") + f"/snapshots/{template}",
+                    {"X-API-Key": self.api_key}, expected=(204, 404))
         if self.created and not errors:
             self.passed("D1 CRI 停止幂等、删除和资源清理")
         return errors

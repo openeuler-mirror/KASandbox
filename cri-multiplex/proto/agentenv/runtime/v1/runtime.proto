@@ -245,6 +245,8 @@ message SandboxPauseRequest {
   string operation_id = 1;
   string native_sandbox_id = 2;
   uint64 timeout_seconds = 3;
+  // 发布可独立启动的制品，成功后在 operation.result 中返回 snapshot_ref。
+  bool persist_snapshot = 4;
 }
 
 message SandboxPauseResponse {

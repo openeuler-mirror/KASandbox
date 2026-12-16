@@ -1919,6 +1919,8 @@ type SandboxPauseRequest struct {
 	OperationId     string                 `protobuf:"bytes,1,opt,name=operation_id,json=operationId,proto3" json:"operation_id,omitempty"`
 	NativeSandboxId string                 `protobuf:"bytes,2,opt,name=native_sandbox_id,json=nativeSandboxId,proto3" json:"native_sandbox_id,omitempty"`
 	TimeoutSeconds  uint64                 `protobuf:"varint,3,opt,name=timeout_seconds,json=timeoutSeconds,proto3" json:"timeout_seconds,omitempty"`
+	// 发布可独立启动的制品，成功后在 operation.result 中返回 snapshot_ref。
+	PersistSnapshot bool `protobuf:"varint,4,opt,name=persist_snapshot,json=persistSnapshot,proto3" json:"persist_snapshot,omitempty"`
 	unknownFields   protoimpl.UnknownFields
 	sizeCache       protoimpl.SizeCache
 }
@@ -1972,6 +1974,13 @@ func (x *SandboxPauseRequest) GetTimeoutSeconds() uint64 {
 		return x.TimeoutSeconds
 	}
 	return 0
+}
+
+func (x *SandboxPauseRequest) GetPersistSnapshot() bool {
+	if x != nil {
+		return x.PersistSnapshot
+	}
+	return false
 }
 
 type SandboxPauseResponse struct {
@@ -2595,11 +2604,12 @@ const file_agentenv_runtime_v1_runtime_proto_rawDesc = "" +
 	"\x14SandboxDeleteRequest\x12!\n" +
 	"\foperation_id\x18\x01 \x01(\tR\voperationId\x12*\n" +
 	"\x11native_sandbox_id\x18\x02 \x01(\tR\x0fnativeSandboxId\x12'\n" +
-	"\x0ftimeout_seconds\x18\x03 \x01(\x04R\x0etimeoutSeconds\"\x8d\x01\n" +
+	"\x0ftimeout_seconds\x18\x03 \x01(\x04R\x0etimeoutSeconds\"\xb8\x01\n" +
 	"\x13SandboxPauseRequest\x12!\n" +
 	"\foperation_id\x18\x01 \x01(\tR\voperationId\x12*\n" +
 	"\x11native_sandbox_id\x18\x02 \x01(\tR\x0fnativeSandboxId\x12'\n" +
-	"\x0ftimeout_seconds\x18\x03 \x01(\x04R\x0etimeoutSeconds\"\x96\x01\n" +
+	"\x0ftimeout_seconds\x18\x03 \x01(\x04R\x0etimeoutSeconds\x12)\n" +
+	"\x10persist_snapshot\x18\x04 \x01(\bR\x0fpersistSnapshot\"\x96\x01\n" +
 	"\x14SandboxPauseResponse\x12:\n" +
 	"\asandbox\x18\x01 \x01(\v2 .agentenv.runtime.v1.SandboxInfoR\asandbox\x12B\n" +
 	"\toperation\x18\x02 \x01(\v2$.agentenv.runtime.v1.OperationStatusR\toperation\"\x8e\x01\n" +

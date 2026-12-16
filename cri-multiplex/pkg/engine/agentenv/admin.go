@@ -27,6 +27,15 @@ func (e *Engine) AdminPauseSandbox(ctx context.Context, ref engine.SandboxRef, o
 	if operationID == "" {
 		return nil, status.Error(codes.InvalidArgument, "operation_id is required for AgentENV pause")
 	}
+	unlock, err := e.lockSandbox(ctx, mapping.CRISandboxID)
+	if err != nil {
+		return nil, status.FromContextError(err).Err()
+	}
+	defer unlock()
+	current, ok := e.getPod(mapping.CRISandboxID)
+	if !ok || current.RuntimeDeleted || current.NativeSandboxID != mapping.NativeSandboxID {
+		return nil, status.Error(codes.NotFound, "AgentENV sandbox instance no longer exists")
+	}
 	if err := e.ensureClients(); err != nil {
 		return nil, e.mapRuntimeError(err)
 	}
@@ -39,6 +48,7 @@ func (e *Engine) AdminPauseSandbox(ctx context.Context, ref engine.SandboxRef, o
 		OperationId:     operationID,
 		NativeSandboxId: mapping.NativeSandboxID,
 		TimeoutSeconds:  timeoutSeconds,
+		PersistSnapshot: true,
 	})
 	if err != nil {
 		return nil, e.mapRuntimeError(err)
@@ -46,8 +56,10 @@ func (e *Engine) AdminPauseSandbox(ctx context.Context, ref engine.SandboxRef, o
 	if err := validatePauseOperationStatus(operationID, response.GetOperation()); err != nil {
 		return nil, err
 	}
-	// 原生 Pause 只保存当前实例的本机暂停状态。可独立恢复的快照由 Checkpoint 发布。
-	result := &engine.AdminOpResult{}
+	if strings.TrimSpace(response.GetOperation().GetResult()["snapshot_ref"]) == "" {
+		return nil, status.Error(codes.FailedPrecondition, "AgentENV Runtime did not publish a pause snapshot")
+	}
+	result := &engine.AdminOpResult{SnapshotPersisted: true}
 	if startedAt := response.GetOperation().GetStartedAt(); startedAt != nil {
 		result.StartedAt = startedAt.AsTime()
 	}
