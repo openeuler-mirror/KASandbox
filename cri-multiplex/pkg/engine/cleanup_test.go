@@ -438,3 +438,30 @@ func TestCNILeaseOwnersIncludeTrackedPods(t *testing.T) {
 		}
 	}
 }
+
+// 旧 Pod 只剩持久化记录（对账回收走这条路）时，同样不能按 e2b sandbox ID 删掉 Resume Pod 的沙箱。
+func TestCleanupE2BKeepsSandboxTakenOverByResumePod(t *testing.T) {
+	store := newCleanupTestStore(t)
+	client := &fakeSandboxServiceClient{}
+	e := newTestGRPCE2BEngine(client)
+	e.stateStore = store
+	old := &podInfo{sandboxID: "uid-old", e2bSandboxID: "sbx-resume", state: stateStopped, createdAt: time.Now().Add(-time.Minute)}
+	if err := store.SaveE2BPod(old.toPersistedState()); err != nil {
+		t.Fatal(err)
+	}
+	e.tracker.Add("uid-new", &podInfo{sandboxID: "uid-new", e2bSandboxID: "sbx-resume", state: stateRunning, createdAt: time.Now()})
+
+	m := NewCleanupManager(store, e, nil, CleanupConfig{Enabled: true})
+	if result := m.CleanupE2BSandbox(context.Background(), "uid-old", "non-active-state"); !result.Succeeded || result.Err != nil {
+		t.Fatalf("cleanup result = %+v", result)
+	}
+	if client.deleteCalls != 0 {
+		t.Fatalf("orchestrator delete calls = %d, want 0", client.deleteCalls)
+	}
+	if pods, _ := store.LoadE2BPods(); len(pods) != 0 {
+		t.Fatalf("old pod state remains: %+v", pods)
+	}
+	if got, ok := e.tracker.GetByE2B("sbx-resume"); !ok || got.sandboxID != "uid-new" {
+		t.Fatalf("reverse index = (%+v, %v), want uid-new", got, ok)
+	}
+}

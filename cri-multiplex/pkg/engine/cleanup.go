@@ -311,7 +311,9 @@ func (e *grpcE2BEngine) cleanupSandboxResourcesLocked(ctx context.Context, sandb
 			collectCleanupError(&errs, "hostport", e.hostPortOps.cleanup(e.nodeIP, mapping.HostPort, pod.hostIP, mapping.SandboxPort))
 		}
 	}
-	if err := e.ensureConn(); err != nil {
+	if owner, taken := e.e2bSandboxTakenOver(pod); taken {
+		log.Printf("[GrpcE2BEngine] cleanup sandbox %s: orchestrator delete skipped, e2b_id=%s now belongs to cri_id=%s", sandboxID, pod.e2bSandboxID, owner)
+	} else if err := e.ensureConn(); err != nil {
 		collectCleanupError(&errs, "orchestrator connection", err)
 	} else {
 		_, err := e.client.Delete(ctx, &orchestrator.SandboxDeleteRequest{SandboxId: pod.envdSandboxID()})
@@ -341,6 +343,20 @@ func (e *grpcE2BEngine) cleanupSandboxResourcesLocked(ctx context.Context, sandb
 	}
 	e.tracker.Delete(sandboxID)
 	return nil
+}
+
+// e2bSandboxTakenOver 报告 pod 的 e2b sandbox ID 是否已归另一个 CRI sandbox 持有，并返回持有者。
+// Pause 之后可以用同一个 e2b sandbox ID 建 Resume Pod，而旧 Pod 的 Stop/Remove 可能晚于它到达；
+// 这时 orchestrator 里这个 ID 的沙箱属于 Resume Pod，旧 Pod 的清理不能再按 ID 删除它。
+func (e *grpcE2BEngine) e2bSandboxTakenOver(pod *podInfo) (string, bool) {
+	if pod == nil || pod.e2bSandboxID == "" {
+		return "", false
+	}
+	owner, ok := e.tracker.E2BOwner(pod.e2bSandboxID)
+	if !ok || owner == pod.sandboxID {
+		return "", false
+	}
+	return owner, true
 }
 
 func (e *grpcE2BEngine) deleteE2BStateAndRoutes(sandboxID, containerID string) error {

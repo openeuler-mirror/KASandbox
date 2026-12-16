@@ -603,6 +603,10 @@ func (e *grpcE2BEngine) deleteOrchestratorSandbox(ctx context.Context, pod *podI
 	if pod == nil {
 		return
 	}
+	if owner, taken := e.e2bSandboxTakenOver(pod); taken {
+		log.Printf("[GrpcE2BEngine] delete sandbox %s (%s) skipped: e2b_id=%s now belongs to cri_id=%s", pod.sandboxID, reason, pod.e2bSandboxID, owner)
+		return
+	}
 	if err := e.ensureConn(); err != nil {
 		log.Printf("[GrpcE2BEngine] delete sandbox %s (%s) skipped: orchestrator unreachable: %v", pod.sandboxID, reason, err)
 		return
