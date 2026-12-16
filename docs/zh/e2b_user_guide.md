@@ -559,10 +559,9 @@ K8S 模式包含 Nomad 模式的全部组件（除 Docker / Docker Compose 外�
 
 | 包 | 版本 | 安装命令 | 用途 |
 |-----|------|----------|------|
-| e2b | 2.20.0（PyPI） | `python -m pip install e2b==2.20.0` | 标准沙箱操作；使用本仓 SDK 时按下节源码安装 |
-| e2b_code_interpreter | 2.4.1 | `python -m pip install e2b_code_interpreter==2.4.1` | 可选，仅调用 `run_code()` 等代码解释器接口时需要 |
+| e2b | 本仓 `py-sdk/`（源码） | 按 [4.4.5](#445-python-sdk-源码安装) 源码安装 | 标准沙箱操作 |
 
-PyPI 发布包与本仓 SDK 的功能、版本号可能不同。使用本仓 SDK 时，请按 [4.4.5](#445-python-sdk-源码安装) 安装并确认导入来源。
+e2b 统一按 [4.4.5](#445-python-sdk-源码安装) 从本仓源码安装。
 
 **系统依赖**
 
@@ -581,62 +580,41 @@ PyPI 发布包与本仓 SDK 的功能、版本号可能不同。使用本仓 SDK
 
 #### 4.4.5 Python SDK 源码安装
 
-本仓的 `py-sdk/` 提供同步 `Sandbox`、异步 `AsyncSandbox` 和模板构建等接口。需要 Python **3.10 及以上、低于 4.0**，并具备 `pip`、`venv`。以下命令在 [1.2 获取源码](#12-获取源码) 得到的 **KASandbox 仓库根目录**执行：
+本仓的 `py-sdk/` 提供同步 `Sandbox`、异步 `AsyncSandbox` 与模板构建接口，要求 Python 3.10 及以上、低于 4.0（`pyproject.toml` 声明 `^3.10`）。以下命令均在仓库根目录执行。
+
+**虚拟环境安装（推荐）**——改动 `py-sdk/` 源码即时生效：
 
 ```bash
-python3 --version
 python3 -m venv ~/.venvs/kasandbox-sdk
 source ~/.venvs/kasandbox-sdk/bin/activate
-python -m pip install --upgrade pip
-
-# 开发安装：后续修改 py-sdk/ 中的 Python 源码会直接生效
 python -m pip install -e ./py-sdk
 python -m pip check
 ```
 
-安装时 `pip` 会根据 `py-sdk/pyproject.toml` 安装运行依赖，并在隔离构建环境中安装 `poetry-core`；无需预先安装 Poetry 命令行。服务器无法联网时，需提前准备构建依赖和运行依赖。
-
-验证版本、导入来源和基础接口（不连接服务端）：
+**全局安装**——免 venv，多用户 / 脚本 / systemd 服务共用（需 `sudo`）：
 
 ```bash
-python - <<'PY'
-from importlib.metadata import version
-import e2b
-from e2b import Sandbox, AsyncSandbox, Template
-
-print("e2b version:", version("e2b"))
-print("e2b source:", e2b.__file__)
-assert callable(Sandbox.create), "同步 SDK 缺少创建沙箱接口"
-assert callable(AsyncSandbox.create), "异步 SDK 缺少创建沙箱接口"
-assert callable(Template.build), "SDK 缺少模板构建接口"
-print("KASandbox SDK ready")
-PY
+sudo python3 -m pip install ./py-sdk
+# 报 `externally-managed-environment`（PEP 668）时改用：
+sudo python3 -m pip install --break-system-packages ./py-sdk
 ```
 
-开发安装后，`e2b source` 应指向当前仓库的 `py-sdk/e2b/__init__.py`。版本号取自 `pyproject.toml`，不能仅凭版本号判断是否包含本仓扩展。
+全局安装会占用系统 site-packages、可能与 `python3-*` RPM 包或其它 pip 安装互相覆盖，多版本 / 隔离场景仍用 venv。
 
-不需要联动源码修改时，可以改用普通安装：
+**验证**（不连服务端）：
 
 ```bash
-python -m pip install ./py-sdk
+python -c "import e2b; print(e2b.__file__)"   # 开发安装应指向 py-sdk/e2b/__init__.py
 ```
 
-也可以先构建 wheel，再分发到其他机器安装：
+**离线分发**：构建 wheel 后在目标机安装：
 
 ```bash
-# 在仓库根目录构建；产物位于 py-sdk/dist/
-bash py-sdk/scripts/build-wheel.sh
-
-# 在目标虚拟环境中安装 wheel，仍需满足其运行依赖
-python -m pip install py-sdk/dist/e2b-*.whl
-python -m pip check
+bash py-sdk/scripts/build-wheel.sh            # 产物 py-sdk/dist/
+python -m pip install py-sdk/dist/e2b-*.whl  # 仍需满足运行依赖
 ```
 
-只分发一个 wheel 不包含全部依赖；离线安装还需准备对应 Python 版本和架构的依赖包。仅设置 `PYTHONPATH=.../py-sdk` 也不能替代安装，因为依赖和 `e2b` 包元数据仍然需要安装。
-
-后续运行示例时使用同一虚拟环境中的 `python`。基础沙箱操作只需安装 `e2b`；
-安装或升级 `e2b_code_interpreter` 可能根据依赖约束替换 `e2b`，操作后应重新检查导入路径、基础接口及 `python -m pip check` 结果。
-安装完成后，配置认证信息并使用 [8.1 SDK 创建](#81-方式一sdk-创建) 中的示例和接口说明。
+安装时 pip 会按 `pyproject.toml` 拉取运行依赖并经隔离环境装 `poetry-core`，无需预装 Poetry；离线需自备依赖。完成安装后配置认证信息，按 [8.1 SDK 创建](#81-方式一sdk-创建) 使用。
 
 ### 4.5 Mooncake 配置（可选）
 
@@ -1362,6 +1340,72 @@ Kubelet ──Unix socket──▶ cri-multiplex
 > 1. kubelet 启动方式不同，配置位置/参数形式可能不同——kubeadm 初始化的一般是 `/var/lib/kubelet/kubeadm-flags.env`（默认路径）；若是自定义 systemd unit 或其它方式启动，runtime-endpoint 可能写在启动参数或独立配置文件中。脚本默认处理 kubeadm 方式，其它场景需按实际启动方式调整，也可用 `KUBELET_FLAGS_FILE` 指定配置文件路径。
 > 2. `cri-multiplex` 只负责部署服务，不切换 endpoint；`kubelet-endpoint` 幂等，若已指向 `cri-multiplex.sock` 则跳过修改。两者配合使用即为完整的 cri-multiplex 接入。也可通过 SSH 将 `kubelet-endpoint` 单独分发给其它节点执行。
 
+**cri-multiplex 命令行参数**
+
+部署脚本会把常用参数写入 systemd 单元（如 `-cni-enabled`、`-cni-conf-dir`）。以下为 `cri-multiplex` 全部启动参数的完整说明（`cri-multiplex -h` 亦可查看），供手工运行或调整 systemd 单元时参考。
+
+**基础与套接字**
+
+| 参数 | 默认值 | 说明 |
+|------|--------|------|
+| `-socket` | `/run/cri-multiplex.sock` | kubelet 接入的 CRI gRPC Unix socket |
+| `-containerd-socket` | `/run/containerd/containerd.sock` | 代理普通 Pod 的 containerd socket |
+| `-admin-socket` | `/run/cri-multiplex/admin.sock` | 节点本地 admin gRPC 服务 socket（Pause/Checkpoint/GetSandboxRuntime） |
+| `-state-dir` | `/var/lib/cri-multiplex/state` | 持久化状态目录（JSON state store） |
+| `-runtime-name` | `e2b-cri-shim` | CRI Version API 上报的运行时名称 |
+
+**Orchestrator 连接**
+
+| 参数 | 默认值 | 说明 |
+|------|--------|------|
+| `-orchestrator-address` | `localhost:5008` | E2B orchestrator gRPC 地址（SandboxService） |
+| `-orchestrator-proxy-address` | `localhost:5007` | E2B orchestrator HTTP proxy 地址（envd 交互） |
+
+**节点身份**
+
+| 参数 | 默认值 | 说明 |
+|------|--------|------|
+| `-node-ip` | 空（自动探测） | host 网络模式下节点 IP，留空自动选择首个非虚拟网卡的 IPv4 |
+| `-node-name` | `$NODE_NAME` 环境变量 | Kubernetes 节点名 |
+
+**CNI 网络**
+
+| 参数 | 默认值 | 说明 |
+|------|--------|------|
+| `-cni-enabled` | `false` | 为 E2B pod sandbox 启用 CNI 网络 |
+| `-cni-conf-dir` | `/etc/cni/net-e2b.d` | e2b 专有 CNI 配置目录（与集群 `/etc/cni/net.d` 隔离） |
+| `-cni-bin-dir` | `/opt/cni/bin` | CNI 插件二进制目录 |
+| `-cni-ifname` | `eth0` | pod netns 内 CNI 接口名 |
+| `-cni-netns-dir` | `/var/run/netns` | 命名 CNI 网络命名空间目录 |
+| `-cni-pool-enabled` | `false` | 启用 CNI netns/veth 预热池（须与 `-cni-pool-size > 0` 一起生效） |
+| `-cni-pool-size` | `0` | 预热池大小（0 禁用；预热项被 RunPodSandbox 复用以跳过并发下的串行 CNI ADD） |
+
+**其它后端（AgentENV / Cube）**
+
+| 参数 | 默认值 | 说明 |
+|------|--------|------|
+| `-agentenv-enabled` | `false` | 启用 AgentENV 运行时后端 |
+| `-agentenv-runtime-address` | 空 | AgentENV Runtime gRPC 目标（如 `unix:///run/agentenv/agentenv-runtime.sock`） |
+| `-cube-enabled` | `false` | 启用 Cube 运行时（Cubelet CubeboxMgr） |
+| `-cubelet-address` | `127.0.0.1:9999` | 本地 Cubelet CubeboxMgr gRPC 地址 |
+
+**孤儿资源清理**
+
+| 参数 | 默认值 | 说明 |
+|------|--------|------|
+| `-orphan-reconcile-enabled` | `true` | 启用孤儿资源对账 |
+| `-orphan-reconcile-interval` | `60s` | 孤儿对账间隔 |
+| `-orphan-grace-period` | `120s` | 回收孤儿资源前的宽限期 |
+| `-cleanup-max-retries` | `10` | 清理最大重试次数 |
+| `-cleanup-dry-run` | `false` | 仅记录孤儿清理动作、不实际删除资源 |
+
+**行为控制**
+
+| 参数 | 默认值 | 说明 |
+|------|--------|------|
+| `-hide-sandbox-label` | 空 | 把携带该 label（`key=value`，如 `flux-sandbox.io/direct=true`）的直接 E2B/Cube/AgentENV sandbox 从 `ListPodSandbox`/`ListContainers` 隐藏，避免 kubelet 将其当孤儿回收；空则全部可见 |
+| `-unknown-handler-policy` | `passthrough` | 未注册 runtime handler 的处理策略：`passthrough`（回退默认后端）或 `reject`（直接拒绝） |
+
 **CNI 网络配置（bridge，自动生成）**
 
 单独运行 `k8s-deploy.sh cri-multiplex` 时默认启用 `-cni-enabled=true`；`deploy-worker.sh` 默认沿用 Master `.env` 的 CNI 设置（`.env` 未设置则 worker 不启用），显式指定 CNI 子网参数或 `--cni-enabled true`（用于已手工配置 CNI 的节点）时启用。启用时沙箱 Pod 网络由 CNI 插件链配置，与集群 CNI（calico 等）相互独立：
@@ -1821,7 +1865,7 @@ Template.build(
 #### 8.1.1 前提条件
 
 - API 服务已启动（见 [5. 部署：Nomad 模式（单机）](#5-部署nomad-模式单机) / [6. 部署：K8S 模式（生产）](#6-部署k8s-模式生产)）
-- 已安装 Python SDK：本仓 SDK 按 [4.4.5 源码安装](#445-python-sdk-源码安装) 操作；标准操作也可使用 `python -m pip install e2b==2.20.0`
+- 已安装 Python SDK：本仓 SDK 按 [4.4.5 源码安装](#445-python-sdk-源码安装) 操作
 - 认证信息已写入 `/root/.e2b/config.json`（部署时自动生成，见 [8.4 认证信息](#84-认证信息)）
 
 #### 8.1.2 一键脚本
