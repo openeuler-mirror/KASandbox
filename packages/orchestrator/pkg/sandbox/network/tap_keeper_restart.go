@@ -35,7 +35,7 @@ var (
 )
 
 var keeperRestart struct {
-	// helper is the fc-netns-exec path once StartTapKeeper ran with the switch on; nil means no keeper is ever started.
+	// helper is the vmm-netns-exec path once StartTapKeeper ran with the switch on; nil means no keeper is ever started.
 	helper atomic.Pointer[string]
 
 	mu        sync.Mutex

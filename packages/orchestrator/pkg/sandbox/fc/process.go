@@ -25,7 +25,6 @@ import (
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapio"
 	"golang.org/x/sync/errgroup"
-	"golang.org/x/sys/unix"
 
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/cfg"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/cgroup"
@@ -34,7 +33,6 @@ import (
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/socket"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/template"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/vmm"
-	"github.com/e2b-dev/infra/packages/shared/pkg/fallback"
 	"github.com/e2b-dev/infra/packages/shared/pkg/fc/client/operations"
 	"github.com/e2b-dev/infra/packages/shared/pkg/keys"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
@@ -193,8 +191,8 @@ type Process struct {
 
 	cmd     *exec.Cmd
 	execCtx context.Context
-	// spawned is set when the fc spawner started cmd (see spawner.go)
-	spawned *spawnedCmd
+	// spawned is set when the shared spawner started cmd (see vmm/spawner.go)
+	spawned *vmm.SpawnedCmd
 
 	// closeNetnsFD closes the parent's copy of the netns fd passed to the start
 	// chain through ExtraFiles, after the command started; a no-op without one
@@ -279,8 +277,8 @@ func NewProcess(
 	tCmd := time.Now()
 	restoredSandbox := rootfsPaths.TemplateID != "" && rootfsPaths.BuildID != ""
 
-	// A restored V2 sandbox may use the fc-netns-exec --prepare-vm chain
-	// (buildStartCommand checks the helper probe and E2B_FC_PREPARE_VM);
+	// A restored V2 sandbox may use the vmm-netns-exec --prepare-vm chain
+	// (buildStartCommand checks the helper probe and E2B_VMM_PREPARE_VM);
 	// otherwise nil keeps the bash script
 	var prepArgv []string
 	if restoredSandbox && rootfsPaths.TemplateVersion >= 2 {
@@ -385,9 +383,7 @@ func (p *Process) configure(
 		defer stderrWriter.Close()
 		defer stdoutWriter.Close()
 
-		if exitNetpoll {
-			awaitExitNetpoll(p.osProcess().Pid)
-		}
+		vmm.AwaitExitIfNetpoll(p.osProcess().Pid)
 		waitErr := p.waitCmd()
 		if waitErr != nil {
 			var exitErr *exec.ExitError
@@ -459,50 +455,6 @@ func waitSocketAccepting(ctx context.Context, path string) error {
 			return fmt.Errorf("fc api socket does not accept connections: %w", context.Cause(ctx))
 		case <-time.After(acceptRetryInterval):
 		}
-	}
-}
-
-// exitNetpoll (E2B_FC_EXIT_NETPOLL) parks the exit waiter in the network poller instead of a blocking waitid.
-var exitNetpoll = os.Getenv("E2B_FC_EXIT_NETPOLL") == "1"
-
-// awaitExitNetpoll returns once the child pid has exited, leaving it unreaped, or at once if its pidfd cannot be polled.
-func awaitExitNetpoll(pid int) {
-	fd, err := unix.PidfdOpen(pid, unix.PIDFD_NONBLOCK)
-	if err != nil {
-		fallback.Note(nil, "fc.exit_netpoll", fallback.Errno(err)) //nolint:staticcheck // no ctx here
-
-		return
-	}
-	// A non-blocking descriptor makes os.NewFile register it with the poller.
-	f := os.NewFile(uintptr(fd), "fc-pidfd")
-	defer f.Close()
-	rc, err := f.SyscallConn()
-	if err != nil {
-		fallback.Note(nil, "fc.exit_netpoll", "poller") //nolint:staticcheck // no ctx here
-
-		return
-	}
-	// Read parks while the function reports false, until the pidfd turns readable at the exit.
-	_ = rc.Read(func(fd uintptr) bool {
-		return pidfdExited(int(fd))
-	})
-}
-
-// pidfdExited reports whether the process behind pidfd has exited, without reaping or blocking. EINTR is retried,
-// since the edge-triggered poller would not report the exit again; any other error leaves it to the blocking wait.
-func pidfdExited(pidfd int) bool {
-	for {
-		var info unix.Siginfo
-		err := unix.Waitid(unix.P_PIDFD, pidfd, &info, unix.WEXITED|unix.WNOHANG|unix.WNOWAIT, nil)
-		if err == unix.EINTR {
-			continue
-		}
-		if err != nil {
-			return true
-		}
-
-		// With WNOHANG and nothing to report the kernel leaves info zeroed.
-		return info.Signo != 0
 	}
 }
 
@@ -789,7 +741,7 @@ func (p *Process) Resume(
 	}
 	telemetry.ReportEvent(ctx, "set fc metrics")
 
-	if gate := RestoreGateFrom(ctx); gate != nil {
+	if gate := vmm.RestoreGateFrom(ctx); gate != nil {
 		leaveGate = gate.Leave
 	}
 	phase5Start := time.Now()
@@ -875,24 +827,26 @@ func (p *Process) Exit() *utils.ErrorOnce {
 	return p.exit
 }
 
-// RestoreGate is a starting slot held across Process.Resume, which leaves it unless a StartExitError keeps it for the
-// retry of the start; whoever puts a gate into the context leaves it in the end too, so Leave is idempotent.
-type RestoreGate interface {
-	Leave()
+func (p *Process) startCmd(ctx context.Context) error {
+	sp, err := vmm.StartCmd(ctx, p.execCtx, p.cmd)
+	if err != nil {
+		return err
+	}
+	p.spawned = sp
+
+	return nil
 }
 
-type restoreGateKey struct{}
-
-// WithRestoreGate returns a context whose Process.Resume calls go through gate.
-func WithRestoreGate(ctx context.Context, gate RestoreGate) context.Context {
-	return context.WithValue(ctx, restoreGateKey{}, gate)
+func (p *Process) waitCmd() error {
+	return vmm.WaitCmd(p.cmd, p.spawned)
 }
 
-// RestoreGateFrom returns the gate WithRestoreGate put into ctx, or nil.
-func RestoreGateFrom(ctx context.Context) RestoreGate {
-	gate, _ := ctx.Value(restoreGateKey{}).(RestoreGate)
+func (p *Process) osProcess() *os.Process {
+	return vmm.OSProcess(p.cmd, p.spawned)
+}
 
-	return gate
+func (p *Process) processState() *os.ProcessState {
+	return vmm.ProcessStateOf(p.cmd, p.spawned)
 }
 
 // endResume ends Resume (see finishStart), leaving the restore gate unless a StartExitError keeps it for the retry.
@@ -917,94 +871,20 @@ func (p *Process) Pid() (int, error) {
 
 func (p *Process) Stop(ctx context.Context) error {
 	proc := p.osProcess()
-	if proc == nil {
-		// No cmd.Wait records the exit of a process that never ran: a stop waiting for Exit would wait forever.
-		err := errors.New("fc process not started")
-		p.exit.SetError(err)
-
-		return err
-	}
-
-	// Always remove the metrics FIFO, even if the process already exited,
-	// to avoid leaving orphaned files behind.
-	if removeErr := os.Remove(p.metricsPath); removeErr != nil && !os.IsNotExist(removeErr) {
-		logger.L().Warn(ctx, "failed to remove fc metrics FIFO", zap.Error(removeErr), logger.WithSandboxID(p.files.SandboxID))
-	}
-
-	pid := proc.Pid
-
-	// Check if the Firecracker leader has already exited. Descendant cleanup is
-	// handled by the sandbox cgroup so Stop never signals a numeric process group.
-	select {
-	case <-p.Exit().Done():
-		logger.L().Info(ctx, "fc process already exited", logger.WithSandboxID(p.files.SandboxID))
-
-		return nil
-	default:
-	}
-
-	// this function should never fail b/c a previous context was canceled.
-	ctx = context.WithoutCancel(ctx)
-
-	// On Linux >= 5.4, Go backs os.Process with pidfd, so Signal is safe against PID reuse.
-	err := proc.Signal(syscall.SIGTERM)
-	if err != nil {
-		if errors.Is(err, os.ErrProcessDone) {
-			// Reaped, but Exit may not be set yet: wait for it below.
-			logger.L().Info(ctx, "fc process already exited", logger.WithSandboxID(p.files.SandboxID))
-		} else {
-			logger.L().Warn(ctx, "failed to send SIGTERM to fc process", zap.Error(err), logger.WithSandboxID(p.files.SandboxID))
+	if proc != nil {
+		// Always remove the metrics FIFO, even if the process already exited,
+		// to avoid leaving orphaned files behind.
+		if removeErr := os.Remove(p.metricsPath); removeErr != nil && !os.IsNotExist(removeErr) {
+			logger.L().Warn(ctx, "failed to remove fc metrics FIFO", zap.Error(removeErr), logger.WithSandboxID(p.files.SandboxID))
 		}
 	}
 
-	termDeadline := time.NewTimer(10 * time.Second)
-	defer termDeadline.Stop()
-
-	select {
-	case <-p.Exit().Done():
-		return nil
-	case <-termDeadline.C:
-		killErr := proc.Kill()
-		if killErr == nil {
-			logger.L().Info(ctx, "sent SIGKILL to fc process because it was not responding to SIGTERM for 10 seconds",
-				logger.WithSandboxID(p.files.SandboxID),
-			)
-		}
-		if errors.Is(killErr, os.ErrProcessDone) {
-			logger.L().Info(ctx, "fc process already exited", logger.WithSandboxID(p.files.SandboxID))
-
-			return nil
-		}
-		if killErr != nil && !errors.Is(killErr, os.ErrProcessDone) {
-			logger.L().Warn(ctx, "failed to send SIGKILL to fc process", zap.Error(killErr), logger.WithSandboxID(p.files.SandboxID))
-		}
-
-		killDeadline := time.NewTimer(time.Second)
-		defer killDeadline.Stop()
-
-		select {
-		case <-p.Exit().Done():
-			return nil
-		case <-killDeadline.C:
-			return fmt.Errorf("fc process %d still exists after SIGKILL", pid)
-		}
-	}
+	return vmm.StopProcess(ctx, p.files.SandboxID, proc, p.exit)
 }
 
 // StopNoWait sends SIGTERM and returns Stop as the wait for the exit, or nil after a Stop with nothing to wait for.
 func (p *Process) StopNoWait(ctx context.Context) (func() error, error) {
-	proc := p.osProcess()
-	select {
-	case <-p.Exit().Done():
-		proc = nil
-	default:
-	}
-	if proc == nil {
-		return nil, p.Stop(ctx)
-	}
-	_ = proc.Signal(syscall.SIGTERM) // Stop sends it again and logs a failure
-
-	return func() error { return p.Stop(context.WithoutCancel(ctx)) }, nil
+	return vmm.StopProcessNoWait(ctx, p.osProcess(), p.exit, p.Stop)
 }
 
 func (p *Process) Pause(ctx context.Context) error {

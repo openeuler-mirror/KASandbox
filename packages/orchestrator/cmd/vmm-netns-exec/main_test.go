@@ -14,7 +14,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const prepareVMChildEnv = "FC_NETNS_EXEC_TEST_PREPARE_VM_CHILD"
+const prepareVMChildEnv = "VMM_NETNS_EXEC_TEST_PREPARE_VM_CHILD"
 
 func TestPrepareVMValidate(t *testing.T) {
 	t.Run("missing flags", func(t *testing.T) {
@@ -125,7 +125,7 @@ func runPrepareVMChild(t *testing.T) {
 	}
 }
 
-const enterMountNSChildEnv = "FC_NETNS_EXEC_TEST_ENTER_MNTNS_CHILD"
+const enterMountNSChildEnv = "VMM_NETNS_EXEC_TEST_ENTER_MNTNS_CHILD"
 
 // TestEnterMountNS runs in a child with its own mount namespace, which enters the parent's and copies it.
 func TestEnterMountNS(t *testing.T) {

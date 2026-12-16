@@ -13,7 +13,6 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/e2b-dev/infra/packages/shared/pkg/env"
-	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 )
 
 const (
@@ -234,15 +233,4 @@ func (c *qmpClient) resumeVM(ctx context.Context) error {
 
 func (c *qmpClient) migrate(ctx context.Context, uri string) error {
 	return c.executeCommandWithReturn(ctx, "migrate", map[string]any{"uri": uri}, nil)
-}
-
-func (c *qmpClient) quitVM(ctx context.Context) error {
-	err := c.executeCommandWithReturn(ctx, "quit", nil, nil)
-	if err != nil {
-		logger.L().Warn(ctx, "error sending quit command", zap.Error(err))
-	}
-
-	c.close()
-
-	return err
 }

@@ -103,11 +103,11 @@ func TestParse(t *testing.T) {
 			{raw: "ip-netns-exec", want: "ip-netns-exec"},
 			{raw: "\tip-netns-exec ", want: "ip-netns-exec"},
 		} {
-			t.Setenv("E2B_FC_NETNS_EXEC_HELPER", tc.raw)
+			t.Setenv("E2B_VMM_NETNS_EXEC_HELPER", tc.raw)
 
 			config, err := Parse()
 			require.NoError(t, err)
-			assert.Equal(t, tc.want, config.FirecrackerNetnsExecHelper)
+			assert.Equal(t, tc.want, config.VMMNetnsExecHelper)
 		}
 	})
 }

@@ -2,11 +2,8 @@ package vmm
 
 import (
 	"context"
-	"fmt"
 	"io"
-	"os/exec"
 	"path/filepath"
-	"strings"
 
 	"github.com/RoaringBitmap/roaring/v2"
 
@@ -53,6 +50,7 @@ type Process interface {
 		driveRateLimit RateLimiterConfig,
 	) error
 	Stop(ctx context.Context) error
+	StopNoWait(ctx context.Context) (func() error, error)
 	Pause(ctx context.Context) error
 	CreateSnapshot(ctx context.Context, snapfilePath string) error
 	MemoryInfo(ctx context.Context, blockSize int64) (*header.DiffMetadata, error)
@@ -170,16 +168,6 @@ const (
 	BackendFirecracker BackendType = "firecracker"
 	BackendStratoVirt  BackendType = "stratovirt"
 )
-
-// ProcessState returns the process state reported by ps.
-func ProcessState(ctx context.Context, pid int) (string, error) {
-	output, err := exec.CommandContext(ctx, "ps", "-o", "stat=", "-p", fmt.Sprint(pid)).Output()
-	if err != nil {
-		return "", fmt.Errorf("error getting state of pid=%d: %w", pid, err)
-	}
-
-	return strings.TrimSpace(string(output)), nil
-}
 
 func (b BackendType) OrDefault() BackendType {
 	if b == "" {

@@ -1,7 +1,7 @@
 #!/bin/bash
 
 # e2b-infra 构建脚本（门禁/本地构建入口）
-# 仅构建 e2b-infra 的 Go 组件（api/client-proxy/envd/orchestrator + db 工具 + fc-netns-exec），
+# 仅构建 e2b-infra 的 Go 组件（api/client-proxy/envd/orchestrator + db 工具 + vmm-netns-exec），
 # 可选 Docker 镜像与源码打包。参考 KASandbox android 分支 build.sh 改编，
 # 移除了 cri-multiplex / e2b-webhook / firecracker 等 KASandbox 专属部分。
 
@@ -381,22 +381,22 @@ build_db_tools() {
     done
 }
 
-# 构建 fc-netns-exec（不需要 CGO）
-build_fc_netns_exec() {
+# 构建 vmm-netns-exec（不需要 CGO）
+build_vmm_netns_exec() {
     local orch_dir="packages/orchestrator"
-    local exec_dir="$orch_dir/cmd/fc-netns-exec"
+    local exec_dir="$orch_dir/cmd/vmm-netns-exec"
     
     if [ ! -d "$exec_dir" ]; then
         log_error "✗ 目录不存在: $exec_dir"
         return
     fi
     
-    log_warn "→ 构建 $orch_dir 的 fc-netns-exec"
+    log_warn "→ 构建 $orch_dir 的 vmm-netns-exec"
     (
         cd "$orch_dir"
-        CGO_ENABLED=0 GOOS=linux go build -o "../../${BIN_DIR}/fc-netns-exec" ./cmd/fc-netns-exec
+        CGO_ENABLED=0 GOOS=linux go build -o "../../${BIN_DIR}/vmm-netns-exec" ./cmd/vmm-netns-exec
     )
-    log_info "✓ ${BIN_DIR}/fc-netns-exec 构建完成"
+    log_info "✓ ${BIN_DIR}/vmm-netns-exec 构建完成"
 }
 
 # ============================================================================
@@ -418,7 +418,7 @@ build_docker_images() {
     # 定义镜像构建任务：镜像名|Dockerfile|构建上下文|需要的二进制
     local image_tasks=(
         "${API_IMAGE_NAME}|packages/api/Dockerfile|packages/api|api"
-        "${ORCHESTRATOR_IMAGE_NAME}|packages/orchestrator/Dockerfile|packages/orchestrator|orchestrator,fc-netns-exec"
+        "${ORCHESTRATOR_IMAGE_NAME}|packages/orchestrator/Dockerfile|packages/orchestrator|orchestrator,vmm-netns-exec"
         "${CLIENT_PROXY_IMAGE_NAME}|packages/client-proxy/Dockerfile|packages/client-proxy|client-proxy"
     )
 
@@ -812,7 +812,7 @@ else
     log_section "构建二进制文件 ${BUILD_TAGS:+($BUILD_TAGS)} [${GOARCH}]"
     build_main_binaries
     build_db_tools
-    build_fc_netns_exec
+    build_vmm_netns_exec
 fi
 
 # ============================================================================

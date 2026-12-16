@@ -37,7 +37,7 @@ func withKeeperRestart(t *testing.T, start func(context.Context, string) (*tapKe
 	savedFails, savedRetry, savedPermanent, savedStarted := keeperRestart.fails, keeperRestart.retryAt, keeperRestart.permanent, keeperRestart.startedAt
 	keeperRestart.fails, keeperRestart.retryAt, keeperRestart.permanent, keeperRestart.startedAt = 0, time.Time{}, false, time.Time{}
 	keeperRestart.mu.Unlock()
-	helper := "fc-netns-exec"
+	helper := "vmm-netns-exec"
 	keeperRestart.helper.Store(&helper)
 	startTapKeeperFunc, keeperRestartBase = start, 100*time.Millisecond
 	t.Cleanup(func() {

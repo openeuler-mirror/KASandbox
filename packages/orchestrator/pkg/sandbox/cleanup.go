@@ -108,13 +108,7 @@ func (s *Sandbox) stopFC(ctx context.Context) (deferred bool, err error) {
 		return false, s.process.Stop(ctx)
 	}
 	s.cleanup.armFCExit(s.Runtime.SandboxID)
-	// A VMM other than Firecracker stops fully here, leaving no wait.
-	var waitExit func() error
-	if p := s.fcProcess(); p != nil {
-		waitExit, err = p.StopNoWait(ctx)
-	} else {
-		err = s.process.Stop(ctx)
-	}
+	waitExit, err := s.process.StopNoWait(ctx)
 	go s.finishFCExit(context.WithoutCancel(ctx), waitExit)
 
 	return true, err

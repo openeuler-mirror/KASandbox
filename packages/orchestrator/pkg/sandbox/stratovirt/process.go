@@ -58,6 +58,7 @@ type Process struct {
 	Versions  Config
 
 	cmd       *exec.Cmd
+	spawned   *vmm.SpawnedCmd
 	qmpSocket string
 	qmpClient *qmpClient
 
@@ -197,6 +198,7 @@ func (p *Process) Create(
 		hugePages,
 		"",
 		p.vsockGuestCID,
+		0,
 	)
 
 	p.rootfsPath = cmdResult.RootfsPath
@@ -205,6 +207,11 @@ func (p *Process) Create(
 	cmd := exec.CommandContext(p.execCtx, "unshare", "-m", "--", "bash", "-c", cmdResult.Value)
 	if logLinuxConsole {
 		applyStratoVirtLogLevel(cmd, true, env.IsDebug())
+	}
+	// Cold boot opens the TAP by name. A reused slot may still have an open
+	// queue in the TAP keeper when E2B_PAUSE_DEFER_FC_EXIT is enabled.
+	if p.slot != nil {
+		p.slot.ReleaseHeldTap(ctx)
 	}
 	sysProcAttr := &syscall.SysProcAttr{Setsid: true}
 	if cgroupFD >= 0 {
@@ -302,6 +309,23 @@ func (p *Process) Resume(
 
 	incomingURI := fmt.Sprintf("file:%s,memory=external,mapped=false,uffd_sock=%s", restoreDir, uffdSocketPath)
 
+	// Linux single-NIC restores can inherit a held TAP queue (fd 4) when the
+	// helper runs directly (unix.Exec into StratoVirt), so the child PID is
+	// StratoVirt itself and StopNoWait's exit gate guarantees fd 4 is closed
+	// before slot reuse. Non-direct paths and non-Linux VMs open the TAP by name.
+	var tapQueue *os.File
+	tapFD := 0
+	linuxRestore := p.Versions.OsType.OrDefault() == vmm.OsLinux
+	if p.slot != nil && p.slot.HoldsTapQueue() {
+		if linuxRestore && vmm.DirectPrepareReady(ctx, p.config.VMMNetnsExecHelper) {
+			if tapQueue = p.slot.TakeTapQueue(); tapQueue != nil {
+				tapFD = 4
+			}
+		} else {
+			p.slot.ReleaseHeldTap(ctx)
+		}
+	}
+
 	cmdResult := NewCommandBuilder(p.config).Build(
 		p.Versions,
 		p.files,
@@ -313,9 +337,20 @@ func (p *Process) Resume(
 		p.hugePages,
 		incomingURI,
 		p.vsockGuestCID,
+		tapFD,
 	)
 
-	cmd := exec.CommandContext(p.execCtx, "unshare", "-m", "--", "bash", "-c", cmdResult.Value)
+	cmd, closeStartFiles := vmm.BuildStartCommand(ctx, p.execCtx, vmm.StartCommandOptions{
+		MetricPrefix:     "sv",
+		Helper:           p.config.VMMNetnsExecHelper,
+		StartScript:      cmdResult.Value,
+		PrepareArgv:      cmdResult.PrepareArgv,
+		RestoredSandbox:  linuxRestore,
+		Slot:             p.slot,
+		TapQueue:         tapQueue,
+		TapRequireDirect: true,
+	})
+	defer closeStartFiles()
 	applyStratoVirtLogLevel(cmd, false, env.IsDebug())
 	sysProcAttr := &syscall.SysProcAttr{Setsid: true}
 	if cgroupFD >= 0 {
@@ -325,9 +360,13 @@ func (p *Process) Resume(
 	cmd.SysProcAttr = sysProcAttr
 
 	phaseStart = time.Now()
-	if err := p.startProcess(ctx, metadata.LoggerMetadata(), nil, nil, cmd); err != nil {
+	startErr := p.startProcess(ctx, metadata.LoggerMetadata(), nil, nil, cmd)
+	if closeStartFiles != nil {
+		closeStartFiles()
+	}
+	if startErr != nil {
 		_ = p.Stop(ctx)
-		return fmt.Errorf("error starting stratovirt: %w", err)
+		return fmt.Errorf("error starting stratovirt: %w", startErr)
 	}
 	telemetry.ReportEvent(ctx, "configured stratovirt")
 	zap.L().Sugar().Debugf("[ResumeSandbox] start sv cost: %.3f ms, traceID=%s", time.Since(phaseStart).Seconds()*1000, traceID)
@@ -355,6 +394,10 @@ func (p *Process) Resume(
 		return fmt.Errorf("set mmds: %w", err)
 	}
 	zap.L().Sugar().Debugf("[ResumeSandbox] sv set mmds-data cost: %.3f ms, traceID=%s", time.Since(phaseStart).Seconds()*1000, traceID)
+
+	if gate := vmm.RestoreGateFrom(ctx); gate != nil {
+		gate.Leave()
+	}
 
 	telemetry.ReportEvent(ctx, "resumed stratovirt")
 	return nil
@@ -386,10 +429,11 @@ func (p *Process) startProcess(
 
 	p.cmd = cmd
 
-	err := cmd.Start()
+	sp, err := vmm.StartCmd(ctx, p.execCtx, cmd)
 	if err != nil {
 		return fmt.Errorf("error starting stratovirt process: %w", err)
 	}
+	p.spawned = sp
 
 	startCtx, cancelStart := context.WithCancelCause(ctx)
 	defer cancelStart(fmt.Errorf("stratovirt finished starting"))
@@ -398,7 +442,8 @@ func (p *Process) startProcess(
 		defer stderrWriter.Close()
 		defer stdoutWriter.Close()
 
-		waitErr := cmd.Wait()
+		vmm.AwaitExitIfNetpoll(p.osProcess().Pid)
+		waitErr := p.waitCmd()
 		p.qmpClient.close()
 		if waitErr != nil {
 			var exitErr *exec.ExitError
@@ -443,64 +488,12 @@ func (p *Process) startProcess(
 }
 
 func (p *Process) Stop(ctx context.Context) error {
-	if p.cmd == nil || p.cmd.Process == nil {
-		return fmt.Errorf("stratovirt process not started")
-	}
+	return vmm.StopProcess(ctx, p.files.SandboxID, p.osProcess(), p.exitOnce)
+}
 
-	select {
-	case <-p.exitOnce.Done():
-		logger.L().Info(ctx, "stratovirt process already exited", logger.WithSandboxID(p.files.SandboxID))
-		return nil
-	default:
-	}
-
-	ctx = context.WithoutCancel(ctx)
-
-	state, err := vmm.ProcessState(ctx, p.cmd.Process.Pid)
-	if err != nil {
-		logger.L().Warn(ctx, "failed to get stratovirt process state", zap.Error(err), logger.WithSandboxID(p.files.SandboxID))
-	} else if state == "D" {
-		logger.L().Info(ctx, "stratovirt process is in the D state before we call SIGTERM", logger.WithSandboxID(p.files.SandboxID))
-	}
-
-	err = p.qmpClient.quitVM(ctx)
-	if err != nil {
-		logger.L().Warn(ctx, "QMP quit failed, falling back to SIGTERM", zap.Error(err))
-
-		err = p.cmd.Process.Signal(syscall.SIGTERM)
-		if errors.Is(err, os.ErrProcessDone) {
-			logger.L().Info(ctx, "stratovirt process already exited", logger.WithSandboxID(p.files.SandboxID))
-
-			return nil
-		}
-		if err != nil {
-			logger.L().Warn(ctx, "failed to send SIGTERM to stratovirt process", zap.Error(err))
-		}
-	}
-
-	go func() {
-		select {
-		case <-time.After(10 * time.Second):
-			err := p.cmd.Process.Kill()
-			if err != nil {
-				logger.L().Warn(ctx, "failed to send SIGKILL to stratovirt process", zap.Error(err))
-			} else {
-				logger.L().Info(ctx, "sent SIGKILL to stratovirt process because it was not responding to SIGTERM for 10 seconds", logger.WithSandboxID(p.files.SandboxID))
-			}
-
-			state, err := vmm.ProcessState(ctx, p.cmd.Process.Pid)
-			if err != nil {
-				logger.L().Warn(ctx, "failed to get stratovirt process state after sending SIGKILL", zap.Error(err), logger.WithSandboxID(p.files.SandboxID))
-			} else if state == "D" {
-				logger.L().Info(ctx, "stratovirt process is in the D state after we call SIGKILL", logger.WithSandboxID(p.files.SandboxID))
-			}
-		case <-p.exitOnce.Done():
-			p.qmpClient.close()
-			return
-		}
-	}()
-
-	return nil
+// StopNoWait sends SIGTERM and returns Stop as the wait for the exit, or nil after a Stop with nothing to wait for.
+func (p *Process) StopNoWait(ctx context.Context) (func() error, error) {
+	return vmm.StopProcessNoWait(ctx, p.osProcess(), p.exitOnce, p.Stop)
 }
 
 func (p *Process) Pause(ctx context.Context) error {
@@ -550,11 +543,20 @@ func (p *Process) createSnapshotFromDir(ctx context.Context, dir string) error {
 }
 
 func (p *Process) Pid() (int, error) {
-	if p.cmd == nil || p.cmd.Process == nil {
+	proc := p.osProcess()
+	if proc == nil {
 		return 0, fmt.Errorf("stratovirt process not started")
 	}
 
-	return p.cmd.Process.Pid, nil
+	return proc.Pid, nil
+}
+
+func (p *Process) osProcess() *os.Process {
+	return vmm.OSProcess(p.cmd, p.spawned)
+}
+
+func (p *Process) waitCmd() error {
+	return vmm.WaitCmd(p.cmd, p.spawned)
 }
 
 func (p *Process) Exit() *utils.ErrorOnce {

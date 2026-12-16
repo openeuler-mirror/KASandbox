@@ -174,7 +174,7 @@ later restores and dependent builds use the same backend.
 A single Go binary running on every sandbox node (as root). `ORCHESTRATOR_SERVICES` selects its
 roles: `orchestrator` (run sandboxes) and/or `template-manager` (build templates). Code lives
 under `pkg/`, almost all Linux-only. The environment switches this tree adds to the orchestrator,
-its `fc-netns-exec` helper and Firecracker are listed in [SWITCHES.md](SWITCHES.md).
+its `vmm-netns-exec` helper and Firecracker are listed in [SWITCHES.md](SWITCHES.md).
 
 gRPC services on :5008 (`pkg/server/`, `pkg/service/`, `pkg/template/server/`, `pkg/volumes/`):
 

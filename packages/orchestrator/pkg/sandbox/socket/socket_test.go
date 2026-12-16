@@ -12,7 +12,7 @@ import (
 )
 
 func TestWaitInotify(t *testing.T) {
-	t.Setenv("E2B_FC_DIRECT_HELPER", "1")
+	t.Setenv("E2B_VMM_DIRECT_HELPER", "1")
 	path := filepath.Join(t.TempDir(), "fc.sock")
 	go func() {
 		time.Sleep(30 * time.Millisecond)
@@ -33,8 +33,8 @@ func TestWaitInotify(t *testing.T) {
 
 func TestWaitStopsWhenCancelled(t *testing.T) {
 	for _, on := range []string{"", "1"} {
-		t.Run("E2B_FC_DIRECT_HELPER="+on, func(t *testing.T) {
-			t.Setenv("E2B_FC_DIRECT_HELPER", on)
+		t.Run("E2B_VMM_DIRECT_HELPER="+on, func(t *testing.T) {
+			t.Setenv("E2B_VMM_DIRECT_HELPER", on)
 			path := filepath.Join(t.TempDir(), "fc.sock")
 			ctx, cancel := context.WithCancelCause(context.Background())
 			exited := errors.New("fc process exited")

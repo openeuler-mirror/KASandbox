@@ -35,7 +35,7 @@ func tapKeeperMain(args []string) {
 	fs.SetOutput(io.Discard)
 	offload := fs.Int("offload", 0, "TUNSETOFFLOAD flags to set on each queue")
 	if err := fs.Parse(args); err != nil {
-		fmt.Fprintf(os.Stderr, "fc-netns-exec: tap-keeper: %v\n", err)
+		fmt.Fprintf(os.Stderr, "vmm-netns-exec: tap-keeper: %v\n", err)
 		os.Exit(2)
 	}
 	held := map[int]int{}

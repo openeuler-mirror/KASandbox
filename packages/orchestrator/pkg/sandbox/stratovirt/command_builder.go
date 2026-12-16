@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/cfg"
@@ -23,10 +24,11 @@ func NewCommandBuilder(config cfg.BuilderConfig) *CommandBuilder {
 }
 
 type CommandResult struct {
-	Value      string
-	RootfsPath string
-	KernelPath string
-	QmpSocket  string
+	Value       string
+	RootfsPath  string
+	KernelPath  string
+	QmpSocket   string
+	PrepareArgv []string
 }
 
 func (b *CommandBuilder) Build(
@@ -40,6 +42,7 @@ func (b *CommandBuilder) Build(
 	_ bool,
 	incomingURI string,
 	vsockGuestCID int64,
+	tapFD int,
 ) *CommandResult {
 	kernelPath := filepath.Join(b.config.SandboxDir, versions.SandboxKernelDir(), SandboxKernelFile)
 	rootfsPath := filepath.Join(b.config.SandboxDir, SandboxRootfsFile)
@@ -80,63 +83,96 @@ func (b *CommandBuilder) Build(
 		serialBackend = "redirect-to-log"
 	}
 
-	vsockArg := ""
+	argv := []string{
+		versions.StratoVirtPath(b.config), "-disable-seccomp",
+		"-machine", "type=" + machineType,
+		"-kernel", kernelPath,
+		"-smp", strconv.FormatInt(vcpuCount, 10),
+		"-m", strconv.FormatInt(memoryMB, 10),
+		"-append", kernelArgs,
+		"-object", "rng-random,id=objrng0,filename=/dev/urandom",
+		"-device", fmt.Sprintf("virtio-rng-pci,id=rng0,rng=objrng0,bus=pcie.0,addr=0x5,max-bytes=%d,period=%d", entropyBytesSize, entropyRefillTime),
+		"-drive", fmt.Sprintf("file=%s,id=rootfs,readonly=off,aio=off,direct=off", rootfsPath),
+		"-device", "virtio-blk-pci,drive=rootfs,id=blk,bus=pcie.0,addr=0x2",
+		"-netdev", linuxNetdevArg(slot.TapName(), tapFD),
+		"-device", fmt.Sprintf("virtio-net-pci,netdev=netdev,id=%s,bus=pcie.0,addr=0x8,mac=%s", slot.VpeerName(), slot.TapMAC()),
+		"-qmp", "unix:" + qmpSocket + ",server,nowait",
+		"-serial", serialBackend,
+	}
 	if vsockGuestCID > 0 {
-		vsockArg = fmt.Sprintf("-device vhost-vsock-pci,id=vsock0,bus=pcie.0,addr=0x6,guest-cid=%d ", vsockGuestCID)
+		argv = append(argv, "-device", fmt.Sprintf("vhost-vsock-pci,id=vsock0,bus=pcie.0,addr=0x6,guest-cid=%d", vsockGuestCID))
 	}
 
+	var prepareArgv []string
+	if incomingURI != "" {
+		argv = append(argv, "-incoming", incomingURI)
+		prep := vmm.PrepareVM{
+			SandboxDir:   b.config.SandboxDir,
+			RootfsSource: hostRootfsLinkPath,
+			RootfsName:   SandboxRootfsFile,
+			KernelSource: hostKernelPath,
+			KernelDir:    versions.SandboxKernelDir(),
+			KernelName:   SandboxKernelFile,
+		}
+		prepareArgv = prep.Argv(b.config.VMMNetnsExecHelper, slot.NamespaceID(), argv...)
+	}
+
+	// Cold boot and the restore fallback keep the shell launcher. Render the
+	// same argv as the helper so that device arguments agree across both paths,
+	// except that the shell launcher cannot inherit a pre-opened TAP fd and
+	// always opens the TAP by name.
+	shellArgs := make([]string, len(argv))
+	for i, arg := range argv {
+		if tapFD > 0 && i > 0 && argv[i-1] == "-netdev" {
+			arg = linuxNetdevArg(slot.TapName(), 0)
+		}
+		shellArgs[i] = quoteShellArg(arg)
+	}
 	cmd := fmt.Sprintf(
 		"mount --make-rprivate / &&\n"+
 			"mount -t tmpfs tmpfs %s -o X-mount.mkdir &&\n\n"+
 			"ln -s %s %s &&\n"+
 			"mkdir -p %s &&\n"+
 			"ln -s %s %s &&\n\n"+
-			"ip netns exec %s %s "+
-			"-disable-seccomp "+
-			"-machine type=%s "+
-			"-kernel %s "+
-			"%s "+
-			"-append \"%s\" "+
-			"-object rng-random,id=objrng0,filename=/dev/urandom "+
-			"-device virtio-rng-pci,id=rng0,rng=objrng0,bus=pcie.0,addr=0x5,max-bytes=%d,period=%d "+
-			"-drive file=%s,id=rootfs,readonly=off,aio=off,direct=off "+
-			"-device virtio-blk-pci,drive=rootfs,id=blk,bus=pcie.0,addr=0x2 "+
-			"-netdev tap,id=netdev,ifname=%s "+
-			"-device virtio-net-pci,netdev=netdev,id=%s,bus=pcie.0,addr=0x8,mac=%s "+
-			"-qmp unix:%s,server,nowait "+
-			"-serial %s "+
-			"%s"+
-			"%s",
-		b.config.SandboxDir,
-		hostRootfsLinkPath,
-		rootfsPath,
-		filepath.Join(b.config.SandboxDir, versions.SandboxKernelDir()),
-		hostKernelPath,
-		kernelPath,
-		slot.NamespaceID(),
-		versions.StratoVirtPath(b.config),
-		machineType,
-		kernelPath,
-		memArgs,
-		kernelArgs,
-		entropyBytesSize,
-		entropyRefillTime,
-		rootfsPath,
-		slot.TapName(),
-		slot.VpeerName(),
-		slot.TapMAC(),
-		qmpSocket,
-		serialBackend,
-		vsockArg,
-		incomingArg,
+			"%s %s %s",
+		quoteShellArg(b.config.SandboxDir),
+		quoteShellArg(hostRootfsLinkPath), quoteShellArg(rootfsPath),
+		quoteShellArg(filepath.Dir(kernelPath)),
+		quoteShellArg(hostKernelPath), quoteShellArg(kernelPath),
+		b.linuxNetnsPrefix(incomingURI != ""), quoteShellArg(slot.NamespaceID()), strings.Join(shellArgs, " "),
 	)
 
 	return &CommandResult{
-		Value:      cmd,
-		RootfsPath: rootfsPath,
-		KernelPath: kernelPath,
-		QmpSocket:  qmpSocket,
+		Value:       cmd,
+		RootfsPath:  rootfsPath,
+		KernelPath:  kernelPath,
+		QmpSocket:   qmpSocket,
+		PrepareArgv: prepareArgv,
 	}
+}
+
+func (b *CommandBuilder) linuxNetnsPrefix(restoredSandbox bool) string {
+	if !restoredSandbox {
+		return "ip netns exec"
+	}
+	helper := strings.TrimSpace(b.config.VMMNetnsExecHelper)
+	if helper == "" || helper == "disabled" || helper == "ip-netns-exec" || !vmm.NetnsExecHelperUsable(helper) {
+		return "ip netns exec"
+	}
+
+	return quoteShellArg(helper)
+}
+
+func quoteShellArg(arg string) string {
+	return "'" + strings.ReplaceAll(arg, "'", "'\\''") + "'"
+}
+
+func linuxNetdevArg(tapName string, tapFD int) string {
+	if tapFD > 0 {
+		return fmt.Sprintf("tap,id=netdev,fd=%d", tapFD)
+	}
+
+	return "tap,id=netdev,ifname=" + tapName
 }
 
 func (b *CommandBuilder) buildAndroidCommand(versions Config, files *storage.SandboxFiles, slot *network.Slot, qmpSocket string, guestConsoleLogs bool, memoryMB, vcpuCount int64, incomingArg string, vsockGuestCID int64) *CommandResult {

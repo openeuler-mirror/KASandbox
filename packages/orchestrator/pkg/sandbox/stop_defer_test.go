@@ -100,7 +100,7 @@ func TestStopOfSandboxWhoseFirecrackerNeverStarted(t *testing.T) { //nolint:para
 			}()
 			select {
 			case err := <-stopped:
-				require.ErrorContains(t, err, "fc process not started")
+				require.ErrorContains(t, err, "vmm process not started")
 			case <-time.After(10 * time.Second):
 				t.Fatal("the sandbox stop or the release of its resources waited for the exit of a Firecracker that never started")
 			}

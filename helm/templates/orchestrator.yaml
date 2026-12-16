@@ -111,8 +111,8 @@ spec:
           value: "/fc-busybox"
         - name: BUSYBOX_VERSION
           value: "1.35"
-        - name: E2B_FC_NETNS_EXEC_HELPER
-          value: "/opt/e2b-infra/bin/fc-netns-exec"
+        - name: E2B_VMM_NETNS_EXEC_HELPER
+          value: "/opt/e2b-infra/bin/vmm-netns-exec"
         - name: GRPC_PORT
           value: "{{ .Values.orchestratorPort }}"
         - name: PROXY_PORT

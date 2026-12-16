@@ -20,7 +20,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox"
-	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/fc"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/vmm"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/network"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/service"
 	"github.com/e2b-dev/infra/packages/shared/pkg/grpc/orchestrator"
@@ -349,9 +349,9 @@ func runRandomStart(s *Server, r *rand.Rand) {
 	}
 }
 
-// resumeLikeFirecracker leaves the restore gate of ctx as fc.Process.Resume does.
+// resumeLikeVMM leaves the restore gate of ctx as Process.Resume does.
 func resumeLikeFirecracker(ctx context.Context, r *rand.Rand, work func()) {
-	gate := fc.RestoreGateFrom(ctx)
+	gate := vmm.RestoreGateFrom(ctx)
 	if gate == nil {
 		work()
 

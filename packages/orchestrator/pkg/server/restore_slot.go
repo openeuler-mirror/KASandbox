@@ -8,7 +8,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/fc"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/vmm"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
 	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
 )
@@ -20,7 +20,7 @@ const (
 	startingScopeVM     = "vm"     // from the start until the VM runs; the envd wait is outside
 )
 
-// E2B_SNAPSHOT_SLOT_SCOPE_VM=1 gives the vm scope to resumes from a snapshot and to checkpoints: fc.Process.Resume
+// E2B_SNAPSHOT_SLOT_SCOPE_VM=1 gives the vm scope to resumes from a snapshot and to checkpoints: Process.Resume
 // gives the slot back when the VM runs, so the envd wait no longer holds it.
 var snapshotSlotScopeVM = os.Getenv("E2B_SNAPSHOT_SLOT_SCOPE_VM") == "1"
 
@@ -59,21 +59,21 @@ func (s *Server) acquireInflightCreate(ctx context.Context) (func(), error) {
 	return func() { s.inflightCreates.Release(1) }, nil
 }
 
-// heldRestoreSlot hands a starting slot already taken to fc.Process.Resume, which gives it back when the VM runs.
+// heldRestoreSlot hands a starting slot already taken to Process.Resume, which gives it back when the VM runs.
 func heldRestoreSlot(ctx context.Context, sem *utils.AdjustableSemaphore) (context.Context, func()) {
 	slot := &restoreSlot{sem: sem}
 	slot.held.Store(true)
 
-	return fc.WithRestoreGate(ctx, slot), slot.Leave
+	return vmm.WithRestoreGate(ctx, slot), slot.Leave
 }
 
-// restoreSlot is a starting slot whose scope ends once the VM runs: fc.Process.Resume leaves it once the VM is resumed.
+// restoreSlot is a starting slot whose scope ends once the VM runs: Process.Resume leaves it once the VM is resumed.
 type restoreSlot struct {
 	sem  *utils.AdjustableSemaphore
 	held atomic.Bool
 }
 
-var _ fc.RestoreGate = (*restoreSlot)(nil)
+var _ vmm.RestoreGate = (*restoreSlot)(nil)
 
 // Leave releases the slot once; later calls are no-ops.
 func (r *restoreSlot) Leave() {

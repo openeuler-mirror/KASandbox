@@ -1,6 +1,6 @@
 //go:build linux
 
-package fc
+package vmm
 
 import (
 	"os"
@@ -83,7 +83,7 @@ func TestCloseSpawnersKillsOneThatStays(t *testing.T) {
 	require.NoError(t, err)
 	require.Same(t, c, got)
 	err = CloseSpawners(t.Context())
-	require.ErrorContains(t, err, "1 fc spawners did not exit")
+	require.ErrorContains(t, err, "1 vmm spawners did not exit")
 	select {
 	case <-c.exited:
 	case <-time.After(5 * time.Second):

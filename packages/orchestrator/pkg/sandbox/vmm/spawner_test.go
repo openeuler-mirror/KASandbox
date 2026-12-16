@@ -1,6 +1,6 @@
 //go:build linux
 
-package fc
+package vmm
 
 import (
 	"bytes"
@@ -22,7 +22,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// testSpawner's spawner is this test binary run again, whose init serves on E2B_FC_SPAWNER_SERVE.
+// testSpawner's spawner is this test binary run again, whose init serves on E2B_VMM_SPAWNER_SERVE.
 func testSpawner(t *testing.T) *spawnerClient {
 	t.Helper()
 	s, err := getSpawner()
@@ -103,26 +103,26 @@ func TestSpawnerConcurrentStarts(t *testing.T) {
 	}
 }
 
-func TestProcessStartCmdThroughSpawner(t *testing.T) {
-	old := fcSpawners
-	fcSpawners = 1
-	t.Cleanup(func() { fcSpawners = old })
+func TestStartCmdThroughSpawner(t *testing.T) {
+	old := vmmSpawners
+	vmmSpawners = 1
+	t.Cleanup(func() { vmmSpawners = old })
 	var stdout, stderr bytes.Buffer
 	cmd := exec.Command("sh", "-c", `echo "$PPID $FOO"; echo oops >&2; exit 3`)
 	cmd.Env = []string{"FOO=a", "FOO=b"}
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	p := &Process{cmd: cmd, execCtx: t.Context()}
-	require.NoError(t, p.startCmd(t.Context()))
-	require.NotNil(t, p.spawned)
-	require.Nil(t, p.cmd.Process, "exec.Cmd must not have started it")
-	pid := p.osProcess().Pid
-	require.Nil(t, p.processState())
+	sp, err := StartCmd(t.Context(), t.Context(), cmd)
+	require.NoError(t, err)
+	require.NotNil(t, sp)
+	require.Nil(t, cmd.Process, "exec.Cmd must not have started it")
+	pid := OSProcess(cmd, sp).Pid
+	require.Nil(t, ProcessStateOf(cmd, sp))
 	var exitErr *exec.ExitError
-	require.ErrorAs(t, p.waitCmd(), &exitErr)
-	require.Equal(t, 3, p.processState().ExitCode())
-	require.Equal(t, pid, p.processState().Pid())
+	require.ErrorAs(t, WaitCmd(cmd, sp), &exitErr)
+	require.Equal(t, 3, ProcessStateOf(cmd, sp).ExitCode())
+	require.Equal(t, pid, ProcessStateOf(cmd, sp).Pid())
 	// The child is this process's (CLONE_PARENT), and a repeated variable keeps its last value.
 	require.Equal(t, fmt.Sprintf("%d b\n", os.Getpid()), stdout.String())
 	require.Equal(t, "oops\n", stderr.String())
@@ -160,7 +160,7 @@ func TestSpawnerKillsAChildReportedAfterTheTimeout(t *testing.T) {
 	_, sent, err := s.spawn(spawnRequest{Path: "/bin/true", Args: []string{"true"}},
 		[]*os.File{devNull, devNull, devNull})
 	require.True(t, sent)
-	require.EqualError(t, err, "fc spawner did not answer")
+	require.EqualError(t, err, "vmm spawner did not answer")
 	// The late answer reports a child of this process, as a CLONE_PARENT fork does.
 	sleep, err := exec.LookPath("sleep")
 	require.NoError(t, err)
@@ -221,27 +221,27 @@ func TestSpawnerKilledIsStartedAgain(t *testing.T) {
 			}
 		}
 	})
-	start := func() (*Process, string) {
+	start := func() (*SpawnedCmd, string) {
 		var out bytes.Buffer
 		cmd := exec.Command("sh", "-c", "echo started")
 		cmd.Stdout = &out
-		p := &Process{cmd: cmd, execCtx: t.Context()}
-		require.NoError(t, p.startCmd(t.Context()))
-		_ = p.waitCmd()
+		sp, err := StartCmd(t.Context(), t.Context(), cmd)
+		require.NoError(t, err)
+		_ = WaitCmd(cmd, sp)
 
-		return p, out.String()
+		return sp, out.String()
 	}
 	first, err := getSpawner()
 	require.NoError(t, err)
 	require.NotNil(t, first.proc)
-	p, out := start()
-	require.NotNil(t, p.spawned, "started through the spawner")
+	sp, out := start()
+	require.NotNil(t, sp, "started through the spawner")
 	require.Equal(t, "started\n", out)
 	require.NoError(t, first.proc.Kill())
 	require.Eventually(t, func() bool { dead, _ := first.deadState(); return dead }, 10*time.Second, 10*time.Millisecond)
 	require.Zero(t, liveSpawners())
-	p, out = start()
-	require.Nil(t, p.spawned, "within the backoff the start does not wait for a spawner")
+	sp, out = start()
+	require.Nil(t, sp, "within the backoff the start does not wait for a spawner")
 	require.Equal(t, "started\n", out)
 	var second *spawnerClient
 	require.Eventually(t, func() bool {
@@ -251,8 +251,8 @@ func TestSpawnerKilledIsStartedAgain(t *testing.T) {
 	}, 10*time.Second, 50*time.Millisecond)
 	require.NotSame(t, first, second)
 	require.NotEqual(t, first.proc.Pid, second.proc.Pid)
-	p, out = start()
-	require.NotNil(t, p.spawned, "a new spawner takes the starts again")
+	sp, out = start()
+	require.NotNil(t, sp, "a new spawner takes the starts again")
 	require.Equal(t, "started\n", out)
 	require.Equal(t, int64(1), liveSpawners())
 }
@@ -284,13 +284,13 @@ func withSpawners(t *testing.T, places int, start func() (*spawnerClient, error)
 	savedSlots := spawner.slots
 	spawner.slots = nil
 	spawner.mu.Unlock()
-	savedStart, savedBase, savedN := startSpawnerFunc, spawnerRestartBase, fcSpawners
-	startSpawnerFunc, spawnerRestartBase, fcSpawners = start, 100*time.Millisecond, places
+	savedStart, savedBase, savedN := startSpawnerFunc, spawnerRestartBase, vmmSpawners
+	startSpawnerFunc, spawnerRestartBase, vmmSpawners = start, 100*time.Millisecond, places
 	t.Cleanup(func() {
 		spawner.mu.Lock()
 		spawner.slots = savedSlots
 		spawner.mu.Unlock()
-		startSpawnerFunc, spawnerRestartBase, fcSpawners = savedStart, savedBase, savedN
+		startSpawnerFunc, spawnerRestartBase, vmmSpawners = savedStart, savedBase, savedN
 	})
 }
 
@@ -299,7 +299,7 @@ func TestSpawnerStartFailureIsRetriedAfterABackoff(t *testing.T) {
 	withSpawners(t, 1, func() (*spawnerClient, error) {
 		starts++
 		if starts == 1 {
-			return nil, fmt.Errorf("start fc spawner: %w", unix.EAGAIN)
+			return nil, fmt.Errorf("start vmm spawner: %w", unix.EAGAIN)
 		}
 		c, _ := fakeSpawnerClient(t)
 
@@ -340,7 +340,7 @@ func TestSpawnerTurnPassesOverAGoneSpawner(t *testing.T) {
 	require.Equal(t, int64(1), liveSpawners())
 }
 
-// childGroupAndSession starts sh with attr through startCmd and returns the pid, process group and session it reports
+// childGroupAndSession starts sh with attr through StartCmd and returns the pid, process group and session it reports
 // from its own /proc/<pid>/stat.
 func childGroupAndSession(t *testing.T, attr *syscall.SysProcAttr) (pid, pgrp, sid int) {
 	t.Helper()
@@ -348,22 +348,22 @@ func childGroupAndSession(t *testing.T, attr *syscall.SysProcAttr) (pid, pgrp, s
 	cmd := exec.Command("sh", "-c", `read -r _ _ _ _ pgrp sid _ < /proc/$$/stat; echo "$$ $pgrp $sid"`)
 	cmd.Stdout = &stdout
 	cmd.SysProcAttr = attr
-	p := &Process{cmd: cmd, execCtx: t.Context()}
-	require.NoError(t, p.startCmd(t.Context()))
-	require.NoError(t, p.waitCmd())
-	_, err := fmt.Sscan(stdout.String(), &pid, &pgrp, &sid)
+	sp, err := StartCmd(t.Context(), t.Context(), cmd)
+	require.NoError(t, err)
+	require.NoError(t, WaitCmd(cmd, sp))
+	_, err = fmt.Sscan(stdout.String(), &pid, &pgrp, &sid)
 	require.NoError(t, err, "child wrote %q", stdout.String())
 
 	return pid, pgrp, sid
 }
 
 func TestFirecrackerGroupAndSessionOnBothStartPaths(t *testing.T) {
-	old := fcSpawners
-	t.Cleanup(func() { fcSpawners = old })
+	old := vmmSpawners
+	t.Cleanup(func() { vmmSpawners = old })
 	ourSid, err := unix.Getsid(0)
 	require.NoError(t, err)
 	for _, spawners := range []int{0, 1} {
-		fcSpawners = spawners
+		vmmSpawners = spawners
 		pid, pgrp, sid := childGroupAndSession(t, &syscall.SysProcAttr{Setpgid: true})
 		require.Equal(t, pid, pgrp, "spawners %d: Setpgid makes the child lead a group of its own", spawners)
 		require.Equal(t, ourSid, sid, "spawners %d: Setpgid keeps the starter's session", spawners)

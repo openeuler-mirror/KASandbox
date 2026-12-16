@@ -84,7 +84,7 @@ job "orchestrator" {
         DEFAULT_FIRECRACKER_VERSION = "${DEFAULT_FIRECRACKER_VERSION}"
         HOST_BUSYBOX_DIR = "/fc-busybox"
         BUSYBOX_VERSION = "${BUSYBOX_VERSION}"
-        E2B_FC_NETNS_EXEC_HELPER = "/opt/e2b-infra/bin/fc-netns-exec"
+        E2B_VMM_NETNS_EXEC_HELPER = "/opt/e2b-infra/bin/vmm-netns-exec"
         MAX_STARTING_INSTANCES_PER_NODE = "30"
       }
 

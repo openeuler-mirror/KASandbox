@@ -31,7 +31,7 @@ func stopTestKeeper(t *testing.T, script string) *tapKeeper {
 		close(k.exited)
 	}()
 	savedKeeper, savedHelper := keeper.Load(), keeperRestart.helper.Load()
-	helper := "fc-netns-exec"
+	helper := "vmm-netns-exec"
 	keeperRestart.helper.Store(&helper)
 	keeper.Store(k)
 	t.Cleanup(func() {

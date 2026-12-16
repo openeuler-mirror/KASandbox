@@ -1,6 +1,6 @@
 //go:build linux
 
-package fc
+package vmm
 
 import (
 	"context"
@@ -27,8 +27,8 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 )
 
-// fcSpawners (E2B_FC_SPAWNER) spawners fork Firecracker with CLONE_PARENT, as a fork of the orchestrator copies its fd table.
-var fcSpawners = spawnerCount(os.Getenv("E2B_FC_SPAWNER"))
+// vmmSpawners (E2B_VMM_SPAWNER) spawners fork VMM processes with CLONE_PARENT, as a fork of the orchestrator copies its fd table.
+var vmmSpawners = spawnerCount(os.Getenv("E2B_VMM_SPAWNER"))
 
 func spawnerCount(v string) int {
 	n, err := strconv.Atoi(strings.TrimSpace(v))
@@ -40,7 +40,7 @@ func spawnerCount(v string) int {
 }
 
 const (
-	spawnerServeEnv = "E2B_FC_SPAWNER_SERVE"
+	spawnerServeEnv = "E2B_VMM_SPAWNER_SERVE"
 	spawnerCtlFD    = 3
 	// spawnerMaxRequest bounds one request; the environment is most of it.
 	spawnerMaxRequest = 1 << 20
@@ -49,7 +49,7 @@ const (
 
 var spawnerReplyTimeout = 30 * time.Second
 
-var errSpawnerGone = errors.New("fc spawner is not running")
+var errSpawnerGone = errors.New("vmm spawner is not running")
 
 type spawnRequest struct {
 	ID     uint64   `json:"id"`
@@ -68,11 +68,16 @@ type spawnReply struct {
 	Err string `json:"err,omitempty"`
 }
 
+// IsSpawnerProcess reports whether the current process is running as a VMM spawner helper.
+func IsSpawnerProcess() bool {
+	return os.Getenv(spawnerServeEnv) == "1"
+}
+
 func init() {
-	if os.Getenv(spawnerServeEnv) != "1" {
+	if !IsSpawnerProcess() {
 		return
 	}
-	os.Exit(serveSpawner(os.NewFile(spawnerCtlFD, "fc-spawner-ctl")))
+	os.Exit(serveSpawner(os.NewFile(spawnerCtlFD, "vmm-spawner-ctl")))
 }
 
 func serveSpawner(ctl *os.File) int {
@@ -80,13 +85,13 @@ func serveSpawner(ctl *os.File) int {
 	c, err := net.FileConn(ctl)
 	ctl.Close()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "fc-spawner: control socket: %v\n", err)
+		fmt.Fprintf(os.Stderr, "vmm-spawner: control socket: %v\n", err)
 
 		return 2
 	}
 	conn, ok := c.(*net.UnixConn)
 	if !ok {
-		fmt.Fprintf(os.Stderr, "fc-spawner: control socket is %T\n", c)
+		fmt.Fprintf(os.Stderr, "vmm-spawner: control socket is %T\n", c)
 
 		return 2
 	}
@@ -97,7 +102,7 @@ func serveSpawner(ctl *os.File) int {
 		// ReadMsgUnix sets MSG_CMSG_CLOEXEC, so a received descriptor never leaks into a child forked meanwhile.
 		n, oobn, flags, _, err := conn.ReadMsgUnix(buf, oob)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "fc-spawner: read: %v\n", err)
+			fmt.Fprintf(os.Stderr, "vmm-spawner: read: %v\n", err)
 
 			return 1
 		}
@@ -131,7 +136,7 @@ func serveSpawner(ctl *os.File) int {
 			_, _, werr := conn.WriteMsgUnix(b, nil, nil)
 			wmu.Unlock()
 			if werr != nil {
-				fmt.Fprintf(os.Stderr, "fc-spawner: reply %d: %v\n", req.ID, werr)
+				fmt.Fprintf(os.Stderr, "vmm-spawner: reply %d: %v\n", req.ID, werr)
 			}
 		}()
 	}
@@ -217,7 +222,7 @@ var (
 	startSpawnerFunc   = startSpawner
 )
 
-var errSpawnerRequest = errors.New("fc spawner: request too large")
+var errSpawnerRequest = errors.New("vmm spawner: request too large")
 
 type spawnerSlot struct {
 	client  *spawnerClient
@@ -232,7 +237,7 @@ func spawnerBackoff(fails int) time.Duration {
 
 // getSpawner returns the next running spawner in turn, starting one for a place whose backoff has passed.
 func getSpawner() (*spawnerClient, error) {
-	n := max(fcSpawners, 1)
+	n := max(vmmSpawners, 1)
 	spawner.mu.Lock()
 	defer spawner.mu.Unlock()
 	if spawner.closed {
@@ -260,7 +265,7 @@ func getSpawner() (*spawnerClient, error) {
 			sl.fails++
 			sl.retryAt = now.Add(spawnerBackoff(sl.fails))
 			sl.lastErr = why
-			zap.L().Warn("fc spawner gone, starting it again after a backoff",
+			zap.L().Warn("vmm spawner gone, starting it again after a backoff",
 				zap.Int("place", place), zap.Duration("backoff", spawnerBackoff(sl.fails)), zap.Error(why))
 		}
 		if now.Before(sl.retryAt) {
@@ -274,7 +279,7 @@ func getSpawner() (*spawnerClient, error) {
 			sl.retryAt = now.Add(spawnerBackoff(sl.fails))
 			sl.lastErr = err
 			lastErr = err
-			zap.L().Warn("start fc spawner", zap.Int("place", place), zap.Duration("retry_in", spawnerBackoff(sl.fails)), zap.Error(err))
+			zap.L().Warn("start vmm spawner", zap.Int("place", place), zap.Duration("retry_in", spawnerBackoff(sl.fails)), zap.Error(err))
 
 			continue
 		}
@@ -297,8 +302,8 @@ func (s *spawnerClient) deadState() (bool, error) {
 }
 
 func (s *spawnerClient) kill(reason string) {
-	zap.L().Warn("killing a stuck fc spawner", zap.String("reason", reason))
-	s.fail(fmt.Errorf("fc spawner %s", reason))
+	zap.L().Warn("killing a stuck vmm spawner", zap.String("reason", reason))
+	s.fail(fmt.Errorf("vmm spawner %s", reason))
 	if s.proc != nil {
 		_ = s.proc.Kill()
 	}
@@ -315,6 +320,11 @@ func spawnerFallbackReason(err error) string {
 	default:
 		return "unavailable"
 	}
+}
+
+// SpawnerStatus reports the configured spawner count and currently live spawners.
+func SpawnerStatus() (configured int, live int64) {
+	return vmmSpawners, liveSpawners()
 }
 
 func liveSpawners() int64 {
@@ -335,25 +345,25 @@ func liveSpawners() int64 {
 func startSpawner() (*spawnerClient, error) {
 	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET|unix.SOCK_CLOEXEC, 0)
 	if err != nil {
-		return nil, fmt.Errorf("fc spawner socket pair: %w", err)
+		return nil, fmt.Errorf("vmm spawner socket pair: %w", err)
 	}
-	ours := os.NewFile(uintptr(fds[0]), "fc-spawner-ctl")
-	theirs := os.NewFile(uintptr(fds[1]), "fc-spawner-ctl-child")
+	ours := os.NewFile(uintptr(fds[0]), "vmm-spawner-ctl")
+	theirs := os.NewFile(uintptr(fds[1]), "vmm-spawner-ctl-child")
 	defer theirs.Close()
 	cmd := exec.Command("/proc/self/exe")
-	cmd.Args = []string{"fc-spawner"}
+	cmd.Args = []string{"vmm-spawner"}
 	// A few Ps suffice, as a fork waits in the kernel without its P; an empty GODEBUG keeps gctrace out of the log.
 	cmd.Env = append(os.Environ(), spawnerServeEnv+"=1", "GOMAXPROCS=8", "GODEBUG=")
 	cmd.ExtraFiles = []*os.File{theirs}
-	// Its output goes to our log through a pipe, not to our stdout and stderr (see childlog); a Firecracker it forks
+	// Its output goes to our log through a pipe, not to our stdout and stderr (see childlog); a VMM it forks
 	// gets its own descriptors 0-2, so the pipe closes when the spawner exits. WaitDelay bounds Wait regardless.
-	out := childlog.New("fc-spawner")
+	out := childlog.New("vmm-spawner")
 	cmd.Stdout, cmd.Stderr = out, out
 	cmd.WaitDelay = time.Second
 	if err := cmd.Start(); err != nil {
 		ours.Close()
 
-		return nil, fmt.Errorf("start fc spawner: %w", err)
+		return nil, fmt.Errorf("start vmm spawner: %w", err)
 	}
 	c, err := net.FileConn(ours)
 	ours.Close()
@@ -362,7 +372,7 @@ func startSpawner() (*spawnerClient, error) {
 		_ = cmd.Wait()
 		_ = out.Close()
 
-		return nil, fmt.Errorf("fc spawner control socket: %w", err)
+		return nil, fmt.Errorf("vmm spawner control socket: %w", err)
 	}
 	s := newSpawnerClient(c.(*net.UnixConn))
 	s.proc, s.started, s.exited = cmd.Process, time.Now(), make(chan struct{})
@@ -439,9 +449,9 @@ func waitSpawnersExit(ctx context.Context, clients []*spawnerClient) error {
 		}
 	}
 	if killed > 0 {
-		logger.L().Warn(ctx, "fc spawners still ran at shutdown, killed them", zap.Int("killed", killed))
+		logger.L().Warn(ctx, "vmm spawners still ran at shutdown, killed them", zap.Int("killed", killed))
 
-		return fmt.Errorf("%d fc spawners did not exit within %s", killed, spawnerCloseTimeout)
+		return fmt.Errorf("%d vmm spawners did not exit within %s", killed, spawnerCloseTimeout)
 	}
 
 	return nil
@@ -464,13 +474,13 @@ func (s *spawnerClient) spawnerExited(err error) {
 	closing := spawner.closed
 	spawner.mu.Unlock()
 	if !closing {
-		zap.L().Warn("fc spawner exited", zap.Error(err))
+		zap.L().Warn("vmm spawner exited", zap.Error(err))
 	}
 	select {
 	case <-s.readDone:
 	case <-time.After(spawnerDrainTimeout):
 	}
-	s.fail(fmt.Errorf("fc spawner exited: %v", err))
+	s.fail(fmt.Errorf("vmm spawner exited: %v", err))
 	s.conn.Close()
 }
 
@@ -480,13 +490,13 @@ func (s *spawnerClient) readReplies() {
 	for {
 		n, _, _, _, err := s.conn.ReadMsgUnix(buf, nil)
 		if err != nil || n == 0 {
-			s.fail(fmt.Errorf("fc spawner connection closed: %v", err))
+			s.fail(fmt.Errorf("vmm spawner connection closed: %v", err))
 
 			return
 		}
 		var r spawnReply
 		if err := json.Unmarshal(buf[:n], &r); err != nil {
-			zap.L().Warn("bad reply from fc spawner", zap.Error(err))
+			zap.L().Warn("bad reply from vmm spawner", zap.Error(err))
 
 			continue
 		}
@@ -512,12 +522,12 @@ func reapLateChild(r spawnReply) {
 	if r.Err != "" || r.Pid <= 0 {
 		return
 	}
-	zap.L().Warn("fc spawner answered after the start gave up, killing the child",
+	zap.L().Warn("vmm spawner answered after the start gave up, killing the child",
 		zap.Uint64("request", r.ID), zap.Int("pid", r.Pid))
 	// Not reaped yet, so the pid is still this child's; FindProcess opens a pidfd for it.
 	proc, err := os.FindProcess(r.Pid)
 	if err != nil {
-		zap.L().Warn("find late fc spawner child", zap.Int("pid", r.Pid), zap.Error(err))
+		zap.L().Warn("find late vmm spawner child", zap.Int("pid", r.Pid), zap.Error(err))
 
 		return
 	}
@@ -581,7 +591,7 @@ func (s *spawnerClient) spawn(req spawnRequest, files []*os.File) (r spawnReply,
 			s.kill("did not take a request")
 		}
 
-		return r, false, fmt.Errorf("fc spawner request: %w", err)
+		return r, false, fmt.Errorf("vmm spawner request: %w", err)
 	}
 	timeout := time.NewTimer(spawnerReplyTimeout)
 	defer timeout.Stop()
@@ -594,20 +604,21 @@ func (s *spawnerClient) spawn(req spawnRequest, files []*os.File) (r spawnReply,
 			s.abandoned[req.ID] = struct{}{}
 			s.mu.Unlock()
 
-			return r, true, errors.New("fc spawner did not answer")
+			return r, true, errors.New("vmm spawner did not answer")
 		}
 		s.mu.Unlock()
 		// readReplies took the reply off pending as the timer fired; it is on its way into ch, so take its child.
 		r = <-ch
 	}
 	if r.Err != "" {
-		return r, true, fmt.Errorf("fc spawner: %s", r.Err)
+		return r, true, fmt.Errorf("vmm spawner: %s", r.Err)
 	}
 
 	return r, true, nil
 }
 
-type spawnedCmd struct {
+// SpawnedCmd represents a child process started via a VMM spawner process.
+type SpawnedCmd struct {
 	proc  *os.Process
 	state *os.ProcessState
 
@@ -619,7 +630,7 @@ type spawnedCmd struct {
 }
 
 // startSpawned starts cmd through s as cmd.Start would; with sent false, cmd.Start can still start it.
-func startSpawned(s *spawnerClient, cmd *exec.Cmd, execCtx context.Context) (sp *spawnedCmd, sent bool, err error) {
+func startSpawned(s *spawnerClient, cmd *exec.Cmd, execCtx context.Context) (sp *SpawnedCmd, sent bool, err error) {
 	if cmd.Err != nil {
 		return nil, false, cmd.Err
 	}
@@ -681,7 +692,7 @@ func startSpawned(s *spawnerClient, cmd *exec.Cmd, execCtx context.Context) (sp 
 
 		return nil, true, fmt.Errorf("find spawned process %d: %w", r.Pid, err)
 	}
-	sp = &spawnedCmd{proc: proc}
+	sp = &SpawnedCmd{proc: proc}
 	for i, r := range readEnds {
 		sp.copies.Add(1)
 		go func(w io.Writer, r *os.File) {
@@ -705,7 +716,7 @@ func startSpawned(s *spawnerClient, cmd *exec.Cmd, execCtx context.Context) (sp 
 }
 
 // Wait waits for the child and its output, with the errors exec.Cmd.Wait returns.
-func (sp *spawnedCmd) Wait() error {
+func (sp *SpawnedCmd) Wait() error {
 	state, err := sp.proc.Wait()
 	if sp.stopKill != nil {
 		sp.stopKill()
@@ -742,51 +753,60 @@ func dedupEnv(env []string) []string {
 	return out
 }
 
-func (p *Process) startCmd(ctx context.Context) error {
-	if fcSpawners > 0 {
+// StartCmd starts cmd through the shared spawner pool when configured,
+// falling back to cmd.Start if the spawner is unavailable before the request is sent.
+func StartCmd(ctx, execCtx context.Context, cmd *exec.Cmd) (*SpawnedCmd, error) {
+	if vmmSpawners > 0 {
 		s, err := getSpawner()
 		if err == nil {
-			var sp *spawnedCmd
+			var sp *SpawnedCmd
 			var sent bool
-			sp, sent, err = startSpawned(s, p.cmd, p.execCtx)
+			sp, sent, err = startSpawned(s, cmd, execCtx)
 			if err == nil {
-				p.spawned = sp
-
-				return nil
+				return sp, nil
 			}
 			if sent {
-				return err
+				return nil, err
 			}
 		}
 		spawner.warnOnce.Do(func() {
-			zap.L().Warn("fc spawner unavailable, starting Firecracker from the orchestrator", zap.Error(err))
+			zap.L().Warn("vmm spawner unavailable, starting VMM from the orchestrator", zap.Error(err))
 		})
-		fallback.Note(ctx, "fc.spawner", spawnerFallbackReason(err))
+		fallback.Note(ctx, "vmm.spawner", spawnerFallbackReason(err))
 	}
 
-	return p.cmd.Start()
+	return nil, cmd.Start()
 }
 
-func (p *Process) waitCmd() error {
-	if p.spawned != nil {
-		return p.spawned.Wait()
+// WaitCmd waits for cmd (or its spawned handle) to exit.
+func WaitCmd(cmd *exec.Cmd, sp *SpawnedCmd) error {
+	if sp != nil {
+		return sp.Wait()
 	}
 
-	return p.cmd.Wait()
+	return cmd.Wait()
 }
 
-func (p *Process) osProcess() *os.Process {
-	if p.spawned != nil {
-		return p.spawned.proc
+// OSProcess returns the running os.Process for cmd or its spawned handle.
+func OSProcess(cmd *exec.Cmd, sp *SpawnedCmd) *os.Process {
+	if sp != nil {
+		return sp.proc
+	}
+	if cmd != nil {
+		return cmd.Process
 	}
 
-	return p.cmd.Process
+	return nil
 }
 
-func (p *Process) processState() *os.ProcessState {
-	if p.spawned != nil {
-		return p.spawned.state
+// ProcessStateOf returns the final os.ProcessState for cmd or its spawned handle.
+func ProcessStateOf(cmd *exec.Cmd, sp *SpawnedCmd) *os.ProcessState {
+	if sp != nil {
+		return sp.state
+	}
+	if cmd != nil {
+		return cmd.ProcessState
 	}
 
-	return p.cmd.ProcessState
+	return nil
 }

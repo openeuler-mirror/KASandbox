@@ -1,12 +1,11 @@
-package fc
+package vmm
 
 import (
-	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -14,15 +13,11 @@ import (
 	"syscall"
 	"time"
 
-	"go.opentelemetry.io/otel"
-	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/metric"
 	"go.uber.org/zap"
 
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/cfg"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/network"
 	"github.com/e2b-dev/infra/packages/shared/pkg/fallback"
-	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
 )
 
 // The start script needs its own mount namespace (it mounts a private tmpfs on
@@ -43,8 +38,8 @@ import (
 //     private mount namespace from there, copying the small frozen table
 //     instead of thousands of host entries, at a constant cost.
 //  3. The orchestrator opens the target netns in the host view and passes it
-//     through ExtraFiles (fd 3 in the child; E2B_FC_NETNS_FD tells
-//     fc-netns-exec in the script to setns by fd), so the start does not rely
+//     through ExtraFiles (fd 3 in the child; E2B_VMM_NETNS_FD tells
+//     vmm-netns-exec in the script to setns by fd), so the start does not rely
 //     on /run/netns being visible in the new mount namespace.
 //
 // The holder lives as long as a pipe: its stdin is the read end of a pipe whose
@@ -57,30 +52,28 @@ import (
 // changes in a multi-threaded process. Any failure falls back to the plain
 // `unshare -m` start and is logged once.
 
-// fcNetnsFDEnv matches netnsFDEnv in cmd/fc-netns-exec
-const fcNetnsFDEnv = "E2B_FC_NETNS_FD"
+// vmmNetnsFDEnv matches netnsFDEnv in cmd/vmm-netns-exec
+const vmmNetnsFDEnv = "E2B_VMM_NETNS_FD"
 
-const fcTapFDEnv = "FC_TAP_FD"
-
-// helperGoMaxProcsEnv: with a P per host core, fc-netns-exec's threads wake each other and spin. Firecracker ignores it.
+// helperGoMaxProcsEnv: with a P per host core, vmm-netns-exec's threads wake each other and spin. Firecracker ignores it.
 const helperGoMaxProcsEnv = "GOMAXPROCS=1"
 
-// mountPrivateEnv lets fc-netns-exec --prepare-vm skip mount --make-rprivate /; an older helper ignores it.
-const mountPrivateEnv = "E2B_FC_MOUNT_PRIVATE"
+// mountPrivateEnv lets vmm-netns-exec --prepare-vm skip mount --make-rprivate /; an older helper ignores it.
+const mountPrivateEnv = "E2B_VMM_MOUNT_PRIVATE"
 
-// slimMountNS (E2B_FC_SLIM_MOUNT_NS) makes the pinned mount namespace cheaper to copy at every start. The switch also
+// slimMountNS (E2B_VMM_SLIM_MOUNT_NS) makes the pinned mount namespace cheaper to copy at every start. The switch also
 // has the slot firewall open its socket per operation (network/firewall.go).
-var slimMountNS = os.Getenv("E2B_FC_SLIM_MOUNT_NS") == "1"
+var slimMountNS = os.Getenv("E2B_VMM_SLIM_MOUNT_NS") == "1"
 
-// prepareVMEnv controls whether fc-netns-exec --prepare-vm replaces the bash
+// prepareVMEnv controls whether vmm-netns-exec --prepare-vm replaces the bash
 // preparation chain (mount, mkdir and ln processes become direct system calls
 // in the helper). On by default, 0/false turns it off; a helper that fails the
 // probe also falls back to the script.
-const prepareVMEnv = "E2B_FC_PREPARE_VM"
+const prepareVMEnv = "E2B_VMM_PREPARE_VM"
 
-// directHelper (E2B_FC_DIRECT_HELPER) starts the --prepare-vm helper directly, which enters the pinned namespace (-mntns).
+// directHelper (E2B_VMM_DIRECT_HELPER) starts the --prepare-vm helper directly, which enters the pinned namespace (-mntns).
 var directHelper = slices.Contains([]string{"1", "true", "yes", "on"},
-	strings.ToLower(strings.TrimSpace(os.Getenv("E2B_FC_DIRECT_HELPER"))))
+	strings.ToLower(strings.TrimSpace(os.Getenv("E2B_VMM_DIRECT_HELPER"))))
 
 var pinnedMountNS struct {
 	once        sync.Once
@@ -106,84 +99,110 @@ func prepareVMEnabled() bool {
 	return true
 }
 
-// fcBinaryMarkers caches what firecrackerHas found, by binary and marker: builds of one version differ in features.
-var fcBinaryMarkers sync.Map
+var (
+	// usableNetnsExecHelpers caches by path whether the helper runs; WarmupPinnedMountNS probes it at startup.
+	usableNetnsExecHelpers sync.Map
+	// probeNetnsExecHelperMu makes the starts that come together wait for one probe of a helper.
+	probeNetnsExecHelperMu sync.Mutex
+)
 
-type fcBinaryKey struct {
-	path   string
-	size   int64
-	mtime  int64
-	marker string
-}
+const netnsExecHelperProbeTimeout = 5 * time.Second
 
-type binaryProbe struct {
-	once  sync.Once
-	found bool
-}
-
-// firecrackerHas reports whether the Firecracker binary at path contains marker, read once per path, size and mtime.
-func firecrackerHas(path, marker string) bool {
-	info, err := os.Stat(path)
+// NetnsExecHelperUsable reports whether the helper runs; if not, every start would fail, so ip netns exec is used.
+func NetnsExecHelperUsable(path string) bool {
+	if usable, ok := usableNetnsExecHelpers.Load(path); ok {
+		return usable.(bool)
+	}
+	probeNetnsExecHelperMu.Lock()
+	defer probeNetnsExecHelperMu.Unlock()
+	if usable, ok := usableNetnsExecHelpers.Load(path); ok {
+		return usable.(bool)
+	}
+	// LookPath also resolves a bare name in PATH, as the start script's shell does.
+	resolved, err := exec.LookPath(path)
+	if err == nil {
+		err = probeNetnsExecHelper(resolved)
+	}
 	if err != nil {
+		zap.L().Warn("netns exec helper is not usable, falling back to the shell launcher",
+			zap.String("path", path), zap.Error(err))
+	}
+	usableNetnsExecHelpers.Store(path, err == nil)
+
+	return err == nil
+}
+
+// probeNetnsExecHelper runs the helper without arguments, which must exit 2 with its usage.
+func probeNetnsExecHelper(path string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), netnsExecHelperProbeTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, path)
+	cmd.Env = append(os.Environ(), helperGoMaxProcsEnv)
+	err := cmd.Run()
+	var exitErr *exec.ExitError
+	switch {
+	case errors.As(err, &exitErr) && exitErr.ExitCode() == 2:
+		return nil
+	case err == nil:
+		return errors.New("exited 0 without arguments, expected the usage exit 2")
+	default:
+		return err
+	}
+}
+
+// DirectPrepareReady reports whether BuildStartCommand will exec the helper
+// directly without an nsenter/unshare wrapper, so the spawned child PID becomes
+// the VMM process itself and can safely inherit a held TAP fd.
+func DirectPrepareReady(ctx context.Context, helper string) bool {
+	helper = strings.TrimSpace(helper)
+	if helper == "" || helper == "disabled" || helper == "ip-netns-exec" {
 		return false
 	}
-	key := fcBinaryKey{path: path, size: info.Size(), mtime: info.ModTime().UnixNano(), marker: marker}
-	v, ok := fcBinaryMarkers.Load(key)
-	if !ok {
-		v, _ = fcBinaryMarkers.LoadOrStore(key, &binaryProbe{})
+	if !NetnsExecHelperUsable(helper) || !prepareVMEnabled() {
+		return false
 	}
-	probe := v.(*binaryProbe)
-	probe.once.Do(func() {
-		data, err := os.ReadFile(path)
-		if err != nil {
-			// Do not cache a failed read either: the next start reads again.
-			fcBinaryMarkers.CompareAndDelete(key, probe)
+	if _, err := pinnedMountNSPath(ctx, helper); err != nil {
+		return false
+	}
 
-			return
-		}
-		probe.found = bytes.Contains(data, []byte(marker))
-	})
-
-	return probe.found
+	return pinnedMountNS.prepareVMOK &&
+		pinnedMountNS.directOK &&
+		!pinnedMountNS.holderGone.Load()
 }
 
-// buildStartCommand builds the Firecracker start command; the returned closeFn
-// is called after the command started (it closes the parent's copy of the
-// netns fd passed in).
+// StartCommandOptions describes a VMM launch wrapped by BuildStartCommand.
+type StartCommandOptions struct {
+	MetricPrefix     string
+	Helper           string
+	StartScript      string
+	PrepareArgv      []string
+	RestoredSandbox  bool
+	Slot             *network.Slot
+	TapQueue         *os.File
+	TapEnv           []string
+	TapRequireDirect bool
+}
+
+// BuildStartCommand builds the VMM start command. The returned cleanup func
+// closes parent-side copies of passed FDs (netns and optional TAP queue) and
+// should be called once the command has started or been abandoned.
 //
-// With a usable helper and a sandbox restored from a snapshot (not a template
-// build VM) it uses the pinned minimal mount namespace: with prepArgv (V2
-// layout) and a passed --prepare-vm probe the whole bash preparation chain
-// moves into the helper and the chain is nsenter -> unshare -> helper ->
-// firecracker; otherwise it is nsenter -> unshare -> bash -c <script>. Without
-// a usable helper, or for other VMs, it falls back to
-// `unshare -m -- bash -c <script>` (copying the host mount table).
-// With E2B_FC_DIRECT_HELPER and a passed -mntns probe, the chain is helper -> firecracker.
-func buildStartCommand(
+// For restored sandboxes with a usable helper, it launches inside the pinned
+// minimal mount namespace (using --prepare-vm directly or via nsenter, or
+// running StartScript inside nsenter). Otherwise it falls back to plain
+// `unshare -m -- bash -c <StartScript>`.
+func BuildStartCommand(
 	ctx context.Context,
 	execCtx context.Context,
-	config cfg.BuilderConfig,
-	startScript string,
-	slot *network.Slot,
-	restoredSandbox bool,
-	prepArgv []string,
-	fcPath string,
+	opts StartCommandOptions,
 ) (*exec.Cmd, func()) {
-	// A held tap queue (E2B_PAUSE_DEFER_FC_EXIT) goes to a Firecracker that reads FC_TAP_FD; any other opens the released tap by name.
-	var tapQueue *os.File
-	if slot != nil && slot.HoldsTapQueue() {
-		if firecrackerHas(fcPath, fcTapFDEnv) {
-			tapQueue = slot.TakeTapQueue()
-		} else {
-			slot.ReleaseHeldTap(ctx)
-			fallback.Note(ctx, "network.tap_hold", "firecracker")
-		}
-	}
 	fallback := func() (*exec.Cmd, func()) {
 		// Only the pinned chain hands the taken queue over; give it back for an open by name.
-		if tapQueue != nil {
-			tapQueue.Close()
-			slot.ReleaseHeldTap(ctx)
+		if opts.TapQueue != nil {
+			opts.TapQueue.Close()
+			if opts.Slot != nil {
+				opts.Slot.ReleaseHeldTap(ctx)
+			}
 		}
 
 		return exec.CommandContext(execCtx,
@@ -192,18 +211,22 @@ func buildStartCommand(
 			"--",
 			"bash",
 			"-c",
-			startScript,
+			opts.StartScript,
 		), func() {}
 	}
 
-	helper := strings.TrimSpace(config.FirecrackerNetnsExecHelper)
-	if helper == "" || helper == "disabled" || helper == "ip-netns-exec" || !restoredSandbox {
+	if !opts.RestoredSandbox {
+		return fallback()
+	}
+
+	helper := strings.TrimSpace(opts.Helper)
+	if helper == "" || helper == "disabled" || helper == "ip-netns-exec" {
 		return fallback()
 	}
 
 	// Without a usable helper the script runs ip netns exec, which needs the /run/netns the pinned namespace lacks.
-	if !netnsExecHelperUsable(helper) {
-		noteStartChain(ctx, "helper_unusable")
+	if !NetnsExecHelperUsable(helper) {
+		noteStartChain(ctx, opts.MetricPrefix, "helper_unusable")
 
 		return fallback()
 	}
@@ -212,7 +235,7 @@ func buildStartCommand(
 		pinnedMountNS.warnOnce.Do(func() {
 			zap.L().Warn("pinned mount namespace unavailable, falling back to plain unshare for all sandboxes", zap.Error(err))
 		})
-		noteStartChain(ctx, "mount_ns_setup")
+		noteStartChain(ctx, opts.MetricPrefix, "mount_ns_setup")
 
 		return fallback()
 	}
@@ -224,7 +247,7 @@ func buildStartCommand(
 		pinnedMountNS.warnOnce.Do(func() {
 			zap.L().Warn("pinned mount namespace holder has exited, falling back to plain unshare for all sandboxes", zap.String("path", pinPath))
 		})
-		noteStartChain(ctx, "holder_gone")
+		noteStartChain(ctx, opts.MetricPrefix, "holder_gone")
 
 		return fallback()
 	}
@@ -232,7 +255,16 @@ func buildStartCommand(
 		pinnedMountNS.warnOnce.Do(func() {
 			zap.L().Warn("pinned mount namespace holder is gone, falling back to plain unshare for all sandboxes", zap.String("path", pinPath), zap.Error(err))
 		})
-		noteStartChain(ctx, "holder_gone")
+		noteStartChain(ctx, opts.MetricPrefix, "holder_gone")
+
+		return fallback()
+	}
+
+	usePrep := len(opts.PrepareArgv) > 0 && pinnedMountNS.prepareVMOK && prepareVMEnabled()
+	useDirect := usePrep && pinnedMountNS.directOK
+	if opts.TapQueue != nil && opts.TapRequireDirect && !useDirect {
+		// PrepareArgv was rendered for a pre-opened TAP fd that only direct exec can safely inherit.
+		noteStartChainSteps(ctx, opts.MetricPrefix, opts.PrepareArgv)
 
 		return fallback()
 	}
@@ -240,31 +272,30 @@ func buildStartCommand(
 	// Open the target netns in the host mount namespace view (/run/netns is not
 	// visible in the sandbox's new mount namespace) and pass it to the start
 	// chain through ExtraFiles, as fd 3 in the child
-	netnsFile, err := os.Open(netnsHostPath(slot))
+	netnsFile, err := os.Open(opts.Slot.NamespacePath())
 	if err != nil {
-		zap.L().Error("open sandbox netns failed, falling back to plain unshare", zap.String("netns", slot.NamespaceID()), zap.Error(err))
-		noteStartChain(ctx, "netns_open")
+		zap.L().Error("open sandbox netns failed, falling back to plain unshare", zap.String("netns", opts.Slot.NamespaceID()), zap.Error(err))
+		noteStartChain(ctx, opts.MetricPrefix, "netns_open")
 
 		return fallback()
 	}
 
-	noteStartChainSteps(ctx, prepArgv)
+	noteStartChainSteps(ctx, opts.MetricPrefix, opts.PrepareArgv)
 	// The slim holder and its copy are private already; unshare's default would walk the table again under namespace_sem.
 	unshare := []string{"unshare", "-m", "--"}
 	if slimMountNS {
 		unshare = []string{"unshare", "-m", "--propagation", "unchanged", "--"}
 	}
-	inner := append(slices.Clone(unshare), "bash", "-c", startScript)
-	usePrep := len(prepArgv) > 0 && pinnedMountNS.prepareVMOK && prepareVMEnabled()
+	inner := append(slices.Clone(unshare), "bash", "-c", opts.StartScript)
 	if usePrep {
-		inner = append(slices.Clone(unshare), prepArgv...)
+		inner = append(slices.Clone(unshare), opts.PrepareArgv...)
 	}
 
 	var cmd *exec.Cmd
-	if usePrep && pinnedMountNS.directOK {
-		// prepArgv is the helper, --prepare-vm and the rest; -mntns goes right after --prepare-vm.
+	if useDirect {
+		// PrepareArgv is the helper, --prepare-vm and the rest; -mntns goes right after --prepare-vm.
 		cmd = exec.CommandContext(execCtx,
-			prepArgv[0], append([]string{prepArgv[1], "-mntns", pinPath}, prepArgv[2:]...)...,
+			opts.PrepareArgv[0], append([]string{opts.PrepareArgv[1], "-mntns", pinPath}, opts.PrepareArgv[2:]...)...,
 		)
 	} else {
 		cmd = exec.CommandContext(execCtx,
@@ -272,13 +303,13 @@ func buildStartCommand(
 		)
 	}
 	cmd.ExtraFiles = []*os.File{netnsFile}
-	cmd.Env = append(os.Environ(), fmt.Sprintf("%s=%d", fcNetnsFDEnv, 3))
+	cmd.Env = append(os.Environ(), fmt.Sprintf("%s=%d", vmmNetnsFDEnv, 3))
 
-	return cmd, extendStartCommand(cmd, netnsFile, tapQueue)
+	return cmd, extendStartCommand(cmd, netnsFile, opts.TapQueue, opts.TapEnv)
 }
 
-// extendStartCommand adds the helper's env and a tap queue at fd 4 (the helper closes only fd 3); its close runs once.
-func extendStartCommand(cmd *exec.Cmd, netnsFile, tapQueue *os.File) func() {
+// extendStartCommand adds the helper's env and an optional tap queue at fd 4 (the helper closes only fd 3); its close runs once.
+func extendStartCommand(cmd *exec.Cmd, netnsFile, tapQueue *os.File, tapEnv []string) func() {
 	cmd.Env = append(cmd.Env, helperGoMaxProcsEnv)
 	if slimMountNS {
 		cmd.Env = append(cmd.Env, mountPrivateEnv+"=1")
@@ -287,7 +318,7 @@ func extendStartCommand(cmd *exec.Cmd, netnsFile, tapQueue *os.File) func() {
 		return sync.OnceFunc(func() { netnsFile.Close() })
 	}
 	cmd.ExtraFiles = append(cmd.ExtraFiles, tapQueue)
-	cmd.Env = append(cmd.Env, fcTapFDEnv+"=4", fmt.Sprintf("FC_TAP_OFFLOAD=%d", network.TapQueueOffload))
+	cmd.Env = append(cmd.Env, tapEnv...)
 
 	return sync.OnceFunc(func() {
 		netnsFile.Close()
@@ -295,35 +326,57 @@ func extendStartCommand(cmd *exec.Cmd, netnsFile, tapQueue *os.File) func() {
 	})
 }
 
-// ReleaseStartFiles closes the files of a Firecracker never started: a tap queue left open takes the slot's traffic.
-func (p *Process) ReleaseStartFiles() {
-	if p.closeNetnsFD != nil {
-		p.closeNetnsFD()
-	}
+// PrepareVM holds the mounts and symlinks needed by the native VMM launcher.
+type PrepareVM struct {
+	SandboxDir   string
+	RootfsSource string
+	RootfsName   string
+	KernelSource string
+	KernelDir    string
+	KernelName   string
 }
 
-func noteStartChain(ctx context.Context, reason string) {
-	fallback.Note(ctx, "fc.start_chain", reason)
+func (p PrepareVM) Argv(helper, namespace string, vmmArgv ...string) []string {
+	argv := []string{
+		strings.TrimSpace(helper), "--prepare-vm",
+		"-sandbox-dir", p.SandboxDir,
+		"-rootfs-src", p.RootfsSource,
+		"-rootfs-name", p.RootfsName,
+		"-kernel-src", p.KernelSource,
+		"-kernel-dir", p.KernelDir,
+		"-kernel-name", p.KernelName,
+		namespace,
+	}
+
+	return append(argv, vmmArgv...)
+}
+
+func startChainMetricPrefix(prefix string) string {
+	if prefix == "" {
+		return "fc"
+	}
+
+	return prefix
+}
+
+func noteStartChain(ctx context.Context, prefix, reason string) {
+	fallback.Note(ctx, startChainMetricPrefix(prefix)+".start_chain", reason)
 }
 
 // noteStartChainSteps counts a pinned start that keeps a step the switches leave out, the helper having failed its probe.
-func noteStartChainSteps(ctx context.Context, prepArgv []string) {
+func noteStartChainSteps(ctx context.Context, prefix string, prepArgv []string) {
 	if len(prepArgv) == 0 || !prepareVMEnabled() {
 		return
 	}
+	p := startChainMetricPrefix(prefix)
 	if !pinnedMountNS.prepareVMOK {
-		fallback.Note(ctx, "fc.prepare_vm", "unsupported")
+		fallback.Note(ctx, p+".prepare_vm", "unsupported")
 
 		return
 	}
 	if directHelper && !pinnedMountNS.directOK {
-		fallback.Note(ctx, "fc.direct_helper", "unsupported")
+		fallback.Note(ctx, p+".direct_helper", "unsupported")
 	}
-}
-
-// netnsHostPath returns the path of the slot's netns in the host view.
-func netnsHostPath(slot *network.Slot) string {
-	return filepath.Join("/run/netns", slot.NamespaceID())
 }
 
 // WarmupPinnedMountNS creates the pinned minimal mount namespace early at
@@ -332,13 +385,13 @@ func netnsHostPath(slot *network.Slot) string {
 // minimal and references no netns. If it is unavailable it only logs, and
 // sandbox starts fall back to plain unshare -m.
 func WarmupPinnedMountNS(ctx context.Context, builderConfig cfg.BuilderConfig) {
-	helper := strings.TrimSpace(builderConfig.FirecrackerNetnsExecHelper)
+	helper := strings.TrimSpace(builderConfig.VMMNetnsExecHelper)
 	if helper == "" || helper == "disabled" || helper == "ip-netns-exec" {
 		return
 	}
 
 	// Probe the helper now rather than in the first sandbox starts.
-	if !netnsExecHelperUsable(helper) {
+	if !NetnsExecHelperUsable(helper) {
 		return
 	}
 	if _, err := pinnedMountNSPath(ctx, helper); err != nil {
@@ -437,7 +490,7 @@ func setupPinnedMountNS(ctx context.Context, helper string) (string, error) {
 		return "", fmt.Errorf("nsenter pinned mount ns failed: %w (%s)", err, strings.TrimSpace(string(out)))
 	}
 
-	// Probe 2: does the helper support E2B_FC_NETNS_FD (the helper and the
+	// Probe 2: does the helper support E2B_VMM_NETNS_FD (the helper and the
 	// orchestrator may come from different deployments; without support fall
 	// back entirely, so the start chain does not rely on a missing capability)
 	selfNetNS, err := os.Open("/proc/self/ns/net")
@@ -448,13 +501,13 @@ func setupPinnedMountNS(ctx context.Context, helper string) (string, error) {
 	}
 	probe := exec.CommandContext(ctx, helper, "self", "/bin/true")
 	probe.ExtraFiles = []*os.File{selfNetNS}
-	probe.Env = append(os.Environ(), fmt.Sprintf("%s=%d", fcNetnsFDEnv, 3))
+	probe.Env = append(os.Environ(), fmt.Sprintf("%s=%d", vmmNetnsFDEnv, 3))
 	out, probeErr := probe.CombinedOutput()
 	selfNetNS.Close()
 	if probeErr != nil {
 		teardown()
 
-		return "", fmt.Errorf("helper %s does not support %s mode: %w (%s)", helper, fcNetnsFDEnv, probeErr, strings.TrimSpace(string(out)))
+		return "", fmt.Errorf("helper %s does not support %s mode: %w (%s)", helper, vmmNetnsFDEnv, probeErr, strings.TrimSpace(string(out)))
 	}
 
 	// Probe 3: does the helper support --prepare-vm. Not fatal: without it the
@@ -467,7 +520,7 @@ func setupPinnedMountNS(ctx context.Context, helper string) (string, error) {
 		zap.L().Info("helper --prepare-vm probe passed, bash start script chain merged into helper", zap.String("helper", helper))
 	}
 
-	// Probe 4: can the helper enter the pinned mount namespace itself (-mntns, E2B_FC_DIRECT_HELPER)
+	// Probe 4: can the helper enter the pinned mount namespace itself (-mntns, E2B_VMM_DIRECT_HELPER)
 	if pinnedMountNS.prepareVMOK && prepareVMEnabled() && directHelper {
 		directProbe := exec.CommandContext(ctx, helper, "--prepare-vm", "-mntns", nsPath, "--probe")
 		if out, err := directProbe.CombinedOutput(); err != nil {
@@ -501,22 +554,7 @@ func watchHolder(cmd *exec.Cmd) {
 
 var mountNSHolderStarted atomic.Bool
 
-// orchestrator.helper.alive reports the spawners and the mount namespace holder. The holder is not started again: a
-// later one would copy the host mounts of that moment, such as a template build's, and keep them alive.
-var _ = utils.Must(otel.Meter("github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/fc").
-	Int64ObservableGauge("orchestrator.helper.alive",
-		metric.WithDescription("Helper processes that run: helper, and for the spawners also the places"),
-		metric.WithInt64Callback(func(_ context.Context, o metric.Int64Observer) error {
-			if fcSpawners > 0 {
-				o.Observe(liveSpawners(), metric.WithAttributes(attribute.String("helper", "fc_spawner"), attribute.Int("of", fcSpawners)))
-			}
-			if mountNSHolderStarted.Load() {
-				var alive int64
-				if !pinnedMountNS.holderGone.Load() {
-					alive = 1
-				}
-				o.Observe(alive, metric.WithAttributes(attribute.String("helper", "mount_ns_holder")))
-			}
-
-			return nil
-		})))
+// MountNSHolderStatus reports whether the shared holder was started and is still alive.
+func MountNSHolderStatus() (started, alive bool) {
+	return mountNSHolderStarted.Load(), !pinnedMountNS.holderGone.Load()
+}
