@@ -154,3 +154,29 @@ func TestE2BReconcileRebuildsAndPrunesOwnRoutes(t *testing.T) {
 		t.Fatalf("android route was touched by the e2b reconciler: %+v", got)
 	}
 }
+
+// 旧 Pod 只剩持久化记录（对账回收走这条路）时，同样不能按 e2b sandbox ID 删掉 Resume Pod 的沙箱。
+func TestCleanupE2BKeepsSandboxTakenOverByResumePod(t *testing.T) {
+	store := newCleanupTestStore(t)
+	client := &fakeSandboxServiceClient{}
+	e := newTestEngine(client)
+	e.stateStore = store
+	old := &podInfo{sandboxID: "uid-old", e2bSandboxID: "sbx-resume", state: stateStopped, createdAt: time.Now().Add(-time.Minute)}
+	if err := saveE2BPodTo(store, old.toPersistedState()); err != nil {
+		t.Fatal(err)
+	}
+	e.tracker.Add("uid-new", &podInfo{sandboxID: "uid-new", e2bSandboxID: "sbx-resume", state: stateRunning, createdAt: time.Now()})
+
+	if err := e.CleanupSandbox(context.Background(), "uid-old", "non-active-state"); err != nil {
+		t.Fatalf("CleanupSandbox: %v", err)
+	}
+	if client.deleteCalls != 0 {
+		t.Fatalf("orchestrator delete calls = %d, want 0", client.deleteCalls)
+	}
+	if pods, _ := loadPodsFrom(t, store); len(pods) != 0 {
+		t.Fatalf("old pod state remains: %+v", pods)
+	}
+	if got, ok := e.tracker.GetByE2B("sbx-resume"); !ok || got.sandboxID != "uid-new" {
+		t.Fatalf("reverse index = (%+v, %v), want uid-new", got, ok)
+	}
+}
