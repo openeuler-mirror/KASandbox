@@ -826,11 +826,12 @@ cd /opt/e2b-infra
 # .env：ENABLE_WEBHOOK=true
 # CUBE_API_URL=http://$(kubectl get node -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}'):3000
 # WEBHOOK_REQUIRE_API_POOL=false（单节点默认）；可选 CUBE_TEAM_ID=<UUID>
-kubectl create namespace e2b --dry-run=client -o yaml | kubectl apply -f -
-./deploy.sh deploy-webhook
+bash ./deploy.sh deploy-webhook
 kubectl -n e2b rollout status deploy/e2b-webhook --timeout=180s
 kubectl -n e2b get deploy e2b-webhook -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="CUBE_API_URL")].value}{"\n"}'
 ```
+
+脚本会自动创建 `e2b` 命名空间和 TLS Secret，等待 webhook 就绪后再注册准入配置；渲染只修改临时副本。更新期间暂时移除旧注册，失败时清理注册，修复镜像拉取、调度或网络问题后可直接重跑。`bash` 调用兼容缺少执行位的旧 RPM 文件。若自动清理失败，先执行 `kubectl delete mutatingwebhookconfiguration e2b-webhook --ignore-not-found=true`。
 
 Webhook 只会拦住：`runtimeClassName: cube` 的 Pod，以及带 E2B `pod-index` 标签的沙箱 Pod（普通 Pod 不进）。对 Cube：若需要向 CubeAPI 补 `cube.dev/*` 却失败，**会直接拒绝创建**（不会静默放行成缺注解、一直 ContainerCreating 的 Pod）。E2B 路径失败时仍会放行，并尽量只写入 `runtimeClassName`（与 Cube 不同）。
 

@@ -1569,9 +1569,9 @@ export ENABLE_WEBHOOK=true
 | 步骤 | 操作 |
 |------|------|
 | 1 | 镜像推送：将本地 `e2b-webhook` 镜像推送到 Harbor |
-| 2 | Helm 安装：Deployment（2 副本）、Service（443→8443）、MutatingWebhookConfiguration（pod + batchsandbox） |
-| 3 | TLS 证书：自签证书（10 年有效），创建 Secret `e2b-webhook-tls` 并注入 caBundle |
-| 4 | API Key：从 `/root/.e2b/config.json` 读取 `teamApiKey`，创建 Secret `e2b-api-key` |
+| 2 | 自动创建 `e2b` 命名空间，生成自签 TLS 证书（10 年有效），创建/更新 Secret `e2b-webhook-tls` |
+| 3 | API Key：如 `/root/.e2b/config.json` 含 `teamApiKey`，创建/更新 Secret `e2b-api-key`；缺失时保留已有 Secret |
+| 4 | Helm 安装：Deployment（2 副本）、Service（443→8443）、携带非空 caBundle 的 MutatingWebhookConfiguration（pod + batchsandbox） |
 
 Pod webhook 用 `matchConditions` 匹配：E2B spotbox 的 `pod-index` label，或 `runtimeClassName: cube`（以及配置了 AgentENV 时的 `agentenv`）。普通 Pod 不进 webhook。
 
@@ -1591,10 +1591,19 @@ kubectl -n e2b get secret e2b-webhook-tls e2b-api-key
 # 1. 确保 .env 中 ENABLE_WEBHOOK=true
 # 2. 单独部署 e2b-webhook（构建推送镜像 → 渲染 e2b-webhook.yaml → kubectl apply，
 #    不经 helm install/upgrade，避免影响其它 Pod）
-./deploy.sh deploy-webhook
+bash ./deploy.sh deploy-webhook
 ```
 
-命令内部会自动完成：构建并推送镜像、生成自签证书并注入 caBundle、用 `/root/.e2b/config.json` 的 `teamApiKey` 更新 `e2b-api-key` Secret、等待 Deployment 就绪。
+命令内部会自动完成：构建并推送镜像、创建 `e2b` 命名空间、准备 TLS/API Key Secret、部署并等待 Deployment 就绪，最后才创建携带 caBundle 的准入配置。证书摘要写入 Pod 模板，重跑时会滚动更新 Pod，使新证书和 API Key 生效。模板及 values 在临时目录内渲染，退出时清理，不会改写安装目录的 Helm 文件；`bash` 调用也兼容缺少执行位的旧 RPM 安装文件。
+
+更新期间会暂时移除已有准入注册；部署失败会自动清理注册，保留 Deployment、Service、Secret 便于排查和重跑，不删除命名空间。若集群不可达导致自动清理失败，按脚本提示恢复连接后执行：
+
+```bash
+kubectl delete mutatingwebhookconfiguration e2b-webhook --ignore-not-found=true
+kubectl -n e2b get pods -l app.kubernetes.io/name=e2b-webhook
+kubectl -n e2b describe deployment e2b-webhook
+bash ./deploy.sh deploy-webhook
+```
 
 ---
 
@@ -2453,11 +2462,10 @@ cd /opt/e2b-infra
 # 构建新镜像 + helm upgrade（自动滚动更新 Deployment）
 ./build.sh --deploy services
 
-# 仅重建并推送某个镜像（不触发 helm upgrade）
+# 复用本地已有镜像并推送，更新 K8S 服务
 cd /opt/e2b-infra
-./deploy.sh                     # 默认走完整部署
-# 或仅触发 helm 升级（复用现有镜像）
-helm upgrade e2b-api ./helm -n e2b
+bash ./deploy.sh --type k8s     # 复用已有镜像，临时渲染 chart 并执行完整 K8S 部署
+# values 和 caBundle 由部署脚本准备，不再写回 ./helm；不直接对安装目录运行 helm upgrade。
 
 # 滚动重启指定 Deployment（镜像未变仅重启 Pod）
 kubectl rollout restart deployment api -n e2b

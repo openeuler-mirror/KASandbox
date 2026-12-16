@@ -23,6 +23,8 @@ spec:
       app.kubernetes.io/name: e2b-webhook
   template:
     metadata:
+      annotations:
+        checksum/webhook-tls: {{ .Values.webhook.caBundle | default "" | sha256sum | quote }}
       labels:
         app.kubernetes.io/name: e2b-webhook
     spec:
@@ -129,9 +131,9 @@ spec:
       port: 443
       targetPort: webhook
       protocol: TCP
+{{- if .Values.webhook.registerAdmission }}
 ---
-# MutatingWebhookConfiguration: 拦截 Pod 与 BatchSandbox 的 CREATE。
-# caBundle 由 deploy/deploy.sh 在 helm install 后注入 (占位为空)。
+# Secret 已准备完毕，caBundle 必须在创建准入配置时提供。
 apiVersion: admissionregistration.k8s.io/v1
 kind: MutatingWebhookConfiguration
 metadata:
@@ -151,7 +153,7 @@ webhooks:
         namespace: e2b
         path: /mutate
         port: 443
-      caBundle: ""                 # 由 deploy/deploy.sh 注入
+      caBundle: {{ required "webhook.caBundle is required when registering admission" .Values.webhook.caBundle | quote }}
     rules:
       - apiGroups: [""]
         apiVersions: ["v1"]
@@ -191,11 +193,12 @@ webhooks:
         namespace: e2b
         path: /mutate
         port: 443
-      caBundle: ""                 # 由 deploy/deploy.sh 注入
+      caBundle: {{ required "webhook.caBundle is required when registering admission" .Values.webhook.caBundle | quote }}
     rules:
       - apiGroups: ["sandbox.opensandbox.io"]
         apiVersions: ["v1alpha1"]
         resources: ["batchsandboxes"]
         operations: ["CREATE"]
         scope: "*"
+{{- end }}
 {{- end }}

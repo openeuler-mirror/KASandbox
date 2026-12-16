@@ -77,6 +77,19 @@ class HostOrchestratorDeploymentTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return result
 
+    def render_chart(self):
+        library = self.deploy / "deploy-functions.sh"
+        library.write_text((self.deploy / "deploy.sh").read_text().rsplit('\nmain "$@"', 1)[0])
+        chart = self.work / "rendered-helm"
+        self.run_script("-c", '''
+            source "$1"
+            load_env
+            prepare_k8s_deployment
+            render_helm_values
+            cp -a "$HELM_CHART_DIR" "$2"
+        ''', "test", library, chart)
+        return chart
+
     def test_supported_host_modes_and_rejected_container_modes(self):
         for mode, setting, expected in (
             ("k8s", "", "systemd"), ("k8s", "systemd", "systemd"),
@@ -292,13 +305,24 @@ class HostOrchestratorDeploymentTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which("helm") and shutil.which("envsubst"), "needs helm and envsubst")
     def test_standalone_webhook_renders_without_api_static_nodes(self):
         self.stub_handlers("deploy.sh", '\nmain "$@"', (
-            "set_container_runtime", "build_and_push_dockerfiles", "setup_webhook_certificates",
+            "set_container_runtime", "build_and_push_dockerfiles",
         ))
+        script = self.deploy / "deploy.sh"
+        script.write_text(script.read_text().replace('\nmain "$@"', '''
+setup_webhook_certificates() { printf 'test-ca' > "$DEPLOY_WORK_DIR/ca-bundle"; }
+main "$@"
+'''))
+        values = self.deploy / "helm/values.yaml"
+        original_values = "# packaged values; do not overwrite\n"
+        values.write_text(original_values)
         applied = self.work / "applied-webhook.yaml"
         self.env["APPLIED_MANIFEST"] = str(applied)
         for name, body in (
             ("kubectl", 'printf "kubectl %s\\n" "$*" >> "$COMMAND_LOG"\n'
-                        'if [ "${1:-}" = apply ]; then cp "$3" "$APPLIED_MANIFEST"; fi\n'),
+                        'if [ "${1:-}" = apply ]; then\n'
+                        '    if [ "$3" = - ]; then cat >/dev/null;\n'
+                        '    else cp "$3" "$APPLIED_MANIFEST"; fi\n'
+                        'fi\n'),
             # The test must not read credentials from the host's /root/.e2b/config.json.
             ("python3", 'exit 0\n'),
         ):
@@ -310,6 +334,7 @@ class HostOrchestratorDeploymentTests(unittest.TestCase):
                 self.configure_env(setting, static_nodes="", enable_api=True)
                 with (self.deploy / ".env").open("a") as config:
                     config.write("export ENABLE_WEBHOOK=true\n")
+                original_env = (self.deploy / ".env").read_bytes()
                 self.commands.write_text("")
                 self.run_script(self.deploy / "deploy.sh", "--type", "k8s", "deploy-webhook")
                 manifest = applied.read_text()
@@ -319,7 +344,8 @@ class HostOrchestratorDeploymentTests(unittest.TestCase):
                 self.assertIn("kubectl apply -f", self.commands.read_text())
                 self.assertIn("kubectl rollout status deployment/e2b-webhook", self.commands.read_text())
                 # This command-local override must not disable API for the next full deployment.
-                self.assertIn("apiEnabled: true", (self.deploy / "helm/values.yaml").read_text())
+                self.assertEqual(values.read_text(), original_values)
+                self.assertEqual((self.deploy / ".env").read_bytes(), original_env)
 
     def test_worker_distributes_systemd_files_without_container_mode(self):
         self.configure_env()
@@ -359,15 +385,13 @@ class HostOrchestratorDeploymentTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which("helm") and shutil.which("envsubst"), "needs helm and envsubst")
     def test_chart_requires_static_nodes_only_when_api_enabled(self):
         self.configure_env("systemd")
-        library = self.deploy / "deploy-functions.sh"
-        library.write_text((self.deploy / "deploy.sh").read_text().rsplit('\nmain "$@"', 1)[0])
-        self.run_script("-c", 'source "$1"; load_env; render_helm_values', "test", library)
+        chart = self.render_chart()
         for nodes in (None, "", " \t "):
             with self.subTest(nodes=nodes):
                 # JSON is valid YAML and preserves null, empty, and whitespace values.
                 override = self.work / "override.yaml"
                 override.write_text(json.dumps({"orchestratorStaticNodes": nodes}))
-                command = ["helm", "template", "e2b", str(self.deploy / "helm"),
+                command = ["helm", "template", "e2b", str(chart),
                            "--namespace", "e2b", "-f", str(override)]
                 result = subprocess.run(command, capture_output=True, text=True, timeout=30)
                 self.assertNotEqual(result.returncode, 0)
@@ -381,20 +405,23 @@ class HostOrchestratorDeploymentTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which("helm") and shutil.which("envsubst"), "needs helm and envsubst")
     def test_chart_renders_only_host_discovery_even_with_legacy_override(self):
         self.configure_env("systemd")
-        library = self.deploy / "deploy-functions.sh"
-        library.write_text((self.deploy / "deploy.sh").read_text().rsplit('\nmain "$@"', 1)[0])
         # Simulate files left behind by a previous RPM; rendering must discard them.
         for name in ("orchestrator", "template-manager", "rbac-orchestrator"):
             (self.deploy / f"helm/templates/{name}.yaml").write_text("obsolete template\n")
-        self.run_script("-c", 'source "$1"; load_env; render_helm_values', "test", library)
-        lint = subprocess.run(["helm", "lint", str(self.deploy / "helm")],
+        source_chart = self.deploy / "helm"
+        original_chart = {path.relative_to(source_chart): path.read_bytes()
+                          for path in source_chart.rglob("*") if path.is_file()}
+        chart = self.render_chart()
+        self.assertEqual({path.relative_to(source_chart): path.read_bytes()
+                          for path in source_chart.rglob("*") if path.is_file()}, original_chart)
+        lint = subprocess.run(["helm", "lint", str(chart)],
                               capture_output=True, text=True, timeout=30)
         self.assertEqual(lint.returncode, 0, lint.stdout + lint.stderr)
         for overrides in ((), ("--set", "orchestratorType=k8s"),
                           ("--set", "redisEnabled=false,postgresEnabled=false,edgeEnabled=false")):
             with self.subTest(overrides=overrides):
                 result = subprocess.run(
-                    ["helm", "template", "e2b", str(self.deploy / "helm"), "--namespace", "e2b",
+                    ["helm", "template", "e2b", str(chart), "--namespace", "e2b",
                      *overrides], capture_output=True, text=True, timeout=30)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 manifest = result.stdout

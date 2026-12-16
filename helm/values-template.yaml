@@ -12,6 +12,9 @@ image:
 # e2b-webhook 开关：true 部署，false 不部署（默认）
 webhook:
   enabled: ${ENABLE_WEBHOOK}
+  # 部署脚本先准备 TLS Secret，再传入 CA；独立安装会等服务就绪后再开启注册。
+  registerAdmission: true
+  caBundle: ""
   agentenvApiURL: "${AGENTENV_API_URL}"
   # Cube resolve：节点可达的 CubeAPI（如 http://<NODE_IP>:3000）；空则不注入，CubeProvider 仅吃已有注解
   cubeApiURL: "${CUBE_API_URL}"

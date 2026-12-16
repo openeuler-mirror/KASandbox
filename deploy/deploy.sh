@@ -271,50 +271,87 @@ push_prebuilt_images() {
 }
 
 # ===================== K8S 部署 =====================
+# K8S 部署在子 shell 中运行；退出时清理临时渲染目录及失败的准入注册。
+prepare_k8s_deployment() {
+    DEPLOY_WORK_DIR="$(mktemp -d)"
+    HELM_CHART_DIR="$DEPLOY_WORK_DIR/helm"
+    WEBHOOK_DEPLOYING=false
+    trap 'cleanup_k8s_deployment "$?"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    : > "$DEPLOY_WORK_DIR/ca-bundle"
+}
+
+cleanup_k8s_deployment() {
+    local status="$1"
+    trap - EXIT
+    if [ "$status" -ne 0 ] && [ "$WEBHOOK_DEPLOYING" = true ]; then
+        warn "e2b-webhook 部署失败，移除准入注册以免阻塞沙箱 Pod 创建"
+        if ! kubectl delete mutatingwebhookconfiguration e2b-webhook --ignore-not-found=true; then
+            warn "自动清理失败，请执行: kubectl delete mutatingwebhookconfiguration e2b-webhook --ignore-not-found=true"
+        fi
+        warn "排查: kubectl -n e2b get pods -l app.kubernetes.io/name=e2b-webhook; kubectl -n e2b describe deployment e2b-webhook"
+        warn "修复镜像拉取、调度或网络问题后，重跑: bash ./deploy.sh deploy-webhook"
+    fi
+    rm -rf "$DEPLOY_WORK_DIR"
+    exit "$status"
+}
+
 render_helm_values() {
-    info "rendering helm values.yaml ..."
-    envsubst < "$SCRIPT_DIR/helm/values-template.yaml" > "$SCRIPT_DIR/helm/values.yaml"
-    # 清理旧安装包遗留的 orchestrator 容器模板，以及未启用的可选组件模板。
-    rm -f "$SCRIPT_DIR/helm/templates/clickhouse.yaml" \
-          "$SCRIPT_DIR/helm/templates/logs-collector.yaml" \
-          "$SCRIPT_DIR/helm/templates/otel-collector.yaml" \
-          "$SCRIPT_DIR/helm/templates/loki.yaml" \
-          "$SCRIPT_DIR/helm/templates/orchestrator.yaml" \
-          "$SCRIPT_DIR/helm/templates/template-manager.yaml" \
-          "$SCRIPT_DIR/helm/templates/rbac-orchestrator.yaml"
+    info "rendering helm values.yaml in temporary chart ..."
+    local chart_source="$SCRIPT_DIR/helm"
+    # 同时支持源码目录 deploy/ 和 RPM 的平铺安装目录。
+    if [ ! -d "$chart_source" ]; then
+        chart_source="$SCRIPT_DIR/../helm"
+    fi
+    cp -a "$chart_source" "$HELM_CHART_DIR"
+    envsubst < "$HELM_CHART_DIR/values-template.yaml" > "$HELM_CHART_DIR/values.yaml"
+    # 仅在临时副本中清理旧 orchestrator 容器模板和未启用的可选组件，
+    # 保留 RPM / 源码中的全部模板和 values。
+    rm -f "$HELM_CHART_DIR/templates/clickhouse.yaml" \
+          "$HELM_CHART_DIR/templates/logs-collector.yaml" \
+          "$HELM_CHART_DIR/templates/otel-collector.yaml" \
+          "$HELM_CHART_DIR/templates/loki.yaml" \
+          "$HELM_CHART_DIR/templates/orchestrator.yaml" \
+          "$HELM_CHART_DIR/templates/template-manager.yaml" \
+          "$HELM_CHART_DIR/templates/rbac-orchestrator.yaml"
 }
 
 install_helm_chart() {
     info "installing with helm ..."
     if helm status e2b-api -n e2b >/dev/null 2>&1; then
         info "release e2b-api 已存在，执行 helm upgrade ..."
-        helm upgrade e2b-api "$SCRIPT_DIR/helm" -n e2b
+        helm upgrade e2b-api "$HELM_CHART_DIR" -n e2b \
+            --set-file "webhook.caBundle=$DEPLOY_WORK_DIR/ca-bundle"
     else
-        helm install e2b-api "$SCRIPT_DIR/helm" --create-namespace -n e2b
+        helm install e2b-api "$HELM_CHART_DIR" --create-namespace -n e2b \
+            --set-file "webhook.caBundle=$DEPLOY_WORK_DIR/ca-bundle"
     fi
 }
 
-# webhook 的 Deployment/Service/MutatingWebhookConfiguration 已由 helm 模板安装（受 .Values.webhook.enabled 控制）
-# 此函数仅当 ENABLE_WEBHOOK=true 时负责:
-#   1) 生成自签 TLS 证书并创建 Secret
-#   2) 注入 caBundle 到 MutatingWebhookConfiguration
-#   3) 创建 API Key Secret
+# 必须在应用 webhook 清单前准备 Secret 和 caBundle。
 setup_webhook_certificates() {
     if [ "${ENABLE_WEBHOOK:-false}" != "true" ]; then
         info "ENABLE_WEBHOOK=false, 跳过 e2b-webhook 证书配置"
         # 开关关闭时清理可能遗留的 webhook 资源
+        kubectl delete mutatingwebhookconfiguration e2b-webhook --ignore-not-found=true >/dev/null 2>&1 || true
         kubectl -n e2b delete secret e2b-webhook-tls --ignore-not-found=true >/dev/null 2>&1 || true
         kubectl -n e2b delete secret e2b-api-key --ignore-not-found=true >/dev/null 2>&1 || true
-        kubectl delete mutatingwebhookconfiguration e2b-webhook --ignore-not-found=true >/dev/null 2>&1 || true
         return
     fi
 
     info "ENABLE_WEBHOOK=true, 开始配置 e2b-webhook 证书 ..."
 
     local tls_dir webhook_svc webhook_svc_fqdn
-    tls_dir="$(mktemp -d)"
+    tls_dir="$DEPLOY_WORK_DIR/tls"
+    mkdir -p "$tls_dir"
     webhook_svc="e2b-webhook.e2b"
     webhook_svc_fqdn="e2b-webhook.e2b.svc"
+
+    # 更新证书期间停用旧注册，也清理上次失败留下的空 caBundle 配置。
+    # 镜像构建/模板渲染在此之前完成；失败时由 EXIT trap 再次清理。
+    WEBHOOK_DEPLOYING=true
+    kubectl delete mutatingwebhookconfiguration e2b-webhook --ignore-not-found=true
 
     # 1. 生成自签 TLS 证书（用于 webhook 服务 HTTPS）
     openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
@@ -324,36 +361,27 @@ setup_webhook_certificates() {
         -addext "subjectAltName=DNS:${webhook_svc},DNS:${webhook_svc_fqdn},DNS:${webhook_svc_fqdn}.cluster.local" \
         >/dev/null 2>&1
 
-    # 2. 创建 TLS Secret（幂等：先删后建）
-    kubectl -n e2b delete secret e2b-webhook-tls --ignore-not-found=true >/dev/null 2>&1 || true
+    # 2. 使用 apply 创建/更新 Secret，避免先删后建造成短暂缺失。
     kubectl -n e2b create secret tls e2b-webhook-tls \
         --cert="$tls_dir/tls.crt" \
-        --key="$tls_dir/tls.key" >/dev/null
+        --key="$tls_dir/tls.key" --dry-run=client -o yaml \
+        | kubectl apply -f - >/dev/null
+    base64 < "$tls_dir/tls.crt" | tr -d '\n' > "$DEPLOY_WORK_DIR/ca-bundle"
+    if [ ! -s "$DEPLOY_WORK_DIR/ca-bundle" ]; then
+        error "e2b-webhook caBundle 为空，停止部署"
+    fi
 
     # 3. 创建 E2B_API_KEY Secret（如 config.json 存在则注入）
     local api_key=""
     if [ -f /root/.e2b/config.json ]; then
         api_key=$(python3 -c "import json; print(json.load(open('/root/.e2b/config.json')).get('teamApiKey',''))" 2>/dev/null || true)
     fi
-    kubectl -n e2b delete secret e2b-api-key --ignore-not-found=true >/dev/null 2>&1 || true
     if [ -n "$api_key" ]; then
+        printf '%s' "$api_key" > "$DEPLOY_WORK_DIR/api-key"
         kubectl -n e2b create secret generic e2b-api-key \
-            --from-literal=api-key="$api_key" >/dev/null
+            --from-file="api-key=$DEPLOY_WORK_DIR/api-key" --dry-run=client -o yaml \
+            | kubectl apply -f - >/dev/null
     fi
-
-    # 4. 注入 caBundle 到 MutatingWebhookConfiguration（从 Secret 读取 tls.crt）
-    local ca_bundle
-    ca_bundle=$(kubectl -n e2b get secret e2b-webhook-tls -o jsonpath='{.data.tls\.crt}' 2>/dev/null || true)
-    if [ -n "$ca_bundle" ]; then
-        kubectl patch mutatingwebhookconfiguration e2b-webhook \
-            --type='json' \
-            -p="[{\"op\":\"replace\",\"path\":\"/webhooks/0/clientConfig/caBundle\",\"value\":\"${ca_bundle}\"},{\"op\":\"replace\",\"path\":\"/webhooks/1/clientConfig/caBundle\",\"value\":\"${ca_bundle}\"}]" \
-            >/dev/null
-        info "caBundle injected into e2b-webhook"
-    else
-        warn "failed to read caBundle from secret e2b-webhook-tls"
-    fi
-    rm -rf "$tls_dir"
 }
 
 # 等待所有 Pod 就绪，超时 5 分钟
@@ -398,17 +426,20 @@ wait_for_pods() {
     done
 }
 
-deploy_k8s() {
+deploy_k8s() (
+    prepare_k8s_deployment
     render_helm_values
-    install_helm_chart
+    kubectl create namespace e2b --dry-run=client -o yaml | kubectl apply -f - >/dev/null
     setup_webhook_certificates
+    install_helm_chart
     wait_for_pods
-}
+    WEBHOOK_DEPLOYING=false
+)
 
 # 单独部署 e2b-webhook（不影响其它组件）
-# 流程：构建推送镜像 → 仅渲染 e2b-webhook.yaml 模板并 kubectl apply（不执行 helm install/upgrade）
-#      → 生成证书并注入 caBundle → 更新 API Key Secret → 等待就绪
-deploy_webhook() {
+# 流程：临时渲染 → 构建推送镜像 → 创建 namespace/Secret
+#      → 应用服务清单 → 等待 Deployment 就绪 → 注册准入配置
+deploy_webhook() (
     if [ "${ENABLE_WEBHOOK:-false}" != "true" ]; then
         warn "ENABLE_WEBHOOK=false，跳过 e2b-webhook 部署（请在 .env 中设置 ENABLE_WEBHOOK=true）"
         exit 1
@@ -416,41 +447,38 @@ deploy_webhook() {
 
     info "deploy-webhook mode: 仅部署 e2b-webhook（不通过 helm，避免影响其它 Pod）"
 
-    # 1. 构建并推送 e2b-webhook 镜像
-    build_and_push_dockerfiles true "e2b-webhook"
-
-    # 2. 渲染 helm values（供 helm template 渲染模板使用）
+    prepare_k8s_deployment
     render_helm_values
 
-    # 3. Helm 在 --show-only 过滤前会执行所有模板；本次渲染禁用 API，
-    # 避免独立 webhook 部署依赖静态节点清单。values.yaml 仍保留原 API 开关。
-    local manifest="$SCRIPT_DIR/rendered-e2b-webhook.yaml"
-    helm template e2b-api "$SCRIPT_DIR/helm" \
-        --show-only templates/e2b-webhook.yaml \
-        --set apiEnabled=false \
-        > "$manifest"
-    info "applying e2b-webhook manifest ..."
-    kubectl apply -f "$manifest"
-    rm -f "$manifest"
-
-    # 4. 生成 TLS 证书、创建 Secret、注入 caBundle 到 MutatingWebhookConfiguration
+    build_and_push_dockerfiles true "e2b-webhook"
+    kubectl create namespace e2b --dry-run=client -o yaml | kubectl apply -f - >/dev/null
     setup_webhook_certificates
 
-    # 5. 用当前 config.json 中的 teamApiKey 更新 Secret，并重启 webhook 使其生效
-    local api_key
-    api_key=$(python3 -c "import json; print(json.load(open('/root/.e2b/config.json')).get('teamApiKey',''))" 2>/dev/null || true)
-    if [ -n "$api_key" ]; then
-        kubectl -n e2b delete secret e2b-api-key --ignore-not-found=true >/dev/null 2>&1 || true
-        kubectl -n e2b create secret generic e2b-api-key \
-            --from-literal=api-key="$api_key" >/dev/null
-        info "e2b-api-key secret updated"
-    fi
+    # 先部署服务，避免未就绪的 webhook 拦截 Pod。caBundle 和证书摘要在
+    # 渲染时写入；重跑时证书摘要变化会触发 Deployment 滚动更新。
+    # Helm 在 --show-only 过滤前会执行所有模板；仅本次渲染禁用 API，
+    # 避免独立 webhook 部署依赖静态节点清单。
+    local manifest="$DEPLOY_WORK_DIR/e2b-webhook.yaml"
+    helm template e2b-api "$HELM_CHART_DIR" -n e2b \
+        --show-only templates/e2b-webhook.yaml \
+        --set apiEnabled=false \
+        --set webhook.registerAdmission=false \
+        --set-file "webhook.caBundle=$DEPLOY_WORK_DIR/ca-bundle" > "$manifest"
+    info "applying e2b-webhook manifest ..."
+    kubectl apply -f "$manifest"
 
-    # 6. 等待 webhook 部署就绪
     info "waiting for e2b-webhook deployment to be ready (timeout: 5min)..."
-    kubectl rollout status deployment/e2b-webhook -n e2b --timeout=300s || exit 1
+    kubectl rollout status deployment/e2b-webhook -n e2b --timeout=300s
+
+    helm template e2b-api "$HELM_CHART_DIR" -n e2b \
+        --show-only templates/e2b-webhook.yaml \
+        --set apiEnabled=false \
+        --set webhook.registerAdmission=true \
+        --set-file "webhook.caBundle=$DEPLOY_WORK_DIR/ca-bundle" > "$manifest"
+    kubectl apply -f "$manifest"
+    WEBHOOK_DEPLOYING=false
     info "e2b-webhook deploy complete!"
-}
+)
 
 # ===================== Nomad 部署 =====================
 # envsubst 渲染所需的全部环境变量（新增 .env 变量时需同步追加到此列表）
