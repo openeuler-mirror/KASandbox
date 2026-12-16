@@ -69,6 +69,12 @@ const (
 	annSandboxID          = "e2b.dev/sandbox-id"
 )
 
+// annBaseTemplateIDWebhook is the key e2b-webhook writes the base template ID
+// under. It is read when annBaseTemplateID is missing or empty; without it the
+// orchestrator gets no base template ID, treats the sandbox as not restored
+// from a template and silently skips its restored-start path.
+const annBaseTemplateIDWebhook = "e2b.dev/base_template_id"
+
 var defaultSandboxConfig = struct {
 	TemplateID       string
 	BuildID          string
@@ -1771,6 +1777,9 @@ func (e *Engine) annotationsToSandboxConfig(annotations map[string]string, sandb
 		return nil, err
 	}
 	setStr(annBaseTemplateID, &cfg.BaseTemplateId)
+	if cfg.BaseTemplateId == "" {
+		setStr(annBaseTemplateIDWebhook, &cfg.BaseTemplateId)
+	}
 	setStr(annExecutionID, &cfg.ExecutionId)
 	setOptionalStr(annEnvdAccessToken, &cfg.EnvdAccessToken)
 	if v, ok := annotations[annEnvVars]; ok && v != "" && v != "{}" {
