@@ -20,10 +20,17 @@ def main():
     parser.add_argument('--template', required=True)
     parser.add_argument('--node', default='node1')
     parser.add_argument('--socket', default='/run/cri-multiplex.sock')
+    parser.add_argument('--namespace', default='agentenv-e2e')
+    parser.add_argument('--vcpu', type=int)
+    parser.add_argument('--ram-mb', type=int)
     args = parser.parse_args()
+    if (args.vcpu is None) != (args.ram_mb is None):
+        parser.error('--vcpu 和 --ram-mb 需要一起指定')
+    if args.vcpu is not None and min(args.vcpu, args.ram_mb) <= 0:
+        parser.error('CPU 和内存须为正数')
     from e2b import Sandbox, CommandExitException
     out = Path(args.output); out.mkdir(parents=True, exist_ok=False)
-    ns = 'agentenv-e2e'
+    ns = args.namespace
     pod_name = 'native-' + uuid.uuid4().hex[:10]
     key = tomllib.loads(Path('/root/.config/aenv/credentials').read_text())['api_key']
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -49,13 +56,14 @@ def main():
 
     def snapshot():
         # 统一 Webhook 由 Kubernetes Deployment 管理，记录该对象的 UID 和 generation。
-        webhook = json.loads(command(['kubectl', '-n', 'e2b', 'get', 'deployment',
-                                      'e2b-webhook', '-o', 'json']))['metadata']
+        deployment = command(['kubectl', '-n', 'e2b', 'get', 'deployment',
+                              'e2b-webhook', '--ignore-not-found', '-o', 'json'])
+        webhook = json.loads(deployment)['metadata'] if deployment else None
         return {'health': healthy(), 'sandboxes': len(api('/sandboxes')),
                 'boot': Path('/proc/sys/kernel/random/boot_id').read_text(),
                 'services': command(['systemctl', 'show', 'aenv', 'cri-multiplex', 'kubelet', 'containerd',
                                      '-p', 'Id', '-p', 'MainPID', '-p', 'ActiveEnterTimestamp']),
-                'webhook': {field: webhook[field] for field in ('uid', 'generation')},
+                'webhook': {field: webhook[field] for field in ('uid', 'generation')} if webhook else None,
                 'netns': sorted(x.split()[0] for x in command(['ip', 'netns', 'list']).splitlines()),
                 'pods': json.loads(command(['kubectl', 'get', 'pods', '-A', '-o', 'json']))}
 
@@ -70,7 +78,7 @@ def main():
     assert before['sandboxes'] == 0 and before['health']
     assert not any(p['spec'].get('runtimeClassName') in ('agentenv', 'aenv') for p in before['pods']['items'])
     assert command(['kubectl', 'get', 'runtimeclass', 'agentenv', '-o', 'jsonpath={.handler}']) == 'agentenv'
-    # 既有 Webhook 按 namespace 名称筛选，只复用专用测试 namespace。
+    # 只在调用方确认可用的测试 namespace 内运行。
     command(['kubectl', 'get', 'namespace', ns])
     existing = json.loads(command(['kubectl', 'get', 'pods', '-n', ns, '-o', 'json']))
     assert all(p['metadata']['name'] != pod_name for p in existing['items'])
@@ -83,10 +91,16 @@ def main():
                         'terminationGracePeriodSeconds': 5, 'containers': [{'name': 'app', 'image': 'agentenv.dev/app:v1',
                         'imagePullPolicy': 'IfNotPresent',
                         'ports': [{'name': 'http', 'containerPort': 18080, 'protocol': 'TCP'}]}]}}
+        if args.vcpu is not None:
+            shape = {'cpu': str(args.vcpu), 'memory': f'{args.ram_mb}Mi'}
+            pod['spec']['containers'][0]['resources'] = {'requests': shape, 'limits': shape}
         save('pod-input.json', pod)
         dry = json.loads(command(['kubectl', 'create', '--dry-run=server', '-f', str(out/'pod-input.json'), '-o', 'json']))
         save('pod-dryrun.json', dry)
         assert dry['metadata']['annotations']['sandbox.cri/template'] == args.template
+        resources = dry['spec']['containers'][0].get('resources', {})
+        if not all(resources.get('requests', {}).get(k) for k in ('cpu', 'memory')):
+            raise RuntimeError('准入未补齐 CPU 和内存，请指定模板对应的 --vcpu 和 --ram-mb')
         command(['kubectl', 'create', '-f', str(out/'pod-input.json')])
         command(['kubectl', 'wait', '-n', ns, 'pod/' + pod_name, '--for=condition=Ready', '--timeout=180s'], timeout=190)
         live = json.loads(command(['kubectl', 'get', 'pod', pod_name, '-n', ns, '-o', 'json'])); save('pod-live.json', live)
@@ -159,7 +173,8 @@ def main():
         request = urllib.request.Request('http://127.0.0.1:8000/proxy', headers={'X-API-Key': key,
                     'x-agentenv-sandbox-id': native_id, 'x-agentenv-target-port': '18080'})
         with opener.open(request, timeout=10) as response: assert response.status == 200 and response.read() == body.encode()
-        save('live-result.json', {'uid': uid, 'native_id': native_id, 'pod_ip': ip, 'webhook': True,
+        save('live-result.json', {'uid': uid, 'native_id': native_id, 'pod_ip': ip,
+                                 'webhook': before['webhook'] is not None,
                                  'envd_token_auth': True, 'sdk_exec': True, 'exit37': True, 'stats': True,
                                  'pod_ip_http': True, 'native_proxy_http': True, 'portforward_supported': False})
         print('PASS native installed functional checks', flush=True)

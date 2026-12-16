@@ -14,11 +14,11 @@ def main():
     args = parser.parse_args()
 
     prefix = "agentenv-admission-" + uuid.uuid4().hex[:10]
-    for case, template, expected in (
-        ("alias", args.alias, args.alias),
-        ("native-id", args.template_id, args.template_id),
-        ("missing-template", None, None),
-        ("unknown-template", prefix, prefix),
+    for case, template, error in (
+        ("alias", args.alias, None),
+        ("native-id", args.template_id, None),
+        ("missing-template", None, "sandbox.cri/template"),
+        ("unknown-template", prefix, "template API returned HTTP 404"),
     ):
         annotations = {"sandbox.cri/template": template} if template is not None else {}
         pod = {
@@ -36,19 +36,24 @@ def main():
         }
         result = subprocess.run(
             ["kubectl", "create", "--dry-run=server", "-f", "-", "-o", "json"],
-            input=json.dumps(pod), text=True, stdout=subprocess.PIPE, check=True, timeout=30,
+            input=json.dumps(pod), text=True, capture_output=True, timeout=30,
         )
+        if error:
+            if result.returncode == 0 or "denied the request" not in result.stderr or error not in result.stderr:
+                raise RuntimeError(f"{case}: 预期准入拒绝，实际退出码 {result.returncode}: {result.stderr.strip()}")
+            print(f"PASS {case}: 准入拒绝")
+            continue
+        if result.returncode:
+            raise RuntimeError(f"{case}: 准入失败: {result.stderr.strip()}")
         admitted = json.loads(result.stdout)
         if admitted["spec"]["runtimeClassName"] != "agentenv":
             raise RuntimeError(f"{case}: runtimeClassName 发生变化")
         actual = admitted["metadata"].get("annotations", {})
-        expected_annotations = {"sandbox.cri/template": expected} if expected is not None else {}
-        actual_template = {
-            name: value for name, value in actual.items()
-            if name.startswith(("aenv.dev/", "sandbox.cri/"))
-        }
-        if actual_template != expected_annotations:
-            raise RuntimeError(f"{case}: 模板注解预期 {expected_annotations!r}，实际 {actual_template!r}")
+        if actual.get("sandbox.cri/template") != template:
+            raise RuntimeError(f"{case}: 模板注解发生变化")
+        resources = admitted["spec"]["containers"][0].get("resources", {})
+        if not all(resources.get(group, {}).get(key) for group in ("requests", "limits") for key in ("cpu", "memory")):
+            raise RuntimeError(f"{case}: Webhook 未补齐 CPU 和内存")
         print(f"PASS {case}")
 
 

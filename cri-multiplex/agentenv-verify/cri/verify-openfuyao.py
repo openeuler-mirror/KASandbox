@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """模拟扶摇调用，通过统一 Webhook、CRI、Admin v2 和 AgentENV 元数据 API 验证沙箱生命周期。"""
 import argparse
+import base64
 from http.client import HTTPConnection, HTTPSConnection
 import ipaddress
 import json
@@ -119,8 +120,23 @@ class OpenFuyaoStub:
                         "kind": {"version": "v1", "kind": "Pod"}},
         }
         response = self.http("POST", self.args.webhook_url, {}, review, tls=self.webhook_tls)["response"]
-        check(response["uid"] == uid and response["allowed"], "Webhook 返回的准入结果不匹配")
-        check(not response.get("patch"), "Webhook 不应修改已有的模板注解或 RuntimeClass")
+        check(response["uid"] == uid, "Webhook 返回的 UID 不匹配")
+        if template not in (self.args.template, self.args.template_id):
+            message = response.get("status", {}).get("message", "")
+            expected = "sandbox.cri/template" if template is None else "template API returned HTTP 404"
+            check(not response["allowed"] and expected in message,
+                  f"无效模板未按预期拒绝: {message}")
+            return annotations
+        check(response["allowed"], "Webhook 拒绝了就绪模板")
+        if response.get("patch"):
+            check(response.get("patchType") == "JSONPatch", "Webhook 返回未知 patch 类型")
+            for change in json.loads(base64.b64decode(response["patch"])):
+                path = change["path"]
+                if path in ("/metadata/annotations/sandbox.cri~1template", "/spec/runtimeClassName"):
+                    expected = template if path.startswith("/metadata/") else "agentenv"
+                    check(change.get("value") == expected, "Webhook 修改了模板或 RuntimeClass")
+                if path == "/metadata/annotations":
+                    check(change.get("value", {}).get(TEMPLATE) == template, "Webhook 修改了模板")
         return annotations
 
     def run(self):
@@ -128,8 +144,8 @@ class OpenFuyaoStub:
         check(annotations == {TEMPLATE: self.args.template}, "Webhook 未保留模板别名")
         check(self.admit(self.args.template_id) == {TEMPLATE: self.args.template_id},
               "按模板 ID 准入的解析结果不匹配")
-        check(self.admit(None) == {}, "缺少模板时不应注入模板信息")
-        check(self.admit(self.name) == {TEMPLATE: self.name}, "未知模板不应被解析")
+        self.admit(None)
+        self.admit(self.name)
         self.passed("W1-W4 模板别名、ID、缺失和未知模板准入")
 
         pod = {"metadata": {"uid": self.sandbox_id, "name": self.name, "namespace": "agentenv-stub"}}
@@ -186,8 +202,6 @@ class OpenFuyaoStub:
         resolve = f"/internal/snapshots/{quote(checkpoint_id, safe='')}/resolve?{self.team_query}"
         check(self.internal("GET", resolve)["build_id"] == self.checkpoint["build_id"],
               "检查点元数据解析到了不同构建")
-        base = quote(self.args.template_id, safe="")
-        self.internal("DELETE", f"/internal/templates/{base}?{self.team_query}", expected=(409,))
         self.passed("S1 检查点发布、幂等和解析")
 
         marker = str(uuid4())

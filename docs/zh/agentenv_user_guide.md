@@ -290,6 +290,8 @@ aenv pull docker.io/library/ubuntu:22.04 --name agentenv-demo
 aenv template list
 ```
 
+使用内网镜像仓库时，将仓库主机名和端口加入 AgentENV 实际配置的 `[image.resolver]` 下的 `allowed_registries`（如果启用了白名单），并在镜像引用中写全仓库地址。优先使用 HTTPS。若专用测试仓库只提供 HTTP，需在 AgentENV 服务使用的 `REGCTL_CONFIG` 中为该仓库配置 HTTP；只在 CLI 终端配置对已运行的服务无效。若构建已进入快照阶段并出现 `Invalid cross-device link`，用 `findmnt -T` 核对服务的临时目录与 Firecracker 工作目录，按部署方式将服务的 `TMPDIR` 放在同一挂载下。
+
 ### 6.3 使用已有模板
 
 通过 `aenv template list` 确认已有模板的 ID 或别名，将其中一个值填入 Pod 的 `sandbox.cri/template`。同一个模板可分别用 ID 和别名验证。
@@ -307,6 +309,13 @@ aenv template list
 **Kubernetes 集群由用户自行安装和维护。** 两份指南均从已有集群开始，部署前请完成 [已有集群检查](./e2b_user_guide.md#62-已有集群检查)。
 
 如果选择使用 KubeKey 新建集群，请使用 `v4.0.8`。旧版 `v3.1.10` 至 `v3.1.12` 会尝试把 `iptables` 切到 legacy，可能导致 AgentENV 网络初始化失败。部署脚本按版本保存二进制，可用 `./kk-v4.0.8 version --short` 确认版本。
+
+部署前用实际制品核对脚本默认版本。已发布的旧 RPM 可能仍使用 `v3.1.10`。如果下面的版本检查未通过，请获取包含 KubeKey v4 流程的新版部署制品，再开始新建集群。
+
+```bash
+deploy_script=$(rpm -ql KASandbox | grep '/k8s-deploy\.sh$')
+bash "$deploy_script" help | grep -F 'KubeKey 版本（默认 v4.0.8）'
+```
 
 部署前后，在目标节点执行 `iptables --version` 和 `iptables-restore --version`。KubeKey 4 会保留节点已有的后端。若部署前输出 `(legacy)`，请先让集群管理员核对 CNI、kube-proxy 和 AgentENV 的网络配置。若 `aenv.service` 使用自定义 PATH，也要按该 PATH 核对 `iptables-restore`。集群就绪后，继续完成下面的安装和接入步骤。
 
@@ -741,7 +750,7 @@ sudo dnf install "kernel-devel-$kernel_release" "kernel-source-$kernel_release" 
   vermagic=$(modinfo -F vermagic "$module")
   test "${vermagic%% *}" = "$kernel_release"
   printf '模块路径：%s\nvermagic：%s\n' "$module" "$vermagic"
-  readelf -h "$module" | grep 'Machine:'
+LC_ALL=C readelf -h "$module" | grep 'Machine:'
 )
 ```
 
@@ -818,8 +827,8 @@ cri_id=$(
 AGENTENV_SANDBOX_ID=$(
   set -o pipefail
   jq -nc --arg id "$cri_id" '{backend:"agentenv",criSandboxId:$id}' |
-    sudo grpcurl -plaintext -unix -import-path cri-multiplex/proto -proto admin_v2.proto \
-      -d @ "$admin_socket" \
+    sudo grpcurl -plaintext -import-path cri-multiplex/proto -proto admin_v2.proto \
+      -d @ "unix://$admin_socket" \
       crimultiplex.admin.v2.SandboxAdminService/GetSandboxRuntime |
     jq -er '.runtime.extra.native_sandbox_id | strings | select(length > 0)'
 )
@@ -854,7 +863,7 @@ AgentENV 的 Admin v2 能力如下。其他后端的能力以各自的用户指�
 
 如果创建请求超时，使用原请求重试，mux 会继续使用已记录的创建操作 ID。启用 mux 的 `-orphan-reconcile-enabled` 并更新 Runtime 后，超过创建等待上限和 `-orphan-grace-period` 的未完成记录会参加对账。mux 按 Runtime 返回的原生实例 ID 确认归属后回收，已确认 Ready 的实例继续由其调用方管理。
 
-Runtime 的 `GetCapabilities` 和 `GetOperation` 通过 AgentENV Runtime Unix socket 调用，使用与运行时版本匹配的 Runtime proto。模板和原生实例详情通过 AgentENV HTTP API 查询。
+Runtime 的 `Capabilities` 和 `GetOperation` 通过 AgentENV Runtime Unix socket 调用，使用与运行时版本匹配的 Runtime proto。模板和原生实例详情通过 AgentENV HTTP API 查询。
 
 ### 12.4 自动化验收
 
@@ -871,7 +880,7 @@ git clone --depth 1 --branch master https://atomgit.com/openeuler/KASandbox.git 
 
 在目标节点的 KASandbox 源码根目录运行 [agentenv-verify/run.sh](../../cri-multiplex/agentenv-verify/run.sh)。`cri` 套件会创建一个真实的测试 Pod，检查 CRI 状态、SDK 命令、HTTP 访问和资源回收。
 
-**准备环境。** 按第 7 章完成 Kubernetes 接入，确认 `agentenv` RuntimeClass、`e2b` 命名空间中的 `e2b-webhook` Deployment 和专用 `agentenv-e2e` 命名空间已就绪。选择没有存量 AgentENV Pod 或 Sandbox 的测试环境。运行脚本的 root 用户需要能使用 `kubectl`、`crictl` 和 Python 3.11+，能导入 `e2b`，并已通过 `sudo -H aenv auth` 配置凭据。
+**准备环境。** 按第 7 章完成 Kubernetes 接入，确认 `agentenv` RuntimeClass 和测试命名空间已就绪。选择没有存量 AgentENV Pod 或 Sandbox 的测试环境。运行脚本的 root 用户需要能使用 `kubectl`、`crictl` 和 Python 3.11+，能导入 `e2b`，并已通过 `sudo -H aenv auth` 配置凭据。统一 Webhook 可选。未启用 AgentENV 准入时，需要显式传入模板的 CPU 和内存。
 
 首次运行时，请确认专用命名空间存在，并验证 root 所用的 Python 环境。缺少 e2b 时，在同一 Python 环境从批准的软件源安装 SDK。
 
@@ -894,7 +903,7 @@ out_parent="$(mktemp -d /tmp/agentenv-verify.XXXXXX)" &&
     --template "$template" --node "$node" --output "$out"
 ```
 
-CRI socket 默认是 `/run/cri-multiplex.sock`。使用自定义路径时，加上 `--socket <实际的 socket 路径>`。
+CRI socket 默认是 `/run/cri-multiplex.sock`。使用自定义路径时，加上 `--socket <实际的 socket 路径>`。命名空间默认为 `agentenv-e2e`，可用 `--namespace` 指定其他获准使用的测试命名空间。未启用 AgentENV 准入时，在上述调用后加上 `--vcpu 2 --ram-mb 1024`，并将数值换成 `aenv template list` 显示的规格。
 
 **查看结果。** 终端出现 `PASS native installed cleanup and shared service audit`，即功能检查和资源回收均通过。在同一个终端查看结果：
 
@@ -910,9 +919,9 @@ sudo jq '{pod_ip, envd_token_auth, sdk_exec, exit37, stats, pod_ip_http, native_
 | `live-result.json` | `envd_token_auth`、`sdk_exec`、`exit37`、`stats`、`pod_ip_http` 和 `native_proxy_http` 均为 `true`。`envd_token_auth` 表示缺失或无效 token 被拒绝，且正确 token 可访问 envd。最后两项分别验证 PodIP 直连和通过 AgentENV `/proxy` 访问 Sandbox 内的 18080 端口。 |
 | `cri-pod.json`、`cri-container.json` | 记录测试 Pod 运行时的 CRI 状态，分别应为 `SANDBOX_READY` 和 `CONTAINER_RUNNING`。 |
 
-脚本会在退出时清理本次测试 Pod，正常完成后在 `kubectl -n agentenv-e2e get pods` 中查不到它。如果没有生成 `result.json`，先看终端最后一条错误，再查看本次输出目录里已生成的记录。每次重跑要重新执行生成输出路径的命令。
+脚本会在退出时清理本次测试 Pod。正常完成后，在本次测试命名空间的 `kubectl get pods` 输出中查不到它。如果没有生成 `result.json`，先看终端最后一条错误，再查看本次输出目录里已生成的记录。每次重跑要重新执行生成输出路径的命令。
 
-查看套件参数时使用 `--help`。单独运行 `webhook` 套件时，使用 Kubernetes 服务端 dry-run 验证模板 ID 和别名保持原值。
+查看套件参数时使用 `--help`。单独运行 `webhook` 套件时，使用 Kubernetes 服务端 dry-run 验证模板 ID 和别名保持原值、CPU 和内存已补齐，并验证缺失和未知模板被拒绝。
 
 ```bash
 bash cri-multiplex/agentenv-verify/run.sh cri --help
@@ -920,6 +929,8 @@ bash cri-multiplex/agentenv-verify/run.sh webhook --help
 ```
 
 **OpenFuyao 打桩。** 在专用测试环境中，`openfuyao` 套件直接向统一 Webhook 提交 AdmissionReview，然后调用 CRI、Admin v2 和 AgentENV `/internal/*`，验证创建、查询、检查点、暂停及清理。该套件使用打桩调用方。按 [cri-multiplex README](../../cri-multiplex/README.md#agentenv-原生网络接入)准备 Python 3.11+、`grpcurl`、测试凭据、模板、Webhook CA 和各 Unix socket。
+
+完整暂停恢复验收要求 Runtime 的 `Pause` 支持持久化快照，且操作结果包含 `snapshot_ref`。如果 mux 报 `AgentENV Runtime did not publish a pause snapshot`，请核对 RPM 与 mux 对应的源码版本，使用包含快照发布实现的 Runtime 复验。
 
 ```bash
 bash cri-multiplex/agentenv-verify/run.sh openfuyao --help
