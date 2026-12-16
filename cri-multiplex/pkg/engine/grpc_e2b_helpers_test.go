@@ -84,6 +84,38 @@ func TestAnnotationsToSandboxConfig(t *testing.T) {
 	}
 }
 
+func TestAnnotationsToSandboxConfigBaseTemplateIDKeys(t *testing.T) {
+	e := &grpcE2BEngine{}
+	base := map[string]string{annTemplateID: "tmpl", annBuildID: "build", annTeamID: "team"}
+	cases := []struct {
+		name string
+		anns map[string]string
+		want string
+	}{
+		{"canonical key", map[string]string{annBaseTemplateID: "base-a"}, "base-a"},
+		{"webhook key", map[string]string{annBaseTemplateIDWebhook: "base-b"}, "base-b"},
+		{"canonical key wins", map[string]string{annBaseTemplateID: "base-a", annBaseTemplateIDWebhook: "base-b"}, "base-a"},
+		{"empty canonical falls back", map[string]string{annBaseTemplateID: "", annBaseTemplateIDWebhook: "base-b"}, "base-b"},
+		{"neither", map[string]string{}, ""},
+	}
+	for _, tc := range cases {
+		anns := map[string]string{}
+		for k, v := range base {
+			anns[k] = v
+		}
+		for k, v := range tc.anns {
+			anns[k] = v
+		}
+		cfg, err := e.annotationsToSandboxConfig(anns, "sandbox-a", "alias-a", nil)
+		if err != nil {
+			t.Fatalf("%s: annotationsToSandboxConfig: %v", tc.name, err)
+		}
+		if cfg.BaseTemplateId != tc.want {
+			t.Fatalf("%s: BaseTemplateId = %q, want %q", tc.name, cfg.BaseTemplateId, tc.want)
+		}
+	}
+}
+
 func TestAnnotationsToSandboxConfigUsesDefaultsWhenOptionalAnnotationsOmitted(t *testing.T) {
 	e := &grpcE2BEngine{}
 	cfg, err := e.annotationsToSandboxConfig(map[string]string{
