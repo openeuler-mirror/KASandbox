@@ -73,7 +73,7 @@ AgentENV 与 E2B、CubeSandbox 可共享 cri-multiplex。各后端有自己的 R
 
 ## 2. 快速开始
 
-1. 在计划运行 AgentENV Pod 的节点检查 KVM、ublk 和数据盘，见[环境准备](#4-环境准备)。已有 Kubernetes 集群时确认目标节点为 `Ready`；新集群按 [KASandbox 集群部署流程](./e2b_user_guide.md#63-master-节点部署)准备。
+1. 在计划运行 AgentENV Pod 的节点检查 KVM、ublk 和数据盘，见[环境准备](#4-环境准备)。先自行准备 Kubernetes 集群，再按 [已有集群检查](./e2b_user_guide.md#62-已有集群检查)确认目标节点为 `Ready`。
 2. 在目标节点[安装原生 AgentENV](#51-安装原生-agentenv)，再[安装并激活 Runtime RPM](#52-安装和激活-runtime-rpm)。
 3. 安装 KASandbox 部署 RPM、启用 AgentENV handler，并创建 `agentenv` RuntimeClass，见[接入 Kubernetes](#7-接入-kubernetes)。
 4. [选择 AgentENV 模板](#6-模板管理)，将 ID 或别名填入 Pod 的 `sandbox.cri/template` 注解，[验证 Pod 创建、Ready 和删除回收](#8-部署验收)。
@@ -304,7 +304,9 @@ aenv template list
 - 安装下文的 KASandbox 部署 RPM 后，确认 cri-multiplex 的 `--help` 输出包含 AgentENV 参数。已有共享 mux 时，核对当前服务实际使用的二进制。
 - `kubectl get nodes` 能看到目标节点为 `Ready`。已有测试命名空间可用于后续验证。
 
-**使用 KubeKey 新建集群时**，按 [集群部署流程](./e2b_user_guide.md#63-master-节点部署)使用默认的 `v4.0.8`。旧版 `v3.1.10` 至 `v3.1.12` 会尝试把 `iptables` 切到 legacy，可能导致 AgentENV 网络初始化失败。部署脚本按版本保存二进制，可用 `./kk-v4.0.8 version --short` 确认版本。
+**Kubernetes 集群由用户自行安装和维护。** 两份指南均从已有集群开始，部署前请完成 [已有集群检查](./e2b_user_guide.md#62-已有集群检查)。
+
+如果选择使用 KubeKey 新建集群，请使用 `v4.0.8`。旧版 `v3.1.10` 至 `v3.1.12` 会尝试把 `iptables` 切到 legacy，可能导致 AgentENV 网络初始化失败。部署脚本按版本保存二进制，可用 `./kk-v4.0.8 version --short` 确认版本。
 
 部署前后，在目标节点执行 `iptables --version` 和 `iptables-restore --version`。KubeKey 4 会保留节点已有的后端。若部署前输出 `(legacy)`，请先让集群管理员核对 CNI、kube-proxy 和 AgentENV 的网络配置。若 `aenv.service` 使用自定义 PATH，也要按该 PATH 核对 `iptables-restore`。集群就绪后，继续完成下面的安装和接入步骤。
 
