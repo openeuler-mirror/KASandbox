@@ -16,7 +16,7 @@
   - [2.1 部署模式选择](#21-部署模式选择)
   - [2.2 Nomad 模式快速上手](#22-nomad-模式快速上手)
   - [2.3 K8S 模式快速上手](#23-k8s-模式快速上手)
-  - [2.4 安装 e2b-infra-android 变体（Android 沙箱场景）](#24-安装-e2b-infra-android-变体android-沙箱场景)
+  - [2.4 安装 e2b-infra-android 变体（Android 与 StratoVirt 场景）](#24-安装-e2b-infra-android-变体android-与-stratovirt-场景)
 - [3. 概述](#3-概述)
   - [3.1 核心概念](#31-核心概念)
   - [3.2 架构与端口一览](#32-架构与端口一览)
@@ -221,9 +221,9 @@ rpm -ivh e2b-infra-*.aarch64.rpm
 #    e2b-infra：api/orchestrator/envd/client-proxy 等编排二进制、镜像配方、DB 迁移、/fc-* 资产
 #    两者都落地 /opt/e2b-infra/，下述命令均在该目录执行
 rpm -ivh KASandbox-*.aarch64.rpm        # x86_64 机器选择对应 x86_64 包
-rpm -ivh e2b-infra-*.aarch64.rpm        # Android 场景改装 e2b-infra-android-*.aarch64.rpm，见 2.4
+rpm -ivh e2b-infra-*.aarch64.rpm        # Android / StratoVirt 场景改装 e2b-infra-android-*.aarch64.rpm，见 2.4
 
-# （可选）如需使用 StratoVirt 运行 Linux 沙箱，执行部署脚本前从 openEuler 24.03-LTS-SP3 update 源安装最新 stratovirt RPM
+# （可选）如需使用 StratoVirt 运行 Linux 沙箱，需配套 e2b-infra-android 变体（见 2.4），并在执行部署脚本前从 openEuler 24.03-LTS-SP3 update 源安装最新 stratovirt RPM
 ARCH=$(uname -m)
 BASE_URL="https://dl-cdn.openeuler.openatom.cn/openEuler-24.03-LTS-SP3/update/${ARCH}/Packages"
 PKG=$(curl -fsSL "${BASE_URL}/" | grep -oE "stratovirt-[0-9][^\"']*\.${ARCH}\.rpm" | sort -V | tail -n 1)
@@ -271,9 +271,9 @@ python3 create_sandbox.py --server-ip <SERVER_IP>
 #    e2b-infra：api/orchestrator/envd/client-proxy 等编排二进制、镜像配方、DB 迁移、/fc-* 资产
 #    两者都落地 /opt/e2b-infra/，下述命令均在该目录执行
 rpm -ivh KASandbox-*.aarch64.rpm        # x86_64 机器选择对应 x86_64 包
-rpm -ivh e2b-infra-*.aarch64.rpm        # Android 场景改装 e2b-infra-android-*.aarch64.rpm，见 2.4
+rpm -ivh e2b-infra-*.aarch64.rpm        # Android / StratoVirt 场景改装 e2b-infra-android-*.aarch64.rpm，见 2.4
 
-# （可选）如需使用 StratoVirt 运行 Linux 沙箱，执行部署脚本前从 openEuler 24.03-LTS-SP3 update 源安装最新 stratovirt RPM
+# （可选）如需使用 StratoVirt 运行 Linux 沙箱，需配套 e2b-infra-android 变体（见 2.4），并在执行部署脚本前从 openEuler 24.03-LTS-SP3 update 源安装最新 stratovirt RPM
 ARCH=$(uname -m)
 BASE_URL="https://dl-cdn.openeuler.openatom.cn/openEuler-24.03-LTS-SP3/update/${ARCH}/Packages"
 PKG=$(curl -fsSL "${BASE_URL}/" | grep -oE "stratovirt-[0-9][^\"']*\.${ARCH}\.rpm" | sort -V | tail -n 1)
@@ -310,9 +310,9 @@ python3 create_sandbox.py --server-ip <SERVER_IP>
 
 > **说明**：上述两条快速路径省略了大量可选项（Harbor 协议、Mooncake、cri-multiplex、e2b-webhook 等），完整步骤见对应章节。执行 `--install` 前可先运行 `./check-env.sh` 检查前置条件。
 
-### 2.4 安装 e2b-infra-android 变体（Android 沙箱场景）
+### 2.4 安装 e2b-infra-android 变体（Android 与 StratoVirt 场景）
 
-e2b-infra 源码构建会同时产出两个变体 RPM，两者包内文件结构完全一致，唯一差别是运行栈二进制是否打入了 Android/Windows 编排体系补丁：
+e2b-infra 源码构建会同时产出两个变体 RPM，两者包内文件结构完全一致，唯一差别是运行栈二进制是否打入了 Android/Windows 与 StratoVirt 编排体系补丁（当前 Android 沙箱以及使用 StratoVirt 运行 Linux 沙箱均需安装 `e2b-infra-android` 变体）：
 
 | 变体 | 说明 |
 |------|------|
@@ -457,7 +457,7 @@ cd /opt/e2b-infra
 >
 > **只装 KASandbox 会怎样**：`bin/` 里没有 `orchestrator` / `api` / `envd`，`./build.sh --install` 复制 `/usr/bin/orchestrator` 会失败，`deploy.sh` 也没有 `bin/*.Dockerfile` 可构建，集群起不来。
 >
-> Android 场景把第二个包换成 `e2b-infra-android-*.rpm`，并需要 rsync 桥接，见 [2.4](#24-安装-e2b-infra-android-变体android-沙箱场景)。
+> Android / StratoVirt 场景把第二个包换成 `e2b-infra-android-*.rpm`，并需要 rsync 桥接，见 [2.4](#24-安装-e2b-infra-android-变体android-与-stratovirt-场景)。
 
 ### 4.2 修改配置文件
 
@@ -1126,7 +1126,7 @@ kubectl get pods -n kube-system -o wide
 
 在 Master 执行 `deploy-worker.sh`。目标节点须由用户预先加入 Kubernetes 集群并处于 `Ready` 状态，具备 containerd、kubelet、crictl 和可用的 RPM 软件源；脚本负责部署已有节点上的 orchestrator 与 cri-multiplex，不负责节点入群。worker 上的 `curl`、`jq` 用于部署后健康与 CRI 校验（`verify_worker`），脚本会在安装依赖阶段通过 dnf/yum 自动安装。Master 需具备 kubectl 集群管理权限以及 root SSH 访问权限。worker 无需管理员 kubeconfig。
 
-如需在 Worker 节点使用 StratoVirt 运行 Linux 沙箱，请在执行 `deploy-worker.sh` 前于目标 Worker 上从 `https://dl-cdn.openeuler.openatom.cn/openEuler-24.03-LTS-SP3/update/$(uname -m)/Packages` 下载并安装最新 `stratovirt` RPM（命令同 2.3 步骤 1）；未安装时仅使用默认 Firecracker，不受影响。
+如需在 Worker 节点使用 StratoVirt 运行 Linux 沙箱，安装包目录（`/home/e2b`）中应使用 `e2b-infra-android` 变体 RPM，并在执行 `deploy-worker.sh` 前于目标 Worker 上从 `https://dl-cdn.openeuler.openatom.cn/openEuler-24.03-LTS-SP3/update/$(uname -m)/Packages` 下载并安装最新 `stratovirt` RPM（命令同 2.3 步骤 1）；未安装时仅使用默认 Firecracker，不受影响。
 
 部署行为通过命令行参数控制，不读取旧的部署环境变量；Master `.env` 仅提供存储、Harbor、Redis 等服务运行配置。执行 `bash ./deploy-worker.sh --help` 查看全部选项。执行前请确认以下安装包、证书和工具已就绪；脚本启动时会自动执行预检（`preflight_check`），任一缺失即报错退出：
 
