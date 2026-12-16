@@ -292,7 +292,7 @@ vi .env
 #    未指定 CNI 选项时沿用 Master .env 的 CNI 设置；需要时按 6.4 添加 --cni-subnets 参数
 ./deploy-worker.sh worker1 worker2
 
-# 5. 按 6.5 准备 Ingress Controller 后，配置 *.e2b.app 域名访问
+# 5. 按 6.5 手动安装并验证 Ingress Controller 后，配置 *.e2b.app 域名访问
 ./k8s-deploy.sh configure-domain
 
 # 6. 按 7.1 手动准备 ubuntu:22.04-custom，再上传 Harbor（详见 7.2）
@@ -532,12 +532,12 @@ K8S 模式包含 Nomad 模式的全部组件（除 Docker / Docker Compose 外�
 | 组件 | 说明 | 安装方式 |
 |------|------|----------|
 | Kubernetes | 已就绪的集群、节点 kubelet 与部署机器上的 kubectl | 用户自行安装并配置，本文不提供集群安装步骤 |
-| Nginx Ingress Controller | Ingress 路由控制器 | 内置清单 `dep/ingress-nginx.yaml`，未安装时手动 apply（见 [6.5 配置域名访问](#65-配置域名访问)） |
+| Nginx Ingress Controller | Ingress 路由控制器 | 用户手动安装并验证就绪，部署脚本不安装（见 [6.5 配置域名访问](#65-配置域名访问)） |
 | containerd | 容器运行时 | 用户在安装 Kubernetes 时自行准备并配置 |
 | nerdctl | containerd CLI | 替代 Docker 命令 |
 | helm | K8S 包管理器 | 用于卸载 e2b-api |
 
-> **注意**：Kubernetes、containerd、集群 CNI 和 kubectl 需由用户在运行 KASandbox 部署脚本前自行安装配置。Ingress Controller 可使用内置清单部署，见 [6.5 配置域名访问](#65-配置域名访问)。
+> **注意**：Kubernetes、containerd、集群 CNI 和 kubectl 需由用户在运行 KASandbox 部署脚本前自行安装配置。使用域名访问前，Ingress Controller 也需由用户手动安装并验证就绪，见 [6.5 配置域名访问](#65-配置域名访问)。
 
 #### 4.4.3 容器镜像
 
@@ -1194,48 +1194,52 @@ bash ./deploy-worker.sh --cni-subnet 10.240.4.0/22 \
 
 > **前提**：本节依赖 edge（Client Proxy）组件。若 `.env` 中 `ENABLE_EDGE=false`，`configure-domain` 会自动整体跳过，且 `*.e2b.app` 域名路由不可用（见 [4.6 组件开关（可选）](#46-组件开关可选)）。
 
-**前置步骤：部署 Nginx Ingress Controller**
+**前置步骤：用户手动安装 Nginx Ingress Controller**
 
-`*.e2b.app` 域名流量经由 Ingress 转发到 Client Proxy（edge-api:3002），因此首先需确保 Ingress Controller 已部署。确认是否已安装：
+`*.e2b.app` 域名流量经由 Ingress 转发到 Client Proxy（edge-api:3002）。Ingress Controller 由用户自行安装、升级和维护；KASandbox 部署脚本（包括 `k8s-deploy.sh create/all`）不安装该组件。
+
+请根据 Kubernetes 版本和节点架构（amd64/arm64）选择兼容版本，按 [ingress-nginx 安装文档](https://kubernetes.github.io/ingress-nginx/deploy/) 手动安装，并使用集群节点可访问的镜像源。已有 Controller 时也需确认就绪，不能仅根据 Namespace 或 Deployment 存在判断安装成功。
+
+项目中的 [dep/ingress-nginx.yaml](../../deploy/dep/ingress-nginx.yaml) 仅供手动安装参考，包含 Controller v1.15.1 和证书工具 kube-webhook-certgen v1.6.9，镜像源为 `k8s.m.daocloud.io`。该 YAML 不包含镜像文件，不是可直接离线安装的镜像包。以下以该清单的资源名称为例；使用其他安装方式时，请替换为实际名称。
+
+手动应用参考清单前：
+
+- 根据网络环境修改三处 `image:`：Controller 一处、admission-create 和 admission-patch 证书 Job 各一处；离线环境需提前将两类镜像同步到节点可访问的内网仓库，或导入到各节点实际使用的 containerd 镜像存储。
+- 镜像需包含目标节点架构。使用 `@sha256:` 时，应与目标仓库的实际 manifest digest 一致；相同 tag 不能保证 digest 相同。
+- 参考清单的 Service 类型为 `LoadBalancer`。裸金属环境若无外部 LB，可按需使用 `NodePort` 或 MetalLB，并确认后续域名访问所需的 HTTP 80 端口可达。
 
 ```bash
-# 方式一：检查命名空间
-kubectl get namespace ingress-nginx
+# 在部署目录执行；先编辑副本中的镜像地址和 Service 配置
+cp dep/ingress-nginx.yaml /tmp/ingress-nginx.yaml
+vi /tmp/ingress-nginx.yaml
+kubectl apply -f /tmp/ingress-nginx.yaml
 
-# 方式二：检查 Deployment
-kubectl get deployment -n ingress-nginx ingress-nginx-controller
+# 确认证书 Job 完成，Controller 就绪
+kubectl wait --namespace ingress-nginx \
+  --for=condition=complete \
+  job/ingress-nginx-admission-create job/ingress-nginx-admission-patch \
+  --timeout=180s
+kubectl rollout status deployment/ingress-nginx-controller \
+  --namespace ingress-nginx --timeout=180s
 
-# 方式三：检查 IngressClass
+kubectl get pods,jobs -n ingress-nginx
+kubectl get secret ingress-nginx-admission -n ingress-nginx
+kubectl get svc ingress-nginx-controller -n ingress-nginx
 kubectl get ingressclass nginx
 ```
 
-若上述命令均返回有效资源，说明已安装，可跳过部署步骤。
-
-未安装时，使用项目内置的离线清单 [dep/ingress-nginx.yaml](../../deploy/dep/ingress-nginx.yaml) 部署（v1.15.1，镜像源 `k8s.dockerproxy.net`）：
+任一就绪检查失败时，应先排查并修复，再继续域名配置：
 
 ```bash
-kubectl apply -f dep/ingress-nginx.yaml
+kubectl get events -n ingress-nginx --sort-by=.lastTimestamp
+kubectl describe pods -n ingress-nginx
+kubectl logs -n ingress-nginx job/ingress-nginx-admission-create
+kubectl logs -n ingress-nginx job/ingress-nginx-admission-patch
 ```
 
-部署后等待 Pod 就绪：
+`ImagePullBackOff` 或拉取超时应先检查镜像源、节点网络、仓库凭证和镜像架构。`secret "ingress-nginx-admission" not found` 通常是证书 Job 尚未成功的后果，需要先检查对应 Job。
 
-```bash
-kubectl wait --namespace ingress-nginx \
-  --for=condition=ready pod \
-  --selector=app.kubernetes.io/component=controller \
-  --timeout=120s
-
-# 验证
-kubectl get pods -n ingress-nginx
-kubectl get svc -n ingress-nginx ingress-nginx-controller
-```
-
-> **注意**：
-> - 该清单中 Service 类型为 `LoadBalancer`。裸金属环境若无外部 LB，可改为 `NodePort` 或配合 MetalLB 使用。
-> - 部署后需确保 Controller 暴露 80 端口（见下方方式二步骤一）。
-> - 镜像需从 `k8s.dockerproxy.net` 拉取，离线环境请预先导入镜像。
-
-**方式一：自动部署（推荐）**
+**方式一：自动配置域名访问（推荐）**
 
 ```bash
 ./k8s-deploy.sh configure-domain
@@ -1251,7 +1255,7 @@ kubectl get svc -n ingress-nginx ingress-nginx-controller
 
 > 若 `e2b` 命名空间尚未创建，第 3 步会跳过并提示；待 e2b 部署完成后重新执行 `./k8s-deploy.sh configure-domain` 补建即可。
 
-**方式二：手动部署（分三步）**
+**方式二：手动配置域名访问（分三步）**
 
 **步骤一：Ingress Controller 监听 80 端口**
 
@@ -2903,7 +2907,7 @@ deploy/
 ├── common.sh                 # 公共函数（日志输出等）
 ├── dep/                      # 部署依赖资源
 │   ├── harbor.cnf            # Harbor SSL 证书配置模板
-│   ├── ingress-nginx.yaml    # Nginx Ingress Controller 离线部署清单
+│   ├── ingress-nginx.yaml    # Ingress Controller 手动安装参考清单
 │   ├── wildcard-ingress.yaml # K8S Ingress 规则（*.e2b.app 域名）
 │   └── openclaw.yaml         # OpenClaw 配置
 └── nomad/                    # Nomad 任务定义
@@ -2943,7 +2947,7 @@ deploy/
 ├── orchestrator-run.sh       # Orchestrator wrapper（安装后复制到 bin/）
 ├── harbor.cnf                # Harbor SSL 证书配置模板（dep/ 副本）
 ├── openclaw.yaml             # OpenClaw 配置（dep/ 副本）
-├── ingress-nginx.yaml        # Ingress Controller 清单（dep/ 副本）
+├── ingress-nginx.yaml        # Ingress Controller 手动安装参考清单（dep/ 副本）
 ├── wildcard-ingress.yaml     # Ingress 规则（dep/ 副本）
 ├── README.md / DEPLOY_DESIGN.md
 ├── bin/                      # 二进制与 Dockerfile（根 build.sh 打包）
