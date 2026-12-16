@@ -330,7 +330,7 @@ func (s *Service) create(w http.ResponseWriter, r *http.Request, sbx *sandbox.Sa
 		if epochAdvanced {
 			s.store.InvalidateRootfs(sandboxID)
 		}
-		s.failCreate(ctx, entry, memMode, epochAdvanced)
+		s.failCreate(ctx, entry, memMode, epochAdvanced, nil)
 		return writeError(w, http.StatusInternalServerError, "internal", fmt.Sprintf("failed to snapshot sandbox: %s", err))
 	}
 
@@ -338,13 +338,13 @@ func (s *Service) create(w http.ResponseWriter, r *http.Request, sbx *sandbox.Sa
 	rootfsView, err := s.store.AppendLayer(sandboxID, baseHeader, layerID, sealed, entry.RootfsHeaderPath())
 	timings.Mark("append_layer", appendStart)
 	if err != nil {
-		s.failCreate(ctx, entry, memMode, epochAdvanced)
+		s.failCreate(ctx, entry, memMode, epochAdvanced, nil)
 		return writeError(w, http.StatusInternalServerError, "internal", fmt.Sprintf("failed to record rootfs layer: %s", err))
 	}
 
 	commitStart := time.Now()
 	if err := s.store.Commit(entry, memMode, rootfsView); err != nil {
-		s.failCreate(ctx, entry, memMode, epochAdvanced)
+		s.failCreate(ctx, entry, memMode, epochAdvanced, rootfsView)
 		return writeError(w, http.StatusInternalServerError, "internal", fmt.Sprintf("failed to record checkpoint: %s", err))
 	}
 	timings.Mark("commit", commitStart)
@@ -374,9 +374,9 @@ func (s *Service) create(w http.ResponseWriter, r *http.Request, sbx *sandbox.Sa
 // sound. If even that fails, the chain is marked broken — the next
 // checkpoint captures full memory as a new root, and restores are refused
 // until it does, because an incomplete revert would be silent corruption.
-func (s *Service) failCreate(ctx context.Context, entry *Entry, memMode string, epochAdvanced bool) {
+func (s *Service) failCreate(ctx context.Context, entry *Entry, memMode string, epochAdvanced bool, rootfsView *RootfsView) {
 	if epochAdvanced {
-		if err := s.store.CommitHidden(entry, memMode); err != nil {
+		if err := s.store.CommitHidden(entry, memMode, rootfsView); err != nil {
 			s.store.InvalidateBase(entry.SandboxID)
 
 			logger.L().Error(ctx, "failed to keep the advanced epoch; chain broken until a full checkpoint",

@@ -21,21 +21,30 @@ func TestCheckpointRootfsHeaderRoundTripAndBranch(t *testing.T) {
 			dir := t.TempDir()
 			store, err := NewStore(dir)
 			require.NoError(t, err)
+			layersDir, err := store.LayersDir("lifecycle")
+			require.NoError(t, err)
 			baseID, firstID, secondID := uuid.New(), uuid.New(), uuid.New()
 			meta := header.NewTemplateMetadata(baseID, uint64(bs), uint64(3*bs))
 			meta.Version = version
 			base, err := header.NewHeader(meta, nil)
 			require.NoError(t, err)
 			base.Builds = map[uuid.UUID]header.BuildData{baseID: {Size: 3 * bs, Checksum: [32]byte{1}}}
+			// Layers live at the convention path the store reconstructs
+			// (s.root/<sandbox>/layers/layer-<id>), so the rebuilt ancestor
+			// chain resolves them the same way a live sandbox would.
 			makeLayer := func(id uuid.UUID, offset int64) *rootfs.SealedLayer {
-				path := filepath.Join(dir, id.String())
+				path := filepath.Join(layersDir, "layer-"+id.String())
 				require.NoError(t, os.WriteFile(path, make([]byte, 3*bs), 0600))
 				return &rootfs.SealedLayer{Path: path, DirtyOffsets: []int64{offset}, Size: 3 * bs, BlockSize: bs}
 			}
-			headerPath := filepath.Join(dir, "first.header")
-			view, err := store.AppendLayer("lifecycle", base, firstID, makeLayer(firstID, bs), headerPath)
+
+			// First checkpoint: committed, so the ancestor chain that
+			// DiskViewForEntry walks is complete.
+			firstEntry, err := store.Prepare("lifecycle", "", "")
 			require.NoError(t, err)
-			raw, err := os.ReadFile(headerPath)
+			view, err := store.AppendLayer("lifecycle", base, firstID, makeLayer(firstID, bs), firstEntry.RootfsHeaderPath())
+			require.NoError(t, err)
+			raw, err := os.ReadFile(firstEntry.RootfsHeaderPath())
 			require.NoError(t, err)
 			decoded, err := header.DeserializeBytes(raw)
 			require.NoError(t, err)
@@ -44,18 +53,29 @@ func TestCheckpointRootfsHeaderRoundTripAndBranch(t *testing.T) {
 			if version >= 4 {
 				require.Equal(t, base.Builds[baseID].Checksum, decoded.Builds[baseID].Checksum)
 			}
-			e := &Entry{SandboxID: "lifecycle", Rootfs: view}
-			_, err = store.AppendLayer("lifecycle", base, secondID, makeLayer(secondID, 0), filepath.Join(dir, "second.header"))
+			writeTempArtifacts(t, firstEntry)
+			require.NoError(t, store.Commit(firstEntry, MemModeIncremental, view))
+
+			// Advance the live stack, then reset it to the first checkpoint
+			// (the restore step) and grow a branch from there.
+			_, err = store.AppendLayer("lifecycle", base, secondID, makeLayer(secondID, 0), filepath.Join(layersDir, "second.header"))
 			require.NoError(t, err)
-			require.NoError(t, store.SetRootfsToEntry(e))
+			require.NoError(t, store.SetRootfsToEntry(firstEntry))
 			branchID := uuid.New()
-			branch, err := store.AppendLayer("lifecycle", base, branchID, makeLayer(branchID, 2*bs), filepath.Join(dir, "branch.header"))
+			branch, err := store.AppendLayer("lifecycle", base, branchID, makeLayer(branchID, 2*bs), filepath.Join(layersDir, "branch.header"))
 			require.NoError(t, err)
-			require.Len(t, branch.Layers, 2)
-			require.Equal(t, firstID.String(), branch.Layers[0].BuildID)
-			require.Equal(t, branchID.String(), branch.Layers[1].BuildID)
-			layers, err := store.DiskViewForEntry(&Entry{Rootfs: branch})
+			// The view records only the branch's own layer; the full stack is
+			// rebuilt from the ancestor chain.
+			require.Equal(t, branchID.String(), branch.LayerID)
+
+			branchEntry, err := store.Prepare("lifecycle", "", firstEntry.ID)
 			require.NoError(t, err)
+			writeTempArtifacts(t, branchEntry)
+			require.NoError(t, store.Commit(branchEntry, MemModeIncremental, branch))
+
+			layers, err := store.DiskViewForEntry(branchEntry)
+			require.NoError(t, err)
+			require.Len(t, layers, 2)
 			require.Equal(t, []int64{bs}, layers[0].DirtyOffsets)
 			require.Equal(t, []int64{2 * bs}, layers[1].DirtyOffsets)
 		})
