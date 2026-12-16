@@ -22,7 +22,9 @@ const (
 	// standard kernel mount point for cgroups v2
 	cgroupV2MountPoint = "/sys/fs/cgroup"
 
-	// RootCgroupPath is the base path for all E2B sandbox cgroups
+	// RootCgroupPath is the default base path for all E2B sandbox cgroups on a
+	// bare-metal orchestrator. Inside a container the root is the container
+	// cgroup instead (see DelegateContainerRoot).
 	RootCgroupPath = cgroupV2MountPoint + "/e2b"
 
 	// NoCgroupFD is a sentinel value indicating that no cgroup file descriptor
@@ -349,9 +351,13 @@ type Manager interface {
 	Destroy(ctx context.Context, cgroupName string) error
 }
 
-type managerImpl struct{}
+type managerImpl struct {
+	// root is the cgroup that holds the sbx-* sandbox cgroups: /sys/fs/cgroup/e2b
+	// on a bare-metal orchestrator, <container root>/e2b inside a container.
+	root string
+}
 
-// NewManager creates a new cgroup manager.
+// NewManager creates a new cgroup manager rooted at the default bare-metal path.
 // On legacy cgroup v1 hosts (no unified cgroup.controllers), returns a noop
 // manager so the orchestrator can still start — same tolerance as the
 // 2026.09 / KASandbox openEuler patch (resource accounting disabled).
@@ -360,7 +366,13 @@ func NewManager() (Manager, error) {
 		return NewNoopManager(), nil
 	}
 
-	return &managerImpl{}, nil
+	return NewManagerAt(RootCgroupPath), nil
+}
+
+// NewManagerAt creates a manager rooted at an explicit cgroup path (for example
+// the e2b cgroup created inside the container by DelegateContainerRoot).
+func NewManagerAt(root string) Manager {
+	return &managerImpl{root: root}
 }
 
 func isCgroupV2() bool {
@@ -368,22 +380,37 @@ func isCgroupV2() bool {
 	return err == nil
 }
 
-func (m *managerImpl) Initialize(ctx context.Context) error {
-	if !isCgroupV2() {
-		logger.L().Info(ctx, "cgroup v1 detected, skipping initialization")
-		return nil
+// requireCgroupV2At fails when mount is not a cgroup v2 hierarchy. The
+// sandbox accounting below uses v2-only files and CLONE_INTO_CGROUP, so a v1
+// node must fail at startup instead of returning success and failing every
+// sandbox creation later.
+func requireCgroupV2At(mount string) error {
+	if _, err := os.Stat(filepath.Join(mount, "cgroup.controllers")); err != nil {
+		return &UnsupportedError{
+			Reason: "cgroup v2 is not mounted at " + mount + " (cgroup v1 is not supported by this build)",
+			Detail: err.Error(),
+		}
 	}
 
-	if err := os.MkdirAll(RootCgroupPath, 0o755); err != nil {
+	return nil
+}
+
+func (m *managerImpl) Initialize(ctx context.Context) error {
+	if err := requireCgroupV2At(cgroupV2MountPoint); err != nil {
+		return err
+	}
+
+	root := m.rootPath()
+	if err := os.MkdirAll(root, 0o755); err != nil {
 		return fmt.Errorf("failed to create root cgroup directory: %w", err)
 	}
 
-	controllersPath := filepath.Join(RootCgroupPath, "cgroup.subtree_control")
+	controllersPath := filepath.Join(root, "cgroup.subtree_control")
 	if err := os.WriteFile(controllersPath, []byte("+cpu +memory"), 0o644); err != nil {
 		return fmt.Errorf("failed to enable controllers: %w", err)
 	}
 
-	logger.L().Info(ctx, "initialized root cgroup", zap.String("path", RootCgroupPath))
+	logger.L().Info(ctx, "initialized root cgroup", zap.String("path", root))
 
 	return nil
 }
@@ -557,7 +584,17 @@ func (m *managerImpl) readAndResetMemoryPeak(ctx context.Context, memoryPeakFile
 
 // cgroupPath returns the filesystem path for a sandbox's cgroup
 func (m *managerImpl) cgroupPath(cgroupName string) string {
-	return filepath.Join(RootCgroupPath, cgroupName)
+	return filepath.Join(m.rootPath(), cgroupName)
+}
+
+// rootPath returns the configured cgroup root, falling back to the bare-metal
+// default for zero-value managers.
+func (m *managerImpl) rootPath() string {
+	if m.root == "" {
+		return RootCgroupPath
+	}
+
+	return m.root
 }
 
 func IsSandboxCgroupName(name string) bool {

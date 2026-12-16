@@ -666,17 +666,36 @@ func run(config cfg.Config, opts Options) (success bool) {
 
 	hostStatsDelivery := clickhousehoststats.NewMultiDelivery(hostStatsTargets...)
 
-	// cgroup manager for resource accounting
-	cgroupManager, err := cgroup.NewManager()
-	if err != nil {
-		logger.L().Fatal(ctx, "failed to initialize cgroup manager", zap.Error(err))
-	}
+	// cgroup accounting is an opt-in startup feature (default off). A systemd
+	// orchestrator uses the node-global sandbox root; inside the agentpod
+	// container the container root has to be delegated first (kasandbox-init),
+	// otherwise cgroup v2 refuses to enable controllers below it.
+	var cgroupManager cgroup.Manager
+	cgroupRoot := cgroup.RootCgroupPath
+	if cgroupEnabled() {
+		// A systemd orchestrator keeps the native node-global sandbox root
+		// (/sys/fs/cgroup/e2b). Inside the agentpod container that root carries
+		// the container's own PID 1, so it has to be delegated first: cgroup v2
+		// refuses to enable controllers below a cgroup that still has processes.
+		if cgroup.IsContainerMode() {
+			delegatedRoot, delegateErr := cgroup.DelegateContainerRoot(ctx)
+			if delegateErr != nil {
+				logger.L().Fatal(ctx, "failed to delegate container cgroup", zap.Error(delegateErr))
+			}
 
-	if err := cgroupManager.Initialize(ctx); err != nil {
-		logger.L().Fatal(ctx, "failed to initialize root cgroup", zap.Error(err))
-	}
+			cgroupRoot = delegatedRoot
+		}
 
-	logger.L().Info(ctx, "cgroup accounting enabled", zap.String("root", cgroup.RootCgroupPath))
+		cgroupManager = cgroup.NewManagerAt(cgroupRoot)
+		if err := cgroupManager.Initialize(ctx); err != nil {
+			logger.L().Fatal(ctx, "failed to initialize root cgroup", zap.Error(err))
+		}
+
+		logger.L().Info(ctx, "cgroup accounting enabled", zap.String("root", cgroupRoot))
+	} else {
+		cgroupManager = cgroup.NewNoopManager()
+		logger.L().Info(ctx, "cgroup accounting disabled", zap.String("reason", "CGROUP_ENABLED=false"))
+	}
 
 	// Redis sandbox events delivery target
 	if redisClient != nil {
@@ -787,6 +806,7 @@ func run(config cfg.Config, opts Options) (success bool) {
 			NetworkConfig: config.NetworkConfig,
 			EgressProxy:   egressSetup.Proxy,
 			CgroupManager: cgroupManager,
+			CgroupRoot:    cgroupRoot,
 			StorageConfig: config.StorageConfig,
 		})
 		reclaimClean = !summary.HasFailures()
@@ -1334,4 +1354,11 @@ func recoverLinkedObjects(ctx context.Context, template storage.Spec) {
 	case writtenBack > 0:
 		logger.L().Info(ctx, "linked memfile objects checked after a stop", fields...)
 	}
+}
+
+// cgroupEnabled reports whether sandbox cgroup accounting is enabled. It is a
+// startup feature (CGROUP_ENABLED) and defaults to false: inside a container
+// the cgroup root cannot be delegated implicitly.
+func cgroupEnabled() bool {
+	return env.GetEnv("CGROUP_ENABLED", "false") == "true"
 }
