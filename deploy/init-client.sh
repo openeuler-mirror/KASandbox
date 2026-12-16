@@ -140,6 +140,23 @@ else
 fi
 ls -lh $kernels_dir
 
+# StratoVirt Linux 沙箱使用 virt 机型和 PCI 设备，需要带 PCI/PL011 的内核（构建方式见 stratovirt/resources）。
+# 它与上面 Firecracker 使用的原版 microvm 内核同名同版本，但放在独立目录，互不影响。
+stratovirt_kernels_dir="/stratovirt-kernels"
+if [ -f ./bin/vmlinux-stratovirt.bin ]; then
+    mkdir -p ${stratovirt_kernels_dir}/vmlinux-6.1.158/
+    # 幂等拷贝：内容一致则跳过
+    if [ -f "${stratovirt_kernels_dir}/vmlinux-6.1.158/vmlinux.bin" ] && cmp -s ./bin/vmlinux-stratovirt.bin "${stratovirt_kernels_dir}/vmlinux-6.1.158/vmlinux.bin"; then
+        echo "StratoVirt vmlinux.bin 已存在且内容一致，跳过拷贝"
+    else
+        cp ./bin/vmlinux-stratovirt.bin "${stratovirt_kernels_dir}/vmlinux-6.1.158/vmlinux.bin"
+        chmod -R 755 $stratovirt_kernels_dir
+    fi
+    ls -lh $stratovirt_kernels_dir
+else
+    echo "未找到 ./bin/vmlinux-stratovirt.bin，跳过 StratoVirt Linux 内核安装"
+fi
+
 # Download FC versions
 fc_versions_dir="/fc-versions"
 mkdir -p $fc_versions_dir
@@ -155,6 +172,24 @@ else
     chmod -R 755 $fc_versions_dir/v${FIRECRACKER_VERSION}
 fi
 ls -lh $fc_versions_dir
+
+# Install StratoVirt versions (align with /fc-versions layout)
+STRATOVIRT_VERSION=1.13.1
+stratovirt_versions_dir="/stratovirt-versions"
+if [ -f /usr/bin/stratovirt ]; then
+    mkdir -p "${stratovirt_versions_dir}/v${STRATOVIRT_VERSION}"
+    # 幂等拷贝：内容一致则跳过
+    if [ -f "${stratovirt_versions_dir}/v${STRATOVIRT_VERSION}/stratovirt" ] && cmp -s /usr/bin/stratovirt "${stratovirt_versions_dir}/v${STRATOVIRT_VERSION}/stratovirt"; then
+        echo "stratovirt 已存在且内容一致，跳过拷贝"
+    else
+        cp /usr/bin/stratovirt "${stratovirt_versions_dir}/v${STRATOVIRT_VERSION}/stratovirt"
+        chmod +x "${stratovirt_versions_dir}/v${STRATOVIRT_VERSION}/stratovirt"
+        chmod -R 755 "${stratovirt_versions_dir}/v${STRATOVIRT_VERSION}"
+    fi
+    ls -lh "$stratovirt_versions_dir"
+else
+    echo "未找到 /usr/bin/stratovirt，跳过 StratoVirt 二进制安装"
+fi
 
 # Set up huge pages
 # We are not enabling Transparent Huge Pages for now, as they are not swappable and may result in slowdowns + we are not using swap right now.
