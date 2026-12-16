@@ -7,6 +7,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"go.uber.org/zap"
+
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/template"
 )
 
 const (
@@ -136,4 +140,30 @@ func isSnapshotFile(name string) bool {
 	}
 	// Archive entries become paths below the restore directory.
 	return strings.HasPrefix(name, gpuImagesFilePrefix) && filepath.Base(name) == name
+}
+
+func restoreSnapshotFiles(file template.File, dir string) error {
+	if prepared, ok := file.(*template.PreparedFile); ok {
+		err := prepared.LinkPreparedDir(dir, unpackSnapshot)
+		if err == nil {
+			return nil
+		}
+		// The cache is only an optimization; fall back to a private unpack.
+		zap.L().Warn("prepared snapshot unavailable, unpacking snapshot archive", zap.String("dir", dir), zap.Error(err))
+		if err := removeSnapshotFiles(dir); err != nil {
+			return fmt.Errorf("clean partial prepared snapshot: %w", err)
+		}
+	}
+
+	return unpackSnapshot(file.Path(), dir)
+}
+
+func removeSnapshotFiles(dir string) error {
+	for _, name := range snapshotFiles(dir) {
+		if err := os.Remove(filepath.Join(dir, name)); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+
+	return nil
 }

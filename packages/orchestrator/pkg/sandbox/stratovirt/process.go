@@ -17,6 +17,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapio"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/cfg"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/network"
@@ -241,12 +242,8 @@ func (p *Process) Resume(
 ) error {
 	ctx, span := tracer.Start(ctx, "resume-stratovirt")
 	defer span.End()
+	traceID := span.SpanContext().TraceID().String()
 
-	if err := p.prepareDiskLinks(); err != nil {
-		return err
-	}
-
-	phaseStart := time.Now()
 	restoreDir := p.files.SandboxRestoreDir(p.config.StorageConfig)
 	if err := os.MkdirAll(restoreDir, 0o755); err != nil {
 		return fmt.Errorf("create restore dir: %w", err)
@@ -254,22 +251,44 @@ func (p *Process) Resume(
 	cleanup := func() { _ = os.RemoveAll(restoreDir) }
 	defer cleanup()
 
-	if err := unpackSnapshot(snapfile.Path(), restoreDir); err != nil {
-		return fmt.Errorf("unpack stratovirt snapshot: %w", err)
-	}
-	telemetry.ReportEvent(ctx, "unpacked stratovirt snapshot")
-	zap.L().Sugar().Infof("[ResumeSandbox] unpack snapshot cost: %.3f ms, traceID=%s", time.Since(phaseStart).Seconds()*1000)
+	prepStart := time.Now()
+	eg, egCtx := errgroup.WithContext(ctx)
+	eg.Go(func() error {
+		t0 := time.Now()
+		if err := p.prepareDiskLinks(); err != nil {
+			return err
+		}
+		telemetry.ReportEvent(egCtx, "symlinked rootfs")
+		zap.L().Sugar().Debugf("[ResumeSandbox] get rootfs path cost: %.3f ms, traceID=%s", time.Since(t0).Seconds()*1000, traceID)
 
-	phaseStart = time.Now()
-	telemetry.ReportEvent(ctx, "symlinked rootfs")
-	zap.L().Sugar().Infof("[ResumeSandbox] get rootfs path cost: %.3f ms, traceID=%s", time.Since(phaseStart).Seconds()*1000)
+		return nil
+	})
+	eg.Go(func() error {
+		t0 := time.Now()
+		if err := restoreSnapshotFiles(snapfile, restoreDir); err != nil {
+			return fmt.Errorf("unpack stratovirt snapshot: %w", err)
+		}
+		telemetry.ReportEvent(egCtx, "unpacked stratovirt snapshot")
+		zap.L().Sugar().Debugf("[ResumeSandbox] unpack snapshot cost: %.3f ms, traceID=%s", time.Since(t0).Seconds()*1000, traceID)
 
-	phaseStart = time.Now()
-	if err := socket.Wait(ctx, uffdSocketPath); err != nil {
-		return fmt.Errorf("error waiting for uffd socket: %w", err)
+		return nil
+	})
+	eg.Go(func() error {
+		t0 := time.Now()
+		if err := socket.Wait(egCtx, uffdSocketPath); err != nil {
+			return fmt.Errorf("error waiting for uffd socket: %w", err)
+		}
+		telemetry.ReportEvent(egCtx, "uffd socket ready")
+		zap.L().Sugar().Debugf("[ResumeSandbox] get uffd sock path cost: %.3f ms, traceID=%s", time.Since(t0).Seconds()*1000, traceID)
+
+		return nil
+	})
+	if err := eg.Wait(); err != nil {
+		return err
 	}
-	telemetry.ReportEvent(ctx, "uffd socket ready")
-	zap.L().Sugar().Infof("[ResumeSandbox] get uffd sock path cost: %.3f ms, traceID=%s", time.Since(phaseStart).Seconds()*1000)
+	zap.L().Sugar().Debugf("[ResumeSandbox] sv restore prep total cost: %.3f ms, traceID=%s", time.Since(prepStart).Seconds()*1000, traceID)
+
+	var phaseStart time.Time
 
 	incomingURI := fmt.Sprintf("file:%s,memory=external,mapped=false,uffd_sock=%s", restoreDir, uffdSocketPath)
 
@@ -300,7 +319,7 @@ func (p *Process) Resume(
 		return fmt.Errorf("error starting stratovirt: %w", err)
 	}
 	telemetry.ReportEvent(ctx, "configured stratovirt")
-	zap.L().Sugar().Infof("[ResumeSandbox] start sv cost: %.3f ms, traceID=%s", time.Since(phaseStart).Seconds()*1000)
+	zap.L().Sugar().Debugf("[ResumeSandbox] start sv cost: %.3f ms, traceID=%s", time.Since(phaseStart).Seconds()*1000, traceID)
 
 	phaseStart = time.Now()
 	select {
@@ -310,21 +329,21 @@ func (p *Process) Resume(
 	case <-uffdReady:
 	}
 	telemetry.ReportEvent(ctx, "uffd ready")
-	zap.L().Sugar().Infof("[ResumeSandbox] sv wait uffd-ready cost: %.3f ms, traceID=%s", time.Since(phaseStart).Seconds()*1000)
+	zap.L().Sugar().Debugf("[ResumeSandbox] sv wait uffd-ready cost: %.3f ms, traceID=%s", time.Since(phaseStart).Seconds()*1000, traceID)
 
 	phaseStart = time.Now()
 	if err := p.setMmdsConfig(ctx); err != nil {
 		_ = p.Stop(ctx)
 		return fmt.Errorf("set mmds config: %w", err)
 	}
-	zap.L().Sugar().Infof("[ResumeSandbox] sv set mmds-config cost: %.3f ms, traceID=%s", time.Since(phaseStart).Seconds()*1000)
+	zap.L().Sugar().Debugf("[ResumeSandbox] sv set mmds-config cost: %.3f ms, traceID=%s", time.Since(phaseStart).Seconds()*1000, traceID)
 
 	phaseStart = time.Now()
 	if err := p.setMmds(ctx, metadata.LoggerMetadata(), accessToken); err != nil {
 		_ = p.Stop(ctx)
 		return fmt.Errorf("set mmds: %w", err)
 	}
-	zap.L().Sugar().Infof("[ResumeSandbox] sv set mmds-data cost: %.3f ms, traceID=%s", time.Since(phaseStart).Seconds()*1000)
+	zap.L().Sugar().Debugf("[ResumeSandbox] sv set mmds-data cost: %.3f ms, traceID=%s", time.Since(phaseStart).Seconds()*1000, traceID)
 
 	telemetry.ReportEvent(ctx, "resumed stratovirt")
 	return nil
@@ -376,6 +395,7 @@ func (p *Process) startProcess(
 				if status, ok := exitErr.Sys().(syscall.WaitStatus); ok && status.Signaled() &&
 					(status.Signal() == syscall.SIGKILL || status.Signal() == syscall.SIGTERM) {
 					p.exitOnce.SetError(nil)
+					cancelStart(fmt.Errorf("stratovirt process was killed: %w", waitErr))
 					return
 				}
 			}
@@ -388,6 +408,7 @@ func (p *Process) startProcess(
 		}
 
 		p.exitOnce.SetError(nil)
+		cancelStart(errors.New("stratovirt process exited"))
 	}()
 
 	err = socket.Wait(startCtx, p.qmpSocket)
@@ -395,7 +416,7 @@ func (p *Process) startProcess(
 		return fmt.Errorf("error waiting for stratovirt QMP socket: %w", err)
 	}
 
-	err = p.qmpClient.connect(ctx)
+	err = p.qmpClient.connect(startCtx)
 	if err != nil {
 		return fmt.Errorf("error connecting to QMP: %w", err)
 	}

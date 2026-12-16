@@ -107,7 +107,7 @@ func (t *storageTemplate) Fetch(ctx context.Context, buildStore *build.DiffStore
 
 	wg.Go(func() error {
 		if t.localSnapfile != nil {
-			if err := t.snapfile.SetValue(t.localSnapfile); err != nil {
+			if err := t.setSnapfile(t.localSnapfile); err != nil {
 				return fmt.Errorf("failed to set local snapfile: %w", err)
 			}
 
@@ -130,7 +130,7 @@ func (t *storageTemplate) Fetch(ctx context.Context, buildStore *build.DiffStore
 			return nil
 		}
 
-		if err := t.snapfile.SetValue(snapfile); err != nil {
+		if err := t.setSnapfile(snapfile); err != nil {
 			return fmt.Errorf("failed to set snapfile: %w", err)
 		}
 
@@ -408,4 +408,9 @@ func (t *storageTemplate) UpdateMetadata(meta metadata.Template) error {
 	t.prefetchOverlay.Store(nil)
 
 	return nil
+}
+
+func (t *storageTemplate) setSnapfile(file File) error {
+	// Expansion is lazy: only StratoVirt restores request a prepared directory.
+	return t.snapfile.SetValue(&PreparedFile{File: file})
 }
