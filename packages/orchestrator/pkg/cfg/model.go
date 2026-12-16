@@ -69,7 +69,13 @@ func makePathsAbsolute(c *BuilderConfig) error {
 	} {
 		dir := *item
 
-		if dir == "" {
+		if item == &c.FirecrackerNetnsExecHelper {
+			dir = strings.TrimSpace(dir)
+			*item = dir
+			if dir == "" || dir == "disabled" || dir == "ip-netns-exec" {
+				continue
+			}
+		} else if dir == "" {
 			continue
 		}
 

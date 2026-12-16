@@ -71,6 +71,24 @@ func TestParse(t *testing.T) {
 		require.NoError(t, err)
 		assert.True(t, config.DisableStartupReclaim)
 	})
+
+	t.Run("netns helper opt-out values are preserved", func(t *testing.T) {
+		for _, tc := range []struct {
+			raw  string
+			want string
+		}{
+			{raw: "disabled", want: "disabled"},
+			{raw: " disabled ", want: "disabled"},
+			{raw: "ip-netns-exec", want: "ip-netns-exec"},
+			{raw: "\tip-netns-exec ", want: "ip-netns-exec"},
+		} {
+			t.Setenv("E2B_FC_NETNS_EXEC_HELPER", tc.raw)
+
+			config, err := Parse()
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, config.FirecrackerNetnsExecHelper)
+		}
+	})
 }
 
 func TestAdditionalClickhouseEndpoints(t *testing.T) {
