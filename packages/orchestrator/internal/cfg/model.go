@@ -28,6 +28,7 @@ type BuilderConfig struct {
 	FirmwarePackagesRoot       string        `env:"FIRMWARE_PACKAGES_ROOT" envDefault:"/firmware"`
 	CvdHostPackagesRoot        string        `env:"CVD_HOST_PACKAGES_ROOT" envDefault:"/cvd-host-packages"`
 	DefaultCacheDir            string        `env:"DEFAULT_CACHE_DIR,expand" envDefault:"${ORCHESTRATOR_BASE_PATH}/build"`
+	AndroidBootTimeout         time.Duration `env:"ANDROID_BOOT_TIMEOUT"        envDefault:"300s"`
 	AndroidFinalSnapshotWait   time.Duration `env:"ANDROID_FINAL_SNAPSHOT_WAIT" envDefault:"60s"`
 	AndroidBuildBalloonEnabled bool          `env:"ANDROID_TEMPLATE_BUILD_BALLOON_ENABLED" envDefault:"false"`
 	ReadyCheckTimeout          time.Duration `env:"READY_CHECK_TIMEOUT"      envDefault:"30s"`
@@ -108,6 +109,9 @@ type Config struct {
 }
 
 func (c *BuilderConfig) validateDurations() error {
+	if c.AndroidBootTimeout <= 0 {
+		return fmt.Errorf("ANDROID_BOOT_TIMEOUT must be greater than zero, got %s", c.AndroidBootTimeout)
+	}
 	if c.AndroidFinalSnapshotWait < 0 {
 		return fmt.Errorf("ANDROID_FINAL_SNAPSHOT_WAIT must not be negative")
 	}

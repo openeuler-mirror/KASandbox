@@ -3,6 +3,7 @@ package builderrors
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	"github.com/e2b-dev/infra/packages/orchestrator/internal/template/build/phases"
 	template_manager "github.com/e2b-dev/infra/packages/shared/pkg/grpc/template-manager"
@@ -41,9 +42,13 @@ func WrapContextAsUserError(err error) error {
 		return phases.NewPhaseBuildError(phases.PhaseMeta{}, ErrCanceled)
 	}
 
-	// If it's a timeout context, wrap it as a user error
+	// If it's a timeout context, wrap it as a user error while preserving
+	// which build stage timed out so failures are actionable.
 	if errors.Is(err, context.DeadlineExceeded) {
-		return phases.NewPhaseBuildError(phases.PhaseMeta{}, ErrTimeout)
+		if err == context.DeadlineExceeded {
+			return phases.NewPhaseBuildError(phases.PhaseMeta{}, ErrTimeout)
+		}
+		return phases.NewPhaseBuildError(phases.PhaseMeta{}, fmt.Errorf("%w: %w", ErrTimeout, err))
 	}
 
 	return err
