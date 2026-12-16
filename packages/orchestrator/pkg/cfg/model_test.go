@@ -4,6 +4,8 @@
 package cfg
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -11,6 +13,25 @@ import (
 )
 
 func TestParse(t *testing.T) {
+	t.Run("stratovirt kernels dir is separate from firecracker kernels", func(t *testing.T) {
+		config, err := Parse()
+		require.NoError(t, err)
+
+		assert.Equal(t, "/fc-kernels", config.HostKernelsDir)
+		assert.Equal(t, "/stratovirt-kernels", config.StratoVirtKernelsDir)
+	})
+
+	t.Run("stratovirt kernels dir override is made absolute", func(t *testing.T) {
+		t.Setenv("STRATOVIRT_KERNELS_DIR", filepath.Join("rel", "stratovirt-kernels"))
+
+		config, err := Parse()
+		require.NoError(t, err)
+
+		wd, err := os.Getwd()
+		require.NoError(t, err)
+		assert.Equal(t, filepath.Join(wd, "rel", "stratovirt-kernels"), config.StratoVirtKernelsDir)
+	})
+
 	t.Run("embedded structs get defaults", func(t *testing.T) {
 		config, err := Parse()
 		require.NoError(t, err)

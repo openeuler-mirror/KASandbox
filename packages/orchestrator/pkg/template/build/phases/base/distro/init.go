@@ -21,9 +21,9 @@ const (
 // reference the selector's profile variables (e.g. $E2B_TIMESYNC_UNIT), defined
 // in the same case arm before the function is called.
 var initSetup = map[InitSystem]string{
-	InitSystemd: `echo "Don't wait for ttyS0 (serial console kernel logs)"
-# This is required when the Firecracker kernel args has specified console=ttyS0
-systemctl mask serial-getty@ttyS0.service
+	InitSystemd: `echo "Don't wait for ttyS0 or ttyAMA0 (serial console kernel logs)"
+# This is required when the kernel args specify console=ttyS0 (Firecracker) or console=ttyAMA0 (StratoVirt virt).
+systemctl mask serial-getty@ttyS0.service serial-getty@ttyAMA0.service
 
 echo "Disable network online wait"
 systemctl mask systemd-networkd-wait-online.service

@@ -29,7 +29,27 @@ import (
 const (
 	jsSDKPrefix     = "e2b-js-sdk/"
 	pythonSDKPrefix = "e2b-python-sdk/"
+
+	templateVMMTypeHeader = "X-E2B-VMM-Type"
 )
+
+func resolveTemplateBuildVMMType(headerValue, defaultVMM string, fromTemplate bool) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(headerValue)) {
+	case "":
+		if fromTemplate {
+			// Derived templates inherit the source template's VMM unless explicitly requested.
+			return "", nil
+		}
+
+		return defaultVMM, nil
+	case "stratovirt", "sv":
+		return "stratovirt", nil
+	case "firecracker", "fc":
+		return "firecracker", nil
+	default:
+		return "", fmt.Errorf("invalid %s header %q (must be firecracker/fc or stratovirt/sv)", templateVMMTypeHeader, headerValue)
+	}
+}
 
 type dockerfileStore struct {
 	FromImage    *string             `json:"from_image"`
@@ -151,6 +171,14 @@ func (a *APIStore) PostV2TemplatesTemplateIDBuildsBuildID(c *gin.Context, templa
 		return
 	}
 
+	vmmType, err := resolveTemplateBuildVMMType(c.GetHeader(templateVMMTypeHeader), a.config.DefaultVMMType, body.FromTemplate != nil)
+	if err != nil {
+		a.sendAPIStoreError(c, http.StatusBadRequest, err.Error())
+		telemetry.ReportErrorByCode(ctx, http.StatusBadRequest, "error when parsing vmm type header", err, telemetry.WithTemplateID(templateID))
+
+		return
+	}
+
 	builderNode, err := a.templateManager.GetAvailableBuildClient(ctx, clusterID)
 	if err != nil {
 		a.sendAPIStoreError(c, http.StatusServiceUnavailable, "Error when getting available build client")
@@ -202,6 +230,7 @@ func (a *APIStore) PostV2TemplatesTemplateIDBuildsBuildID(c *gin.Context, templa
 		clusterID,
 		builderNode.NodeID,
 		version,
+		vmmType,
 	)
 
 	a.posthog.CreateAnalyticsTeamEvent(ctx, team.ID.String(), "built environment", posthog.NewProperties().

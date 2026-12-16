@@ -37,8 +37,12 @@ spec:
           mountPath: /fc-envd
         - name: fc-kernels
           mountPath: /fc-kernels
+        - name: stratovirt-kernels
+          mountPath: /stratovirt-kernels
         - name: fc-versions
           mountPath: /fc-versions
+        - name: stratovirt-versions
+          mountPath: /stratovirt-versions
         - name: fc-vm
           mountPath: /fc-vm
         - name: fc-busybox
@@ -209,9 +213,17 @@ spec:
         hostPath:
           path: /fc-kernels
           type: DirectoryOrCreate
+      - name: stratovirt-kernels
+        hostPath:
+          path: /stratovirt-kernels
+          type: DirectoryOrCreate
       - name: fc-versions
         hostPath:
           path: /fc-versions
+          type: DirectoryOrCreate
+      - name: stratovirt-versions
+        hostPath:
+          path: /stratovirt-versions
           type: DirectoryOrCreate
       - name: fc-vm
         hostPath:

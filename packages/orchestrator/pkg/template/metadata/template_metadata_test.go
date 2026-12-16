@@ -345,3 +345,26 @@ func TestPassSkipFsyncToFirecracker(t *testing.T) {
 	PassSkipFsyncToFirecracker()
 	assert.Equal(t, "1", os.Getenv(firecrackerSkipFsyncEnv))
 }
+
+func TestTemplateLineageCarriesVMMMetadata(t *testing.T) {
+	t.Parallel()
+
+	source := Template{
+		Version: CurrentVersion,
+		Template: TemplateMetadata{
+			BuildID:           "source",
+			VMMType:           "stratovirt",
+			StratoVirtVersion: "v1.13.1",
+		},
+	}
+	derived := source.BasedOn(FromTemplate{BuildID: "source"})
+	prefetched := derived.WithPrefetch(&Prefetch{})
+
+	r, err := serialize(prefetched)
+	require.NoError(t, err)
+	got, err := deserialize(r)
+	require.NoError(t, err)
+
+	require.Equal(t, source.Template.VMMType, got.Template.VMMType)
+	require.Equal(t, source.Template.StratoVirtVersion, got.Template.StratoVirtVersion)
+}

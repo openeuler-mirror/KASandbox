@@ -839,6 +839,7 @@ const (
 	// operator decision via the firecracker-versions flag, never a baked
 	// default — the map invariant key == LDKey(value) enforces it).
 	DefaultFirecrackerVersion = DefaultFirecrackerV1_14Version
+	DefaultStratoVirtVersion  = "v1.13.1"
 )
 
 var FirecrackerVersionMap = map[string]string{
@@ -851,6 +852,7 @@ var FirecrackerVersionMap = map[string]string{
 // BuildIoEngine Sync is used by default as there seems to be a bad interaction between Async and a lot of io operations.
 var (
 	BuildFirecrackerVersion = NewStringFlag("build-firecracker-version", env.GetEnv("DEFAULT_FIRECRACKER_VERSION", DefaultFirecrackerVersion))
+	BuildStratoVirtVersion  = NewStringFlag("build-stratovirt-version", env.GetEnv("DEFAULT_STRATOVIRT_VERSION", DefaultStratoVirtVersion))
 	BuildKernelVersion      = NewStringFlag("build-kernel-version", env.GetEnv("DEFAULT_KERNEL_VERSION", DefaultKernelVersion))
 	// BuildEnvdVersion selects which staged envd binary a template build bakes
 	// into the rootfs — the envd counterpart of BuildKernelVersion /

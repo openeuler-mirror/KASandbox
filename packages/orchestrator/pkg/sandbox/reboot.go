@@ -20,6 +20,7 @@ import (
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/fc"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/rootfs"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/template"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/vmm"
 	buildenvd "github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/core/envd"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/constants"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/metadata"
@@ -137,7 +138,11 @@ func (f *Factory) RebootSandbox(
 
 	// The masked empty memfile is used only for sizing NoopMemory — guest RAM
 	// is FC's own fresh anonymous memory.
+	config = config.WithTemplateVMM(&meta)
 	pageSize := int64(header.PageSize)
+	if config.VMM.Type == vmm.BackendStratoVirt {
+		pageSize = int64(block.PAGE_SIZE)
+	}
 	if config.HugePages {
 		pageSize = int64(header.HugepageSize)
 	}

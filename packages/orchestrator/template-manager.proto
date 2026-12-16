@@ -94,6 +94,9 @@ message TemplateConfig {
   // Optional during the rolling upgrade. When absent, the template manager
   // uses diskSizeMB as the post-build free-space target.
   optional int32 freeDiskSizeMB = 17;
+
+  // VMM for a Linux template build. Unspecified inherits the source or defaults to StratoVirt.
+  string vmmType = 19;
 }
 
 message TemplateCreateRequest {

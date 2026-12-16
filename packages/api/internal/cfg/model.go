@@ -172,6 +172,10 @@ type Config struct {
 	DefaultPersistentVolumeTypeByRegion map[string]string `env:"DEFAULT_PERSISTENT_VOLUME_TYPE_BY_REGION"`
 
 	DomainName string `env:"DOMAIN_NAME" envDefault:""`
+
+	// DefaultVMMType selects the VMM backend for Linux template builds
+	// (default "firecracker", or "stratovirt"; also accepts "fc" / "sv").
+	DefaultVMMType string `env:"DEFAULT_VMM_TYPE" envDefault:"firecracker"`
 }
 
 type FailureCondition string
@@ -319,6 +323,15 @@ func Parse() (Config, error) {
 			FailureConditionInvalidServiceDiscoveryProvider,
 			fmt.Sprintf("invalid service discovery provider: %s", config.ServiceDiscoveryProvider),
 		)
+	}
+
+	switch strings.ToLower(strings.TrimSpace(config.DefaultVMMType)) {
+	case "", "firecracker", "fc":
+		config.DefaultVMMType = "firecracker"
+	case "stratovirt", "sv":
+		config.DefaultVMMType = "stratovirt"
+	default:
+		return config, fmt.Errorf("invalid DEFAULT_VMM_TYPE: %q (must be firecracker/fc or stratovirt/sv)", config.DefaultVMMType)
 	}
 
 	if err := config.VolumesToken.validate(); err != nil {

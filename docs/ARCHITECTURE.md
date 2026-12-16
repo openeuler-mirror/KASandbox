@@ -100,6 +100,10 @@ Supporting packages: `packages/shared` (protos, telemetry, storage clients, feat
 ### API (`packages/api`)
 
 The control-plane entry point (Gin, OpenAPI-generated from `spec/openapi.yml`, port 80).
+Linux template builds select the VMM backend via the `X-E2B-VMM-Type` request header
+(`stratovirt`/`sv` or `firecracker`/`fc`), falling back to `DEFAULT_VMM_TYPE`
+(`firecracker` by default, or `stratovirt`). The template stores the StratoVirt version so
+later restores and dependent builds use the same backend.
 
 - **Resources**: sandboxes (create/list/kill/pause/resume/connect/timeout/metrics/logs),
   templates and builds, teams, volumes, API keys, secrets, admin operations.

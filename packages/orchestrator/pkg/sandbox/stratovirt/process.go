@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -36,8 +37,11 @@ import (
 var tracer = otel.Tracer("github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/stratovirt")
 
 const (
-	windowsUEFIFirmwareFile = "QEMU_EFI-pflash.raw"
-	androidBootloaderFile   = "bootloader.stratovirt"
+	windowsUEFIFirmwareFile      = "QEMU_EFI-pflash.raw"
+	androidBootloaderFile        = "bootloader.stratovirt"
+	stratoVirtLogLevelEnv        = "STRATOVIRT_LOG_LEVEL"
+	stratoVirtRestoreLogLevel    = "error"
+	stratoVirtConsoleMinLogLevel = "info"
 )
 
 var _ vmm.Process = (*Process)(nil)
@@ -199,6 +203,9 @@ func (p *Process) Create(
 	p.kernelPath = cmdResult.KernelPath
 
 	cmd := exec.CommandContext(p.execCtx, "unshare", "-m", "--", "bash", "-c", cmdResult.Value)
+	if logLinuxConsole {
+		applyStratoVirtLogLevel(cmd, true, env.IsDebug())
+	}
 	sysProcAttr := &syscall.SysProcAttr{Setsid: true}
 	if cgroupFD >= 0 {
 		sysProcAttr.UseCgroupFD = true
@@ -219,9 +226,12 @@ func (p *Process) Create(
 		return fmt.Errorf("set mmds config: %w", err)
 	}
 
-	if err := p.setMmds(ctx, metadata.LoggerMetadata(), nil); err != nil {
-		_ = p.Stop(ctx)
-		return fmt.Errorf("set mmds: %w", err)
+	// Linux template builds leave AccessToken nil and skip MMDS (matching Firecracker) so guest envd does not bake the build sandbox ID into snapshots; reboots (AccessToken != nil) and non-Linux guests still write MMDS.
+	if p.Versions.OsType.OrDefault() != vmm.OsLinux || options.AccessToken != nil {
+		if err := p.setMmds(ctx, metadata.LoggerMetadata(), options.AccessToken); err != nil {
+			_ = p.Stop(ctx)
+			return fmt.Errorf("set mmds: %w", err)
+		}
 	}
 
 	return nil
@@ -306,6 +316,7 @@ func (p *Process) Resume(
 	)
 
 	cmd := exec.CommandContext(p.execCtx, "unshare", "-m", "--", "bash", "-c", cmdResult.Value)
+	applyStratoVirtLogLevel(cmd, false, env.IsDebug())
 	sysProcAttr := &syscall.SysProcAttr{Setsid: true}
 	if cgroupFD >= 0 {
 		sysProcAttr.UseCgroupFD = true
@@ -570,4 +581,70 @@ func (p *Process) ResumeVM(ctx context.Context) error {
 // OrdinarySnapshotEpoch counts the ordinary snapshots taken by this process.
 func (p *Process) OrdinarySnapshotEpoch() uint64 {
 	return p.ordinarySnapshotEpoch.Load()
+}
+
+func applyStratoVirtLogLevel(cmd *exec.Cmd, needConsoleInfo bool, debug bool) {
+	base := cmd.Env
+	if len(base) == 0 {
+		base = os.Environ()
+	}
+	updated, changed := adjustStratoVirtLogLevel(base, needConsoleInfo, debug)
+	if changed {
+		cmd.Env = updated
+	}
+}
+
+// adjustStratoVirtLogLevel tunes STRATOVIRT_LOG_LEVEL in a child environment:
+//   - needConsoleInfo (Linux template provisioning / console logs): StratoVirt
+//     emits -chardev redirect-to-log output at INFO level, so quieter values
+//     (warn/error/off) are raised to info to keep provisioning from stalling.
+//   - otherwise, when !debug and STRATOVIRT_LOG_LEVEL is unset/empty: default
+//     to error so snapshot restores do not flood orchestrator logs with per-VM
+//     INFO/WARN chatter while still honoring explicit operator overrides.
+func adjustStratoVirtLogLevel(base []string, needConsoleInfo bool, debug bool) ([]string, bool) {
+	val, hasNonEmpty := lookupEnvValue(base, stratoVirtLogLevelEnv)
+	if needConsoleInfo {
+		if !hasNonEmpty || !isQuieterThanInfo(val) {
+			return base, false
+		}
+		return replaceOrAppendEnv(base, stratoVirtLogLevelEnv, stratoVirtConsoleMinLogLevel), true
+	}
+	if debug || hasNonEmpty {
+		return base, false
+	}
+	return replaceOrAppendEnv(base, stratoVirtLogLevelEnv, stratoVirtRestoreLogLevel), true
+}
+
+func lookupEnvValue(environ []string, key string) (string, bool) {
+	prefix := key + "="
+	val := ""
+	found := false
+	for _, entry := range environ {
+		if strings.HasPrefix(entry, prefix) {
+			val = strings.TrimSpace(entry[len(prefix):])
+			found = val != ""
+		}
+	}
+	return val, found
+}
+
+func isQuieterThanInfo(level string) bool {
+	switch strings.ToLower(strings.TrimSpace(level)) {
+	case "warn", "warning", "error", "off":
+		return true
+	default:
+		return false
+	}
+}
+
+func replaceOrAppendEnv(environ []string, key, value string) []string {
+	prefix := key + "="
+	out := make([]string, 0, len(environ)+1)
+	for _, entry := range environ {
+		if strings.HasPrefix(entry, prefix) {
+			continue
+		}
+		out = append(out, entry)
+	}
+	return append(out, prefix+value)
 }

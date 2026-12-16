@@ -140,6 +140,9 @@ func (sb *StepBuilder) Layer(
 		BuildID:            uuid.NewString(),
 		KernelVersion:      sb.Config.KernelVersion,
 		FirecrackerVersion: sb.Config.FirecrackerVersion,
+
+		VMMType:           sb.Config.VMMType,
+		StratoVirtVersion: sb.Config.StratoVirtVersion,
 	}
 
 	return phases.LayerResult{
@@ -166,6 +169,7 @@ func (sb *StepBuilder) Build(
 	step := sb.step
 
 	sbxConfig := sandbox.NewConfig(sandbox.Config{
+		VMM:               sb.Config.VMMConfig(),
 		Vcpu:              sb.Config.VCpuCount,
 		RamMB:             sb.Config.MemoryMB,
 		HugePages:         sb.Config.HugePages,

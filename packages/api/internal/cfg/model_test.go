@@ -104,6 +104,39 @@ func TestParse(t *testing.T) {
 		require.True(t, ok)
 		assert.Equal(t, FailureConditionInvalidServiceDiscoveryProvider, condition)
 	})
+
+	t.Run("default VMM type defaults to firecracker and accepts aliases", func(t *testing.T) {
+		removeEnv(t, "DEFAULT_VMM_TYPE")
+		result, err := Parse()
+		require.NoError(t, err)
+		assert.Equal(t, "firecracker", result.DefaultVMMType)
+
+		for _, tc := range []struct {
+			input string
+			want  string
+		}{
+			{input: "", want: "firecracker"},
+			{input: "firecracker", want: "firecracker"},
+			{input: "fc", want: "firecracker"},
+			{input: "FC", want: "firecracker"},
+			{input: "stratovirt", want: "stratovirt"},
+			{input: "sv", want: "stratovirt"},
+			{input: "SV", want: "stratovirt"},
+		} {
+			t.Setenv("DEFAULT_VMM_TYPE", tc.input)
+
+			result, err := Parse()
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, result.DefaultVMMType)
+		}
+	})
+
+	t.Run("invalid default VMM type is rejected", func(t *testing.T) {
+		t.Setenv("DEFAULT_VMM_TYPE", "qemu")
+
+		_, err := Parse()
+		require.ErrorContains(t, err, "invalid DEFAULT_VMM_TYPE")
+	})
 }
 
 // removeEnv was mostly copied from the implementation of t.Setenv

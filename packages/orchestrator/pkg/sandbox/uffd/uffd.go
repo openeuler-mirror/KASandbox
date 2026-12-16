@@ -21,10 +21,10 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/block"
-	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/fc"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/uffd/fdexit"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/uffd/memory"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/uffd/userfaultfd"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/vmm"
 	"github.com/e2b-dev/infra/packages/shared/pkg/fallback"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage/header"
@@ -352,7 +352,7 @@ func (u *Uffd) Exit() *utils.ErrorOnce {
 // missed (snapshot corruption if the RPC were dropped). Flag off is thus the
 // dual-source shadow mode: both views are computed each pause and compared,
 // with the pagemap staying authoritative.
-func (u *Uffd) DiffMetadata(ctx context.Context, f *fc.Process, useTrackerDirty bool) (*header.DiffMetadata, error) {
+func (u *Uffd) DiffMetadata(ctx context.Context, process vmm.Process, useTrackerDirty bool) (*header.DiffMetadata, error) {
 	handler, err := u.handler.WaitWithContext(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get uffd: %w", err)
@@ -400,7 +400,7 @@ func (u *Uffd) DiffMetadata(ctx context.Context, f *fc.Process, useTrackerDirty 
 		}, nil
 	}
 
-	diff, err := f.DirtyMemory(ctx, handler.PageSize())
+	diff, err := process.DirtyMemory(ctx, handler.PageSize())
 	if err != nil {
 		return nil, fmt.Errorf("failed to get dirty memory: %w", err)
 	}

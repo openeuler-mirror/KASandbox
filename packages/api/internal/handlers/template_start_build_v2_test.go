@@ -11,6 +11,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/jackc/pgx/v5"
 	"github.com/launchdarkly/go-server-sdk/v7/testhelpers/ldtestdata"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	analyticscollector "github.com/e2b-dev/infra/packages/api/internal/analytics_collector"
@@ -74,6 +75,66 @@ func TestUserAgentToTemplateVersion(t *testing.T) {
 			require.Equal(t, tt.want, got)
 		})
 	}
+}
+
+func TestResolveTemplateBuildVMMType(t *testing.T) {
+	t.Parallel()
+
+	t.Run("uses default when header is empty", func(t *testing.T) {
+		t.Parallel()
+
+		got, err := resolveTemplateBuildVMMType("", "stratovirt", false)
+		require.NoError(t, err)
+		assert.Equal(t, "stratovirt", got)
+
+		got, err = resolveTemplateBuildVMMType("   ", "firecracker", false)
+		require.NoError(t, err)
+		assert.Equal(t, "firecracker", got)
+	})
+
+	t.Run("header overrides default and accepts aliases", func(t *testing.T) {
+		t.Parallel()
+
+		for _, tc := range []struct {
+			header     string
+			defaultVMM string
+			want       string
+		}{
+			{header: "firecracker", defaultVMM: "stratovirt", want: "firecracker"},
+			{header: "fc", defaultVMM: "stratovirt", want: "firecracker"},
+			{header: " FC ", defaultVMM: "stratovirt", want: "firecracker"},
+			{header: "stratovirt", defaultVMM: "firecracker", want: "stratovirt"},
+			{header: "sv", defaultVMM: "firecracker", want: "stratovirt"},
+			{header: "SV", defaultVMM: "firecracker", want: "stratovirt"},
+		} {
+			got, err := resolveTemplateBuildVMMType(tc.header, tc.defaultVMM, false)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+		}
+	})
+
+	t.Run("derived template inherits source VMM when header is empty but forwards explicit header", func(t *testing.T) {
+		t.Parallel()
+
+		got, err := resolveTemplateBuildVMMType("", "stratovirt", true)
+		require.NoError(t, err)
+		assert.Empty(t, got)
+
+		got, err = resolveTemplateBuildVMMType("sv", "firecracker", true)
+		require.NoError(t, err)
+		assert.Equal(t, "stratovirt", got)
+
+		got, err = resolveTemplateBuildVMMType("fc", "stratovirt", true)
+		require.NoError(t, err)
+		assert.Equal(t, "firecracker", got)
+	})
+
+	t.Run("rejects invalid header value", func(t *testing.T) {
+		t.Parallel()
+
+		_, err := resolveTemplateBuildVMMType("qemu", "stratovirt", false)
+		require.ErrorContains(t, err, templateVMMTypeHeader)
+	})
 }
 
 func TestPostV3TemplatesMinimumFreeDiskPersistence(t *testing.T) {

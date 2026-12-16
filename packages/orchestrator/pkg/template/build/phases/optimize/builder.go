@@ -190,6 +190,7 @@ func (pb *OptimizeBuilder) collectMemoryPrefetchMapping(
 
 	// Configure sandbox for prefetch collection
 	sbxConfig := sandbox.NewConfig(sandbox.Config{
+		VMM:       pb.Config.VMMConfig(),
 		Vcpu:      pb.Config.VCpuCount,
 		RamMB:     pb.Config.MemoryMB,
 		HugePages: pb.Config.HugePages,

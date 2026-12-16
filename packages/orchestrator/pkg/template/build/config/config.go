@@ -61,10 +61,12 @@ type TemplateConfig struct {
 	// FromImage is the base image to use for building the template.
 	FromImage string
 
-	// VMMType selects the VMM backend for the build sandbox (empty = firecracker).
+	// VMMType selects the VMM backend for the build sandbox (empty = stratovirt).
 	VMMType string
 	OsType         string
 	AndroidVersion string
+
+	StratoVirtVersion string
 
 	// FromTemplate is the base template to use for building the template.
 	FromTemplate *templatemanager.FromTemplateConfig
@@ -99,6 +101,21 @@ func (e TemplateConfig) ObjectMetadata(buildOrigin storage.ObjectOrigin) storage
 		storage.ObjectMetadataTeamID:      e.TeamID,
 		storage.ObjectMetadataTemplateID:  e.TemplateID,
 		storage.ObjectMetadataBuildOrigin: string(buildOrigin),
+	}
+}
+
+// VMMConfig carries the selected backend across all sandbox boots in a build.
+func (e TemplateConfig) VMMConfig() vmm.VMMConfig {
+	backend := vmm.BackendType(e.VMMType)
+	version := e.FirecrackerVersion
+	if backend.OrDefault() == vmm.BackendStratoVirt {
+		version = e.StratoVirtVersion
+	}
+
+	return vmm.VMMConfig{
+		Type:          backend,
+		KernelVersion: e.KernelVersion,
+		VMMVersion:    version,
 	}
 }
 

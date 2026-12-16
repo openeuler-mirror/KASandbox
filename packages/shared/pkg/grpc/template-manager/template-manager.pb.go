@@ -694,8 +694,10 @@ type TemplateConfig struct {
 	// Optional during the rolling upgrade. When absent, the template manager
 	// uses diskSizeMB as the post-build free-space target.
 	FreeDiskSizeMB *int32 `protobuf:"varint,17,opt,name=freeDiskSizeMB,proto3,oneof" json:"freeDiskSizeMB,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// VMM for a Linux template build. Unspecified inherits the source or defaults to StratoVirt.
+	VmmType       string `protobuf:"bytes,19,opt,name=vmmType,proto3" json:"vmmType,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *TemplateConfig) Reset() {
@@ -866,6 +868,13 @@ func (x *TemplateConfig) GetFreeDiskSizeMB() int32 {
 		return *x.FreeDiskSizeMB
 	}
 	return 0
+}
+
+func (x *TemplateConfig) GetVmmType() string {
+	if x != nil {
+		return x.VmmType
+	}
+	return ""
 }
 
 type isTemplateConfig_Source interface {
@@ -1408,7 +1417,7 @@ const file_template_manager_proto_rawDesc = "" +
 	"\x03aws\x18\x01 \x01(\v2\f.AWSRegistryH\x00R\x03aws\x12 \n" +
 	"\x03gcp\x18\x02 \x01(\v2\f.GCPRegistryH\x00R\x03gcp\x12,\n" +
 	"\ageneral\x18\x03 \x01(\v2\x10.GeneralRegistryH\x00R\ageneralB\x06\n" +
-	"\x04type\"\xf8\x05\n" +
+	"\x04type\"\x92\x06\n" +
 	"\x0eTemplateConfig\x12\x1e\n" +
 	"\n" +
 	"templateID\x18\x01 \x01(\tR\n" +
@@ -1432,7 +1441,8 @@ const file_template_manager_proto_rawDesc = "" +
 	"\x11fromImageRegistry\x18\x0f \x01(\v2\x12.FromImageRegistryH\x02R\x11fromImageRegistry\x88\x01\x01\x12\x16\n" +
 	"\x06teamID\x18\x10 \x01(\tR\x06teamID\x12&\n" +
 	"\x0eandroidVersion\x18\x12 \x01(\tR\x0eandroidVersion\x12+\n" +
-	"\x0efreeDiskSizeMB\x18\x11 \x01(\x05H\x03R\x0efreeDiskSizeMB\x88\x01\x01B\b\n" +
+	"\x0efreeDiskSizeMB\x18\x11 \x01(\x05H\x03R\x0efreeDiskSizeMB\x88\x01\x01\x12\x18\n" +
+	"\avmmType\x18\x13 \x01(\tR\avmmTypeB\b\n" +
 	"\x06sourceB\b\n" +
 	"\x06_forceB\x14\n" +
 	"\x12_fromImageRegistryB\x11\n" +

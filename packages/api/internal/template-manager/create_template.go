@@ -56,6 +56,7 @@ func (tm *TemplateManager) CreateTemplate(
 	clusterID uuid.UUID,
 	nodeID string,
 	version string,
+	vmmType string,
 ) (e error) {
 	ctx, span := tracer.Start(ctx, "create-template",
 		trace.WithAttributes(
@@ -128,6 +129,7 @@ func (tm *TemplateManager) CreateTemplate(
 		Force:              force,
 		Steps:              convertTemplateSteps(steps),
 		FromImageRegistry:  imageRegistry,
+		VmmType:            vmmType,
 	}
 
 	err = setTemplateSource(ctx, tm, teamID, teamSlug, template, fromImage, fromTemplate)

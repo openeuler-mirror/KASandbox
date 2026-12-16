@@ -18,6 +18,7 @@ var allowedRequestHeaders = []string{
 	// API Key header
 	"Authorization",
 	"X-API-Key",
+	"X-E2B-VMM-Type",
 	auth.HeaderTeamID,
 	// Custom headers sent from SDK
 	"browser",
