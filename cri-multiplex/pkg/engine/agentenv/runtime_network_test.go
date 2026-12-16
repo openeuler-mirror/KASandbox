@@ -39,6 +39,140 @@ func newRuntimeNetworkTestEngine(t *testing.T) (*Engine, *fakeLifecycle, *fakeAd
 	e.admin = admin
 	return e, lifecycle, admin, path
 }
+
+func TestRuntimeManagedCreateUsesNetworkFromResponse(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		managed  bool
+		phase    runtimeapi.SandboxPhase
+		mode     string
+		ip       string
+		badNetNS bool
+		want     codes.Code
+	}{
+		{name: "direct", phase: runtimeapi.SandboxPhase_RUNNING, mode: runtimeManagedNetworkMode, ip: "10.11.0.9", want: codes.OK},
+		{name: "kubelet", managed: true, phase: runtimeapi.SandboxPhase_RUNNING, mode: runtimeManagedNetworkMode, ip: "10.11.0.9", want: codes.OK},
+		{name: "paused", phase: runtimeapi.SandboxPhase_PAUSED, mode: runtimeManagedNetworkMode, ip: "10.11.0.9", want: codes.FailedPrecondition},
+		{name: "external", phase: runtimeapi.SandboxPhase_RUNNING, mode: "cni-external-netns", ip: "10.11.0.9", want: codes.FailedPrecondition},
+		{name: "link-local", phase: runtimeapi.SandboxPhase_RUNNING, mode: runtimeManagedNetworkMode, ip: "169.254.0.21", want: codes.FailedPrecondition},
+		{name: "relative-netns", phase: runtimeapi.SandboxPhase_RUNNING, mode: runtimeManagedNetworkMode, ip: "10.11.0.9", badNetNS: true, want: codes.FailedPrecondition},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, lifecycle, admin, path := newRuntimeNetworkTestEngine(t)
+			defer e.Close()
+			create := lifecycle.create
+			lifecycle.create = func(ctx context.Context, request *runtimeapi.SandboxCreateRequest) (*runtimeapi.SandboxCreateResponse, error) {
+				response, err := create(ctx, request)
+				response.Sandbox.Phase = tc.phase
+				netns := path
+				if tc.badNetNS {
+					netns = "relative/netns"
+				}
+				response.Network = &runtimeapi.SandboxLiveNetwork{Mode: tc.mode, PodIp: tc.ip, NetnsPath: netns}
+				return response, err
+			}
+			admin.getRuntime = func(context.Context, *runtimeapi.SandboxGetRuntimeRequest) (*runtimeapi.SandboxRuntimeInfo, error) {
+				t.Fatal("有网络字段的创建响应不应触发 GetRuntime")
+				return nil, nil
+			}
+			deletes := 0
+			lifecycle.delete = func(_ context.Context, request *runtimeapi.SandboxDeleteRequest) (*runtimeapi.OperationStatus, error) {
+				deletes++
+				return successfulDeleteOperation(request), nil
+			}
+			req := criRunRequest(map[string]string{annTemplate: "template"})
+			if tc.managed {
+				req.Config.LogDirectory = "/var/log/pods/default_pod-1_cri-1"
+			}
+			result, err := e.RunPodSandbox(context.Background(), req)
+			if status.Code(err) != tc.want {
+				t.Fatalf("RunPodSandbox = %v", err)
+			}
+			if tc.want != codes.OK {
+				if deletes != 1 || len(e.listPods()) != 0 {
+					t.Fatalf("无效网络信息应回收创建的 VM，deletes=%d", deletes)
+				}
+				return
+			}
+			record, ok := e.getPod(result.GetPodSandboxId())
+			if !ok || record.State != criStateReady || record.RuntimeNetwork == nil ||
+				record.RuntimeNetwork.PodIP != tc.ip || record.RuntimeNetwork.NetNSPath != path || deletes != 0 {
+				t.Fatalf("创建后未正确保存网络状态，record=%+v deletes=%d", record, deletes)
+			}
+		})
+	}
+}
+
+func TestRuntimeManagedCreateResponseRestoresMissingNetwork(t *testing.T) {
+	e, lifecycle, admin, path := newRuntimeNetworkTestEngine(t)
+	defer e.Close()
+	ctx := context.Background()
+	req := criRunRequest(map[string]string{annTemplate: "template"})
+	create := lifecycle.create
+	lifecycle.create = func(context.Context, *runtimeapi.SandboxCreateRequest) (*runtimeapi.SandboxCreateResponse, error) {
+		return nil, status.Error(codes.Unavailable, "interrupted create")
+	}
+	if _, err := e.RunPodSandbox(ctx, req); status.Code(err) != codes.Unavailable {
+		t.Fatalf("first RunPodSandbox = %v", err)
+	}
+	old, ok := e.getPod("cri-1")
+	if !ok || old.State != criStateCreating {
+		t.Fatalf("expected pending record, got %+v", old)
+	}
+	old.RuntimeNetwork = nil
+	if err := e.putPod(old); err != nil {
+		t.Fatal(err)
+	}
+	lifecycle.create = func(ctx context.Context, request *runtimeapi.SandboxCreateRequest) (*runtimeapi.SandboxCreateResponse, error) {
+		if request.GetOperationId() != old.CreateOperationID {
+			t.Fatal("恢复待完成创建必须沿用原有 Operation ID")
+		}
+		response, err := create(ctx, request)
+		response.Network = &runtimeapi.SandboxLiveNetwork{Mode: runtimeManagedNetworkMode, PodIp: "10.11.0.9", NetnsPath: path}
+		return response, err
+	}
+	admin.getRuntime = func(context.Context, *runtimeapi.SandboxGetRuntimeRequest) (*runtimeapi.SandboxRuntimeInfo, error) {
+		t.Fatal("恢复创建应使用响应中的网络信息")
+		return nil, nil
+	}
+	if _, err := e.RunPodSandbox(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	record, _ := e.getPod("cri-1")
+	if record.State != criStateReady || podIPFromRecord(record) != "10.11.0.9" {
+		t.Fatalf("未补齐待完成记录的网络状态: %+v", record)
+	}
+}
+
+func TestRuntimeManagedCreateQueriesOlderRuntimeBeforeReturning(t *testing.T) {
+	for _, name := range []string{"direct", "kubelet"} {
+		t.Run(name, func(t *testing.T) {
+			e, _, admin, path := newRuntimeNetworkTestEngine(t)
+			defer e.Close()
+			req := criRunRequest(map[string]string{annTemplate: "template"})
+			if name == "kubelet" {
+				req.Config.LogDirectory = "/var/log/pods/default_pod-1_cri-1"
+			}
+			readNetwork := admin.getRuntime
+			reads := 0
+			admin.getRuntime = func(ctx context.Context, req *runtimeapi.SandboxGetRuntimeRequest) (*runtimeapi.SandboxRuntimeInfo, error) {
+				reads++
+				return readNetwork(ctx, req)
+			}
+
+			response, err := e.RunPodSandbox(context.Background(), req)
+			if err != nil || reads != 1 {
+				t.Fatalf("RunPodSandbox = %v, GetRuntime calls = %d", err, reads)
+			}
+			record, ok := e.getPod(response.GetPodSandboxId())
+			if !ok || record.State != criStateReady ||
+				podIPFromRecord(record) != "10.11.0.9" || record.RuntimeNetwork.NetNSPath != path {
+				t.Fatalf("RunPodSandbox returned without persisting live network: %+v", record)
+			}
+		})
+	}
+}
+
 func TestRuntimeManagedNetworkLifecycleAndOwnership(t *testing.T) {
 	e, lifecycle, _, path := newRuntimeNetworkTestEngine(t)
 	defer e.Close()
