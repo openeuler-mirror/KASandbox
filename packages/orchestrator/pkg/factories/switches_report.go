@@ -10,6 +10,7 @@ import (
 
 	"go.uber.org/zap"
 
+	"github.com/e2b-dev/infra/packages/shared/pkg/env"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 )
 
@@ -18,9 +19,9 @@ import (
 type switchKind int
 
 const (
-	kindOne    switchKind = iota // on with "1" only
+	kindBool   switchKind = iota // true or false (1/0, yes/no, on/off also taken, see env.SwitchValues); unset or empty is off
 	kindInt                      // an integer; the meaning of 0 and less depends on the switch
-	kindTruthy                   // 1/true/yes/on, 0/false/no/off
+	kindTruthy                   // 1/true/yes/on, 0/false/no/off; for the switches on unless turned off
 	kindEnum                     // one of values
 	kindAny                      // any value
 )
@@ -36,40 +37,40 @@ var switchSpecs = map[string]switchSpec{
 	// Start limits
 	"MAX_STARTING_INSTANCES_PER_NODE": {kind: kindInt},
 	"MAX_STARTING_INSTANCES_SCOPE":    {kind: kindEnum, values: []string{"create", "vm"}},
-	"E2B_SNAPSHOT_SLOT_SCOPE_VM":      {kind: kindOne},
+	"E2B_SNAPSHOT_SLOT_SCOPE_VM":      {kind: kindBool},
 	// Start chain
 	"E2B_VMM_NETNS_EXEC_HELPER":   {kind: kindAny},
 	"E2B_VMM_PREPARE_VM":          {kind: kindTruthy},
-	"E2B_VMM_DIRECT_HELPER":       {kind: kindTruthy, needs: []string{"E2B_VMM_PREPARE_VM"}},
-	"E2B_VMM_SLIM_MOUNT_NS":       {kind: kindOne},
+	"E2B_VMM_DIRECT_HELPER":       {kind: kindBool, needs: []string{"E2B_VMM_PREPARE_VM"}},
+	"E2B_VMM_SLIM_MOUNT_NS":       {kind: kindBool},
 	"E2B_VMM_SPAWNER":             {kind: kindInt},
-	"E2B_FC_SETPGID":              {kind: kindOne},
-	"E2B_VMM_EXIT_NETPOLL":        {kind: kindOne},
+	"E2B_FC_SETPGID":              {kind: kindBool},
+	"E2B_VMM_EXIT_NETPOLL":        {kind: kindBool},
 	"SOCKET_WAIT_TIMEOUT_SECONDS": {kind: kindInt},
 	// Network slots and firewall (the pool sizes are checked with the rest of the configuration)
-	"E2B_SLOT_DISABLE_IPV6":         {kind: kindOne},
-	"E2B_FW_KEEPER_CLOSE":           {kind: kindOne, needs: []string{"E2B_VMM_SLIM_MOUNT_NS", "E2B_PAUSE_DEFER_FC_EXIT"}},
-	"E2B_FW_STICKY_CONN":            {kind: kindOne, needs: []string{"E2B_VMM_SLIM_MOUNT_NS"}},
-	"E2B_THROWAWAY_SLOT_RETURN_NOW": {kind: kindOne},
+	"E2B_SLOT_DISABLE_IPV6":         {kind: kindBool},
+	"E2B_FW_KEEPER_CLOSE":           {kind: kindBool, needs: []string{"E2B_VMM_SLIM_MOUNT_NS", "E2B_PAUSE_DEFER_FC_EXIT"}},
+	"E2B_FW_STICKY_CONN":            {kind: kindBool, needs: []string{"E2B_VMM_SLIM_MOUNT_NS"}},
+	"E2B_THROWAWAY_SLOT_RETURN_NOW": {kind: kindBool},
 	// NBD rootfs
-	"E2B_NBD_ASYNC_TEARDOWN":   {kind: kindOne},
-	"E2B_NBD_QUIET_DISCONNECT": {kind: kindOne},
-	"E2B_NBD_WRITE_BUF_POOL":   {kind: kindOne},
-	"E2B_NBD_FAIL_FAST":        {kind: kindOne},
+	"E2B_NBD_ASYNC_TEARDOWN":   {kind: kindBool},
+	"E2B_NBD_QUIET_DISCONNECT": {kind: kindBool},
+	"E2B_NBD_WRITE_BUF_POOL":   {kind: kindBool},
+	"E2B_NBD_FAIL_FAST":        {kind: kindBool},
 	// Guest memory and the memfd export
 	"E2B_UFFD_MINOR_MAX_STARTING":   {kind: kindInt},
 	"E2B_UFFD_PREFETCH_COPIERS":     {kind: kindInt},
-	"E2B_NUMA_SPREAD_WORKERS":       {kind: kindOne},
-	"E2B_MEMFD_COPY_PWRITE":         {kind: kindOne},
+	"E2B_NUMA_SPREAD_WORKERS":       {kind: kindBool},
+	"E2B_MEMFD_COPY_PWRITE":         {kind: kindBool},
 	"E2B_SKIP_UNCHANGED_MAX_BLOCKS": {kind: kindInt},
-	"E2B_CACHE_META_SKIP_FSYNC":     {kind: kindOne},
-	"E2B_FS_STORE_LINK":             {kind: kindOne},
+	"E2B_CACHE_META_SKIP_FSYNC":     {kind: kindBool},
+	"E2B_FS_STORE_LINK":             {kind: kindBool},
 	// Pause, checkpoint and resume
-	"E2B_PAUSE_DEFER_FC_EXIT":        {kind: kindOne, needs: []string{"E2B_NBD_ASYNC_TEARDOWN"}},
-	"E2B_INPLACE_CHECKPOINT":         {kind: kindOne},
-	"E2B_CHECKPOINT_EXPEDITE_EXPORT": {kind: kindOne, needs: []string{"E2B_SKIP_UNCHANGED_MAX_BLOCKS"}},
+	"E2B_PAUSE_DEFER_FC_EXIT":        {kind: kindBool, needs: []string{"E2B_NBD_ASYNC_TEARDOWN"}},
+	"E2B_INPLACE_CHECKPOINT":         {kind: kindBool},
+	"E2B_CHECKPOINT_EXPEDITE_EXPORT": {kind: kindBool, needs: []string{"E2B_SKIP_UNCHANGED_MAX_BLOCKS"}},
 	"E2B_INHERIT_PREFETCH":           {kind: kindEnum, values: []string{"checkpoint", "pause", "all"}},
-	"E2B_HARVEST_FAULT_ONLY":         {kind: kindOne},
+	"E2B_HARVEST_FAULT_ONLY":         {kind: kindBool},
 	// Read by Firecracker
 	"FC_PREGROW_STACK_KB": {kind: kindInt},
 	// Feature flags without LaunchDarkly
@@ -101,8 +102,8 @@ func switchOn(name, value string) bool {
 	spec := switchSpecs[name]
 	v := strings.ToLower(strings.TrimSpace(value))
 	switch spec.kind {
-	case kindOne:
-		return value == "1"
+	case kindBool:
+		return env.SwitchValueOn(value)
 	case kindInt:
 		n, err := strconv.Atoi(v)
 
@@ -122,9 +123,9 @@ func switchOn(name, value string) bool {
 func valueProblem(name, value string, spec switchSpec) string {
 	v := strings.ToLower(strings.TrimSpace(value))
 	switch spec.kind {
-	case kindOne:
-		if value != "1" && value != "0" && value != "" {
-			return fmt.Sprintf("%s=%q: only 1 turns it on, so it is off", name, value)
+	case kindBool:
+		if !slices.Contains(env.SwitchValues.On, v) && !slices.Contains(env.SwitchValues.Off, v) {
+			return fmt.Sprintf("%s=%q is neither true nor false, so it is off", name, value)
 		}
 	case kindInt:
 		if _, err := strconv.Atoi(v); err != nil {
@@ -144,17 +145,33 @@ func valueProblem(name, value string, spec switchSpec) string {
 	return ""
 }
 
-// checkSwitches returns the switches set in env as NAME=VALUE in name order, the problems (a value a switch does not
-// take, a switch on without one it needs) and the names of the E2B_ variables that are no switch.
-func checkSwitches(env []string) (set, problems, unknown []string) {
+// checkSwitches returns the switches set in environ as NAME=VALUE in name order, the problems (a value a switch does not
+// take, a switch on without one it needs), the names of the E2B_ variables that are no switch, and a note for each
+// switch set under its former name (env.LegacySwitchNames), which is read as the switch unless the new name is set.
+func checkSwitches(environ []string) (set, problems, unknown, renamed []string) {
 	values := map[string]string{}
-	for _, kv := range env {
+	formerOf := map[string]string{}
+	for name, former := range env.LegacySwitchNames {
+		formerOf[former] = name
+	}
+	legacy := map[string]string{}
+	for _, kv := range environ {
 		k, v, ok := strings.Cut(kv, "=")
 		if !ok {
 			continue
 		}
+		if name, isFormer := formerOf[k]; isFormer {
+			if strings.TrimSpace(v) != "" {
+				legacy[name] = v
+			}
+
+			continue
+		}
 		if _, known := switchSpecs[k]; known {
-			values[k] = v
+			// An empty value is the default: deployment templates render a variable left out of .env as empty.
+			if strings.TrimSpace(v) != "" {
+				values[k] = v
+			}
 
 			continue
 		}
@@ -162,6 +179,17 @@ func checkSwitches(env []string) (set, problems, unknown []string) {
 			unknown = append(unknown, k)
 		}
 	}
+	for name, v := range legacy {
+		former := env.LegacySwitchNames[name]
+		if _, set := values[name]; set {
+			renamed = append(renamed, fmt.Sprintf("%s is ignored: %s is set", former, name))
+
+			continue
+		}
+		values[name] = v
+		renamed = append(renamed, fmt.Sprintf("%s is read as %s; rename it", former, name))
+	}
+	slices.Sort(renamed)
 	names := make([]string, 0, len(values))
 	for k := range values {
 		names = append(names, k)
@@ -186,12 +214,15 @@ func checkSwitches(env []string) (set, problems, unknown []string) {
 	}
 	slices.Sort(unknown)
 
-	return set, problems, unknown
+	return set, problems, unknown, renamed
 }
 
 // ReportSwitches checks and reports the switches of the process environment.
 func ReportSwitches(ctx context.Context) {
-	set, problems, unknown := checkSwitches(os.Environ())
+	set, problems, unknown, renamed := checkSwitches(os.Environ())
+	if len(renamed) > 0 {
+		logger.L().Warn(ctx, "switches set under their former name", zap.Strings("renamed", renamed))
+	}
 	for _, p := range problems {
 		logger.L().Error(ctx, "switch misconfigured", zap.String("problem", p))
 	}

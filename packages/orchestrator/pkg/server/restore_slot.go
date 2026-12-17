@@ -2,7 +2,6 @@ package server
 
 import (
 	"context"
-	"os"
 	"sync/atomic"
 
 	"google.golang.org/grpc/codes"
@@ -11,6 +10,8 @@ import (
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/vmm"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
 	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
+
+	"github.com/e2b-dev/infra/packages/shared/pkg/env"
 )
 
 // MAX_STARTING_INSTANCES_SCOPE values: how much of a create holds its starting slot. The vm scope also caps the
@@ -22,7 +23,7 @@ const (
 
 // E2B_SNAPSHOT_SLOT_SCOPE_VM=1 gives the vm scope to resumes from a snapshot and to checkpoints: Process.Resume
 // gives the slot back when the VM runs, so the envd wait no longer holds it.
-var snapshotSlotScopeVM = os.Getenv("E2B_SNAPSHOT_SLOT_SCOPE_VM") == "1"
+var snapshotSlotScopeVM = env.SwitchOn("E2B_SNAPSHOT_SLOT_SCOPE_VM")
 
 // checkpointSlotAtResume: in the vm scope a resume-fresh checkpoint takes its starting slot just before resuming the
 // new FC, so its pause half, like a pause, holds none and cannot keep other checkpoints from taking their snapshots.

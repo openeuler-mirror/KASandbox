@@ -8,10 +8,12 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/e2b-dev/infra/packages/shared/pkg/fallback"
+
+	"github.com/e2b-dev/infra/packages/shared/pkg/env"
 )
 
 // exitNetpoll (E2B_VMM_EXIT_NETPOLL) parks the exit waiter in the network poller instead of a blocking waitid.
-var exitNetpoll = os.Getenv("E2B_VMM_EXIT_NETPOLL") == "1"
+var exitNetpoll = env.SwitchOn("E2B_VMM_EXIT_NETPOLL")
 
 // SetExitNetpollForTest overrides the exitNetpoll toggle for tests and returns
 // a restore function.

@@ -13,7 +13,7 @@ import (
 
 func TestCheckSwitches(t *testing.T) {
 	t.Parallel()
-	set, problems, unknown := checkSwitches([]string{
+	set, problems, unknown, renamed := checkSwitches([]string{
 		"PATH=/usr/bin",
 		"E2B_PAUSE_DEFER_FC_EXIT=true",
 		"E2B_FW_KEEPER_CLOSE=1",
@@ -24,17 +24,24 @@ func TestCheckSwitches(t *testing.T) {
 		"E2B_PAUSE_DEFER_FC_EXITT=1",
 		"E2B_API_KEY=secret",   // not a switch, not reported
 		"E2B_FW_STICKY_CONN=0", // off, needs nothing
+		"E2B_NBD_FAIL_FAST=ture",
+		"E2B_NBD_WRITE_BUF_POOL=",        // empty: the default, as a rendered template leaves it
+		"MAX_STARTING_INSTANCES_SCOPE= ", // likewise
 	})
 	assert.Contains(t, set, "E2B_PAUSE_DEFER_FC_EXIT=true")
 	assert.NotContains(t, strings.Join(set, " "), "secret")
+	assert.NotContains(t, strings.Join(set, " "), "E2B_NBD_WRITE_BUF_POOL")
+	assert.NotContains(t, strings.Join(set, " "), "MAX_STARTING_INSTANCES_SCOPE")
 	assert.Equal(t, []string{"E2B_PAUSE_DEFER_FC_EXITT"}, unknown)
 	assert.ElementsMatch(t, []string{
-		`E2B_PAUSE_DEFER_FC_EXIT="true": only 1 turns it on, so it is off`,
-		"E2B_FW_KEEPER_CLOSE is on but has no effect without E2B_PAUSE_DEFER_FC_EXIT",
+		`E2B_NBD_FAIL_FAST="ture" is neither true nor false, so it is off`,
+		// true turns it on, and E2B_FW_KEEPER_CLOSE then has both switches it needs.
+		"E2B_PAUSE_DEFER_FC_EXIT is on but has no effect without E2B_NBD_ASYNC_TEARDOWN",
 		`SOCKET_WAIT_TIMEOUT_SECONDS="30s" is not an integer: the switch keeps its default`,
 		`E2B_INHERIT_PREFETCH="checkpoints" is none of checkpoint, pause, all: the switch keeps its default`,
 	}, problems)
-	_, problems, _ = checkSwitches([]string{
+	assert.Empty(t, renamed)
+	_, problems, _, _ = checkSwitches([]string{
 		"E2B_VMM_DIRECT_HELPER=1", "E2B_VMM_PREPARE_VM=off", "E2B_PAUSE_DEFER_FC_EXIT=1", "E2B_FW_STICKY_CONN=1",
 	})
 	assert.ElementsMatch(t, []string{
@@ -42,6 +49,40 @@ func TestCheckSwitches(t *testing.T) {
 		"E2B_PAUSE_DEFER_FC_EXIT is on but has no effect without E2B_NBD_ASYNC_TEARDOWN",
 		"E2B_FW_STICKY_CONN is on but has no effect without E2B_VMM_SLIM_MOUNT_NS",
 	}, problems)
+}
+
+func TestCheckSwitchesReadsFormerNames(t *testing.T) {
+	t.Parallel()
+	set, problems, unknown, renamed := checkSwitches([]string{
+		"E2B_FC_SPAWNER=4",       // read as E2B_VMM_SPAWNER
+		"E2B_FC_SLIM_MOUNT_NS=1", // read as E2B_VMM_SLIM_MOUNT_NS, which E2B_FW_STICKY_CONN needs
+		"E2B_FW_STICKY_CONN=true",
+		"E2B_FC_EXIT_NETPOLL=ture", // read, and its value checked, as E2B_VMM_EXIT_NETPOLL
+		"E2B_FC_DIRECT_HELPER=1",   // ignored: the new name is set
+		"E2B_VMM_DIRECT_HELPER=false",
+		"E2B_FC_PREPARE_VM=", // empty: nothing to read
+	})
+	assert.Empty(t, unknown)
+	assert.Equal(t, []string{
+		"E2B_FC_DIRECT_HELPER is ignored: E2B_VMM_DIRECT_HELPER is set",
+		"E2B_FC_EXIT_NETPOLL is read as E2B_VMM_EXIT_NETPOLL; rename it",
+		"E2B_FC_SLIM_MOUNT_NS is read as E2B_VMM_SLIM_MOUNT_NS; rename it",
+		"E2B_FC_SPAWNER is read as E2B_VMM_SPAWNER; rename it",
+	}, renamed)
+	assert.Contains(t, set, "E2B_VMM_SPAWNER=4")
+	assert.Contains(t, set, "E2B_VMM_DIRECT_HELPER=false")
+	assert.Equal(t, []string{`E2B_VMM_EXIT_NETPOLL="ture" is neither true nor false, so it is off`}, problems)
+}
+
+func TestSwitchOnTakesTrueAndOne(t *testing.T) {
+	t.Parallel()
+	for value, on := range map[string]bool{
+		"true": true, "TRUE": true, " true ": true, "1": true, "yes": true, "on": true,
+		"false": false, "0": false, "": false, "off": false, "ture": false, "2": false,
+	} {
+		assert.Equal(t, on, switchOn("E2B_FC_SETPGID", value), "E2B_FC_SETPGID=%q", value)
+		assert.Equal(t, on, switchOn("E2B_VMM_DIRECT_HELPER", value), "E2B_VMM_DIRECT_HELPER=%q", value)
+	}
 }
 
 func TestSwitchTableMatchesTheDocs(t *testing.T) {

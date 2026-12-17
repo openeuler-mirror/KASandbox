@@ -18,6 +18,8 @@ import (
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/cfg"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/network"
 	"github.com/e2b-dev/infra/packages/shared/pkg/fallback"
+
+	"github.com/e2b-dev/infra/packages/shared/pkg/env"
 )
 
 // The start script needs its own mount namespace (it mounts a private tmpfs on
@@ -63,7 +65,7 @@ const mountPrivateEnv = "E2B_VMM_MOUNT_PRIVATE"
 
 // slimMountNS (E2B_VMM_SLIM_MOUNT_NS) makes the pinned mount namespace cheaper to copy at every start. The switch also
 // has the slot firewall open its socket per operation (network/firewall.go).
-var slimMountNS = os.Getenv("E2B_VMM_SLIM_MOUNT_NS") == "1"
+var slimMountNS = env.SwitchOn("E2B_VMM_SLIM_MOUNT_NS")
 
 // prepareVMEnv controls whether vmm-netns-exec --prepare-vm replaces the bash
 // preparation chain (mount, mkdir and ln processes become direct system calls
@@ -72,8 +74,7 @@ var slimMountNS = os.Getenv("E2B_VMM_SLIM_MOUNT_NS") == "1"
 const prepareVMEnv = "E2B_VMM_PREPARE_VM"
 
 // directHelper (E2B_VMM_DIRECT_HELPER) starts the --prepare-vm helper directly, which enters the pinned namespace (-mntns).
-var directHelper = slices.Contains([]string{"1", "true", "yes", "on"},
-	strings.ToLower(strings.TrimSpace(os.Getenv("E2B_VMM_DIRECT_HELPER"))))
+var directHelper = env.SwitchOn("E2B_VMM_DIRECT_HELPER")
 
 var pinnedMountNS struct {
 	once        sync.Once
@@ -91,7 +92,7 @@ var pinnedMountNS struct {
 }
 
 func prepareVMEnabled() bool {
-	switch strings.ToLower(strings.TrimSpace(os.Getenv(prepareVMEnv))) {
+	switch strings.ToLower(strings.TrimSpace(env.SwitchValue(prepareVMEnv))) {
 	case "0", "false", "no", "off":
 		return false
 	}

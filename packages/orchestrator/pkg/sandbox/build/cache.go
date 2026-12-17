@@ -22,6 +22,8 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	"github.com/e2b-dev/infra/packages/shared/pkg/units"
 	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
+
+	"github.com/e2b-dev/infra/packages/shared/pkg/env"
 )
 
 var (
@@ -34,7 +36,7 @@ var (
 )
 
 // storeLinkedDiffs is E2B_FS_STORE_LINK: a stored memfile diff shares its inode with its cache file.
-var storeLinkedDiffs = os.Getenv("E2B_FS_STORE_LINK") == "1"
+var storeLinkedDiffs = env.SwitchOn("E2B_FS_STORE_LINK")
 
 type deleteDiff struct {
 	size      int64

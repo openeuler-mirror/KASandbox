@@ -19,11 +19,13 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/fallback"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	"github.com/e2b-dev/infra/packages/shared/pkg/numaspread"
+
+	"github.com/e2b-dev/infra/packages/shared/pkg/env"
 )
 
 // The per-node template mirror, on with E2B_SLOT_DISABLE_IPV6: a copy per NUMA node, so resumes spread their page fills.
 var (
-	mirrorEnabled = os.Getenv("E2B_SLOT_DISABLE_IPV6") == "1"
+	mirrorEnabled = env.SwitchOn("E2B_SLOT_DISABLE_IPV6")
 	// One mirror at a time, by build ID, not device: a build's memory never changes, so a reloaded template keeps it.
 	mirrorState     atomic.Pointer[deviceMirror]
 	mirrorFilling   atomic.Bool

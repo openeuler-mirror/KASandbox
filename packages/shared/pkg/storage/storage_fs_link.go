@@ -18,11 +18,13 @@ import (
 
 	"github.com/e2b-dev/infra/packages/shared/pkg/fallback"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
+
+	"github.com/e2b-dev/infra/packages/shared/pkg/env"
 )
 
 // fsStoreLink links the memfile object to its local cache file instead of copying it (E2B_FS_STORE_LINK). The source
 // is marked before the link: metadata commits in order, so an object a crash leaves unsynced keeps the mark.
-var fsStoreLink = os.Getenv("E2B_FS_STORE_LINK") == "1"
+var fsStoreLink = env.SwitchOn("E2B_FS_STORE_LINK")
 
 // unsyncedXattr marks an object linked before its data was written back; it holds the host's boot ID.
 const unsyncedXattr = "user.e2b.unsynced"
