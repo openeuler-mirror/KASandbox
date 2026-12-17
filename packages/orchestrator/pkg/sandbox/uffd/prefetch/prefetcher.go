@@ -208,6 +208,9 @@ func (p *Prefetcher) Start(ctx context.Context) error {
 	extents := coalesceIndices(indices, maxBlk)
 	span.SetAttributes(attribute.Int("prefetch.extents", len(extents)))
 
+	baseline := p.sharedBaseline()
+	span.SetAttributes(attribute.Bool("prefetch.shared_baseline", baseline != nil))
+
 	// Channels for work distribution
 	// Fetch channel: all extents to fetch (large buffer so main goroutine doesn't block)
 	fetchCh := make(chan extent, len(extents))
@@ -215,7 +218,7 @@ func (p *Prefetcher) Start(ctx context.Context) error {
 	// when prefaulting; a fetch-only run leaves it nil and skips the copy phase,
 	// so fetched bytes are dropped after warming the cache (no in-memory pile-up).
 	var copyCh chan prefetchData
-	if p.Prefault {
+	if p.Prefault && baseline == nil {
 		copyCh = make(chan prefetchData, totalPages)
 	}
 
@@ -244,13 +247,13 @@ func (p *Prefetcher) Start(ctx context.Context) error {
 	// Start fetch workers - they populate the cache and queue offsets for copy
 	for range maxFetchWorkers {
 		fetchWg.Go(func() {
-			p.fetchWorker(ctx, fetchCh, copyCh, blockSize, &fetchedCount, &fetchSkippedCount)
+			p.fetchWorker(ctx, fetchCh, copyCh, blockSize, baseline, &fetchedCount, &fetchSkippedCount)
 		})
 	}
 
 	// Start copy coordinator - waits for uffd ready, then spawns copy workers.
 	// Skipped entirely for fetch-only runs.
-	if p.Prefault {
+	if p.Prefault && baseline == nil {
 		copyWg.Go(func() {
 			p.startCopyWorkers(ctx, cancelRun, copyCh, maxCopyWorkers, &copyStart, &copiedCount, &copySkippedCount)
 		})
@@ -329,12 +332,14 @@ func (p *Prefetcher) startCopyWorkers(
 // call; with coalescing off (the default) every extent is a single block,
 // reproducing the plain per-block fetch. The copy phase always stays
 // per-block: an extent is split into page-sized sub-slices because
-// Userfaultfd.Prefault installs one page per call.
+// Userfaultfd.Prefault installs one page per call. With a shared baseline the
+// extent is published whole, read from the source by the baseline itself.
 func (p *Prefetcher) fetchWorker(
 	ctx context.Context,
 	fetchCh <-chan extent,
 	copyCh chan<- prefetchData,
 	blockSize int64,
+	baseline uffd.SharedBaseline,
 	fetchedCount *atomic.Uint64,
 	skippedCount *atomic.Uint64,
 ) {
@@ -348,6 +353,23 @@ func (p *Prefetcher) fetchWorker(
 			}
 
 			baseOffset := header.BlockOffset(int64(e.startIdx), blockSize)
+
+			if baseline != nil {
+				if err := baseline.Prefetch(ctx, baseOffset, blockSize*int64(e.blocks)); err != nil {
+					p.logger.Debug(ctx, "prefetch: failed to publish extent to shared baseline",
+						zap.Int64("offset", baseOffset),
+						zap.Int("blocks", e.blocks),
+						zap.Error(err),
+					)
+					skippedCount.Add(uint64(e.blocks))
+
+					continue
+				}
+
+				fetchedCount.Add(uint64(e.blocks))
+
+				continue
+			}
 
 			// Fetch from source - this populates the cache. A multi-block
 			// extent is one larger sequential read spanning e.blocks pages.
@@ -444,6 +466,18 @@ func (p *Prefetcher) copyWorker(
 // settleWaiter lets a copy worker wait, without its slot, for a sandbox whose memory is being settled.
 type settleWaiter interface {
 	WaitSettled(ctx context.Context)
+}
+
+// sharedBaseline returns the backend's shared baseline, or nil when this
+// resume has none. A *Uffd always implements SharedBaseline, so the type
+// assertion alone would misroute every non-baseline resume into the
+// publish-only path (no prefault, no cache warming).
+func (p *Prefetcher) sharedBaseline() uffd.SharedBaseline {
+	baseline, ok := p.uffd.(uffd.SharedBaseline)
+	if !ok || !baseline.HasBaseline() {
+		return nil
+	}
+	return baseline
 }
 
 // copyQueued copies d, then the already queued pages (at most slotBatchPages under copySlots), on the home node. It

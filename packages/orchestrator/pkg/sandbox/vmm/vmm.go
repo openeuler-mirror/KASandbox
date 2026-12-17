@@ -48,6 +48,7 @@ type Process interface {
 		useSyncWP bool,
 		txRateLimit RateLimiterConfig,
 		driveRateLimit RateLimiterConfig,
+		sharedMemPath string,
 	) error
 	Stop(ctx context.Context) error
 	StopNoWait(ctx context.Context) (func() error, error)

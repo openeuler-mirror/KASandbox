@@ -38,7 +38,7 @@ func TestLinuxRestoreCommand(t *testing.T) {
 		expectedMachine = "type=q35"
 	}
 
-	restore := builder.Build(versions, files, slot, bootArgs, false, 1024, 1, false, incoming, 3, 0)
+	restore := builder.Build(versions, files, slot, bootArgs, false, 1024, 1, false, incoming, 3, 0, "")
 	require.Equal(t, config.VMMNetnsExecHelper, restore.PrepareArgv[0])
 	require.Contains(t, restore.PrepareArgv, "--prepare-vm")
 	require.Contains(t, restore.PrepareArgv, "ns-7")
@@ -57,12 +57,21 @@ func TestLinuxRestoreCommand(t *testing.T) {
 	require.Contains(t, restore.Value, quoteShellArg(incoming))
 	require.Contains(t, restore.Value, quoteShellArg(drive))
 
-	restoreWithTapFD := builder.Build(versions, files, slot, bootArgs, false, 1024, 1, false, incoming, 3, 4)
+	restoreWithTapFD := builder.Build(versions, files, slot, bootArgs, false, 1024, 1, false, incoming, 3, 4, "")
 	require.Contains(t, restoreWithTapFD.PrepareArgv, "tap,id=netdev,fd=4")
 	require.Contains(t, restoreWithTapFD.Value, quoteShellArg("tap,id=netdev,ifname="+slot.TapName()))
 	require.NotContains(t, restoreWithTapFD.Value, "fd=4")
+	require.NotContains(t, restore.PrepareArgv, "-mem-path")
 
-	coldBoot := builder.Build(versions, files, slot, bootArgs, true, 1024, 1, false, "", 0, 0)
+	// A shared memfd baseline must reach StratoVirt on both the helper and the
+	// shell launcher paths.
+	sharedMem := builder.Build(versions, files, slot, bootArgs, false, 1024, 1, false, incoming, 3, 0, "/proc/1/fd/7")
+	require.Contains(t, sharedMem.PrepareArgv, "-mem-path")
+	require.Contains(t, sharedMem.PrepareArgv, "/proc/1/fd/7")
+	require.Contains(t, sharedMem.Value, quoteShellArg("-mem-path"))
+	require.Contains(t, sharedMem.Value, quoteShellArg("/proc/1/fd/7"))
+
+	coldBoot := builder.Build(versions, files, slot, bootArgs, true, 1024, 1, false, "", 0, 0, "")
 	require.Empty(t, coldBoot.PrepareArgv)
 	require.Contains(t, coldBoot.Value, "ip netns exec 'ns-7' ")
 	require.Contains(t, coldBoot.Value, quoteShellArg(expectedMachine))

@@ -63,11 +63,14 @@ type Uffd struct {
 	syncWP atomic.Bool
 	// sharedGuestMemory makes the handler fill huge pages in the memfd and map them with UFFDIO_CONTINUE (uffd-minor).
 	sharedGuestMemory atomic.Bool
+	// base: the build's shared baseline (SharedBaseline), nil when unused.
+	base *userfaultfd.BaseLease
 }
 
 var (
-	_ MemoryBackend = (*Uffd)(nil)
-	_ CoWExporter   = (*Uffd)(nil)
+	_ MemoryBackend  = (*Uffd)(nil)
+	_ CoWExporter    = (*Uffd)(nil)
+	_ SharedBaseline = (*Uffd)(nil)
 )
 
 // New builds a UFFD memory backend. lg is required and is expected to carry
@@ -92,6 +95,46 @@ func (u *Uffd) SetSyncWP(v bool) {
 // SetSharedGuestMemory sets sharedGuestMemory; call it once at resume, before Firecracker connects.
 func (u *Uffd) SetSharedGuestMemory(v bool) {
 	u.sharedGuestMemory.Store(v)
+}
+
+// SetBaseline must be called before Start.
+func (u *Uffd) SetBaseline(base *userfaultfd.BaseLease) {
+	u.base = base
+}
+
+// HasBaseline reports whether this resume owns a shared baseline.
+func (u *Uffd) HasBaseline() bool {
+	return u.base != nil
+}
+
+// SharedMemoryPath returns the baseline memfd as /proc/<pid>/fd/<n>, which the
+// VMM can open from any mount namespace; "" without a baseline.
+func (u *Uffd) SharedMemoryPath() (string, error) {
+	if u.base == nil {
+		return "", nil
+	}
+	fd, err := u.base.FD()
+	if err != nil {
+		return "", fmt.Errorf("shared baseline lease: %w", err)
+	}
+
+	return fmt.Sprintf("/proc/%d/fd/%d", os.Getpid(), fd), nil
+}
+
+// Prefetch publishes the host pages of [offset, offset+unitSize) into the
+// baseline; pages already there are skipped. It reads the memfile directly:
+// nothing is installed into this VM, so the handler is not involved.
+func (u *Uffd) Prefetch(ctx context.Context, offset, unitSize int64) error {
+	if u.base == nil {
+		return errors.New("prefetch into shared baseline: no baseline")
+	}
+	pageSize := int64(block.PAGE_SIZE)
+	for off := offset / pageSize * pageSize; off < offset+unitSize; off += pageSize {
+		if _, err := u.base.EnsurePage(ctx, off, u.memfile); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // minorFallbackWarned warns once per process that minor faults are not registered: the cause repeats on every resume.
@@ -120,7 +163,12 @@ func (u *Uffd) Start(ctx context.Context) error {
 
 	u.lis = lis
 
-	err = os.Chmod(u.socketPath, 0o777)
+	// The baseline maps the build's snapshot, so only the orchestrator's own user may connect.
+	mode := os.FileMode(0o777)
+	if u.base != nil {
+		mode = 0o600
+	}
+	err = os.Chmod(u.socketPath, mode)
 	if err != nil {
 		closeErr := lis.Close()
 
@@ -206,6 +254,13 @@ func (u *Uffd) handle(ctx context.Context, fdExit *fdexit.FdExit) error {
 		return fmt.Errorf("failed parsing memory mapping data: %w", err)
 	}
 
+	if u.base != nil {
+		// The guest RAM is the baseline memfd, so the regions must cover it exactly.
+		if err := validateSharedRegions(regions, u.base.Size()); err != nil {
+			return fmt.Errorf("invalid shared memory regions: %w", err)
+		}
+	}
+
 	controlMsgs, err := syscall.ParseSocketControlMessage(fdBuf[:numBytesFd])
 	if err != nil {
 		return fmt.Errorf("failed parsing control messages: %w", err)
@@ -250,6 +305,8 @@ func (u *Uffd) handle(ctx context.Context, fdExit *fdexit.FdExit) error {
 
 		return fmt.Errorf("failed to create uffd: %w", err)
 	}
+
+	uffd.SetBaseline(u.base)
 
 	defer func() {
 		// A live CoW window reads pre-images from the memfd mmap below: cancel

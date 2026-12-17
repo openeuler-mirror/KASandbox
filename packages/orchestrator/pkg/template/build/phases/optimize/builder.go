@@ -194,7 +194,7 @@ func (pb *OptimizeBuilder) collectMemoryPrefetchMapping(
 		Vcpu:      pb.Config.VCpuCount,
 		RamMB:     pb.Config.MemoryMB,
 		HugePages: pb.Config.HugePages,
-
+		Build:     true,
 		Envd: sandbox.EnvdMetadata{
 			Version: pb.EnvdVersion,
 		},

@@ -219,6 +219,28 @@ Flags:
 
 ---
 
+## Shared Memory Restores
+
+`SANDBOX_MEMORY_BACKEND` selects how sandbox restores get their memory (validated at startup):
+
+- `uffd` (default): the orchestrator copies template memory into every
+  VM page by page, serving the VM's page faults from the memfile
+  through userfaultfd.
+- `memfd`: sandboxes restored from the same build share one baseline
+  memory: the faulting VM then finds it in the page cache, read-only,
+  and a guest write copies it (CoW). All-zero snapshot blocks are
+  installed with `UFFDIO_ZEROPAGE` instead of a copy. The baseline
+  lives as long as any sandbox of the build is being restored.
+  - Eligible: StratoVirt Linux guests on ordinary memory (4 KiB
+    snapshot blocks, also on 64 KiB-page hosts) that are not HugeTLB
+    restores.
+  - Falls back to `uffd`: Firecracker, Android and Windows guests,
+    HugeTLB, and template build / optimization restores.
+  - An eligible restore that fails to set up its baseline fails
+    instead of falling back.
+
+---
+
 ## Architecture (ARM64) Support
 
 The orchestrator supports both `amd64` (x86_64) and `arm64` (aarch64) architectures. Architecture is detected automatically via `runtime.GOARCH` at compile time.

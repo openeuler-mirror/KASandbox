@@ -231,7 +231,7 @@ func TestFetchWorkerSplitsCoalescedExtentIntoPerPageCopies(t *testing.T) {
 	copyCh := make(chan prefetchData, blocks)
 
 	var fetched, skipped atomic.Uint64
-	p.fetchWorker(t.Context(), fetchCh, copyCh, blockSize, &fetched, &skipped)
+	p.fetchWorker(t.Context(), fetchCh, copyCh, blockSize, nil, &fetched, &skipped)
 	close(copyCh)
 
 	require.EqualValues(t, blocks, fetched.Load(), "one coalesced extent still counts as its full block count")
@@ -271,7 +271,7 @@ func TestFetchWorkerFetchOnlyQueuesNothing(t *testing.T) {
 
 	var fetched, skipped atomic.Uint64
 	// nil copyCh == fetch-only. Must return (not deadlock) and count fetches.
-	p.fetchWorker(t.Context(), fetchCh, nil, blockSize, &fetched, &skipped)
+	p.fetchWorker(t.Context(), fetchCh, nil, blockSize, nil, &fetched, &skipped)
 
 	require.EqualValues(t, 3, fetched.Load(), "fetch-only still fetches every block to warm the cache")
 	require.Zero(t, skipped.Load())
@@ -351,7 +351,7 @@ func TestFetchWorkerShortReadDoesNotPanic(t *testing.T) {
 
 	var fetched, skipped atomic.Uint64
 	require.NotPanics(t, func() {
-		p.fetchWorker(t.Context(), fetchCh, copyCh, blockSize, &fetched, &skipped)
+		p.fetchWorker(t.Context(), fetchCh, copyCh, blockSize, nil, &fetched, &skipped)
 	})
 	close(copyCh)
 

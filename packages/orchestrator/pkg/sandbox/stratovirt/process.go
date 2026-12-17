@@ -199,6 +199,7 @@ func (p *Process) Create(
 		"",
 		p.vsockGuestCID,
 		0,
+		"",
 	)
 
 	p.rootfsPath = cmdResult.RootfsPath
@@ -256,10 +257,15 @@ func (p *Process) Resume(
 	_ bool,
 	_ vmm.RateLimiterConfig,
 	_ vmm.RateLimiterConfig,
+	sharedMemPath string,
 ) error {
 	ctx, span := tracer.Start(ctx, "resume-stratovirt")
 	defer span.End()
 	traceID := span.SpanContext().TraceID().String()
+
+	if sharedMemPath != "" && p.Versions.OsType.OrDefault() != vmm.OsLinux {
+		return fmt.Errorf("shared memory restore is only supported for Linux guests")
+	}
 
 	restoreDir := p.files.SandboxRestoreDir(p.config.StorageConfig)
 	if err := os.MkdirAll(restoreDir, 0o755); err != nil {
@@ -338,6 +344,7 @@ func (p *Process) Resume(
 		incomingURI,
 		p.vsockGuestCID,
 		tapFD,
+		sharedMemPath,
 	)
 
 	cmd, closeStartFiles := vmm.BuildStartCommand(ctx, p.execCtx, vmm.StartCommandOptions{

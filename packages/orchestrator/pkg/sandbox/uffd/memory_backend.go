@@ -41,6 +41,17 @@ type CoWExporter interface {
 	EndCoWExport(w *userfaultfd.CoWWindow)
 }
 
+// SharedBaseline is the optional CoW capability of memfile.
+type SharedBaseline interface {
+	SetBaseline(base *userfaultfd.BaseLease)
+	// HasBaseline reports whether this resume owns a shared baseline. A
+	// *Uffd always implements SharedBaseline, so callers must ask this
+	// before treating the backend as one.
+	HasBaseline() bool
+	SharedMemoryPath() (string, error)
+	Prefetch(ctx context.Context, offset, unitSize int64) error
+}
+
 type MemoryBackend interface {
 	// DiffMetadata returns the pause-time dirty/empty page sets. With
 	// useTrackerDirty set, the UFFD backend derives them from its own page

@@ -137,6 +137,9 @@ type Config struct {
 	FreePageReporting bool
 	FreePageHinting   bool
 
+	// template build dont have baseline, set it to degrade cow to default uffd.
+	Build bool
+
 	Envd EnvdMetadata
 
 	FirecrackerConfig fc.Config
@@ -681,6 +684,7 @@ func (m *Metadata) ExecutionDuration() (time.Duration, bool) {
 
 type Factory struct {
 	Sandboxes         *Map
+	bases             *userfaultfd.BaseStore
 	config            cfg.BuilderConfig
 	networkPool       network.PoolInterface
 	devicePool        nbd.Allocator
@@ -733,6 +737,7 @@ func NewFactory(
 
 	f := &Factory{
 		Sandboxes:         sandboxes,
+		bases:             userfaultfd.NewBaseStore(),
 		config:            config,
 		networkPool:       networkPool,
 		devicePool:        devicePool,
@@ -1254,6 +1259,39 @@ func handleSpanError(span trace.Span, err *error) {
 	}
 }
 
+// useSharedMemory is the CoW feature gate.
+func useSharedMemory(backend string, config Config, blockSize int64) bool {
+	hostPageSize := int64(block.PAGE_SIZE)
+
+	if backend != cfg.MemoryBackendMemfd {
+		return false
+	}
+
+	if config.Build {
+		zap.L().Sugar().Infof("cow.memfd degraded: build has no baseline")
+		return false
+	}
+
+	if config.HugePages {
+		zap.L().Sugar().Infof("cow.memfd degraded: hugepages are enabled")
+		return false
+	}
+
+	if config.VMM.Backend() != vmm.BackendStratoVirt || config.VMM.OsType.OrDefault() != vmm.OsLinux {
+		zap.L().Sugar().Infof("cow.memfd degraded: vmm %s/%s is not supported, want stratovirt/linux",
+			config.VMM.Backend(), config.VMM.OsType.OrDefault())
+		return false
+	}
+
+	if blockSize <= 0 || blockSize > hostPageSize || hostPageSize%blockSize != 0 {
+		zap.L().Sugar().Infof("cow.memfd degraded: memfile block size %d does not divide host page size %d",
+			blockSize, hostPageSize)
+		return false
+	}
+
+	return true
+}
+
 // resumeOptions carries the optional knobs of ResumeSandbox.
 type resumeOptions struct {
 	// denyEgress isolates the resumed sandbox from the network (except the
@@ -1526,7 +1564,21 @@ func (f *Factory) resumeSandbox(
 		zap.L().Sugar().Debugf("[ResumeSandbox] t.Memfile cost: %.3f ms, traceID=%s", time.Since(tMemfile).Seconds()*1000, traceID)
 		telemetry.ReportEvent(ctx, "got template memfile")
 
-		return uffd.New(memfile, fcUffdPath, sbxLogger), nil
+		backend := uffd.New(memfile, fcUffdPath, sbxLogger)
+		if useSharedMemory(f.config.SandboxMemoryBackend, *config, memfile.BlockSize()) {
+			size, err := memfile.Size(ctx)
+			if err != nil {
+				return nil, fmt.Errorf("failed to size shared memory baseline: %w", err)
+			}
+			lease, err := f.bases.Acquire(t.Files().BuildID, size, int64(block.PAGE_SIZE))
+			if err != nil {
+				return nil, err
+			}
+			backend.SetBaseline(lease)
+			cleanup.AddNoContext(ctx, lease.Release)
+		}
+
+		return backend, nil
 	})
 
 	// Prefetching. Derive the prefetch context and register its cancel with the
@@ -2030,6 +2082,14 @@ func (f *Factory) resumeSandbox(
 		return nil
 	})
 
+	sharedMemPath, err := fcUffd.SharedMemoryPath()
+	if err != nil {
+		return nil, fmt.Errorf("failed to get shared memory path: %w", err)
+	}
+	if sharedMemPath != "" {
+		zap.L().Sugar().Infof("[ResumeSandbox] shared memory baseline: %s, traceID=%s", sharedMemPath, traceID)
+	}
+
 	uffdStartCtx, cancelUffdStartCtx := context.WithCancelCause(ctx)
 	defer cancelUffdStartCtx(errors.New("uffd finished starting"))
 	go func() {
@@ -2059,6 +2119,7 @@ func (f *Factory) resumeSandbox(
 			Ops:       fc.TokenBucketConfig(resumeDriveThrottleConfig.Ops),
 			Bandwidth: fc.TokenBucketConfig(resumeDriveThrottleConfig.Bandwidth),
 		},
+		sharedMemPath,
 	)
 
 	if fcStartErr != nil {
@@ -3030,11 +3091,30 @@ func (s *Sandbox) processMemorySnapshot(ctx context.Context, buildID uuid.UUID, 
 		memfd = s.memory.Memfd(ctx)
 	}
 
+	// The memfd dedup, background copy and in-place export below are built on
+	// Firecracker's export endpoint; other backends take the plain
+	// vmm.Process export (the caller of this function already keeps the
+	// in-place path Firecracker-only, see Pause).
+	fcProc := s.fcProcess()
+	if fcProc == nil && keepMemfdOpen {
+		return MemorySnapshot{}, nil, errors.New("in-place memory export requires the firecracker backend")
+	}
+	if fcProc == nil {
+		dedupBase = nil
+		dedupBudget = block.DedupBudget{}
+		dedupInflightServe = false
+	}
+
 	// The memfd export leaves out the blocks that match skipBase; not with dedup, which compares the same pages itself.
 	var skipBase block.ReadonlyDevice
 	if memfd != nil && (!keepMemfdOpen || inPlaceSkipUnchanged) && dedupBase == nil &&
 		s.featureFlags.BoolFlag(ctx, featureflags.MemfdExportSkipUnchangedFlag, sandboxLDContext(s.Runtime, s.Config)) {
 		skipBase = block.WrapNodeMirror(originalMemfile, s.Template.Files().BuildID)
+	}
+	bgCopy := s.featureFlags.BoolFlag(ctx, featureflags.MemfdBackgroundCopyFlag, sandboxLDContext(s.Runtime, s.Config))
+	if fcProc == nil {
+		bgCopy = false
+		skipBase = nil
 	}
 	memfileDiff, memfileDiffHeader, provMemfileHeader, provMemfileDiff, provMemfileSwapDone, expediteExport, err := pauseProcessMemory(
 		ctx,
@@ -3044,7 +3124,7 @@ func (s *Sandbox) processMemorySnapshot(ctx context.Context, buildID uuid.UUID, 
 		s.config.DefaultCacheDir,
 		s.process,
 		memfd,
-		s.featureFlags.BoolFlag(ctx, featureflags.MemfdBackgroundCopyFlag, sandboxLDContext(s.Runtime, s.Config)),
+		bgCopy,
 		dedupBase,
 		dedupBestEffort,
 		dedupDirectIO,
@@ -3559,6 +3639,14 @@ func pauseProcessMemory(
 	)
 	if err != nil {
 		return nil, nil, nil, nil, nil, nil, fmt.Errorf("failed to export memory: %w", err)
+	}
+	// Firecracker's export resolves metaOut on every path; the StratoVirt
+	// export ignores dedup and leaves it unset, so the header goroutine
+	// below would wait forever. The export ran on diffMetadata unchanged.
+	if _, metaErr := metaOut.Result(); errors.As(metaErr, &utils.NotSetError{}) {
+		if setErr := metaOut.SetValue(diffMetadata); setErr != nil {
+			logger.L().Warn(ctx, "set memfile diff metadata", zap.Error(setErr))
+		}
 	}
 
 	diff, err := build.NewLocalDiffFromCache(
