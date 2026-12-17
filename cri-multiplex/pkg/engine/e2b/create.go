@@ -38,9 +38,13 @@ type e2bCreateParams struct {
 func (e *Engine) createE2BSandbox(ctx context.Context, p e2bCreateParams) (*orchestrator.SandboxCreateResponse, error) {
 	sandboxID := p.sandboxID
 	cfg := p.cfg
-	// 创建期间先占住 e2b sandbox ID：同一个 ID 的旧 Pod（Pause 之后的源 Pod）这时到达的
-	// Stop/Remove 不能删掉正在创建的沙箱。
-	defer e.tracker.ReserveE2B(cfg.GetSandboxId(), sandboxID)()
+	// 同一个 e2b sandbox ID 上的创建与删除串行：Pause 之后的源 Pod 可能还没删完，它晚到的
+	// Stop/Remove 要等这次创建有了结果，再按归属决定删不删 orchestrator 侧的沙箱。
+	unlockE2B, lockErr := e.lockE2BSandboxID(ctx, cfg.GetSandboxId())
+	if lockErr != nil {
+		return nil, lockErr
+	}
+	defer unlockE2B()
 
 	// 阶段耗时打点：CNI（池化/直连）→ orchestrator Create → HostPort，结束时输出
 	// 单行 [PerfTrace] 日志，供并发压测脚本（28/29 号用例）采集统计。

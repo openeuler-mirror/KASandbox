@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -287,6 +288,9 @@ func (e *Engine) RestoreState(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("load e2b pods: %w", err)
 	}
+	// 按创建时间从早到晚加入：同一个 e2b sandbox ID 下并存的源 Pod 与 Resume Pod，
+	// 反查归后创建的 Resume Pod，与运行时的加入顺序一致。
+	sort.SliceStable(pods, func(i, j int) bool { return pods[i].CreatedAt.Before(pods[j].CreatedAt) })
 	for _, rec := range pods {
 		pod := podInfoFromPersistedState(rec)
 		if pod.sandboxID == "" || pod.state == stateRemoved {
@@ -632,6 +636,12 @@ func (e *Engine) deleteOrchestratorSandbox(ctx context.Context, pod *podInfo, re
 	if pod == nil {
 		return
 	}
+	unlock, err := e.lockE2BSandboxID(ctx, pod.envdSandboxID())
+	if err != nil {
+		log.Printf("[GrpcE2BEngine] delete sandbox %s (%s) skipped: %v (will retry in remove/reconcile)", pod.sandboxID, reason, err)
+		return
+	}
+	defer unlock()
 	if owner, taken := e.e2bSandboxTakenOver(pod); taken {
 		log.Printf("[GrpcE2BEngine] delete sandbox %s (%s) skipped: e2b_id=%s now belongs to cri_id=%s", pod.sandboxID, reason, pod.e2bSandboxID, owner)
 		return
