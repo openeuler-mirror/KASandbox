@@ -71,7 +71,7 @@ type Server struct {
 	proxy                    *proxy.SandboxProxy
 	networkPool              network.PoolInterface
 	templateCache            *template.Cache
-	devicePool               *nbd.DevicePool
+	devicePool               nbd.Allocator
 	persistence              storage.StorageProvider
 	featureFlags             *featureflags.Client
 	sbxEventsService         *events.EventsService
@@ -110,7 +110,7 @@ type ServiceConfig struct {
 	Config           cfg.Config
 	Tel              *telemetry.Client
 	NetworkPool      network.PoolInterface
-	DevicePool       *nbd.DevicePool
+	DevicePool       nbd.Allocator
 	TemplateCache    *template.Cache
 	Info             *service.ServiceInfo
 	Proxy            *proxy.SandboxProxy

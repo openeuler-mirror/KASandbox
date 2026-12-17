@@ -112,8 +112,12 @@ var (
 
 type DirectPathMount struct {
 	cancelfn     context.CancelFunc
-	devicePool   *DevicePool
+	allocator    Allocator
 	featureFlags *featureflags.Client
+
+	// backendID is the exact backend identifier of the current connection
+	// (agentpod shape only). Empty for the original shapes.
+	backendID string
 
 	Backend         block.Device
 	deviceIndex     uint32
@@ -160,11 +164,11 @@ func WithDeadconnTimeout(d time.Duration) MountOption {
 	return func(m *DirectPathMount) { m.deadconnTimeout = d }
 }
 
-func NewDirectPathMount(b block.Device, devicePool *DevicePool, featureFlags *featureflags.Client, opts ...MountOption) *DirectPathMount {
+func NewDirectPathMount(b block.Device, allocator Allocator, featureFlags *featureflags.Client, opts ...MountOption) *DirectPathMount {
 	m := &DirectPathMount{
 		Backend:         b,
 		blockSize:       4096,
-		devicePool:      devicePool,
+		allocator:       allocator,
 		featureFlags:    featureFlags,
 		socksClient:     make([]*os.File, 0),
 		socksServer:     make([]io.Closer, 0),
@@ -178,6 +182,45 @@ func NewDirectPathMount(b block.Device, devicePool *DevicePool, featureFlags *fe
 	}
 
 	return m
+}
+
+// releaseDevice releases a slot through the allocator. The agentpod allocator has
+// no slot bookkeeping and returns immediately for IndexAny.
+func (d *DirectPathMount) releaseDevice(ctx context.Context, idx DeviceSlot, opts ...ReleaseOption) error {
+	return d.allocator.ReleaseDevice(ctx, idx, opts...)
+}
+
+// backendStillOwned reports whether disconnecting nbdX is safe. The systemd
+// shape owns its pool range and returns true; the agentpod shape must re-read
+// /sys/block/nbdX/backend and only touch a device whose exact identifier
+// (including connID) still belongs to this mount.
+func (d *DirectPathMount) backendStillOwned(ctx context.Context, idx uint32) bool {
+	if d.backendID == "" {
+		return true
+	}
+
+	got, err := readBackendIdentifier(idx)
+	if err != nil {
+		logger.L().Warn(ctx, "not disconnecting NBD: backend identifier is unreadable",
+			zap.Uint32("device_index", idx),
+			zap.String("backend_expected", d.backendID),
+			zap.Error(err),
+		)
+
+		return false
+	}
+
+	if got != d.backendID {
+		logger.L().Warn(ctx, "not disconnecting NBD: backend identifier no longer matches",
+			zap.Uint32("device_index", idx),
+			zap.String("backend_expected", d.backendID),
+			zap.String("backend_got", got),
+		)
+
+		return false
+	}
+
+	return true
 }
 
 func (d *DirectPathMount) Open(ctx context.Context) (retDeviceIndex uint32, err error) {
@@ -208,16 +251,24 @@ func (d *DirectPathMount) Open(ctx context.Context) (retDeviceIndex uint32, err 
 
 	telemetry.ReportEvent(ctx, "got backend size")
 
+	// The agentpod shape attributes every connection with a backend identifier and
+	// lets the kernel pick the device; the systemd shape keeps the pool.
+	owner, identified := d.allocator.(BackendOwner)
+
 	var deviceIndex uint32
 
 	var watch *connWatch
-	for {
-		deviceIndex, err = d.devicePool.GetDevice(ctx)
+	for attempt := 1; ; attempt++ {
+		deviceIndex, err = d.allocator.GetDevice(ctx)
 		if err != nil {
 			return math.MaxUint32, err
 		}
 
 		telemetry.ReportEvent(ctx, "got device index")
+
+		if identified {
+			d.backendID = owner.BackendIdentifier(newConnectionID())
+		}
 
 		d.socksClient = make([]*os.File, 0)
 		d.socksServer = make([]io.Closer, 0)
@@ -237,7 +288,7 @@ func (d *DirectPathMount) Open(ctx context.Context) (retDeviceIndex uint32, err 
 			sockPair, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, 0)
 			if err != nil {
 				closeErr := closeSocketPairs(d.socksClient, d.socksServer)
-				releaseErr := d.devicePool.ReleaseDevice(ctx, deviceIndex)
+				releaseErr := d.releaseDevice(ctx, deviceIndex)
 
 				return math.MaxUint32, errors.Join(err, closeErr, releaseErr)
 			}
@@ -250,7 +301,7 @@ func (d *DirectPathMount) Open(ctx context.Context) (retDeviceIndex uint32, err 
 				client.Close()
 				server.Close()
 				closeErr := closeSocketPairs(d.socksClient, d.socksServer)
-				releaseErr := d.devicePool.ReleaseDevice(ctx, deviceIndex)
+				releaseErr := d.releaseDevice(ctx, deviceIndex)
 
 				return math.MaxUint32, errors.Join(err, closeErr, releaseErr)
 			}
@@ -283,6 +334,9 @@ func (d *DirectPathMount) Open(ctx context.Context) (retDeviceIndex uint32, err 
 		opts = append(opts, nbdnl.WithBlockSize(d.blockSize))
 		opts = append(opts, nbdnl.WithTimeout(d.ioTimeout))
 		opts = append(opts, nbdnl.WithDeadconnTimeout(d.deadconnTimeout))
+		if identified {
+			opts = append(opts, withBackendIdentifier(d.backendID))
+		}
 
 		const flagSendWriteZeroes nbdnl.ServerFlags = 1 << 6 // NBD_FLAG_SEND_WRITE_ZEROES, not in nbdnl
 		serverFlags := nbdnl.FlagHasFlags | nbdnl.FlagCanMulticonn |
@@ -293,6 +347,59 @@ func (d *DirectPathMount) Open(ctx context.Context) (retDeviceIndex uint32, err 
 			// The idx should be the same as deviceIndex, because we are connecting to it,
 			// but we will use the one returned by nbdnl
 			deviceIndex = idx
+
+			if identified {
+				got, verifyErr := readBackendIdentifier(deviceIndex)
+				if verifyErr != nil || got != d.backendID {
+					logger.L().Error(ctx, "backend identifier verification failed, retrying",
+						zap.Uint32("device_index", deviceIndex),
+						zap.String("backend_expected", d.backendID),
+						zap.String("backend_got", got),
+						zap.Error(verifyErr),
+					)
+
+					closeErr := closeSocketPairs(d.socksClient, d.socksServer)
+					if closeErr != nil {
+						logger.L().Error(ctx, "error closing socket pairs after verify failure", zap.Error(closeErr))
+					}
+
+					// A missing backend file means the kernel connected the
+					// device but did not record our identifier (kernels older
+					// than 5.14 ignore the attribute). That connection was
+					// created by the Connect above, so nobody else can own it:
+					// disconnect it before retrying, otherwise every attempt
+					// leaks one connected device until the Pod is deleted.
+					if errors.Is(verifyErr, os.ErrNotExist) {
+						if disconnectErr := ForceDisconnect(ctx, deviceIndex); disconnectErr != nil {
+							logger.L().Warn(ctx, "failed to disconnect NBD device without a backend identifier",
+								zap.Uint32("device_index", deviceIndex),
+								zap.Error(disconnectErr),
+							)
+						}
+					} else if verifyErr == nil {
+						// The device carries another connection's identifier;
+						// never disconnect it.
+						logger.L().Warn(ctx, "backend identifier belongs to another connection, leaving the device connected",
+							zap.Uint32("device_index", deviceIndex),
+							zap.String("backend_expected", d.backendID),
+							zap.String("backend_got", got),
+						)
+					}
+
+					if attempt >= indexAnyConnectAttempts {
+						return math.MaxUint32, fmt.Errorf("%w: backend identifier not confirmed after %d attempts: %w",
+							ErrNoFreeNBD, attempt, errors.Join(verifyErr, closeErr))
+					}
+
+					select {
+					case <-ctx.Done():
+						return math.MaxUint32, ctx.Err()
+					case <-time.After(indexAnyBackoff(attempt)):
+					}
+
+					continue
+				}
+			}
 
 			if d.afterConnect != nil {
 				d.afterConnect(deviceIndex)
@@ -311,7 +418,7 @@ func (d *DirectPathMount) Open(ctx context.Context) (retDeviceIndex uint32, err 
 		}
 
 		// Release the device back to the pool
-		err = d.devicePool.ReleaseDevice(ctx, deviceIndex)
+		err = d.releaseDevice(ctx, deviceIndex)
 		if err != nil {
 			logger.L().Error(ctx, "error opening NBD, error releasing device", zap.Error(err), zap.Uint32("device_index", deviceIndex))
 		}
@@ -320,10 +427,20 @@ func (d *DirectPathMount) Open(ctx context.Context) (retDeviceIndex uint32, err 
 			return math.MaxUint32, connectErr
 		}
 
+		if identified && attempt >= indexAnyConnectAttempts {
+			return math.MaxUint32, fmt.Errorf("%w after %d attempts: %w", ErrNoFreeNBD, attempt, connectErr)
+		}
+
 		select {
 		case <-ctx.Done():
 			return math.MaxUint32, errors.Join(connectErr, ctx.Err())
-		case <-time.After(25 * time.Millisecond):
+		case <-time.After(func() time.Duration {
+			if identified {
+				return indexAnyBackoff(attempt)
+			}
+
+			return 25 * time.Millisecond
+		}()):
 		}
 	}
 
@@ -620,6 +737,9 @@ func (d *DirectPathMount) SendDisconnect(ctx context.Context) {
 	if d.deviceIndex == math.MaxUint32 || d.disconnectSent {
 		return
 	}
+	if !d.backendStillOwned(ctx, d.deviceIndex) {
+		return
+	}
 	stopGuard := d.keptServer.guard(quietDisconnectGrace)
 	err := disconnectNetlink(d.deviceIndex)
 	stopGuard()
@@ -640,6 +760,13 @@ func (d *DirectPathMount) Teardown(ctx context.Context) error {
 	idx := d.deviceIndex
 	// The device goes back to the pool below; nothing may disconnect it after.
 	d.watch.disarm()
+	if idx != math.MaxUint32 && !d.backendStillOwned(ctx, idx) {
+		// Do not touch a device that may already belong to somebody else.
+		logger.L().Warn(ctx, "not disconnecting NBD: backend identifier no longer belongs to this mount",
+			zap.Uint32("device_index", idx))
+		idx = math.MaxUint32
+	}
+
 	// Disconnect NBD
 	if idx != math.MaxUint32 {
 		var err error
@@ -678,10 +805,11 @@ func (d *DirectPathMount) Teardown(ctx context.Context) error {
 	// Release the device back to the pool, retry if it is in use
 	if idx != math.MaxUint32 {
 		telemetry.ReportEvent(ctx, "releasing device to the pool")
-		err := d.devicePool.ReleaseDevice(ctx, idx,
+		err := d.releaseDevice(ctx, idx,
 			WithInfiniteRetry(),
 			WithTimeout(mountReleaseTimeout),
 			WithForceDisconnect(),
+			WithExpectedBackend(d.backendID),
 		)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("error releasing overlay device: %w", err))

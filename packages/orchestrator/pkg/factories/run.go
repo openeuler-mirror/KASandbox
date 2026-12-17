@@ -47,6 +47,7 @@ import (
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/portmap"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/proxy"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/routing"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/runtimemode"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox"
 	blockmetrics "github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/block/metrics"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/cgroup"
@@ -429,6 +430,11 @@ func run(config cfg.Config, opts Options) (success bool) {
 	defer sigCancel()
 
 	nodeID := env.GetNodeID()
+	// ORCHESTRATOR_TYPE is parsed once at startup: only the exact value
+	// "agentpod" selects the agentpod NBD shape (kernel device allocation +
+	// backend identifier); "k8s" and "systemd" keep the original behaviour.
+	mode := runtimemode.Get()
+	instanceID := nodeID
 	serviceName := cfg.GetServiceName(services)
 	serviceInstanceID := uuid.NewString()
 
@@ -813,22 +819,68 @@ func run(config cfg.Config, opts Options) (success bool) {
 		reclaimClean = !summary.HasFailures()
 	}
 
-	// device pool
-	devicePool, err := nbd.NewDevicePool(config.NBDPoolSize)
-	if err != nil {
-		logger.L().Fatal(ctx, "failed to create device pool", zap.Error(err))
-	}
-
-	fc.KillOrphanedProcesses(ctx, config.FirecrackerVersionsDir)
 	// The spawners (E2B_VMM_SPAWNER) start with the first sandbox; they are stopped near the end of the shutdown.
 	closers = append(closers, closer{"vmm spawners", vmm.CloseSpawners})
-	devicePool.ReclaimOrphanedDevices(ctx)
-	startService("nbd device pool", func() error {
-		devicePool.Populate(ctx)
 
-		return nil
-	})
-	closers = append(closers, closer{"device pool", devicePool.Close})
+	// NBD devices are node-global. Two shapes:
+	//   - systemd and k8s: the process-wide DevicePool picks slots itself and
+	//     reclaims orphaned devices from a previous crash on startup.
+	//   - agentpod: the kernel allocates a free device (IndexAny) and the
+	//     connection carries a backend identifier; startup does not clean up
+	//     anything, the fluxlet reclaims leftovers after the Pod is deleted.
+	var nbdAllocator nbd.Allocator
+	// A Pod that forgot (or mistyped) ORCHESTRATOR_TYPE must not fall back to
+	// the systemd shape: ReclaimOrphanedDevices force-disconnects every
+	// connected NBD device on the node, including those of other agentpods.
+	// POD_ID is only injected in the agentpod shape, so a systemd fallback next
+	// to it is a misconfiguration. Explicit k8s is allowed: it keeps the
+	// original NBD behaviour by design.
+	if mode == runtimemode.ModeSystemd && strings.TrimSpace(os.Getenv("POD_ID")) != "" {
+		logger.L().Fatal(ctx, "POD_ID is set but ORCHESTRATOR_TYPE is not \"agentpod\" or \"k8s\"; refusing to start in the systemd NBD shape",
+			zap.String("orchestrator_type", mode.String()),
+		)
+	}
+
+	if mode.IsAgentpod() {
+		// The Pod runs in its own network namespace; the nbd genetlink family
+		// must allow requests from non-init netns (netnsok). Fail fast instead
+		// of returning ENOENT on the first sandbox creation.
+		if err := nbd.CheckNetlinkAccess(); err != nil {
+			logger.L().Fatal(ctx, "agentpod NBD shape cannot access the nbd netlink family", zap.Error(err))
+		}
+		// The backend identifier is what makes cleanup by Pod UID possible;
+		// kernels older than 5.14 would connect devices without recording it.
+		if err := nbd.CheckBackendIdentifierSupport(); err != nil {
+			logger.L().Fatal(ctx, "agentpod NBD shape requires kernel support for NBD backend identifiers", zap.Error(err))
+		}
+		podID, err := getPodID()
+		if err != nil {
+			logger.L().Fatal(ctx, "agentpod NBD shape requires a valid POD_ID", zap.Error(err))
+		}
+		nbdAllocator = nbd.NewIndexAnyAllocator(podID, instanceID)
+		logger.L().Info(ctx, "nbd: agentpod shape, kernel allocates devices with backend identifier",
+			zap.String("orchestrator_type", mode.String()),
+			zap.String("pod_id", podID),
+			zap.String("instance_id", instanceID),
+		)
+	} else {
+		devicePool, err := nbd.NewDevicePool(config.NBDPoolSize)
+		if err != nil {
+			logger.L().Fatal(ctx, "failed to create device pool", zap.Error(err))
+		}
+		nbdAllocator = devicePool
+		fc.KillOrphanedProcesses(ctx, config.FirecrackerVersionsDir)
+		devicePool.ReclaimOrphanedDevices(ctx)
+		startService("nbd device pool", func() error {
+			devicePool.Populate(ctx)
+
+			return nil
+		})
+		closers = append(closers, closer{"device pool", devicePool.Close})
+		logger.L().Info(ctx, "nbd: original device pool shape",
+			zap.String("orchestrator_type", mode.String()),
+		)
+	}
 
 	// network pool
 	slotStorage, err := network.NewStorageLocal(ctx, config.NetworkConfig, egressSetup.Proxy)
@@ -921,7 +973,7 @@ func run(config cfg.Config, opts Options) (success bool) {
 	if networkAssignHook == nil {
 		networkAssignHook = sandbox.NoopNetworkAssignHook{}
 	}
-	sandboxFactory := sandbox.NewFactory(ctx, config.BuilderConfig, networkPool, devicePool, featureFlags, hostStatsDelivery, cgroupManager, egressSetup.Proxy, networkAssignHook, sandboxes)
+	sandboxFactory := sandbox.NewFactory(ctx, config.BuilderConfig, networkPool, nbdAllocator, featureFlags, hostStatsDelivery, cgroupManager, egressSetup.Proxy, networkAssignHook, sandboxes)
 
 	// isolated filesystems cache (for nfs proxy)
 	builder := chrooted.NewBuilder(config)
@@ -939,7 +991,7 @@ func run(config cfg.Config, opts Options) (success bool) {
 		SandboxFactory:   sandboxFactory,
 		Tel:              tel,
 		NetworkPool:      networkPool,
-		DevicePool:       devicePool,
+		DevicePool:       nbdAllocator,
 		TemplateCache:    templateCache,
 		Info:             serviceInfo,
 		Proxy:            sandboxProxy,
@@ -1362,4 +1414,22 @@ func recoverLinkedObjects(ctx context.Context, template storage.Spec) {
 // the cgroup root cannot be delegated implicitly.
 func cgroupEnabled() bool {
 	return env.GetEnv("CGROUP_ENABLED", "false") == "true"
+}
+
+// getPodID reads the Kubernetes Pod UID injected through the downward API
+// (metadata.uid). The agentpod NBD shape writes it as the first segment of the
+// backend identifier, so it must be a valid UUID; a missing or invalid value
+// fails startup instead of silently writing an unmanageable identifier.
+func getPodID() (string, error) {
+	raw := strings.TrimSpace(os.Getenv("POD_ID"))
+	if raw == "" {
+		return "", errors.New("POD_ID is required when ORCHESTRATOR_TYPE=agentpod (inject metadata.uid through the downward API)")
+	}
+
+	parsed, err := uuid.Parse(raw)
+	if err != nil {
+		return "", fmt.Errorf("POD_ID must be the Kubernetes Pod UID (UUID): %w", err)
+	}
+
+	return parsed.String(), nil
 }

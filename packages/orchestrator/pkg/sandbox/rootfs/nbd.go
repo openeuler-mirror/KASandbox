@@ -39,7 +39,7 @@ type NBDProvider struct {
 
 	// finishedOperations carries the error of flushing the device to the cache once it is released.
 	finishedOperations chan error
-	devicePool         *nbd.DevicePool
+	devicePool         nbd.Allocator
 	// exitWait waits for FC to exit, so the device is not returned and reused while the old FC still has it open.
 	exitWait func(context.Context)
 }
@@ -55,7 +55,7 @@ func (o *NBDProvider) waitFCExit(ctx context.Context) {
 	}
 }
 
-func NewNBDProvider(ctx context.Context, rootfs block.ReadonlyDevice, cachePath string, devicePool *nbd.DevicePool, featureFlags *featureflags.Client) (Provider, error) {
+func NewNBDProvider(ctx context.Context, rootfs block.ReadonlyDevice, cachePath string, devicePool nbd.Allocator, featureFlags *featureflags.Client) (Provider, error) {
 	size, err := rootfs.Size(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("error getting device size: %w", err)
