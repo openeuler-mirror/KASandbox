@@ -25,13 +25,16 @@ import (
 const (
 	waitOnNBDError                = 50 * time.Millisecond
 	devicePoolCloseReleaseTimeout = 10 * time.Minute
-	sysBlockDir                   = "/sys/block"
 	// releaseRetryDelay is how long ReleaseDevice waits before retrying a device
 	// that is still in use.
 	releaseRetryDelay            = 500 * time.Millisecond
 	forceDisconnectEveryAttempts = 5
 	mountReleaseTimeout          = 2 * time.Minute
 )
+
+// sysBlockDir is the sysfs block-device root. It is a variable so tests can
+// substitute a temporary tree for the sysfs checks.
+var sysBlockDir = "/sys/block"
 
 var (
 	meter       = otel.Meter("github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/nbd")
@@ -425,6 +428,7 @@ type releaseOptions struct {
 	timeout         time.Duration
 	infiniteRetry   bool
 	forceDisconnect bool
+	expectedBackend string
 }
 
 type ReleaseOption func(*releaseOptions)
@@ -444,5 +448,15 @@ func WithInfiniteRetry() ReleaseOption {
 func WithForceDisconnect() ReleaseOption {
 	return func(opts *releaseOptions) {
 		opts.forceDisconnect = true
+	}
+}
+
+// WithExpectedBackend tells an allocator that shares device numbers between
+// processes (the IndexAny/agentpod shape) which backend identifier must still
+// be present before a forced disconnect is allowed. DevicePool ignores it
+// because its slots belong exclusively to one process.
+func WithExpectedBackend(backendID string) ReleaseOption {
+	return func(opts *releaseOptions) {
+		opts.expectedBackend = backendID
 	}
 }

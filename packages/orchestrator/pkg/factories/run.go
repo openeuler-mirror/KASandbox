@@ -849,7 +849,7 @@ func run(config cfg.Config, opts Options) (success bool) {
 			logger.L().Fatal(ctx, "agentpod NBD shape cannot access the nbd netlink family", zap.Error(err))
 		}
 		// The backend identifier is what makes cleanup by Pod UID possible;
-		// kernels older than 5.13 would connect devices without recording it.
+		// kernels older than 5.14 would connect devices without recording it.
 		if err := nbd.CheckBackendIdentifierSupport(); err != nil {
 			logger.L().Fatal(ctx, "agentpod NBD shape requires kernel support for NBD backend identifiers", zap.Error(err))
 		}

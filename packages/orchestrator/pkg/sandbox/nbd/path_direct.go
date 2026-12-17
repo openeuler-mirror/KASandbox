@@ -365,7 +365,7 @@ func (d *DirectPathMount) Open(ctx context.Context) (retDeviceIndex uint32, err 
 
 					// A missing backend file means the kernel connected the
 					// device but did not record our identifier (kernels older
-					// than 5.13 ignore the attribute). That connection was
+					// than 5.14 ignore the attribute). That connection was
 					// created by the Connect above, so nobody else can own it:
 					// disconnect it before retrying, otherwise every attempt
 					// leaks one connected device until the Pod is deleted.
@@ -809,6 +809,7 @@ func (d *DirectPathMount) Teardown(ctx context.Context) error {
 			WithInfiniteRetry(),
 			WithTimeout(mountReleaseTimeout),
 			WithForceDisconnect(),
+			WithExpectedBackend(d.backendID),
 		)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("error releasing overlay device: %w", err))

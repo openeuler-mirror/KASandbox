@@ -23,11 +23,11 @@ const (
 	indexAnyBaseBackoff = 25 * time.Millisecond
 	indexAnyMaxBackoff  = time.Second
 
-	// NBD_ATTR_BACKEND_IDENTIFIER was added in Linux 5.13. Older kernels ignore
+	// NBD_ATTR_BACKEND_IDENTIFIER was added in Linux 5.14. Older kernels ignore
 	// the unknown attribute, so Connect succeeds without creating
 	// /sys/block/nbdX/backend and the connection cannot be attributed.
 	backendIdentifierMinKernelMajor = 5
-	backendIdentifierMinKernelMinor = 13
+	backendIdentifierMinKernelMinor = 14
 
 	kernelReleasePath = "/proc/sys/kernel/osrelease"
 )
@@ -62,7 +62,7 @@ type BackendOwner interface {
 //
 // nbdnl's ConnectOption is a func over netlink.AttributeEncoder, so the extra
 // attribute can be added without forking nbdnl. Kernels older than the
-// attribute reject the connect (agentpod shape requires kernel >= 5.13).
+// attribute ignore it (agentpod shape requires kernel >= 5.14).
 const nbdAttrBackendIdentifier = 10
 
 // withBackendIdentifier sets NBD_ATTR_BACKEND_IDENTIFIER. The kernel exposes
