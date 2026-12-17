@@ -246,6 +246,13 @@ oras push --insecure "$REGISTRY/$PROJECT/android-os:${ANDROID_VERSION}" --disabl
 
 从已有模板创建沙箱、派生新模板或再次打快照时，均沿用原模板的设备配置，与当前环境变量无关。模板元数据中的 `template.android_balloon_enabled` 记录是否启用 balloon。旧模板缺少此字段时，orchestrator 从快照的设备表识别实际配置。
 
+构建超时与等待参数说明（systemd 部署在 `/opt/e2b-infra/.env` 中配置，K8S 部署在 `template-manager` DaemonSet 环境变量中配置）：
+
+- `ANDROID_BOOT_TIMEOUT`（默认 `300s`）：Android 模板构建冷启动阶段等待 guest 就绪（ADB / RIL / 移动网络 IP）的超时阈值。慢盘、低配或大镜像场景可按需调大（例如 `600s`）。
+- `READY_CHECK_TIMEOUT`（默认 `30s`）：宿主机配套服务启动及快照热恢复后 RIL 重启的就绪检查超时，通常保持默认值即可。
+- `ANDROID_FINAL_SNAPSHOT_WAIT`（默认 `60s`）：`finalize` 阶段在 guest 已就绪后、打最终快照前的固定稳定等待时长（并非超时阈值）；调大会直接延长每次模板构建的等待时间，一般无需调大。
+- `ENVD_TIMEOUT`：等待 guest 内 `envd` 初始化就绪的超时。
+
 编辑 template-manager DaemonSet：
 
 ```bash

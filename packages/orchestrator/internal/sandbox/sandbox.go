@@ -541,18 +541,18 @@ func (f *Factory) CreateSandbox(
 	// modem readiness fails, the normal stop path waits for the VMM to exit
 	// before the disk providers are released.
 	if androidServices != nil {
-		if err := androidServices.WaitForADBReady(ctx, f.config.ReadyCheckTimeout); err != nil {
+		if err := androidServices.WaitForADBReady(ctx, f.config.AndroidBootTimeout); err != nil {
 			return nil, fmt.Errorf("vsock proxy readiness check failed (sandbox_id=%s): %w", runtime.SandboxID, err)
 		}
 
-		rilCtx, cancelRIL := context.WithTimeout(ctx, f.config.ReadyCheckTimeout)
+		rilCtx, cancelRIL := context.WithTimeout(ctx, f.config.AndroidBootTimeout)
 		defer cancelRIL()
 		err := androidServices.WaitForModemConnection(rilCtx)
 		if err != nil {
 			return nil, fmt.Errorf("guest RIL did not reconnect to modem simulator (sandbox_id=%s): %w", runtime.SandboxID, err)
 		}
 
-		if err := hostservice.WaitForGuestMobileIP(ctx, sbx.Slot.HostIPString(), config.Envd.AccessToken, f.config.ReadyCheckTimeout); err != nil {
+		if err := hostservice.WaitForGuestMobileIP(ctx, sbx.Slot.HostIPString(), config.Envd.AccessToken, f.config.AndroidBootTimeout); err != nil {
 			return nil, fmt.Errorf("guest mobile IP check failed (sandbox_id=%s): %w", runtime.SandboxID, err)
 		}
 		logger.L().Info(ctx, "guest mobile IP check succeeded", logger.WithSandboxID(runtime.SandboxID))
