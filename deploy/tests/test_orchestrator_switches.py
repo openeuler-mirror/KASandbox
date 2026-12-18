@@ -33,7 +33,7 @@ def listed_switches():
 class OrchestratorSwitchDeploymentTests(unittest.TestCase):
     def test_env_turns_on_only_the_switches_on_before(self):
         names = listed_switches()
-        self.assertEqual(30, len(names))
+        self.assertEqual(31, len(names))
         self.assertEqual(len(names), len(set(names)))
         text = (ROOT / "deploy/.env").read_text()
         for name in names:
@@ -52,6 +52,17 @@ class OrchestratorSwitchDeploymentTests(unittest.TestCase):
             self.assertRegex(hcl, rf'(?m)^\s+{name}\s+= "\${{{source}}}"$', f"{name} is not in the template")
             self.assertIn(f"${source}", env_vars, f"{source} is not substituted by deploy.sh")
 
+    def test_api_gogc_reaches_the_api_in_nomad_and_k8s(self):
+        env_text = (ROOT / "deploy/.env").read_text()
+        self.assertRegex(env_text, r"(?m)^export API_GOGC=100$")
+        script = (ROOT / "deploy/deploy.sh").read_text()
+        env_vars = re.search(r"local env_vars='(.*?)'", script, re.S).group(1).split()
+        self.assertIn("$API_GOGC", env_vars)
+        self.assertRegex((ROOT / "deploy/nomad/api.hcl").read_text(), r'(?m)^\s+GOGC\s+= "\$\{API_GOGC\}"$')
+        self.assertIn('apiGogc: "${API_GOGC}"', (ROOT / "helm/values-template.yaml").read_text())
+        self.assertRegex((ROOT / "helm/templates/api.yaml").read_text(),
+                         r'- name: GOGC\n\s+value: "\{\{ \.Values\.apiGogc \}\}"')
+
     @unittest.skipUnless(shutil.which("envsubst"), "envsubst is not installed")
     def test_rendered_template_carries_values(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -60,11 +71,15 @@ class OrchestratorSwitchDeploymentTests(unittest.TestCase):
             script = (ROOT / "deploy/deploy.sh").read_text()
             render = re.search(r"(?ms)^render_hcl_files\(\) \{.*?^\}", script).group(0)
             env = dict(os.environ, SCRIPT_DIR=str(work), E2B_FC_SETPGID="true", E2B_VMM_SPAWNER="4",
-                       E2B_FF_OVERRIDES='{"uffd-minor":true,"x":"a\\b"}')
+                       E2B_FF_OVERRIDES='{"uffd-minor":true,"x":"a\\b"}', API_GOGC="100",
+                       E2B_BUILD_KERNEL_CMDLINE_ARGS="initcall_blacklist=wg_mod_init")
             env.pop("E2B_UFFD_PREFETCH_COPIERS", None)
             subprocess.run(["bash", "-c", "set -eu; info() { :; }\n" + render + "\nrender_hcl_files"],
                            env=env, check=True)
             out = (work / "rendered/template-manager.hcl").read_text()
+            api = (work / "rendered/api.hcl").read_text()
+        self.assertRegex(api, r'(?m)^\s+GOGC\s+= "100"$')
+        self.assertRegex(out, r'(?m)^\s+E2B_BUILD_KERNEL_CMDLINE_ARGS\s+= "initcall_blacklist=wg_mod_init"$')
         self.assertRegex(out, r'(?m)^\s+E2B_FC_SETPGID\s+= "true"$')
         self.assertRegex(out, r'(?m)^\s+E2B_VMM_SPAWNER\s+= "4"$')
         self.assertRegex(out, r'(?m)^\s+E2B_UFFD_PREFETCH_COPIERS\s+= ""$')

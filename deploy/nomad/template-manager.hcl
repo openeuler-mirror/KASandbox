@@ -86,6 +86,7 @@ job "template-manager" {
         E2B_CHECKPOINT_EXPEDITE_EXPORT   = "${E2B_CHECKPOINT_EXPEDITE_EXPORT}"
         E2B_INHERIT_PREFETCH             = "${E2B_INHERIT_PREFETCH}"
         E2B_HARVEST_FAULT_ONLY           = "${E2B_HARVEST_FAULT_ONLY}"
+        E2B_BUILD_KERNEL_CMDLINE_ARGS    = "${E2B_BUILD_KERNEL_CMDLINE_ARGS}"
         E2B_FF_OVERRIDES                 = "${E2B_FF_OVERRIDES_HCL}"
         GRPC_PORT                     = "${TEMPLATE_MANAGER_PORT}"
         GIN_MODE                      = "release"
