@@ -68,6 +68,14 @@ type Engine struct {
 	lifecycle lifecycleAPI
 	admin     adminAPI
 
+	updateMu      sync.Mutex
+	updateQueue   []podMutation
+	updateRunning bool
+
+	deleteMu      sync.Mutex
+	deleteQueue   []podDeletion
+	deleteRunning bool
+
 	containerOps sync.Map
 }
 
