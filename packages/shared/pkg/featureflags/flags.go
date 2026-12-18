@@ -820,6 +820,9 @@ const (
 	// behavior every build has always had, so deployments without
 	// LaunchDarkly (dev, self-host) are unaffected.
 	DefaultEnvdVersion = "promoted"
+
+	// BuildKernelCmdlineArgsEnv gives the build-kernel-cmdline-args flag its default.
+	BuildKernelCmdlineArgsEnv = "E2B_BUILD_KERNEL_CMDLINE_ARGS"
 )
 
 // The Firecracker version per release line: legacy lines pin
@@ -886,7 +889,11 @@ var (
 	// command line rather than failing the build. The parsed parameters are recorded in
 	// the template's metadata and replayed when a filesystem-only snapshot cold-boots, so
 	// a snapshot keeps booting the way it was built even if this flag later changes.
-	BuildKernelCmdlineArgs = NewStringFlag("build-kernel-cmdline-args", "")
+	//
+	// Without LaunchDarkly, and without an E2B_FF_OVERRIDES entry, the fragment comes
+	// from E2B_BUILD_KERNEL_CMDLINE_ARGS in the template manager's environment (read at
+	// start), so a deployment can set it in its .env.
+	BuildKernelCmdlineArgs = NewStringFlag("build-kernel-cmdline-args", env.GetEnv(BuildKernelCmdlineArgsEnv, ""))
 
 	// EnvdUpgradeTargetFlag drives the resume-time envd live-upgrade.
 	// Multivariate string:

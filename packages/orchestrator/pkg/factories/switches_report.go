@@ -75,6 +75,7 @@ var switchSpecs = map[string]switchSpec{
 	"FC_PREGROW_STACK_KB": {kind: kindInt},
 	// Feature flags without LaunchDarkly
 	"E2B_FF_OVERRIDES":                     {kind: kindAny},
+	"E2B_BUILD_KERNEL_CMDLINE_ARGS":        {kind: kindAny},
 	"E2B_FF_USE_SYNC_WP":                   {kind: kindTruthy},
 	"E2B_FF_IN_PLACE_CHECKPOINT":           {kind: kindTruthy},
 	"E2B_FF_DEFER_MEMORY_EXPORT":           {kind: kindTruthy},

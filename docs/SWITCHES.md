@@ -130,6 +130,7 @@ Flags added or changed in this tree:
 |---|---|---|
 | `uffd-minor` | false | Backs huge page guest memory with a memfd, as `use-memfd` does, and has the uffd handler write each page into its own mapping of the memfd and map it with `UFFDIO_CONTINUE` instead of `UFFDIO_COPY`. Needs huge pages and the Firecracker of this tree, which registers such memory for minor faults when the kernel supports it; otherwise the handler copies as before. |
 | `memfd-export-skip-unchanged` | false | The memfd export leaves out the dirty blocks equal to the memory the sandbox was resumed from; with `memfd-background-copy` the comparison runs off the pause. Not applied when memfile dedup is on. |
+| `build-kernel-cmdline-args` | `E2B_BUILD_KERNEL_CMDLINE_ARGS`, else empty | Extra guest kernel command line parameters for the templates built from then on, such as `initcall_blacklist=wg_mod_init`. Without LaunchDarkly and without an `E2B_FF_OVERRIDES` entry, the template manager takes them from `E2B_BUILD_KERNEL_CMDLINE_ARGS` in its environment, read at start: set it in `.env` and restart the template manager. A parameter the orchestrator reserves (`init`, `console`, `root`, ...) makes it ignore the whole value. |
 
 ## Set by the orchestrator
 
