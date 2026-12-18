@@ -74,13 +74,10 @@ func (a *APIStore) PostSandboxesSandboxIDPause(c *gin.Context, sandboxID api.San
 	}
 	filesystemOnly := body.Memory != nil && !*body.Memory
 
-	// Version-gate filesystem-only snapshots HERE, before the pause chain
-	// commits: RemoveSandbox tears down routing and store state regardless of
-	// the orchestrator RPC's outcome, so a refusal any later than this would
-	// leave a live VM for the orphan reconciler to kill. Refused here, the
-	// sandbox keeps running untouched. The check is EXACT — no flag
-	// re-resolution — so for records carrying the orchestrator-resolved
-	// version it cannot disagree with the orchestrator's own gate;
+	// No Firecracker version gate for filesystem-only snapshots: the pause
+	// takes an ordinary snapshot and skips the memory export, and the resume
+	// cold-boots, so every release can produce one (as the timeout eviction
+	// and the create handler assume).
 	backend := a.pauseBackend()
 
 	pause.LogInitiated(ctx, sandboxID, teamID.String(), pause.ReasonRequest, filesystemOnly)
