@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"sort"
 	"time"
 )
@@ -204,22 +205,83 @@ func preparePodRecord(record *podRecord, now time.Time) {
 	record.UpdatedAt = now
 }
 
+// podMutation 将并发的独立投影修改合并落盘，调用方仍等待持久化结果。
+type podMutation struct {
+	apply func() (func(), bool)
+	done  chan error
+}
+
+func (e *Engine) mutatePod(apply func() (func(), bool)) error {
+	request := podMutation{apply: apply, done: make(chan error, 1)}
+	e.updateMu.Lock()
+	e.updateQueue = append(e.updateQueue, request)
+	if !e.updateRunning {
+		e.updateRunning = true
+		go e.flushPodMutations()
+	}
+	e.updateMu.Unlock()
+	return <-request.done
+}
+
+func (e *Engine) flushPodMutations() {
+	for {
+		e.updateMu.Lock()
+		batch := e.updateQueue
+		e.updateQueue = nil
+		if len(batch) == 0 {
+			e.updateRunning = false
+			e.updateMu.Unlock()
+			return
+		}
+		e.updateMu.Unlock()
+		e.persistPodMutations(batch)
+	}
+}
+
+func (e *Engine) persistPodMutations(batch []podMutation) {
+	e.podMu.Lock()
+	rollbacks := make([]func(), 0, len(batch))
+	changed := make([]bool, len(batch))
+	for i, request := range batch {
+		rollback, ok := request.apply()
+		changed[i] = ok
+		if ok {
+			rollbacks = append(rollbacks, rollback)
+		}
+	}
+	var err error
+	if len(rollbacks) > 0 {
+		err = e.persistPodStateLocked(func() {
+			for i := len(rollbacks) - 1; i >= 0; i-- {
+				rollbacks[i]()
+			}
+		})
+	}
+	e.podMu.Unlock()
+	for i, request := range batch {
+		if changed[i] {
+			request.done <- err
+		} else {
+			request.done <- nil
+		}
+	}
+}
+
 func (e *Engine) putPod(record podRecord) error {
 	if err := validatePodRecord(record); err != nil {
 		return err
 	}
-	e.podMu.Lock()
-	defer e.podMu.Unlock()
-	now := time.Now()
-	preparePodRecord(&record, now)
-	previous, existed := e.pods[record.CRISandboxID]
-	e.pods[record.CRISandboxID] = &record
-	return e.persistPodStateLocked(func() {
-		if existed {
-			e.pods[record.CRISandboxID] = previous
-		} else {
-			delete(e.pods, record.CRISandboxID)
-		}
+	return e.mutatePod(func() (func(), bool) {
+		preparePodRecord(&record, time.Now())
+		previous, existed := e.pods[record.CRISandboxID]
+		e.pods[record.CRISandboxID] = &record
+		return func() {
+			if existed {
+				e.pods[record.CRISandboxID] = previous
+			} else {
+				delete(e.pods, record.CRISandboxID)
+			}
+		}, true
 	})
 }
 
@@ -234,74 +296,126 @@ func (e *Engine) setPodRuntimeDeleted(criSandboxID string) error {
 }
 
 func (e *Engine) setPodStateWithRuntimeDeleted(criSandboxID, state string, runtimeDeleted *bool) error {
-	e.podMu.Lock()
-	defer e.podMu.Unlock()
-	record, ok := e.pods[criSandboxID]
-	if !ok {
-		return nil
-	}
-	previous := clonePodRecord(record)
-	next := clonePodRecord(record)
-	now := time.Now()
-	next.State = state
-	next.UpdatedAt = now
-	if runtimeDeleted != nil {
-		next.RuntimeDeleted = *runtimeDeleted
-	} else if state != criStateNotReady {
-		next.RuntimeDeleted = false
-	}
-	previousContainers := make(map[string]*containerRecord)
-	if state == criStateNotReady {
-		for id, container := range e.containers {
-			if container.CRISandboxID != criSandboxID ||
-				(container.State != containerStateCreated && container.State != containerStateRunning) {
-				continue
+	return e.mutatePod(func() (func(), bool) {
+		record, ok := e.pods[criSandboxID]
+		if !ok {
+			return nil, false
+		}
+		previous := clonePodRecord(record)
+		next := clonePodRecord(record)
+		now := time.Now()
+		next.State = state
+		next.UpdatedAt = now
+		if runtimeDeleted != nil {
+			next.RuntimeDeleted = *runtimeDeleted
+		} else if state != criStateNotReady {
+			next.RuntimeDeleted = false
+		}
+		previousContainers := make(map[string]*containerRecord)
+		if state == criStateNotReady {
+			for id, container := range e.containers {
+				if container.CRISandboxID != criSandboxID ||
+					(container.State != containerStateCreated && container.State != containerStateRunning) {
+					continue
+				}
+				previousContainers[id] = cloneContainerRecord(container)
+				updated := cloneContainerRecord(container)
+				updated.State = containerStateExited
+				updated.ExitCode = 0
+				updated.FinishedAt = now
+				updated.UpdatedAt = now
+				e.containers[id] = updated
 			}
-			previousContainers[id] = cloneContainerRecord(container)
-			updated := cloneContainerRecord(container)
-			updated.State = containerStateExited
-			updated.ExitCode = 0
-			updated.FinishedAt = now
-			updated.UpdatedAt = now
-			e.containers[id] = updated
 		}
-	}
-	e.pods[criSandboxID] = next
-	return e.persistPodStateLocked(func() {
-		e.pods[criSandboxID] = previous
-		for id, container := range previousContainers {
-			e.containers[id] = container
-		}
+		e.pods[criSandboxID] = next
+		return func() {
+			e.pods[criSandboxID] = previous
+			for id, container := range previousContainers {
+				e.containers[id] = container
+			}
+		}, true
 	})
 }
 
+type podDeletion struct {
+	id       string
+	queuedAt time.Time
+	done     chan error
+}
+
 func (e *Engine) deletePod(criSandboxID string) error {
+	request := podDeletion{id: criSandboxID, queuedAt: time.Now(), done: make(chan error, 1)}
+	e.deleteMu.Lock()
+	e.deleteQueue = append(e.deleteQueue, request)
+	if !e.deleteRunning {
+		e.deleteRunning = true
+		go e.flushPodDeletions()
+	}
+	e.deleteMu.Unlock()
+	return <-request.done
+}
+
+func (e *Engine) flushPodDeletions() {
+	for {
+		e.deleteMu.Lock()
+		batch := e.deleteQueue
+		e.deleteQueue = nil
+		if len(batch) == 0 {
+			e.deleteRunning = false
+			e.deleteMu.Unlock()
+			return
+		}
+		e.deleteMu.Unlock()
+		e.persistPodDeletions(batch)
+	}
+}
+
+func (e *Engine) persistPodDeletions(batch []podDeletion) {
 	e.podMu.Lock()
-	defer e.podMu.Unlock()
-	previousPod, existed := e.pods[criSandboxID]
-	if !existed {
-		return nil
+	persistStarted := time.Now()
+	previousPods := make(map[string]*podRecord, len(batch))
+	for _, request := range batch {
+		if pod, exists := e.pods[request.id]; exists {
+			previousPods[request.id] = pod
+			delete(e.pods, request.id)
+		}
 	}
+
+	var err error
 	previousContainers := make(map[string]*containerRecord)
-	for id, container := range e.containers {
-		if container.CRISandboxID == criSandboxID {
-			previousContainers[id] = cloneContainerRecord(container)
-			delete(e.containers, id)
+	if len(previousPods) > 0 {
+		for id, container := range e.containers {
+			if _, deleting := previousPods[container.CRISandboxID]; deleting {
+				previousContainers[id] = container
+				delete(e.containers, id)
+			}
+		}
+		err = e.persistPodStateLocked(func() {
+			for id, pod := range previousPods {
+				e.pods[id] = pod
+			}
+			for id, container := range previousContainers {
+				e.containers[id] = container
+			}
+		})
+		if err == nil {
+			for _, container := range previousContainers {
+				e.removeContainerLog(*container)
+			}
 		}
 	}
-	delete(e.pods, criSandboxID)
-	if err := e.persistPodStateLocked(func() {
-		e.pods[criSandboxID] = previousPod
-		for id, container := range previousContainers {
-			e.containers[id] = container
+	persistDuration := time.Since(persistStarted)
+	e.podMu.Unlock()
+
+	for _, request := range batch {
+		var result error
+		if _, deleted := previousPods[request.id]; deleted {
+			result = err
+			log.Printf("[PerfTrace] sandbox=%s delete_state_lock_ms=%d delete_state_persist_ms=%d delete_state_batch=%d success=%t",
+				request.id, persistStarted.Sub(request.queuedAt).Milliseconds(), persistDuration.Milliseconds(), len(previousPods), err == nil)
 		}
-	}); err != nil {
-		return err
+		request.done <- result
 	}
-	for _, container := range previousContainers {
-		e.removeContainerLog(*container)
-	}
-	return nil
 }
 
 // persistPodStateLocked 由调用方持有 podMu，失败时恢复内存投影。
