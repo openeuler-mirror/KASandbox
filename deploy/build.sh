@@ -829,25 +829,24 @@ download_packages() {
 
     echo "开始下载 $ARCH 架构软件包（组件: $filter）..."
 
-    # 国内网络不可达源使用镜像: docker 用华为云镜像, github 用 ghfast.top 代理
-    local gh_proxy="https://ghfast.top"
+    # docker 用华为云镜像；托管在 GitHub 的包直接从 github.com 官方地址下载
     local docker_mirror harbor_url
     case "$ARCH" in
         x86_64)
             docker_mirror="https://mirrors.huaweicloud.com/docker-ce/linux/static/stable/x86_64"
-            harbor_url="${gh_proxy}/https://github.com/goharbor/harbor/releases/download/v2.13.0"
+            harbor_url="https://github.com/goharbor/harbor/releases/download/v2.13.0"
             ;;
         arm64)
             docker_mirror="https://mirrors.huaweicloud.com/docker-ce/linux/static/stable/aarch64"
             # aarch64 官方包不完整，用第三方构建仓（与 e2b_user_guide §4.4.2 一致）
-            harbor_url="${gh_proxy}/https://github.com/wise2c-devops/build-harbor-aarch64/releases/download/v2.13.0"
+            harbor_url="https://github.com/wise2c-devops/build-harbor-aarch64/releases/download/v2.13.0"
             ;;
     esac
 
     # 定义下载列表: URL|目标文件名|组件名
     local downloads=(
         "${docker_mirror}/docker-25.0.5.tgz|docker-25.0.5.tgz|docker"
-        "${gh_proxy}/https://github.com/docker/compose/releases/download/v2.40.2/docker-compose-linux-${docker_arch}|docker-compose-linux-${docker_arch}|compose"
+        "https://github.com/docker/compose/releases/download/v2.40.2/docker-compose-linux-${docker_arch}|docker-compose-linux-${docker_arch}|compose"
         "https://releases.hashicorp.com/nomad/1.10.4/nomad_1.10.4_linux_${nomad_arch}.zip|nomad_1.10.4_linux_${nomad_arch}.zip|nomad"
         "https://releases.hashicorp.com/consul/1.21.4/consul_1.21.4_linux_${consul_arch}.zip|consul_1.21.4_linux_${consul_arch}.zip|consul"
         "https://dl-cdn.openeuler.openatom.cn/openEuler-24.03-LTS-SP3/docker_img/${oe_arch}/openEuler-docker.${oe_arch}.tar.xz|openEuler-docker.${oe_arch}.tar.xz|openeuler"
