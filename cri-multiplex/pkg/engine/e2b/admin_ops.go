@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"log"
-	"sync"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -32,40 +31,23 @@ func runtimeStateString(s e2bState) string {
 }
 
 // tryLockSandbox 获取 sandbox 级 operation lock（TryLock 语义，拿不到立即返回 false）
-func (e *Engine) tryLockSandbox(criSandboxID string) (*sync.Mutex, bool) {
-	m, _ := e.opLocks.LoadOrStore(criSandboxID, &sync.Mutex{})
-	mu := m.(*sync.Mutex)
-	return mu, mu.TryLock()
+func (e *Engine) tryLockSandbox(criSandboxID string) (*keyedLock, bool) {
+	return e.opLocks.TryLock(criSandboxID)
 }
 
 // lockSandbox 阻塞式获取 sandbox 级 operation lock：等待正在进行的
 // Pause/Checkpoint（或上一次 Delete）结束后拿锁，锁等待随 ctx 取消。
 // 与 tryLockSandbox 操作的是同一把锁，保证与 AdminPause/AdminCheckpoint 互斥。
-func (e *Engine) lockSandbox(ctx context.Context, criSandboxID string) (*sync.Mutex, error) {
-	m, _ := e.opLocks.LoadOrStore(criSandboxID, &sync.Mutex{})
-	mu := m.(*sync.Mutex)
-	if mu.TryLock() {
-		return mu, nil
+// 锁用完即回收：没有持有者也没有等待者时，opLocks 里不留这个 ID 的条目。
+func (e *Engine) lockSandbox(ctx context.Context, criSandboxID string) (*keyedLock, error) {
+	l, err := e.opLocks.Lock(ctx, criSandboxID)
+	if err == nil {
+		return l, nil
 	}
-	acquired := make(chan struct{})
-	go func() {
-		mu.Lock()
-		close(acquired)
-	}()
-	select {
-	case <-acquired:
-		return mu, nil
-	case <-ctx.Done():
-		// 等待 goroutine 最终仍会拿到锁，善后 goroutine 负责立即释放，避免锁泄漏。
-		go func() {
-			<-acquired
-			mu.Unlock()
-		}()
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return nil, status.Errorf(codes.DeadlineExceeded, "timed out waiting for sandbox %s operation lock", criSandboxID)
-		}
-		return nil, status.Errorf(codes.Canceled, "canceled while waiting for sandbox %s operation lock", criSandboxID)
+	if errors.Is(err, context.DeadlineExceeded) {
+		return nil, status.Errorf(codes.DeadlineExceeded, "timed out waiting for sandbox %s operation lock", criSandboxID)
 	}
+	return nil, status.Errorf(codes.Canceled, "canceled while waiting for sandbox %s operation lock", criSandboxID)
 }
 
 func (e *Engine) lookupOperation(operationID string) (E2BOperation, bool) {
@@ -203,7 +185,7 @@ func (e *Engine) validateSucceededOperation(op, rec E2BOperation) error {
 
 // beginAdminOperation 做 operation_id 幂等检查、sandbox 锁、写入 Running 记录。
 // 返回 (lock, startedAt, done)；done 为 nil 表示命中幂等/冲突，直接按返回错误处理。
-func (e *Engine) beginAdminOperation(op E2BOperation) (*sync.Mutex, E2BOperation, error) {
+func (e *Engine) beginAdminOperation(op E2BOperation) (*keyedLock, E2BOperation, error) {
 	if op.OperationID == "" || op.CRISandboxID == "" || op.E2BSandboxID == "" {
 		return nil, op, status.Error(codes.InvalidArgument, "operation_id, cri_sandbox_id and e2b_sandbox_id are required")
 	}
@@ -234,7 +216,7 @@ func (e *Engine) beginAdminOperation(op E2BOperation) (*sync.Mutex, E2BOperation
 var errOperationAlreadySucceeded = errors.New("operation already succeeded")
 
 // finishAdminOperation 写回 Succeeded/Failed 终态并释放 sandbox 锁。
-func (e *Engine) finishAdminOperation(mu *sync.Mutex, op E2BOperation, opErr error) E2BOperation {
+func (e *Engine) finishAdminOperation(mu *keyedLock, op E2BOperation, opErr error) E2BOperation {
 	op.FinishedAt = time.Now()
 	if opErr != nil {
 		op.State = OperationStateFailed

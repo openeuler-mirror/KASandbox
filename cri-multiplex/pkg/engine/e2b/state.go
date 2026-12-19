@@ -18,6 +18,7 @@ type E2BPodState struct {
 	Labels          map[string]string `json:"labels,omitempty"`
 	Annotations     map[string]string `json:"annotations,omitempty"`
 	CreatedAt       time.Time         `json:"created_at"`
+	JoinSeq         uint64            `json:"join_seq,omitempty"`
 	EndedAt         *time.Time        `json:"ended_at,omitempty"`
 	State           e2bState          `json:"state"`
 	TemplateID      string            `json:"template_id"`
