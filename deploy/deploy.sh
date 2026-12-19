@@ -372,7 +372,8 @@ wait_for_pods() {
             exit 1
         fi
 
-        pod_status=$(kubectl get pods -n e2b --no-headers 2>/dev/null || true)
+        # 已结束的 Pod（Succeeded/Failed，如一次性 Job）不会再就绪，不计入等待
+        pod_status=$(kubectl get pods -n e2b --no-headers --field-selector=status.phase!=Succeeded,status.phase!=Failed 2>/dev/null || true)
         if [ -z "$pod_status" ]; then
             echo "----> no pods found yet, waiting..."
             sleep 5
