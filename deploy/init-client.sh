@@ -127,7 +127,6 @@ du -h "${envd_dir}/envd"
 
 
 
-FIRECRACKER_VERSION=1.13.1
 # Download kernels
 kernels_dir="/fc-kernels"
 mkdir -p ${kernels_dir}/vmlinux-6.1.158/
@@ -157,19 +156,27 @@ else
     echo "未找到 ./bin/vmlinux-stratovirt.bin，跳过 StratoVirt Linux 内核安装"
 fi
 
-# Download FC versions
+# Firecracker：e2b-infra 包把 orchestrator 默认版本装到 /fc-versions/<版本>/<架构>/firecracker。
+# 版本号取自 bin/firecracker 本身；包里已有该版本时不动，较旧的包没有时才补放到 /fc-versions/<版本>/。
 fc_versions_dir="/fc-versions"
 mkdir -p $fc_versions_dir
-mkdir -p $fc_versions_dir/v${FIRECRACKER_VERSION}
 cd /opt/e2b-infra
-
-# 幂等拷贝：内容一致则跳过
-if [ -f "${fc_versions_dir}/v${FIRECRACKER_VERSION}/firecracker" ] && cmp -s bin/firecracker "${fc_versions_dir}/v${FIRECRACKER_VERSION}/firecracker"; then
-    echo "firecracker 已存在且内容一致，跳过拷贝"
+fc_version=$(bin/firecracker --version 2>/dev/null | awk 'NR==1 && $1=="Firecracker" {print $2}')
+case "$(uname -m)" in
+    x86_64) fc_arch=amd64 ;;
+    aarch64) fc_arch=arm64 ;;
+    *) fc_arch=unknown ;;
+esac
+if [ -z "$fc_version" ]; then
+    echo "WARNING: 无法读取 bin/firecracker 的版本，跳过 /fc-versions 安装"
+elif [ -f "${fc_versions_dir}/${fc_version}/${fc_arch}/firecracker" ]; then
+    echo "firecracker ${fc_version} 已由 e2b-infra 包安装，跳过拷贝"
+elif [ -f "${fc_versions_dir}/${fc_version}/firecracker" ] && cmp -s bin/firecracker "${fc_versions_dir}/${fc_version}/firecracker"; then
+    echo "firecracker ${fc_version} 已存在且内容一致，跳过拷贝"
 else
-    cp bin/firecracker ${fc_versions_dir}/v${FIRECRACKER_VERSION}/firecracker
-    chmod +x ${fc_versions_dir}/v${FIRECRACKER_VERSION}/firecracker
-    chmod -R 755 $fc_versions_dir/v${FIRECRACKER_VERSION}
+    mkdir -p "${fc_versions_dir}/${fc_version}"
+    cp bin/firecracker "${fc_versions_dir}/${fc_version}/firecracker"
+    chmod 755 "${fc_versions_dir}/${fc_version}" "${fc_versions_dir}/${fc_version}/firecracker"
 fi
 ls -lh $fc_versions_dir
 
