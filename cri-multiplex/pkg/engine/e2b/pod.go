@@ -38,7 +38,7 @@ type podInfo struct {
 	annotations     map[string]string
 	createdAt       time.Time
 	endedAt         *time.Time
-	state           e2bState
+	state           e2bState // 只在持有 podTracker.mu 时读写，锁外用 tracker 的 State、SetState、Persisted
 	templateID      string
 	buildID         string
 	executionID     string

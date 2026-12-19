@@ -293,7 +293,7 @@ func (e *Engine) RestoreState(ctx context.Context) error {
 	sort.SliceStable(pods, func(i, j int) bool { return pods[i].CreatedAt.Before(pods[j].CreatedAt) })
 	for _, rec := range pods {
 		pod := podInfoFromPersistedState(rec)
-		if pod.sandboxID == "" || pod.state == stateRemoved {
+		if pod.sandboxID == "" || e.tracker.State(pod) == stateRemoved {
 			continue
 		}
 		e.tracker.Add(pod.sandboxID, pod)
@@ -352,7 +352,7 @@ func (e *Engine) restoreRoutes() {
 		return
 	}
 	for _, pod := range e.tracker.List() {
-		if pod == nil || pod.sandboxID == "" || pod.state == stateRemoved {
+		if pod == nil || pod.sandboxID == "" || e.tracker.State(pod) == stateRemoved {
 			continue
 		}
 		if err := e.stateStore.SaveRoute(engine.RouteRecord{Kind: "pod", ID: pod.sandboxID, Engine: engine.EngineTypeE2B}); err != nil {
@@ -386,7 +386,7 @@ func (e *Engine) reconcileRestoredPods(ctx context.Context) error {
 	}
 	active := activeSandboxIDs(list.Sandboxes)
 	for _, pod := range e.tracker.List() {
-		if pod.state != stateRunning {
+		if e.tracker.State(pod) != stateRunning {
 			continue
 		}
 		if _, ok := active[pod.envdSandboxID()]; ok {
@@ -418,7 +418,7 @@ func (e *Engine) persistPodState(pod *podInfo) {
 	if e == nil || e.stateStore == nil || pod == nil {
 		return
 	}
-	if err := e.savePod(pod.toPersistedState()); err != nil {
+	if err := e.savePod(e.tracker.Persisted(pod)); err != nil {
 		log.Printf("[GrpcE2BEngine] WARNING: persist pod state failed sandbox=%s: %v", pod.sandboxID, err)
 	}
 }
@@ -527,7 +527,7 @@ func (e *Engine) RunPodSandbox(ctx context.Context, req *runtime.RunPodSandboxRe
 	if err := e.ensureConn(); err != nil {
 		return nil, mapE2BError(err)
 	}
-	if existing, ok := e.tracker.Get(req.Config.Metadata.Uid); ok && existing.state != stateRemoved {
+	if existing, ok := e.tracker.Get(req.Config.Metadata.Uid); ok && e.tracker.State(existing) != stateRemoved {
 		// 同一 CRI ID 的重复 RunPodSandbox 只能是同一次 kubelet 请求的幂等重试，
 		// 必须确认 orchestrator 侧 sandbox 确实存在；不存在则清掉残留后走正常新建流程。
 		exists, err := e.orchestratorSandboxExists(ctx, existing.envdSandboxID())
@@ -606,7 +606,7 @@ func (e *Engine) StopPodSandbox(ctx context.Context, req *runtime.StopPodSandbox
 	}
 	// ===== 清理结束 =====
 
-	pod.state = stateStopped
+	e.tracker.SetState(pod, stateStopped)
 	if pod.containerState == containerStateRunning || pod.containerState == containerStateCreated {
 		pod.containerState = containerStateExited
 		pod.containerExitCode = 0
@@ -680,7 +680,7 @@ func (e *Engine) PodSandboxStatus(ctx context.Context, req *runtime.PodSandboxSt
 		return nil, status.Errorf(codes.NotFound, "sandbox %s not found", req.PodSandboxId)
 	}
 
-	state := inferPodSandboxState(pod.state)
+	state := inferPodSandboxState(e.tracker.State(pod))
 
 	// 组装 annotations
 	anns := make(map[string]string)
@@ -762,8 +762,9 @@ func (e *Engine) ListPodSandbox(ctx context.Context, req *runtime.ListPodSandbox
 		if e.hiddenFromCRIList(pod) && !revealHidden {
 			continue
 		}
-		state := inferPodSandboxState(pod.state)
-		if _, ok := active[pod.envdSandboxID()]; !ok && pod.state == stateRunning {
+		podState := e.tracker.State(pod)
+		state := inferPodSandboxState(podState)
+		if _, ok := active[pod.envdSandboxID()]; !ok && podState == stateRunning {
 			state = runtime.PodSandboxState_SANDBOX_NOTREADY
 		}
 		items = append(items, &runtime.PodSandbox{
@@ -825,7 +826,7 @@ func (e *Engine) StartContainer(ctx context.Context, req *runtime.StartContainer
 	if !ok {
 		return nil, status.Errorf(codes.NotFound, "sandbox %s not found", sandboxID)
 	}
-	if pod.state != stateRunning {
+	if e.tracker.State(pod) != stateRunning {
 		return nil, status.Errorf(codes.FailedPrecondition, "sandbox %s is not running", sandboxID)
 	}
 	if pod.containerState == containerStateRunning {
@@ -1245,8 +1246,8 @@ func (e *Engine) ExecSync(ctx context.Context, req *runtime.ExecSyncRequest) (*r
 	if !ok {
 		return nil, status.Errorf(codes.NotFound, "sandbox %s not found", sandboxID)
 	}
-	if pod.state != stateRunning {
-		return nil, status.Errorf(codes.FailedPrecondition, "sandbox %s is not running (state=%d)", sandboxID, pod.state)
+	if st := e.tracker.State(pod); st != stateRunning {
+		return nil, status.Errorf(codes.FailedPrecondition, "sandbox %s is not running (state=%d)", sandboxID, st)
 	}
 
 	accessToken := getAccessTokenFromMetadata(ctx)
@@ -1436,7 +1437,7 @@ func (e *Engine) Exec(ctx context.Context, req *runtime.ExecRequest) (*runtime.E
 	if !ok {
 		return nil, status.Errorf(codes.NotFound, "sandbox %s not found", sandboxID)
 	}
-	if pod.state != stateRunning {
+	if e.tracker.State(pod) != stateRunning {
 		return nil, status.Errorf(codes.FailedPrecondition, "sandbox %s is not running", sandboxID)
 	}
 
@@ -1480,7 +1481,7 @@ func (e *Engine) Attach(ctx context.Context, req *runtime.AttachRequest) (*runti
 	if !ok {
 		return nil, status.Errorf(codes.NotFound, "sandbox %s not found", sandboxID)
 	}
-	if pod.state != stateRunning {
+	if e.tracker.State(pod) != stateRunning {
 		return nil, status.Errorf(codes.FailedPrecondition, "sandbox %s is not running", sandboxID)
 	}
 

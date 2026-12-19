@@ -94,7 +94,7 @@ func (e *Engine) saveOperation(op E2BOperation) {
 // admin.sock 仅节点本地可达，"Pod 在本节点"由 tracker 命中天然保证。
 func (e *Engine) validateAdminOpTarget(op E2BOperation) (*podInfo, error) {
 	pod, ok := e.tracker.Get(op.CRISandboxID)
-	if !ok || pod.state == stateRemoved {
+	if !ok || e.tracker.State(pod) == stateRemoved {
 		return nil, status.Errorf(codes.NotFound, "sandbox %s not found on this node", op.CRISandboxID)
 	}
 	if pod.e2bSandboxID != op.E2BSandboxID {
@@ -109,9 +109,9 @@ func (e *Engine) validateAdminOpTarget(op E2BOperation) (*podInfo, error) {
 		return nil, status.Errorf(codes.FailedPrecondition,
 			"team mismatch: pod %s belongs to team %q, request has %q", op.CRISandboxID, pod.teamID, op.TeamID)
 	}
-	if pod.state != stateRunning {
+	if st := e.tracker.State(pod); st != stateRunning {
 		return nil, status.Errorf(codes.FailedPrecondition,
-			"sandbox %s state %s does not allow the operation", op.CRISandboxID, runtimeStateString(pod.state))
+			"sandbox %s state %s does not allow the operation", op.CRISandboxID, runtimeStateString(st))
 	}
 	return pod, nil
 }
@@ -179,7 +179,7 @@ func validateSnapshotDestination(pod *podInfo, op E2BOperation) error {
 // 旧版本可能把源 build 记成 Succeeded；这种记录不能再返回成功。
 func (e *Engine) validateSucceededOperation(op, rec E2BOperation) error {
 	pod, ok := e.tracker.Get(op.CRISandboxID)
-	if !ok || pod.state == stateRemoved {
+	if !ok || e.tracker.State(pod) == stateRemoved {
 		return status.Errorf(codes.FailedPrecondition,
 			"sandbox %s is gone; cannot confirm the recorded %s", op.CRISandboxID, op.Action)
 	}
@@ -308,7 +308,7 @@ func (e *Engine) AdminPause(ctx context.Context, op E2BOperation, timeoutSeconds
 		return rec.StartedAt, rec.FinishedAt, mapped
 	}
 
-	pod.state = statePaused
+	e.tracker.SetState(pod, statePaused)
 	e.persistPodState(pod)
 	rec = e.finishAdminOperation(mu, rec, nil)
 	log.Printf("[GrpcE2BEngine] AdminPause succeeded: cri_id=%s e2b_id=%s operation=%s", op.CRISandboxID, op.E2BSandboxID, op.OperationID)
@@ -374,7 +374,7 @@ func (e *Engine) AdminGetRuntime(criID, e2bID string) (*RuntimeInfo, []E2BOperat
 	} else {
 		pod, ok = e.tracker.GetByE2B(e2bID)
 	}
-	if !ok || pod.state == stateRemoved {
+	if !ok || e.tracker.State(pod) == stateRemoved {
 		return nil, nil, status.Errorf(codes.NotFound, "sandbox (cri_id=%q e2b_id=%q) not found on this node", criID, e2bID)
 	}
 
@@ -389,7 +389,7 @@ func (e *Engine) AdminGetRuntime(criID, e2bID string) (*RuntimeInfo, []E2BOperat
 		TemplateID:   pod.templateID,
 		BuildID:      pod.buildID,
 		ExecutionID:  pod.executionID,
-		RuntimeState: runtimeStateString(pod.state),
+		RuntimeState: runtimeStateString(e.tracker.State(pod)),
 	}
 	if pod.cniRecord != nil {
 		info.CNIEnabled = true

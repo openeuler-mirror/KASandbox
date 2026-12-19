@@ -38,7 +38,7 @@ func (e *Engine) AdminCreate(ctx context.Context, req *orchestrator.SandboxCreat
 	if err := e.ensureConn(); err != nil {
 		return nil, mapE2BError(err)
 	}
-	if existing, ok := e.tracker.Get(sandboxID); ok && existing.state != stateRemoved {
+	if existing, ok := e.tracker.Get(sandboxID); ok && e.tracker.State(existing) != stateRemoved {
 		// 与 RunPodSandbox 一致的幂等语义：tracker 命中且 orchestrator 侧存在
 		// 则视为同一次创建的幂等重试；orchestrator 侧不存在则清残留后重建。
 		exists, err := e.orchestratorSandboxExists(ctx, existing.envdSandboxID())
