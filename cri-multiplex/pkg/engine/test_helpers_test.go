@@ -122,6 +122,8 @@ func (f *fakeSandboxServiceClient) Update(ctx context.Context, in *orchestrator.
 }
 
 func (f *fakeSandboxServiceClient) List(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*orchestrator.SandboxListResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.listCalls++
 	if f.listErr != nil {
 		return nil, f.listErr
@@ -142,6 +144,8 @@ func (f *fakeSandboxServiceClient) Delete(ctx context.Context, in *orchestrator.
 }
 
 func (f *fakeSandboxServiceClient) Pause(ctx context.Context, in *orchestrator.SandboxPauseRequest, opts ...grpc.CallOption) (*emptypb.Empty, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.pauseCalls++
 	f.lastPause = in
 	return &emptypb.Empty{}, f.pauseErr

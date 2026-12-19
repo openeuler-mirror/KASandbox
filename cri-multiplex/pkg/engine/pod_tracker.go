@@ -83,6 +83,36 @@ func (t *podTracker) Delete(sandboxID string) {
 	t.mu.Unlock()
 }
 
+// State 返回 Pod 当前的状态。podInfo.state 只在持有 t.mu 时读写：tracker 自己（List）在锁内
+// 直接读，其余地方一律经 State、SetState、Persisted，读和写用的是同一把锁。
+func (t *podTracker) State(p *podInfo) e2bState {
+	if p == nil {
+		return stateRemoved
+	}
+	t.mu.Lock()
+	s := p.state
+	t.mu.Unlock()
+	return s
+}
+
+// SetState 修改 Pod 的状态，见 State 的说明。
+func (t *podTracker) SetState(p *podInfo, s e2bState) {
+	if p == nil {
+		return
+	}
+	t.mu.Lock()
+	p.state = s
+	t.mu.Unlock()
+}
+
+// Persisted 在锁内取 Pod 的持久化快照，其中的 State 不会和并发的 SetState 交错。
+func (t *podTracker) Persisted(p *podInfo) E2BPodState {
+	t.mu.Lock()
+	out := p.toPersistedState()
+	t.mu.Unlock()
+	return out
+}
+
 // List 返回所有非 Removed 的 pod（用于 ListPodSandbox / ListContainers）
 func (t *podTracker) List() []*podInfo {
 	t.mu.Lock()
