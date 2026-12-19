@@ -381,9 +381,14 @@ killtree() {
   kill -KILL "$p" 2>/dev/null || true
 }
 killtree "$pid"
-if dead "$pid"; then
-  exit 0
-fi
+# SIGKILL is delivered asynchronously: give the pid up to 1s to exit before
+# reporting it as still present. read -t on an idle pipe waits without sleep(1).
+for ((i = 0; i < 100; i++)); do
+  if dead "$pid"; then
+    exit 0
+  fi
+  read -r -t 0.01 _ <> <(:) || true
+done
 exit 1
 `, pid, bashSingleQuote(cmdline))
 }
