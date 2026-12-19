@@ -106,6 +106,7 @@ type podInfo struct {
 	labels          map[string]string
 	annotations     map[string]string
 	createdAt       time.Time
+	joinSeq         uint64 // tracker 发的加入序号，记录实际加入的先后；0 表示旧版本留下的记录
 	endedAt         *time.Time
 	state           e2bState // 只在持有 podTracker.mu 时读写，锁外用 tracker 的 State、SetState、Persisted
 	templateID      string
@@ -180,6 +181,7 @@ func (p *podInfo) toPersistedState() E2BPodState {
 		Labels:               copyStringMap(p.labels),
 		Annotations:          copyStringMap(p.annotations),
 		CreatedAt:            p.createdAt,
+		JoinSeq:              p.joinSeq,
 		EndedAt:              p.endedAt,
 		State:                p.state,
 		TemplateID:           p.templateID,
@@ -220,6 +222,7 @@ func podInfoFromPersistedState(p E2BPodState) *podInfo {
 		labels:          copyStringMap(p.Labels),
 		annotations:     copyStringMap(p.Annotations),
 		createdAt:       p.CreatedAt,
+		joinSeq:         p.JoinSeq,
 		endedAt:         p.EndedAt,
 		state:           p.State,
 		templateID:      p.TemplateID,

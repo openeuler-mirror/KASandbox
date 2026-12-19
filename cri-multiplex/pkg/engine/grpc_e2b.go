@@ -126,7 +126,7 @@ type grpcE2BEngine struct {
 	envdHTTPClient        *http.Client
 
 	// sandbox 级 operation lock（key = CRI sandboxID），TryLock 语义
-	opLocks sync.Map
+	opLocks keyedMutex
 
 	// 同 ID 在途创建去重（key = CRI sandboxID）：并发重复 create 等待并复用
 	// 首个请求的结果，见 createE2BSandbox
@@ -282,15 +282,18 @@ func (e *grpcE2BEngine) RestoreState(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("load e2b pods: %w", err)
 	}
-	// 按创建时间从早到晚加入：同一个 e2b sandbox ID 下并存的源 Pod 与 Resume Pod，
-	// 反查归后创建的 Resume Pod，与运行时的加入顺序一致。
-	sort.SliceStable(pods, func(i, j int) bool { return pods[i].CreatedAt.Before(pods[j].CreatedAt) })
+	// 按落盘的加入序号从早到晚放回：同一个 e2b sandbox ID 下并存的源 Pod 与 Resume Pod，反查归
+	// 后加入的 Resume Pod，与重启前一致。CreatedAt 可以由 AdminCreate 的调用方指定，不用它排序。
+	sort.SliceStable(pods, func(i, j int) bool {
+		a, b := pods[i], pods[j]
+		return joinedBefore(a.JoinSeq, b.JoinSeq, a.State, b.State, a.CreatedAt, b.CreatedAt)
+	})
 	for _, rec := range pods {
 		pod := podInfoFromPersistedState(rec)
 		if pod.sandboxID == "" || e.tracker.State(pod) == stateRemoved {
 			continue
 		}
-		e.tracker.Add(pod.sandboxID, pod)
+		e.tracker.Restore(pod.sandboxID, pod)
 		if pod.hostIP != "" && len(pod.portMappings) > 0 {
 			e.hostPortManager.RestorePorts(pod.sandboxID, pod.portMappings)
 			for _, mapping := range pod.portMappings {
@@ -348,6 +351,7 @@ func (e *grpcE2BEngine) reconcileRestoredPods(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	e.reconcileE2BOwners(ctx, list.Sandboxes)
 	active := activeSandboxIDs(list.Sandboxes)
 	for _, pod := range e.tracker.List() {
 		if e.tracker.State(pod) != stateRunning {
@@ -360,6 +364,42 @@ func (e *grpcE2BEngine) reconcileRestoredPods(ctx context.Context) error {
 			pod.sandboxID, pod.envdSandboxID(), len(active))
 	}
 	return nil
+}
+
+// reconcileE2BOwners 用 orchestrator 里活着的实例核对归属。同一个 e2b sandbox ID 下并存多条记录时，
+// 如果恰好只有一条的 execution ID 与活着的实例一致，反查就归它。落盘的加入序号已经能还原归属，
+// 这一步兜住旧版本留下的、没有序号的记录。
+func (e *grpcE2BEngine) reconcileE2BOwners(ctx context.Context, sandboxes []*orchestrator.RunningSandbox) {
+	shared := e.tracker.SharedE2B()
+	if len(shared) == 0 {
+		return
+	}
+	for _, sbx := range sandboxes {
+		e2bID, execID := sbx.GetConfig().GetSandboxId(), sbx.GetConfig().GetExecutionId()
+		if e2bID == "" || execID == "" {
+			continue
+		}
+		var match *podInfo
+		matches := 0
+		for _, p := range shared[e2bID] {
+			if p.executionID == execID {
+				match = p
+				matches++
+			}
+		}
+		if matches != 1 {
+			continue
+		}
+		unlock, err := e.lockE2BSandboxID(ctx, e2bID)
+		if err != nil {
+			log.Printf("[GrpcE2BEngine] WARNING: reconcile owner of e2b_id=%s skipped: %v", e2bID, err)
+			continue
+		}
+		if owner, _ := e.tracker.E2BOwner(e2bID); owner != match.sandboxID && e.tracker.SetE2BOwner(e2bID, match.sandboxID) {
+			log.Printf("[GrpcE2BEngine] e2b_id=%s now belongs to cri_id=%s (was cri_id=%s): it runs execution %s", e2bID, match.sandboxID, owner, execID)
+		}
+		unlock()
+	}
 }
 
 func activeSandboxIDs(sandboxes []*orchestrator.RunningSandbox) map[string]struct{} {
