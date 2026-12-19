@@ -89,7 +89,7 @@ E2B Infra 是一个基于沙箱（Sandbox）的代码执行平台，支持在隔
 | **Harbor** | 2.13.0 | docker-compose | 2900(HTTP) / 30443(HTTPS) | 镜像仓库 |
 | **Nginx** | yum 安装 | systemd 服务 | 80 / 443 | 反向代理 / SSL 终端 |
 | **dnsmasq** | yum 安装 | systemd 服务 | 53 | DNS 解析（.e2b.app 域名） |
-| **Firecracker** | 1.13.1 | 二进制 | - | 微虚拟机运行时 |
+| **Firecracker** | v1.14.4 | 二进制 | - | 微虚拟机运行时（e2b-infra 包安装） |
 
 ### 2.2 E2B 业务组件
 
@@ -168,7 +168,7 @@ E2B Infra 是一个基于沙箱（Sandbox）的代码执行平台，支持在隔
 └── harbor:443/
     └── ca.crt
 
-/fc-versions/v1.13.1/                # Firecracker 二进制
+/fc-versions/v1.14.4/<arch>/         # Firecracker 二进制（e2b-infra 包安装，arch 为 amd64/arm64）
 └── firecracker
 ```
 
