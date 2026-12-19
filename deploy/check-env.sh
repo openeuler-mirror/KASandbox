@@ -167,6 +167,31 @@ check_install() {
 }
 
 # ===================== --start 前置条件 =====================
+# 端口是否有进程在监听（按完整端口号匹配）
+port_listening() {
+    ss -Htln "sport = :$1" 2>/dev/null | grep -q .
+}
+
+# 与 build.sh start_harbor 相同的判断：/api/v2.0/health 返回 healthy 即视为 Harbor 已运行
+harbor_healthy() {
+    local url
+    for url in "http://127.0.0.1:$1" "https://127.0.0.1:$2"; do
+        curl -sk --connect-timeout 3 --max-time 10 "${url}/api/v2.0/health" 2>/dev/null | grep -q '"status":"healthy"' && return 0
+    done
+    return 1
+}
+
+# 端口空闲，或正被该服务自身占用（--start 会重启它，不算冲突）：$1=端口 $2=进程名 $3=显示名
+port_free_or_owned_by() {
+    if ss -Htlnp "sport = :$1" 2>/dev/null | grep -q "\"$2\""; then
+        check "$3 已在运行（端口 $1 由 $3 自身占用）" 0 ""
+    else
+        check "$3 端口 $1 空闲" \
+            "$(port_listening "$1"; [ $? -ne 0 ]; echo $?)" \
+            "端口已被占用，请释放"
+    fi
+}
+
 check_start() {
     info "===== --start 前置条件 ====="
 
@@ -221,15 +246,19 @@ check_start() {
     info "----- 端口占用检查 -----"
     local _hhttp="${HARBOR_HTTP_PORT:-2900}"
     local _https="${HARBOR_HTTPS_PORT:-30443}"
-    check "Harbor 端口 ${_hhttp}/${_https} 空闲" \
-        "$(ss -tln 2>/dev/null | grep -qE ":${_hhttp}|:${_https}"; [ $? -ne 0 ]; echo $?)" \
-        "端口已被占用，请释放或修改 .env 中 HARBOR_HTTP_PORT/HARBOR_HTTPS_PORT"
-    check "Nomad 端口 4646 空闲" \
-        "$(ss -tln 2>/dev/null | grep -q ':4646'; [ $? -ne 0 ]; echo $?)" \
-        "端口已被占用，请释放"
-    check "Consul 端口 8500 空闲" \
-        "$(ss -tln 2>/dev/null | grep -q ':8500'; [ $? -ne 0 ]; echo $?)" \
-        "端口已被占用，请释放"
+    # Harbor 已运行且健康时 build.sh --start 跳过重启，端口由 Harbor 自身占用
+    if harbor_healthy "$_hhttp" "$_https"; then
+        check "Harbor 已运行且健康（端口 ${_hhttp}/${_https} 由 Harbor 占用）" 0 ""
+    else
+        check "Harbor 端口 ${_hhttp}/${_https} 空闲" \
+            "$(port_listening "$_hhttp" || port_listening "$_https"; [ $? -ne 0 ]; echo $?)" \
+            "端口已被占用，请释放或修改 .env 中 HARBOR_HTTP_PORT/HARBOR_HTTPS_PORT"
+    fi
+    # Nomad/Consul 只在 Nomad 模式由 --start 启动，K8S 模式不检查
+    if [ "$DEPLOY_MODE" != "k8s" ]; then
+        port_free_or_owned_by 4646 nomad Nomad
+        port_free_or_owned_by 8500 consul Consul
+    fi
 }
 
 # ===================== 入口 =====================
