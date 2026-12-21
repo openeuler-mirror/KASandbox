@@ -852,6 +852,27 @@ download_packages() {
         "${harbor_url}/${harbor_pkg}|${harbor_pkg}|harbor"
     )
 
+    # K8S 模式（DEPLOY_MODE=k8s）下 --download all 剔除 docker/compose/nomad/consul：
+    # 节点用 containerd 而非 docker，orchestrator 由 systemd 直管、不部署 Nomad/Consul；
+    # openEuler 基础镜像 tar 仍需保留：k8s 节点用 nerdctl load 制作沙箱基础镜像。
+    # 显式指定组件时不过滤，仍按需下载（离线镜像/后续迁移等场景）
+    if [ "$DEPLOY_MODE" = "k8s" ] && [ "$filter" = "all" ]; then
+        local filtered_downloads=() reason
+        for entry in "${downloads[@]}"; do
+            case "${entry##*|}" in
+                docker|compose) reason="k8s 节点使用 containerd" ;;
+                nomad|consul)   reason="k8s 模式不部署 Nomad/Consul" ;;
+                *)              reason="" ;;
+            esac
+            if [ -n "$reason" ]; then
+                echo "K8S 模式：--download all 跳过 ${entry##*|} 下载（$reason）；如需下载请显式指定"
+            else
+                filtered_downloads+=("$entry")
+            fi
+        done
+        downloads=("${filtered_downloads[@]}")
+    fi
+
     local entry url filename comp matched=0
     for entry in "${downloads[@]}"; do
         url="${entry%%|*}"
@@ -1949,7 +1970,7 @@ show_help() {
     echo -e "  $0 [选项]"
     echo ""
     echo -e "${YELLOW}核心选项:${NC}"
-    echo -e "  ${GREEN}--download${NC} [组件] 下载离线依赖到 dep/（默认 all；可: harbor docker compose nomad consul openeuler）"
+    echo -e "  ${GREEN}--download${NC} [组件] 下载离线依赖到 dep/（默认 all；可: harbor docker compose nomad consul openeuler；DEPLOY_MODE=k8s 时 all 跳过 docker/compose/nomad/consul，显式指定仍可下载）"
     echo -e "  ${GREEN}--install${NC}       安装 Consul, Nomad, DNS 引导及环境初始化"
     echo -e "  ${GREEN}--install-client${NC}  安装客户端组件"
     echo -e "  ${GREEN}--uninstall${NC}     卸载所有组件"
