@@ -20,6 +20,8 @@ import (
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/childlog"
 	"github.com/e2b-dev/infra/packages/shared/pkg/fallback"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
+
+	"github.com/e2b-dev/infra/packages/shared/pkg/env"
 )
 
 const (
@@ -30,7 +32,7 @@ const (
 // tapHold has the tap keeper hold each slot's TAP queue, outside the orchestrator, whose fd table every fork copies;
 // Firecracker gets a copy, so neither its start nor the tun_detach of its exit takes rtnl for the TAP. On with
 // E2B_PAUSE_DEFER_FC_EXIT.
-var tapHold = os.Getenv("E2B_PAUSE_DEFER_FC_EXIT") == "1"
+var tapHold = env.SwitchOn("E2B_PAUSE_DEFER_FC_EXIT")
 
 type tapKeeper struct {
 	mu    sync.Mutex

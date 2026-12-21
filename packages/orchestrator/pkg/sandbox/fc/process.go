@@ -40,6 +40,8 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
 	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
+
+	"github.com/e2b-dev/infra/packages/shared/pkg/env"
 )
 
 var tracer = otel.Tracer("github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/fc")
@@ -52,7 +54,7 @@ var tracer = otel.Tracer("github.com/e2b-dev/infra/packages/orchestrator/pkg/san
 // and the startup reclaim still kills it by group. With a terminal it keeps a session of its own, so it never shares
 // that terminal; where the autogroup schedules it (see sessionSchedules), it keeps one so that each VM keeps its own
 // share of the CPU.
-var fcSetpgid = os.Getenv("E2B_FC_SETPGID") == "1"
+var fcSetpgid = env.SwitchOn("E2B_FC_SETPGID")
 
 // sessionSchedules reports whether a session of its own changes how Firecracker is scheduled: the kernel schedules a
 // task by the autogroup of its session only while kernel.sched_autogroup_enabled is 1 and the task is in the root cpu

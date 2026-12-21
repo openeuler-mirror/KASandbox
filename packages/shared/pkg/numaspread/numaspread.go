@@ -16,6 +16,8 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/e2b-dev/infra/packages/shared/pkg/env"
 )
 
 // Home is the home node of a sandbox; the zero value names no node.
@@ -84,7 +86,7 @@ var (
 // Pin restores the mask before it lets go of the thread), so the affinity it reads is the process's.
 func get() *placement {
 	setupOnce.Do(func() {
-		if os.Getenv("E2B_NUMA_SPREAD_WORKERS") != "1" {
+		if !env.SwitchOn("E2B_NUMA_SPREAD_WORKERS") {
 			return
 		}
 		var allowed unix.CPUSet

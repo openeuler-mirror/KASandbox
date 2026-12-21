@@ -57,6 +57,8 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage/header"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
 	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
+
+	"github.com/e2b-dev/infra/packages/shared/pkg/env"
 )
 
 var (
@@ -1347,7 +1349,7 @@ func (o *resumeOptions) mirror(memfile block.ReadonlyDevice, t template.Template
 
 // E2B_HARVEST_FAULT_ONLY=1 resumes the harvest's throwaway without copying the init trace into its memory: a uffd
 // handler sees no access to a page the prefetch installed, so the trace would keep every block of the previous one.
-var harvestFaultOnly = os.Getenv("E2B_HARVEST_FAULT_ONLY") == "1"
+var harvestFaultOnly = env.SwitchOn("E2B_HARVEST_FAULT_ONLY")
 
 func (o *resumeOptions) copiesPrefetchLists() bool {
 	return !harvestFaultOnly || !o.skipLiveRegistration
@@ -2212,7 +2214,7 @@ var syncWPUnsupportedWarned sync.Once
 
 // E2B_INPLACE_CHECKPOINT=1 also applies memfd-export-skip-unchanged to the in-place export. Safe as every in-place
 // diff parents the template and the union is recorded before the skip, so a skipped block is compared again next time.
-var inPlaceSkipUnchanged = os.Getenv("E2B_INPLACE_CHECKPOINT") == "1"
+var inPlaceSkipUnchanged = env.SwitchOn("E2B_INPLACE_CHECKPOINT")
 
 func startExecutionSpan(ctx context.Context) (context.Context, trace.Span) {
 	parentSpan := trace.SpanFromContext(ctx)
@@ -4586,7 +4588,7 @@ func createCgroup(ctx context.Context, cgroupManager cgroup.Manager, cgroupName 
 }
 
 // E2B_THROWAWAY_SLOT_RETURN_NOW=1 returns a throwaway's slot without network.ReturnDelay: nothing routes to it.
-var throwawaySlotReturnNow = os.Getenv("E2B_THROWAWAY_SLOT_RETURN_NOW") == "1"
+var throwawaySlotReturnNow = env.SwitchOn("E2B_THROWAWAY_SLOT_RETURN_NOW")
 
 func getNetworkSlot(
 	ctx context.Context,

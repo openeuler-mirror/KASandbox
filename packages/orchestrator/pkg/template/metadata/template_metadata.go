@@ -14,6 +14,8 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/consts"
 	"github.com/e2b-dev/infra/packages/shared/pkg/ioutils"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
+
+	"github.com/e2b-dev/infra/packages/shared/pkg/env"
 )
 
 const (
@@ -338,7 +340,7 @@ func (t Template) ReplaceFile(path string) error {
 // E2B_CACHE_META_SKIP_FSYNC=1 skips the fsyncs of the snapshot metadata in the node-local cache, and through
 // PassSkipFsyncToFirecracker the fsync of the microVM state file next to it. Safe only while each process writes under
 // a random directory it never reuses: a file a power loss truncated is not read again.
-var skipCacheMetaFsync = os.Getenv("E2B_CACHE_META_SKIP_FSYNC") == "1"
+var skipCacheMetaFsync = env.SwitchOn("E2B_CACHE_META_SKIP_FSYNC")
 
 // firecrackerSkipFsyncEnv is read by the Firecracker of v1.14.4_optimized: a snapshot does not fsync its state file.
 const firecrackerSkipFsyncEnv = "FC_SNAPSHOT_SKIP_FSYNC"

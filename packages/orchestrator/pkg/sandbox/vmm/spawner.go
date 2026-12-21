@@ -25,10 +25,12 @@ import (
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/childlog"
 	"github.com/e2b-dev/infra/packages/shared/pkg/fallback"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
+
+	"github.com/e2b-dev/infra/packages/shared/pkg/env"
 )
 
 // vmmSpawners (E2B_VMM_SPAWNER) spawners fork VMM processes with CLONE_PARENT, as a fork of the orchestrator copies its fd table.
-var vmmSpawners = spawnerCount(os.Getenv("E2B_VMM_SPAWNER"))
+var vmmSpawners = spawnerCount(env.SwitchValue("E2B_VMM_SPAWNER"))
 
 func spawnerCount(v string) int {
 	n, err := strconv.Atoi(strings.TrimSpace(v))

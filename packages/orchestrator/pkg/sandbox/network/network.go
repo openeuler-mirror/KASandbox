@@ -21,6 +21,8 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
+
+	"github.com/e2b-dev/infra/packages/shared/pkg/env"
 )
 
 type notExistError interface {
@@ -79,7 +81,7 @@ func appendUnlessExpectedAbsentf(errs *[]error, err error, isExpected func(error
 }
 
 // E2B_SLOT_DISABLE_IPV6 also turns on the per-node template mirror (block/numa_mirror.go).
-var slotDisableIPv6 = os.Getenv("E2B_SLOT_DISABLE_IPV6") == "1"
+var slotDisableIPv6 = env.SwitchOn("E2B_SLOT_DISABLE_IPV6")
 
 // disableIPv6 turns IPv6 off on ifaces of the calling thread's namespace under E2B_SLOT_DISABLE_IPV6.
 func disableIPv6(ifaces ...string) error {

@@ -19,6 +19,8 @@ import (
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/rootfs"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
+
+	"github.com/e2b-dev/infra/packages/shared/pkg/env"
 )
 
 type Cleanup struct {
@@ -99,7 +101,7 @@ func (c *Cleanup) deferUntilFCExit(ctx context.Context, f func(ctx context.Conte
 // A CNI slot is still torn down at the stop: the container runtime may delete its namespace once the stop returns.
 // The switch also turns on the tap hold (network/tap_keeper.go) and leaves BLKFLSBUF out of the rootfs close
 // (nbd/path_direct.go).
-var deferFCExit = os.Getenv("E2B_PAUSE_DEFER_FC_EXIT") == "1"
+var deferFCExit = env.SwitchOn("E2B_PAUSE_DEFER_FC_EXIT")
 
 // stopFC stops FC and reports whether it left the wait for the exit to the background. The caller then kills no cgroup:
 // that would SIGKILL FC right after the SIGTERM, and removing the cgroup after the exit kills what is left.

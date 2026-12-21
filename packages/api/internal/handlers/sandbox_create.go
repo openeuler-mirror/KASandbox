@@ -22,7 +22,6 @@ import (
 
 	"github.com/e2b-dev/infra/packages/api/internal/api"
 	templatecache "github.com/e2b-dev/infra/packages/api/internal/cache/templates"
-	"github.com/e2b-dev/infra/packages/api/internal/fcgate"
 	apiorch "github.com/e2b-dev/infra/packages/api/internal/orchestrator"
 	"github.com/e2b-dev/infra/packages/api/internal/sandbox"
 	"github.com/e2b-dev/infra/packages/auth/pkg/auth"
@@ -187,18 +186,12 @@ func (a *APIStore) PostSandboxes(c *gin.Context) {
 		return
 	}
 
-	// A filesystem-only auto-pause also needs the sandbox's Firecracker
-	// release to carry the feature. No record exists yet, so fcgate checks
-	// the declared build version and falls back to the same flag resolution
-	// the orchestrator will apply at start — refusing up front instead of
-	// storing a policy the timeout eviction would have to degrade later.
-	// (The evictor still degrades gracefully if resolution shifts between
-	// create and timeout.)
-	if autoPauseFilesystemOnly && !fcgate.SupportsFilesystemSnapshotsDeclared(ctx, a.featureFlags, build.FirecrackerVersion) {
-		a.sendAPIStoreError(c, http.StatusBadRequest, fmt.Sprintf("autoPauseMemory=false requires a Firecracker release with filesystem-only snapshot support; this template's version is %q. Rebuild the template on a current release or omit autoPauseMemory.", build.FirecrackerVersion))
-
-		return
-	}
+	// No Firecracker version gate: a filesystem-only pause takes an ordinary
+	// snapshot and skips the memory export, and its resume cold-boots, so it
+	// needs no version-gated Firecracker capability. The timeout eviction and
+	// the pause endpoint take it on every release already; refusing it here by
+	// the version string alone rejected builds such as v1.14.4_optimized that
+	// run it fine.
 
 	var envdAccessToken *string = nil
 	if body.Secure != nil && *body.Secure == true {

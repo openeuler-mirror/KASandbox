@@ -25,16 +25,18 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/fallback"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	sandbox_network "github.com/e2b-dev/infra/packages/shared/pkg/sandbox-network"
+
+	"github.com/e2b-dev/infra/packages/shared/pkg/env"
 )
 
 const tableName = "slot-firewall"
 
 // fwPerOpConn opens the slot firewall's netlink socket per operation, so an idle pooled slot holds no descriptor; on
 // with E2B_VMM_SLIM_MOUNT_NS.
-var fwPerOpConn = os.Getenv("E2B_VMM_SLIM_MOUNT_NS") == "1"
+var fwPerOpConn = env.SwitchOn("E2B_VMM_SLIM_MOUNT_NS")
 
 // fwKeeperClose has the tap keeper close lasting sockets, so a Firecracker forked meanwhile never runs their release.
-var fwKeeperClose = os.Getenv("E2B_FW_KEEPER_CLOSE") == "1"
+var fwKeeperClose = env.SwitchOn("E2B_FW_KEEPER_CLOSE")
 
 func keeperCloseActive() bool { return fwPerOpConn && fwKeeperClose && activeKeeper() != nil }
 
@@ -42,7 +44,7 @@ func keeperCloseActive() bool { return fwPerOpConn && fwKeeperClose && activeKee
 // previous one's release. With it a deny-egress throwaway's conntrack table is flushed through that socket, not one of
 // its own, and a slot firewall waits, before its next commit, until the last socket it left behind is released (the
 // close gate).
-var fwStickyConn = os.Getenv("E2B_FW_STICKY_CONN") == "1"
+var fwStickyConn = env.SwitchOn("E2B_FW_STICKY_CONN")
 
 func stickyConnActive() bool { return fwPerOpConn && fwStickyConn }
 

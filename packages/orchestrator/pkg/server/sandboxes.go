@@ -49,6 +49,8 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
 	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
+
+	"github.com/e2b-dev/infra/packages/shared/pkg/env"
 )
 
 var tracer = otel.Tracer("github.com/e2b-dev/infra/packages/orchestrator/pkg/server")
@@ -2483,7 +2485,7 @@ func (s *Server) nodeLeaving() bool {
 
 // E2B_CHECKPOINT_EXPEDITE_EXPORT=1 expedites the export of a resume-fresh checkpoint's snapshot: the resume waits for
 // its diff header, so the shared E2B_SKIP_UNCHANGED_MAX_BLOCKS bound would queue it behind every other comparison.
-var checkpointExpediteExport = os.Getenv("E2B_CHECKPOINT_EXPEDITE_EXPORT") == "1"
+var checkpointExpediteExport = env.SwitchOn("E2B_CHECKPOINT_EXPEDITE_EXPORT")
 
 // pausedExports maps a paused build to its ExpediteExport until its upload ends: a resume of it here waits for the
 // memfile header holding a starting slot. The harvest's throwaway resume, after every pause, would undo the bound.
@@ -2550,4 +2552,4 @@ func (s *Server) inheritParentPrefetch(ctx context.Context, sbx *sandbox.Sandbox
 // FC version gate covers only the deferred export's balloon pause API, and processMemorySnapshot defers only use_sync_wp
 // exports even if defer-memory-export flips. It takes no start slot, which would queue a burst behind its first export.
 // The switch also has the in-place export skip unchanged blocks (inPlaceSkipUnchanged in the sandbox package).
-var inPlaceCheckpointForced = os.Getenv("E2B_INPLACE_CHECKPOINT") == "1"
+var inPlaceCheckpointForced = env.SwitchOn("E2B_INPLACE_CHECKPOINT")

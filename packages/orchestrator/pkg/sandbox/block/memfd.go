@@ -24,6 +24,8 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage/header"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
 	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
+
+	"github.com/e2b-dev/infra/packages/shared/pkg/env"
 )
 
 // Memfd wraps a memfd received from Firecracker. NewFromFd takes ownership of
@@ -160,7 +162,7 @@ const (
 
 // memfdCopyPwrite writes with pwrite: through the mapping each 4K page faults and takes XFS's ilock in page_mkwrite.
 // Its switch also skips the fsync of cache diffs (build/local_diff.go).
-var memfdCopyPwrite = os.Getenv("E2B_MEMFD_COPY_PWRITE") == "1"
+var memfdCopyPwrite = env.SwitchOn("E2B_MEMFD_COPY_PWRITE")
 
 // copyMemfdChunk bounds one memmove so a GC stop-the-world does not wait for a whole segment.
 const copyMemfdChunk = 4 << 20

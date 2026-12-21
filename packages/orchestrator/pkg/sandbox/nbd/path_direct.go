@@ -34,6 +34,8 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
 	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
+
+	"github.com/e2b-dev/infra/packages/shared/pkg/env"
 )
 
 const (
@@ -873,7 +875,7 @@ func closeSocketPairs(socksClient []*os.File, socksServer []io.Closer) error {
 }
 
 // quietDisconnect keeps the server ends open until the disconnect is requested, so the kernel logs no error for it.
-var quietDisconnect = os.Getenv("E2B_NBD_QUIET_DISCONNECT") == "1"
+var quietDisconnect = env.SwitchOn("E2B_NBD_QUIET_DISCONNECT")
 
 // quietDisconnectGrace bounds a disconnect with kept server ends: unread requests may fill the socket, and the kernel
 // would then block sending NBD_CMD_DISC under genl_mutex. Closing the ends fails those sends at once.
@@ -940,7 +942,7 @@ func (k *keptEnds) guard(grace time.Duration) (stop func()) {
 }
 
 // failFastDeadConn disconnects a device as soon as no handler serves its connections, failing its commands at once.
-var failFastDeadConn = os.Getenv("E2B_NBD_FAIL_FAST") == "1"
+var failFastDeadConn = env.SwitchOn("E2B_NBD_FAIL_FAST")
 
 // connWatch, once armed, calls onDead at most once, when the last handler of a connect attempt stops on its own.
 // onDead runs under mu, so after disarm returns it is neither running nor going to run.
@@ -1011,12 +1013,12 @@ func (d *DirectPathMount) disconnectDead(ctx context.Context, idx uint32) {
 }
 
 // asyncTeardown leaves the NBD disconnect and the device return of a rootfs close to the background.
-var asyncTeardown = os.Getenv("E2B_NBD_ASYNC_TEARDOWN") == "1"
+var asyncTeardown = env.SwitchOn("E2B_NBD_ASYNC_TEARDOWN")
 
 // skipFlushBuf leaves BLKFLSBUF out of the rootfs close; on with E2B_PAUSE_DEFER_FC_EXIT. Safe: nbd_config_put drops
 // the device cache when the last reference goes, and no new connection attaches to the device before, so nothing reads
 // the previous sandbox's pages.
-var skipFlushBuf = asyncTeardown && os.Getenv("E2B_PAUSE_DEFER_FC_EXIT") == "1"
+var skipFlushBuf = asyncTeardown && env.SwitchOn("E2B_PAUSE_DEFER_FC_EXIT")
 
 func SkipFlushBuf() bool {
 	return skipFlushBuf

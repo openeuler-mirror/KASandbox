@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"sync"
 	"time"
 
@@ -19,6 +18,8 @@ import (
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/block"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
+
+	"github.com/e2b-dev/infra/packages/shared/pkg/env"
 )
 
 var (
@@ -540,7 +541,7 @@ func (d *Dispatch) cmdWriteZeroes(ctx context.Context, cmdHandle uint64, cmdFrom
 }
 
 // writeBufPool reuses resident NBD write payload buffers, so the socket copy into them does not fault in the kernel.
-var writeBufPool = os.Getenv("E2B_NBD_WRITE_BUF_POOL") == "1"
+var writeBufPool = env.SwitchOn("E2B_NBD_WRITE_BUF_POOL")
 
 const (
 	writeBufMinShift = 12 // 4 KiB

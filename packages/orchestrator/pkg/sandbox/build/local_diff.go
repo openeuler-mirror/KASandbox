@@ -9,10 +9,12 @@ import (
 
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/block"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
+
+	"github.com/e2b-dev/infra/packages/shared/pkg/env"
 )
 
 // skipCacheFsync skips the fsync of cache diffs, on with E2B_MEMFD_COPY_PWRITE: the cache is emptied at every start.
-var skipCacheFsync = os.Getenv("E2B_MEMFD_COPY_PWRITE") == "1"
+var skipCacheFsync = env.SwitchOn("E2B_MEMFD_COPY_PWRITE")
 
 type LocalDiffFile struct {
 	*os.File
