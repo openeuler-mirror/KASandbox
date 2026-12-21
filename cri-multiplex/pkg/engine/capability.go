@@ -3,7 +3,14 @@ package engine
 import (
 	"context"
 	"time"
+
+	runtime "k8s.io/cri-api/pkg/apis/runtime/v1"
 )
+
+// PodSandboxRouteCreator 是后端可选能力。返回值表示路由是否已随此次创建持久化。
+type PodSandboxRouteCreator interface {
+	RunPodSandboxWithRoute(context.Context, *runtime.RunPodSandboxRequest, *RouteTable) (*runtime.RunPodSandboxResponse, bool, error)
+}
 
 // Cleaner 是后端可选能力：按 sandbox 维度回收资源，必须幂等（资源不存在返回 nil）。
 type Cleaner interface {

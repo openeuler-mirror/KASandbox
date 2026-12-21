@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -15,6 +17,7 @@ import (
 
 	runtimeapi "github.com/cri-multiplex/pkg/agentenv/runtime/v1"
 	"github.com/cri-multiplex/pkg/engine"
+	"github.com/cri-multiplex/pkg/server"
 )
 
 type memoryStateStore struct {
@@ -257,6 +260,155 @@ func TestRunPodSandboxRequiresTemplateAndPodUID(t *testing.T) {
 	req.Config.Metadata.Uid = ""
 	if _, err := instance.RunPodSandbox(context.Background(), req); status.Code(err) != codes.InvalidArgument {
 		t.Fatalf("missing UID code = %v, want InvalidArgument", status.Code(err))
+	}
+}
+
+func TestMuxCreateRestoresReadyPodAndRoute(t *testing.T) {
+	for _, mode := range []string{"shared_store", "separate_stores"} {
+		t.Run(mode, func(t *testing.T) {
+			const criID = "cri-1"
+			ctx := context.Background()
+			projectionDir := t.TempDir()
+			routeDir := projectionDir
+			if mode == "separate_stores" {
+				routeDir = t.TempDir()
+			}
+			info := &runtimeapi.SandboxInfo{
+				NativeSandboxId:  "019a0000-0000-7000-8000-000000000101",
+				ProductSandboxId: criID,
+				Phase:            runtimeapi.SandboxPhase_RUNNING,
+			}
+			createCalls := 0
+			lifecycle := &fakeLifecycle{
+				create: func(context.Context, *runtimeapi.SandboxCreateRequest) (*runtimeapi.SandboxCreateResponse, error) {
+					createCalls++
+					store, err := engine.NewJSONStateStore(projectionDir)
+					if err != nil {
+						return nil, err
+					}
+					var saved persistedAgentENVState
+					if found, err := store.LoadBackendState(podStatePath, &saved); err != nil || !found ||
+						len(saved.Pods) != 1 || saved.Pods[0].State != criStateCreating {
+						t.Fatalf("Runtime Create 前缺少 creating 记录：%+v，错误=%v", saved, err)
+					}
+					return &runtimeapi.SandboxCreateResponse{Sandbox: info}, nil
+				},
+				get: func(context.Context, *runtimeapi.SandboxGetRequest) (*runtimeapi.SandboxInfo, error) {
+					return info, nil
+				},
+			}
+			openMux := func() *server.MuxServer {
+				store, err := engine.NewJSONStateStore(projectionDir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				routeStore := store
+				if routeDir != projectionDir {
+					routeStore, err = engine.NewJSONStateStore(routeDir)
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				reg := engine.NewRegistry("")
+				instance := newWithClients(Config{}, store, lifecycle, &fakeAdmin{})
+				if err := reg.Register(instance.Module()); err != nil {
+					t.Fatal(err)
+				}
+				if err := reg.Freeze(); err != nil {
+					t.Fatal(err)
+				}
+				return server.NewMuxServer(reg, routeStore, server.MuxOptions{})
+			}
+			req := criRunRequest(map[string]string{annTemplate: "template-1"})
+			mux := openMux()
+			if resp, err := mux.RunPodSandbox(ctx, req); err != nil || resp.GetPodSandboxId() != criID {
+				t.Fatalf("创建结果：%v，错误=%v", resp, err)
+			}
+			if typ, ok := mux.Routes().PodBackend(criID); !ok || typ != engine.EngineTypeAgentENV {
+				t.Fatalf("返回成功前未发布 AgentENV 路由：%s，存在=%t", typ, ok)
+			}
+			restarted := openMux()
+			if err := restarted.RestoreState(ctx); err != nil {
+				t.Fatal(err)
+			}
+			status, err := restarted.PodSandboxStatus(ctx, &runtime.PodSandboxStatusRequest{PodSandboxId: criID})
+			if err != nil || status.GetStatus().GetState() != runtime.PodSandboxState_SANDBOX_READY ||
+				status.GetStatus().GetNetwork().GetIp() != "10.244.0.5" {
+				t.Fatalf("重启后未恢复 Pod 状态和路由：%v，错误=%v", status, err)
+			}
+			if resp, err := restarted.RunPodSandbox(ctx, req); err != nil || resp.GetPodSandboxId() != criID || createCalls != 1 {
+				t.Fatalf("重放结果：%v，Runtime Create 次数=%d，错误=%v", resp, createCalls, err)
+			}
+		})
+	}
+}
+
+func TestMuxCreateCleansUpWhenPodAndRouteWriteFails(t *testing.T) {
+	const criID = "cri-1"
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, "state.json")
+	backup := filepath.Join(dir, "creating.json")
+	store, err := engine.NewJSONStateStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deleteCalls := 0
+	lifecycle := &fakeLifecycle{
+		create: func(context.Context, *runtimeapi.SandboxCreateRequest) (*runtimeapi.SandboxCreateResponse, error) {
+			// 用同名目录阻断 ready 快照的原子替换，保留已落盘的 creating 快照。
+			if err := os.Rename(statePath, backup); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(statePath, 0700); err != nil {
+				t.Fatal(err)
+			}
+			return &runtimeapi.SandboxCreateResponse{Sandbox: &runtimeapi.SandboxInfo{
+				NativeSandboxId:  "019a0000-0000-7000-8000-000000000101",
+				ProductSandboxId: criID,
+				Phase:            runtimeapi.SandboxPhase_RUNNING,
+			}}, nil
+		},
+		delete: func(_ context.Context, req *runtimeapi.SandboxDeleteRequest) (*runtimeapi.OperationStatus, error) {
+			deleteCalls++
+			if err := os.Remove(statePath); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(backup, statePath); err != nil {
+				t.Fatal(err)
+			}
+			return successfulDeleteOperation(req), nil
+		},
+	}
+	instance := newWithClients(Config{}, store, lifecycle, &fakeAdmin{})
+	reg := engine.NewRegistry("")
+	if err := reg.Register(instance.Module()); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Freeze(); err != nil {
+		t.Fatal(err)
+	}
+	mux := server.NewMuxServer(reg, store, server.MuxOptions{})
+	req := criRunRequest(map[string]string{annTemplate: "template-1"})
+	if resp, err := mux.RunPodSandbox(context.Background(), req); resp != nil || status.Code(err) != codes.Internal {
+		t.Fatalf("写盘失败后的 Create 结果：%v，错误=%v", resp, err)
+	}
+	if deleteCalls != 1 {
+		t.Fatalf("回收 Runtime 实例的 Delete 次数 = %d，期望 1", deleteCalls)
+	}
+	if _, ok := mux.Routes().PodBackend(criID); ok {
+		t.Fatal("失败的 Create 发布了内存路由")
+	}
+	reopened, err := engine.NewJSONStateStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	routes, err := reopened.LoadRoutes()
+	if err != nil || len(routes) != 0 {
+		t.Fatalf("失败的 Create 留下了持久化路由：%+v，错误=%v", routes, err)
+	}
+	var saved persistedAgentENVState
+	if found, err := reopened.LoadBackendState(podStatePath, &saved); err != nil || !found || len(saved.Pods) != 0 {
+		t.Fatalf("失败的 Create 留下了 Pod 投影：%+v，存在=%t，错误=%v", saved, found, err)
 	}
 }
 

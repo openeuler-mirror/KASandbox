@@ -82,6 +82,29 @@ type createPlan struct {
 
 // RunPodSandbox 是 AgentENV 的 CRI 创建主路径，只接受 template source。
 func (e *Engine) RunPodSandbox(ctx context.Context, req *runtime.RunPodSandboxRequest) (*runtime.RunPodSandboxResponse, error) {
+	return e.runPodSandbox(ctx, req, e.putPod)
+}
+
+// RunPodSandboxWithRoute 在共用状态文件时，把新建 Pod 的 ready 状态与路由一并持久化。
+func (e *Engine) RunPodSandboxWithRoute(ctx context.Context, req *runtime.RunPodSandboxRequest, routes *engine.RouteTable) (*runtime.RunPodSandboxResponse, bool, error) {
+	store, ok := e.store.(*engine.JSONStateStore)
+	if !ok || !routes.UsesJSONStateStore(store) {
+		resp, err := e.RunPodSandbox(ctx, req)
+		return resp, false, err
+	}
+	routeSaved := false
+	resp, err := e.runPodSandbox(ctx, req, func(record podRecord) error {
+		if err := e.putPodWithRoute(record, record.CRISandboxID); err != nil {
+			return err
+		}
+		routes.SetPodInMemory(record.CRISandboxID, engine.EngineTypeAgentENV)
+		routeSaved = true
+		return nil
+	})
+	return resp, routeSaved, err
+}
+
+func (e *Engine) runPodSandbox(ctx context.Context, req *runtime.RunPodSandboxRequest, persistReady func(podRecord) error) (*runtime.RunPodSandboxResponse, error) {
 	plan, err := buildCreatePlan(req)
 	if err != nil {
 		return nil, err
@@ -156,7 +179,7 @@ func (e *Engine) RunPodSandbox(ctx context.Context, req *runtime.RunPodSandboxRe
 					"reclaim stale AgentENV sandbox %s: %v", existing.CRISandboxID, err)
 			}
 		} else {
-			return e.completePodCreate(ctx, plan, existing, fingerprint)
+			return e.completePodCreate(ctx, plan, existing, fingerprint, persistReady)
 		}
 	}
 	now := time.Now()
@@ -183,7 +206,7 @@ func (e *Engine) RunPodSandbox(ctx context.Context, req *runtime.RunPodSandboxRe
 		return nil, status.Errorf(codes.Internal, "persist pending AgentENV CRI sandbox: %v", err)
 	}
 	completeStarted := time.Now()
-	response, err := e.completePodCreate(ctx, plan, record, fingerprint)
+	response, err := e.completePodCreate(ctx, plan, record, fingerprint, persistReady)
 	log.Printf("[PerfTrace] sandbox=%s network_mode=runtime-managed lock_wait_ms=%d runpod_total_ms=%d success=%t", plan.criID, lockWaitMs, time.Since(completeStarted).Milliseconds(), err == nil)
 	return response, err
 }
@@ -211,7 +234,7 @@ func matchesCreateRequest(record podRecord, plan *createPlan, fingerprint []byte
 		record.Attempt == plan.attempt && record.kubeletManaged() == plan.managed
 }
 
-func (e *Engine) completePodCreate(ctx context.Context, plan *createPlan, record podRecord, fingerprint []byte) (*runtime.RunPodSandboxResponse, error) {
+func (e *Engine) completePodCreate(ctx context.Context, plan *createPlan, record podRecord, fingerprint []byte, persistReady func(podRecord) error) (*runtime.RunPodSandboxResponse, error) {
 	adapterStarted := time.Now()
 	plan.spec.RuntimeNetwork = nil
 	createCtx, cancel := context.WithTimeout(ctx, defaultCRIOperationTimeoutSeconds*time.Second)
@@ -304,7 +327,7 @@ func (e *Engine) completePodCreate(ctx context.Context, plan *createPlan, record
 	record.RequestFingerprintHex = hex.EncodeToString(fingerprint)
 	record.LegacyFingerprint = ""
 	persistStarted := time.Now()
-	if err := e.putPod(record); err != nil {
+	if err := persistReady(record); err != nil {
 		return nil, e.rollbackFailedCreate(ctx, record,
 			status.Errorf(codes.Internal, "persist AgentENV CRI sandbox state: %v", err))
 	}

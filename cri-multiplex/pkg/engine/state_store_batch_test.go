@@ -259,6 +259,93 @@ func TestStateStoreConcurrentPodRouteRecovery(t *testing.T) {
 	t.Logf("100 mutations persisted in %d atomic snapshot writes", writes.Load())
 }
 
+func TestStateStorePodStateAndRoutesShareSnapshot(t *testing.T) {
+	store := newStateStoreTestStore(t)
+	writes := blockStateWrites(t, store)
+	done := make(chan error, 1)
+	go func() {
+		done <- store.SaveBackendStateWithPodRoutes("agentenv.pods", []string{"pod-1"}, EngineTypeAgentENV, []string{"pod-1"})
+	}()
+	write := awaitStateWrite(t, writes)
+	var saved persistedState
+	if err := json.Unmarshal(write.data, &saved); err != nil {
+		t.Fatal(err)
+	}
+	if string(saved.Sections["agentenv"]) == "" || len(saved.Routes) != 1 || saved.Routes[0].ID != "pod-1" {
+		t.Fatalf("同一快照缺少 Pod 状态或路由：%+v", saved)
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("快照落盘前返回：%v", err)
+	default:
+	}
+	write.release <- nil
+	if err := awaitStateResult(t, done); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := NewJSONStateStore(filepath.Dir(store.path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pods []string
+	if found, err := reopened.LoadBackendState("agentenv.pods", &pods); err != nil || !found || len(pods) != 1 || pods[0] != "pod-1" {
+		t.Fatalf("重启后 Pod 状态错误：%v，存在=%t，错误=%v", pods, found, err)
+	}
+	routes, err := reopened.LoadRoutes()
+	if err != nil || len(routes) != 1 || routes[0].ID != "pod-1" || routes[0].Engine != EngineTypeAgentENV {
+		t.Fatalf("重启后路由错误：%+v，错误=%v", routes, err)
+	}
+}
+
+func TestStateStoreFailedPodSnapshotKeepsNewerRoutes(t *testing.T) {
+	store := newStateStoreTestStore(t)
+	if err := store.SaveBackendState("agentenv.pods", []string{"original"}); err != nil {
+		t.Fatal(err)
+	}
+	writes := blockStateWrites(t, store)
+	done := make(chan error, 1)
+	go func() {
+		done <- store.SaveBackendStateWithPodRoutes("agentenv.pods", []string{"pod-1", "pod-2"}, EngineTypeAgentENV, []string{"pod-1", "pod-2"})
+	}()
+	failed := awaitStateWrite(t, writes)
+
+	later := make(chan error, 1)
+	go func() {
+		later <- store.SaveRoute(RouteRecord{Kind: "pod", ID: "pod-2", Engine: EngineTypeE2B})
+	}()
+	awaitStateMutation(t, store, func(state persistedState) bool {
+		for _, route := range state.Routes {
+			if route.ID == "pod-2" && route.Engine == EngineTypeE2B {
+				return true
+			}
+		}
+		return false
+	})
+	wantErr := errors.New("写盘失败")
+	failed.release <- wantErr
+	if err := awaitStateResult(t, done); !errors.Is(err, wantErr) {
+		t.Fatalf("合并提交错误 = %v，期望 %v", err, wantErr)
+	}
+	next := awaitStateWrite(t, writes)
+	var saved persistedState
+	if err := json.Unmarshal(next.data, &saved); err != nil {
+		t.Fatal(err)
+	}
+	if len(saved.Routes) != 1 || saved.Routes[0].ID != "pod-2" || saved.Routes[0].Engine != EngineTypeE2B {
+		t.Fatalf("下一批快照未保留后续路由：%+v", saved.Routes)
+	}
+	var section struct {
+		Pods []string `json:"pods"`
+	}
+	if err := json.Unmarshal(saved.Sections["agentenv"], &section); err != nil || len(section.Pods) != 1 || section.Pods[0] != "original" {
+		t.Fatalf("下一批快照带入失败的 Pod 状态：%+v，错误=%v", section, err)
+	}
+	next.release <- nil
+	if err := awaitStateResult(t, later); err != nil {
+		t.Fatal(err)
+	}
+}
+
 type stateProbeTiming struct {
 	pod, route time.Duration
 }

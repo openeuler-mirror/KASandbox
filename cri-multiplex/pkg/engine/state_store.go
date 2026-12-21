@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -136,8 +137,9 @@ type LazyStateStore interface {
 }
 
 type stateWriteBatch struct {
-	done chan struct{}
-	err  error // published by closing done
+	done     chan struct{}
+	err      error // published by closing done
+	rollback []func()
 }
 
 func NewJSONStateStore(dir string) (*JSONStateStore, error) {
@@ -292,6 +294,69 @@ func (s *JSONStateStore) SaveBackendState(path string, value any) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.saveBackendStateLocked(path, value)
+}
+
+// SaveBackendStateWithPodRoutes 将由同一后端串行维护的状态和 Pod 路由写入同一个快照。
+func (s *JSONStateStore) SaveBackendStateWithPodRoutes(path string, value any, backend EngineType, podIDs []string) error {
+	if s == nil || s.disabled {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	section, _, err := splitBackendStatePath(path)
+	if err != nil {
+		return err
+	}
+	previousSection := s.state.Sections[section]
+	if err := s.setBackendStateLocked(path, value); err != nil {
+		return err
+	}
+	writtenSection := s.state.Sections[section]
+
+	previous := make(map[string]RouteRecord, len(podIDs))
+	updates := make(map[string]RouteRecord, len(podIDs))
+	now := time.Now()
+	for _, id := range podIDs {
+		updates[id] = RouteRecord{Kind: "pod", ID: id, Engine: backend, UpdatedAt: now}
+	}
+	routes := make([]RouteRecord, 0, len(s.state.Routes)+len(updates))
+	for _, route := range s.state.Routes {
+		if updated, updating := updates[route.ID]; route.Kind == "pod" && updating {
+			previous[route.ID] = route
+			routes = append(routes, updated)
+		} else {
+			routes = append(routes, route)
+		}
+	}
+	for id, updated := range updates {
+		if _, exists := previous[id]; !exists {
+			routes = append(routes, updated)
+		}
+	}
+	s.state.Routes = routes
+	s.scheduleFlushLocked()
+	s.pending.rollback = append(s.pending.rollback, func() {
+		if bytes.Equal(s.state.Sections[section], writtenSection) {
+			if previousSection == nil {
+				delete(s.state.Sections, section)
+			} else {
+				s.state.Sections[section] = previousSection
+			}
+		}
+		// 保留写盘期间其他调用方更新或删除的路由。
+		restored := s.state.Routes[:0]
+		for _, route := range s.state.Routes {
+			if updated, ok := updates[route.ID]; ok && route == updated {
+				if old, found := previous[route.ID]; found {
+					restored = append(restored, old)
+				}
+			} else {
+				restored = append(restored, route)
+			}
+		}
+		s.state.Routes = restored
+	})
+	return s.flushLocked()
 }
 
 // SaveBackendStateLazy applies the mutation in memory and schedules a flush,
@@ -516,9 +581,14 @@ func (s *JSONStateStore) flushBatches() {
 		if err == nil {
 			err = s.writeSnapshot(data)
 		}
+		s.mu.Lock()
+		if err != nil {
+			for i := len(batch.rollback) - 1; i >= 0; i-- {
+				batch.rollback[i]()
+			}
+		}
 		batch.err = err
 		close(batch.done)
-		s.mu.Lock()
 		if s.inflight == batch {
 			s.inflight = nil
 		}
