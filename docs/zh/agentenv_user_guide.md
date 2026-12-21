@@ -32,6 +32,9 @@
   - [6.1 选择 AgentENV 模板](#61-选择-agentenv-模板)
   - [6.2 从 OCI 镜像构建与查询](#62-从-oci-镜像构建与查询)
   - [6.3 使用已有模板](#63-使用已有模板)
+  - [6.4 修复模板构建时的 TAP 权限错误](#64-修复模板构建时的-tap-权限错误)
+    - [6.4.1 保留现有 RPM 的临时验证](#641-保留现有-rpm-的临时验证)
+    - [6.4.2 使用修复后的 Runtime RPM](#642-使用修复后的-runtime-rpm)
 - [7. 接入 Kubernetes](#7-接入-kubernetes)
   - [7.1 检查集群和节点](#71-检查集群和节点)
   - [7.2 启用 AgentENV handler](#72-启用-agentenv-handler)
@@ -295,6 +298,96 @@ aenv template list
 ### 6.3 使用已有模板
 
 通过 `aenv template list` 确认已有模板的 ID 或别名，将其中一个值填入 Pod 的 `sandbox.cri/template`。同一个模板可分别用 ID 和别名验证。
+
+### 6.4 修复模板构建时的 TAP 权限错误
+
+如果 `aenv pull` 已解析基础镜像，但在 `Starting template build sandbox` 阶段报告 `Open tap device failed`、`Operation not permitted` 和 `Invalid TUN/TAP Backend provided by tap0`，先用 `rpm -q agentenv` 和 `uname -r` 核对包版本和内核。`agentenv-0.2.4-12` 在部分内核上会遇到这个问题。只有原 RPM 时，可请管理员在测试节点验证第 6.4.1 节的临时方案。
+
+#### 6.4.1 保留现有 RPM 的临时验证
+
+临时脚本通过 systemd drop-in 将 `ip` 包装器加入 `aenv.service` 的 PATH。旧 Runtime 创建 `tap0` 时，包装器用 Runtime 已有的 `CAP_NET_ADMIN` 将该接口的所有者设为 Runtime 的有效 UID，其余 `ip` 调用原样转发。宿主内核、内核模块、sysctl、Firecracker 文件权限和服务的 capability 配置均保持原状，`NoNewPrivileges` 保持为 `yes`。 [AgentENV 上游 TAP 修复](https://github.com/kvcache-ai/AgentENV/commit/0f43858dda8cf5553ab1c7b023b3e4b1ba756d2a) · [iproute2 TAP 所有权实现](https://github.com/iproute2/iproute2/blob/main/ip/iptuntap.c)
+
+脚本需要 root 权限，会在 `/usr/local/libexec/agentenv-tap-owner-workaround/` 写入包装器和 PATH 文件，在 `/etc/systemd/system/aenv.service.d/99-agentenv-tap-owner-workaround.conf` 写入服务配置，并重启 `aenv.service`。重启期间该节点的 AgentENV 请求会中断。脚本已通过 Bash 语法和参数转发模拟测试，SP5 干净机上的启用、模板构建和回退仍需验证。应用和回退均由节点管理员在隔离测试节点的维护窗口执行。
+
+1. **确认默认权限。** `aenv.service` 应以 `aenv` 用户运行，`NoNewPrivileges=yes`，两个 capability 集均为 `CAP_NET_ADMIN` 与 `CAP_SYS_ADMIN`。确认实际使用的 Firecracker 无 file capability。下例使用默认依赖目录。
+
+   ```bash
+   sudo systemctl show aenv.service -p ActiveState -p User -p NoNewPrivileges \
+     -p AmbientCapabilities -p CapabilityBoundingSet -p DropInPaths
+   sudo getcap /var/lib/aenv/deps/firecracker/*/firecracker
+   ```
+
+2. **排空后启用。** 停止向目标节点投递，等待在途请求结束，并回收现有 Sandbox。保持 `aenv.service` 运行，以便脚本检查 Sandbox 列表和读取服务的原 PATH。由节点管理员将 [临时验证脚本](../../cri-multiplex/agentenv-verify/packaging/agentenv-tap-owner-workaround.sh) 复制到测试节点，在脚本所在目录执行。
+
+   ```bash
+   sudo -H aenv auth
+   sudo -H aenv list --output json | jq -e 'type == "array" and length == 0'
+   sudo -H bash ./agentenv-tap-owner-workaround.sh apply --drained
+   ```
+
+3. **用原镜像复验。** 按第 5.3 节确认服务健康，用之前失败的同一个镜像和新模板名重跑 `aenv pull`。将示例镜像地址替换为复验用镜像。
+
+   ```bash
+   since=$(date -Iseconds)
+   aenv pull docker.io/library/ubuntu:22.04 --name "agentenv-tap-verify-$(date +%s)"
+   sudo journalctl -u aenv.service --since "$since" --no-pager | grep -F 'agentenv-tap-owner:'
+   ```
+
+   通过条件是日志出现 `agentenv-tap-owner: tap0 owner uid=...`，且模板 VM 启动、快照捕获和发布全部成功。若失败，记录 `rpm -q agentenv`、`uname -r` 和模板构建日志。
+
+4. **结束后回退。** 再次停止投递并排空。脚本移除这次的 drop-in 和包装器，按原配置重新启动 `aenv.service`。如果服务当时已停止，回退也会尝试启动它。按第 5.3 节确认恢复后的服务健康。
+
+   ```bash
+   sudo -H bash ./agentenv-tap-owner-workaround.sh remove --drained
+   sudo systemctl is-active aenv.service
+   ```
+
+#### 6.4.2 使用修复后的 Runtime RPM
+
+修复后的 Runtime 在创建 `tap0` 时直接指定所有者。完成临时验证后，先按第 6.4.1 节回退临时配置，再安装修复包。
+
+**已有修复 RPM 时直接安装。** 从管理员或发布渠道获取匹配目标发行版和架构的 RPM，并按第 5.2 节核验制品。若已激活旧 Runtime，先停止投递、排空 Sandbox、停止 `aenv.service`，再执行 `sudo agentenv-runtime-package deactivate --drained`。随后在维护窗口安装并激活修复包。
+
+```bash
+fixed_rpm=/绝对路径/修复后的-agentenv.rpm
+sudo dnf install "$fixed_rpm" &&
+  sudo agentenv-runtime-package activate --drained &&
+  sudo systemctl start aenv.service
+```
+
+**只有原始源码包时自行构建。** 在与目标节点发行版和架构匹配的构建机上，准备可信来源的 `agentenv-0.2.4-12` 源码 RPM（`.src.rpm`）和 [Release 12 TAP 修复补丁](../../cri-multiplex/agentenv-verify/packaging/agentenv-0.2.4-12-tap-owner-rpm.patch)。补丁更新源码包里的 `0001-agentenv-cri-runtime.patch`，并将本地重建的 RPM Release 改为 `12.1`。其他 Release 应使用相应版本的修复包。
+
+构建机需要 `git`、`rpm-build`、`cpio` 以及 spec 声明的构建依赖，包括 Rust 和 Cargo 1.96 或更新版本。先替换下面两个文件的绝对路径，再用普通用户执行。若 `git apply --check` 失败，核对源码包来源和版本。
+
+```bash
+(
+  set -euo pipefail
+  srpm=/绝对路径/agentenv-0.2.4-12.src.rpm
+  fix=/绝对路径/agentenv-0.2.4-12-tap-owner-rpm.patch
+  topdir=$(mktemp -d "$PWD/agentenv-tap-rpm.XXXXXX")
+  mkdir -p "$topdir"/{BUILD,BUILDROOT,RPMS,SOURCES,SPECS,SRPMS}
+  cd "$topdir/SOURCES"
+  rpm2cpio "$srpm" | cpio -id --quiet --no-absolute-filenames
+  git init -q
+  git -c core.autocrlf=false apply --check --whitespace=nowarn "$fix"
+  git -c core.autocrlf=false apply --whitespace=nowarn "$fix"
+  mv agentenv.spec "$topdir/SPECS/"
+  rpmbuild -bb --define "_topdir $topdir" "$topdir/SPECS/agentenv.spec"
+  find "$topdir/RPMS" -type f -name 'agentenv-0.2.4-12.1*.rpm' -print
+)
+```
+
+如果提示构建依赖缺失，在构建机上按 spec 的 `BuildRequires` 安装依赖后重新执行构建。将输出的 `agentenv-0.2.4-12.1` 二进制 RPM 交给目标节点管理员，按上面的步骤安装并激活。
+
+**验证修复。** 按第 5.3 节确认服务健康，再用允许访问的 OCI 镜像和新模板名重跑 `aenv pull`。日志应依次显示模板 VM 启动、快照捕获、快照发布，最后显示模板已就绪。`status` 仍可能显示 `0.2.4-cri.22`，可通过 RPM Release 和载荷比较确认实际生效的版本。示例中的镜像地址可替换为第 6.2 节配置的镜像。
+
+```bash
+rpm -q agentenv
+sudo cmp /usr/local/bin/server /usr/libexec/agentenv-cri-runtime/server
+aenv pull docker.io/library/ubuntu:22.04 --name "agentenv-tap-check-$(date +%s)"
+```
+
+候选包已在 aarch64 openEuler 24.03 LTS SP4 上完成模板构建和快照发布验证。用于 SP5 环境时，先在同版本内核的干净测试节点复验。需要回退时，按第 10.3 节排空并停用修复包。
 
 ## 7. 接入 Kubernetes
 
@@ -696,6 +789,7 @@ sudo dnf remove agentenv
 | `iptables-restore preflight failed` 或 `xtables.lock: Permission denied` | 查看 `aenv.service` 日志。若 iptables 后端发生变化，按第 7.1 节核对 KubeKey 版本和实际后端。若日志提示 `xtables.lock` 权限错误，请核对服务用户是否能访问所需的锁文件。 |
 | Pod 准入失败 | 检查 `e2b-webhook` 的 Deployment、Service、`caBundle` 与日志，确认 AgentENV HTTP 地址可达、Secret 键名正确。 |
 | 准入报 `agentenv template resolution failed` | 按第 8.2 节查看 `resolve=denied` 的原因，核对 `sandbox.cri/template`、模板 build 状态和 Webhook API 鉴权。 |
+| `aenv pull` 启动构建 Sandbox 时提示 `tap0: Operation not permitted` | 只有原 RPM 时，请管理员按[第 6.4.1 节](#641-保留现有-rpm-的临时验证)在测试节点验证。已有修复包时，按[第 6.4.2 节](#642-使用修复后的-runtime-rpm)安装。 |
 | 模板无法启动 | 到 Pod 所在节点用 `aenv template list` 确认模板 ID 或别名，检查 Runtime 日志和对应模板是否可运行。 |
 | SDK 无法连接 | 核对原生 Sandbox ID、API Key 和客户端到 AgentENV HTTP API 及 `/proxy` 的连通性。 |
 | `kubectl logs` 只显示 AgentENV CRI 说明，或 Exec、Attach、PortForward 报流式错误 | 按第 8.3 节改用 SDK 或 proxy。若 `kubectl logs` 报日志文件不存在，检查 cri-multiplex 是否已更新，以及服务账号能否在 `/var/log/agentenv/containers` 写入说明文件。 |
