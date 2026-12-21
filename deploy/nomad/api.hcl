@@ -80,6 +80,7 @@ job "api" {
         ORCHESTRATOR_STATIC_NODES      = "${ORCHESTRATOR_STATIC_NODES}"
         API_GRPC_PORT                  = "${API_GRPC_PORT}"
         E2B_USE_HUGE_PAGES              = "${E2B_USE_HUGE_PAGES}"
+        GOGC                            = "${API_GOGC}"
         # 仅 e2b-infra 2026.30 二进制读取，KASandbox 自带二进制忽略
         VOLUME_TOKEN_ENABLED           = "false"
         ADMIN_TOKEN                    = "${API_ADMIN_TOKEN}"

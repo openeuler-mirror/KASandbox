@@ -28,6 +28,7 @@ func TestGuestKillScriptStopsMatchingProcess(t *testing.T) {
 			_ = cmd.Process.Kill()
 		}
 	})
+	waitCmdline(cmd.Process.Pid, "sleep\x0030\x00")
 	script := guestKillScript(cmd.Process.Pid, "sleep 30")
 	if out, err := exec.Command("bash", "-c", script).CombinedOutput(); err != nil {
 		raw, _ := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", cmd.Process.Pid))
@@ -42,6 +43,19 @@ func TestGuestKillScriptStopsMatchingProcess(t *testing.T) {
 	case <-done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("matching process still running")
+	}
+}
+
+// waitCmdline waits up to 2s for pid's /proc cmdline to read want. Right after
+// Start, bash -c is still exec'ing the command and the cmdline can read empty,
+// which the kill script rightly takes for a different process.
+func waitCmdline(pid int, want string) {
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid)); err == nil && string(raw) == want {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }
 
