@@ -1,0 +1,214 @@
+diff --git a/agentenv.spec b/agentenv.spec
+--- a/agentenv.spec
++++ b/agentenv.spec
+@@ -5,5 +5,5 @@
+ Name: agentenv
+ Version: 0.2.4
+-Release: 12
++Release: 12.1
+ Summary: AgentENV CRI Runtime staged payload built from source
+ License: Apache-2.0 AND BSD-2-Clause AND BSD-3-Clause AND CC0-1.0 AND ISC AND MIT AND MPL-2.0 AND Unicode-3.0 AND Unicode-DFS-2016 AND Unlicense AND Zlib AND bzip2-1.0.6
+diff --git a/0001-agentenv-cri-runtime.patch b/0001-agentenv-cri-runtime.patch
+--- a/0001-agentenv-cri-runtime.patch
++++ b/0001-agentenv-cri-runtime.patch
+@@ -12297,5 +12297,5 @@
+          assert!(commands.iter().any(|command| {
+ diff --git a/src/sandbox/network/slot.rs b/src/sandbox/network/slot.rs
+-index 96d66ca..6b522f9 100644
++index 96d66ca..092aa3f 100644
+ --- a/src/sandbox/network/slot.rs
+ +++ b/src/sandbox/network/slot.rs
+@@ -12554,5 +12554,5 @@
+                  veth_vm_ip,
+                  host_interaction_ip,
+-@@ -186,6 +305,229 @@ impl Slot {
++@@ -186,6 +305,238 @@ impl Slot {
+          Ok(())
+      }
+@@ -12605,9 +12605,18 @@
+ +            let tap_create_started = Instant::now();
+ +            resources.create_tap(|| {
+++                let owner = nix::unistd::Uid::effective().as_raw().to_string();
+ +                let status = crate::privileges::run_with_scoped_capabilities(
+ +                    &[crate::privileges::CAP_NET_ADMIN],
+ +                    || {
+ +                        Command::new("ip")
+-+                            .args(["tuntap", "add", EXTERNAL_TAP_NAME, "mode", "tap"])
+++                            .args([
+++                                "tuntap",
+++                                "add",
+++                                EXTERNAL_TAP_NAME,
+++                                "mode",
+++                                "tap",
+++                                "user",
+++                                &owner,
+++                            ])
+ +                            .status()
+ +                            .context("create external netns tap device")
+@@ -12784,5 +12793,5 @@
+          skip_all,
+          fields(
+-@@ -199,7 +541,7 @@ impl Slot {
++@@ -199,7 +550,7 @@ impl Slot {
+      fn setup_namespace_internal(
+          setup: NamespaceSetup,
+@@ -12793,5 +12802,5 @@
+              idx,
+              namespace_id,
+-@@ -245,7 +587,7 @@ impl Slot {
++@@ -245,7 +596,7 @@ impl Slot {
+          let tap_ip = address_plan.tap_ip();
+          let vm_link_prefix = address_plan.vm_link_prefix();
+@@ -12802,5 +12811,5 @@
+              veth_vm_ip,
+              veth_host_ip,
+-@@ -269,7 +611,8 @@ impl Slot {
++@@ -269,7 +620,8 @@ impl Slot {
+              veth_vm_ip,
+              address_plan.vm_ip(),
+@@ -12812,5 +12821,5 @@
+  
+      /// Configures all network interfaces inside the namespace:
+-@@ -289,11 +632,11 @@ impl Slot {
++@@ -289,11 +641,11 @@ impl Slot {
+          tap_ip: Ipv4Addr,
+          vm_link_prefix: u8,
+@@ -12826,5 +12835,5 @@
+          let vpeer_name = "vpeer";
+  
+-@@ -364,24 +707,34 @@ impl Slot {
++@@ -364,31 +716,42 @@ impl Slot {
+              .get()
+              .match_name(vpeer_name_str.to_string())
+@@ -12876,7 +12885,17 @@
+ +            .context("Failed to set vpeer up")?;
+  
+-         // Create tap0 interface (Tun/Tap)
++-        // Create tap0 interface (Tun/Tap)
+++        // 将 tap0 交给 Runtime 用户，Firecracker 可在没有 CAP_NET_ADMIN 的情况下附加。
+++        let owner = nix::unistd::Uid::effective().as_raw().to_string();
+          let status = crate::privileges::run_with_scoped_capabilities(
+-@@ -431,7 +784,7 @@ impl Slot {
++             &[crate::privileges::CAP_NET_ADMIN],
++             || {
++                 Command::new("ip")
++-                    .args(["tuntap", "add", "tap0", "mode", "tap"])
+++                    .args(["tuntap", "add", "tap0", "mode", "tap", "user", &owner])
++                     .status()
++                     .context("Failed to execute ip tuntap")
++             },
++@@ -431,7 +794,7 @@ impl Slot {
+              .await
+              .context("Failed to add default route")?;
+@@ -12887,5 +12906,5 @@
+  
+      /// Builds the kernel `ip=` boot argument for this slot's VM network configuration.
+-@@ -439,21 +792,56 @@ impl Slot {
++@@ -439,21 +802,56 @@ impl Slot {
+      /// Format: `ip=<vm_ip>::<tap_ip>:<netmask>:<hostname>:<iface>:<autoconf>:<dns>`
+      pub(crate) fn build_ip_boot_arg(&self) -> String {
+@@ -12949,5 +12968,5 @@
+  
+      pub(crate) fn set_egress_policy(
+-@@ -487,6 +875,7 @@ impl Slot {
++@@ -487,6 +885,7 @@ impl Slot {
+  
+          let netns_path = self.namespace_path();
+@@ -12957,5 +12976,5 @@
+          let handle = thread::spawn(move || -> Result<()> {
+              let netns = File::open(&netns_path).with_context(|| {
+-@@ -494,7 +883,11 @@ impl Slot {
++@@ -494,7 +893,11 @@ impl Slot {
+              })?;
+              nix::sched::setns(netns.as_fd(), CloneFlags::CLONE_NEWNET)
+@@ -12970,5 +12989,5 @@
+  
+          let result = match handle.join() {
+-@@ -638,6 +1031,7 @@ impl Slot {
++@@ -638,6 +1041,7 @@ impl Slot {
+      )]
+      async fn configure_host_interface_async(
+@@ -12978,5 +12997,5 @@
+          veth_vm_ip: Ipv4Addr,
+          host_interaction_ip: Ipv4Addr,
+-@@ -650,6 +1044,10 @@ impl Slot {
++@@ -650,6 +1054,10 @@ impl Slot {
+          // Wait/Check for interface
+          let mut links = handle.link().get().match_name(veth_name.clone()).execute();
+@@ -12989,5 +13008,5 @@
+              // host_interaction_ip is used as a routing destination, not an interface address
+              //
+-@@ -715,7 +1113,7 @@ impl Slot {
++@@ -715,7 +1123,7 @@ impl Slot {
+  
+      /// Async helper to delete veth interface.
+@@ -12998,5 +13017,5 @@
+          tokio::spawn(connection);
+  
+-@@ -724,7 +1122,7 @@ impl Slot {
++@@ -724,7 +1132,7 @@ impl Slot {
+  
+          // try_next returns Err if interface doesn't exist (ENODEV), treat as success
+@@ -13007,5 +13026,5 @@
+                  if let Err(e) = handle.link().del(link.header.index).execute().await {
+                      let msg = e.to_string();
+-@@ -733,7 +1131,7 @@ impl Slot {
++@@ -733,7 +1141,7 @@ impl Slot {
+                      }
+                  }
+@@ -13016,5 +13035,5 @@
+                  let msg = e.to_string();
+                  if !msg.contains("No such device") && !msg.contains("ENODEV") {
+-@@ -748,13 +1146,13 @@ impl Slot {
++@@ -748,13 +1156,13 @@ impl Slot {
+      ///
+      /// This is the regular (non-shutdown) cleanup path and preserves the
+@@ -13032,5 +13051,5 @@
+      }
+  
+-@@ -762,7 +1160,10 @@ impl Slot {
++@@ -762,7 +1170,10 @@ impl Slot {
+      ///
+      /// Kept synchronous as the fallback path for shutdown/exit cleanup where
+@@ -13044,5 +13063,5 @@
+          let output = crate::privileges::run_with_scoped_capabilities(
+              &[crate::privileges::CAP_NET_ADMIN],
+-@@ -797,8 +1198,9 @@ impl Slot {
++@@ -797,8 +1208,9 @@ impl Slot {
+      /// Tries Tokio-assisted veth cleanup first and falls back to synchronous
+      /// cleanup on either regular error or panic.
+@@ -13056,5 +13075,5 @@
+              Ok(Err(err)) => {
+                  info!(
+-@@ -806,14 +1208,14 @@ impl Slot {
++@@ -806,14 +1218,14 @@ impl Slot {
+                      error = %err,
+                      "tokio-assisted slot cleanup failed; falling back to sync cleanup"
+@@ -13073,5 +13092,5 @@
+          }
+      }
+-@@ -840,20 +1242,40 @@ impl Slot {
++@@ -840,20 +1252,40 @@ impl Slot {
+          }
+          self.cleanup_armed = false;
+@@ -13122,5 +13141,5 @@
+  
+          // 2. Unmount Netns Bind Mount (may need multiple unmounts if mounted multiple times)
+-@@ -889,6 +1311,98 @@ impl Slot {
++@@ -889,6 +1321,98 @@ impl Slot {
+          Ok(())
+      }
+@@ -13221,5 +13240,5 @@
+      /// This is needed for /31 point-to-point links (RFC 3021) where there is no
+      /// broadcast address. The rtnetlink crate's AddressMessageBuilder incorrectly
+-@@ -1052,9 +1566,10 @@ mod tests {
++@@ -1052,9 +1576,10 @@ mod tests {
+          assert_eq!(slot.host_interaction_ip.to_string(), "100.64.0.2");
+          assert_eq!(slot.veth_host_ip.to_string(), "100.65.0.4");
+@@ -13235,5 +13254,5 @@
+  
+      #[test]
+-@@ -1234,4 +1749,63 @@ mod tests {
++@@ -1234,4 +1759,63 @@ mod tests {
+              );
+          });
