@@ -240,7 +240,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install-envd.ps1
 Get-ScheduledTask -TaskName envd-interactive | Select-Object TaskName, State
 ```
 
-安装脚本将二进制写入 `C:\e2b\envd\envd.exe`，验证版本，为 TCP 49983 添加入站规则，并启动 `envd-interactive` 计划任务。触发条件为**指定用户登录时**，运行身份为当前桌面用户，权限为**最高权限**。计划任务使用当前登录用户的交互令牌，注册时无需密码。请用桌面上的同一账户提权启动 PowerShell；脚本会核对会话和账户，并等待该会话中的 `envd.exe` 实际监听 TCP 49983 后才报告成功。
+安装脚本将二进制写入 `C:\e2b\envd\envd.exe`，验证版本，为 TCP 49983 添加入站规则，并启动 `envd-interactive` 计划任务（`Priority=3`）。触发条件为**指定用户登录时**，运行身份为当前桌面用户，权限为**最高权限**。计划任务使用当前登录用户的交互令牌，注册时无需密码。请用桌面上的同一账户提权启动 PowerShell；脚本会核对会话和账户，并等待该会话中的 `envd.exe` 实际监听 TCP 49983 后才报告成功。
 
 **envd 环境变量**：本指南使用客户机地址 `169.254.0.21` 和固定的程序路径。可直接安装或卸载，无需向 `PATH` 添加目录，也无需设置机器级环境变量。
 
@@ -270,7 +270,9 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Setup-E2B-Win11.ps1 -E
 | 虚拟硬件时钟 | StratoVirt 提供 UTC 硬件时钟。脚本将 `RealTimeIsUniversal` 设为 DWORD `1`。冷启动后，在客户机运行 `(Get-Date).ToUniversalTime().ToString("o")`，与宿主机 `date -u` 比较。时钟偏差可能使新签发的 CA 或站点证书显示尚未生效。 |
 | 电源和快速启动 | 接通电源时关闭自动息屏和睡眠，执行 `powercfg /h off` 关闭休眠，并将 `HiberbootEnabled` 设为 `0` 关闭快速启动。 |
 | 启动失败后的处理 | 默认 Windows 启动项设置 `bootstatuspolicy IgnoreAllFailures` 和 `recoveryenabled No`，并移除已有的 `recoverysequence`。启动失败后，启动管理器会尝试正常启动，跳过基于失败状态触发的自动 WinRE 恢复。 |
-| Windows Update | 设置为下载前通知，并配置有用户登录时避免计划更新自动重启的策略。实际行为还取决于系统版本和组织更新策略，可在更新设置中查看。 |
+| Windows Update | 关闭自动更新（`NoAutoUpdate=1`），请定期为基础镜像安装补丁。 |
+| Defender | 保留实时保护，不补跑错过的快速和完整扫描。计划扫描使用低优先级，平均 CPU 使用目标为 15%。 |
+| 磁盘维护 | 禁用 `StartComponentCleanup` 和 `ScheduledDefrag`。 |
 | Windows SmartScreen | 脚本通过计算机策略为所有用户关闭 Windows 的“检查应用和文件”。冷启动后在 **Windows 安全中心 → 应用和浏览器控制 → 基于声誉的保护设置**核对该项。[SmartScreen 策略说明](https://learn.microsoft.com/en-us/windows/security/operating-system-security/virus-and-threat-protection/microsoft-defender-smartscreen/available-settings) |
 | UAC 提示 | 脚本将 `ConsentPromptBehaviorAdmin` 和 `EnableLUA` 都设为 `0`。冷启动后，客户机关闭管理员批准模式，本地管理员运行提权程序时无需确认。 |
 | Windows 防火墙 | 脚本关闭客户机的域、专用和公用三个防火墙配置文件。第 3.4 节冷启动后，检查三个配置文件的 `Enabled` 均为 `False`。 |

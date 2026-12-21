@@ -34,8 +34,51 @@ $logonUI = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Authentication\Logon
 foreach ($path in @($update, $personalization, $shellPolicy, $logonUI)) {
     if (-not (Test-Path $path)) { New-Item -Path $path -Force | Out-Null }
 }
-New-ItemProperty $update -Name AUOptions -PropertyType DWord -Value 2 -Force | Out-Null
+
+# Apply OS updates to the base image before publishing short-lived sandboxes.
+New-ItemProperty $update -Name NoAutoUpdate -PropertyType DWord -Value 1 -Force | Out-Null
+if ((Get-ItemProperty -Path $update).AUOptions -eq 2) {
+    # Remove the notification policy written by older versions of this script.
+    Remove-ItemProperty -Path $update -Name AUOptions
+}
 New-ItemProperty $update -Name NoAutoRebootWithLoggedOnUsers -PropertyType DWord -Value 1 -Force | Out-Null
+
+# Avoid catch-up scans after the guest clock jumps. Keep real-time protection.
+$scanPreferences = @{
+    DisableCatchupQuickScan = $true
+    DisableCatchupFullScan = $true
+    EnableLowCpuPriority = $true
+    ScanAvgCPULoadFactor = 15
+    DisableCpuThrottleOnIdleScans = $false
+}
+try {
+    Set-MpPreference @scanPreferences
+    $current = Get-MpPreference
+    foreach ($name in $scanPreferences.Keys) {
+        if ($current.$name -ne $scanPreferences[$name]) {
+            Write-Warning "Defender did not apply $name=$($scanPreferences[$name]). Check managed policies."
+        }
+    }
+} catch {
+    Write-Warning "Could not configure Defender scheduled scans. $_"
+}
+
+# Move disk maintenance to the base image. Leave other tasks and services alone.
+$maintenanceTasks = @(
+    @{ TaskPath = '\Microsoft\Windows\Servicing\'; TaskName = 'StartComponentCleanup' }
+    @{ TaskPath = '\Microsoft\Windows\Defrag\'; TaskName = 'ScheduledDefrag' }
+)
+foreach ($target in $maintenanceTasks) {
+    try {
+        $task = Get-ScheduledTask @target
+        if ($task.State -ne 'Disabled') {
+            Disable-ScheduledTask -InputObject $task | Out-Null
+        }
+    } catch {
+        Write-Warning "Could not disable $($target.TaskPath)$($target.TaskName). $_"
+    }
+}
+
 New-ItemProperty $personalization -Name NoLockScreen -PropertyType DWord -Value 1 -Force | Out-Null
 $systemPolicy = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
 New-ItemProperty $shellPolicy -Name EnableSmartScreen -PropertyType DWord -Value 0 -Force | Out-Null
