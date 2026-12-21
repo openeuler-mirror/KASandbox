@@ -228,7 +228,18 @@ func (s *MuxServer) RunPodSandbox(ctx context.Context, req *runtime.RunPodSandbo
 	eng := mod.Engine
 	log.Printf("[MuxServer] RunPodSandbox routing: handler=%q -> %s", handler, eng.Type())
 
-	resp, err := eng.RunPodSandbox(ctx, req)
+	var resp *runtime.RunPodSandboxResponse
+	var err error
+	if creator, ok := eng.(engine.PodSandboxRouteCreator); ok {
+		var routeSaved bool
+		resp, routeSaved, err = creator.RunPodSandboxWithRoute(ctx, req, s.routes)
+		if err == nil && routeSaved {
+			log.Printf("[MuxServer] registered pod %s -> %s", resp.PodSandboxId, eng.Type())
+			return resp, nil
+		}
+	} else {
+		resp, err = eng.RunPodSandbox(ctx, req)
+	}
 	if err != nil {
 		return nil, err
 	}

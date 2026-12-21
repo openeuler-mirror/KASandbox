@@ -39,11 +39,20 @@ func (t *RouteTable) SetPod(id string, backend EngineType) error {
 		return errors.New("route table: empty pod sandbox id")
 	}
 
+	t.SetPodInMemory(id, backend)
+	return t.save(RouteRecord{Kind: "pod", ID: id, Engine: backend})
+}
+
+// UsesJSONStateStore 确认路由和后端投影可以写入同一份状态文件。
+func (t *RouteTable) UsesJSONStateStore(store *JSONStateStore) bool {
+	return t != nil && store != nil && t.store == store
+}
+
+// SetPodInMemory 更新路由索引，持久化由调用方完成。
+func (t *RouteTable) SetPodInMemory(id string, backend EngineType) {
 	t.mu.Lock()
 	t.pods[id] = backend
 	t.mu.Unlock()
-
-	return t.save(RouteRecord{Kind: "pod", ID: id, Engine: backend})
 }
 
 // SetContainer 记录容器归属；sandboxID 是父 sandbox 的 CRI ID，供按 sandbox 删除使用。

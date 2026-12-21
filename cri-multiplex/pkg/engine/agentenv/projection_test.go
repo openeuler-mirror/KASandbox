@@ -19,17 +19,85 @@ import (
 
 type failingProjectionStore struct {
 	*memoryStateStore
-	fail bool
+	fail      bool
+	failNext  bool
+	saveCalls int
 }
 
 func (s *failingProjectionStore) SaveBackendState(path string, value any) error {
+	s.saveCalls++
 	if err := s.memoryStateStore.SaveBackendState(path, value); err != nil {
 		return err
 	}
-	if s.fail {
+	if s.fail || s.failNext {
+		s.failNext = false
 		return errors.New("mock persistence failure")
 	}
 	return nil
+}
+
+func TestDirectRemovePersistsFinalProjection(t *testing.T) {
+	for _, test := range []struct {
+		name           string
+		failFirstWrite bool
+	}{
+		{name: "single_write"},
+		{name: "retry_after_restart", failFirstWrite: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			const criID = "cri-1"
+			ctx := context.Background()
+			deleteCalls := 0
+			lifecycle := &fakeLifecycle{
+				delete: func(_ context.Context, req *runtimeapi.SandboxDeleteRequest) (*runtimeapi.OperationStatus, error) {
+					deleteCalls++
+					return successfulDeleteOperation(req), nil
+				},
+			}
+			e, base := newCRITestEngine(t, lifecycle)
+			if err := e.putPod(podRecord{
+				CRISandboxID:    criID,
+				NativeSandboxID: "019a0000-0000-7000-8000-000000000720",
+				State:           criStateReady,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			store := &failingProjectionStore{memoryStateStore: base, failNext: test.failFirstWrite}
+			e.store = store
+			request := &runtime.RemovePodSandboxRequest{PodSandboxId: criID}
+			_, err := e.RemovePodSandbox(ctx, request)
+			if test.failFirstWrite {
+				if status.Code(err) != codes.Internal {
+					t.Fatalf("Remove 写入失败返回 %v，期望 Internal", err)
+				}
+				restored := newWithClients(Config{}, store, lifecycle, &fakeAdmin{})
+				if err := restored.restorePods(); err != nil {
+					t.Fatal(err)
+				}
+				record, found := restored.getPod(criID)
+				if !found || !record.RuntimeDeleted || record.State != criStateNotReady {
+					t.Fatalf("重启未恢复 Runtime 删除状态：%+v，存在=%t", record, found)
+				}
+				if _, err := restored.RemovePodSandbox(ctx, request); err != nil {
+					t.Fatalf("重启后重试 Remove：%v", err)
+				}
+			} else {
+				if err != nil {
+					t.Fatalf("Remove：%v", err)
+				}
+				if store.saveCalls != 1 {
+					t.Fatalf("直接 Remove 提交了 %d 次投影，期望 1 次", store.saveCalls)
+				}
+			}
+			if deleteCalls != 1 {
+				t.Fatalf("Runtime Delete 调用了 %d 次，期望 1 次", deleteCalls)
+			}
+			var saved persistedAgentENVState
+			if found, err := store.LoadBackendState(podStatePath, &saved); err != nil || !found || len(saved.Pods) != 0 {
+				t.Fatalf("Remove 后未持久化空投影：%+v，存在=%t，错误=%v", saved, found, err)
+			}
+		})
+	}
 }
 
 func TestProjectionPersistenceRollback(t *testing.T) {

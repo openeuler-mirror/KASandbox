@@ -7,6 +7,8 @@ import (
 	"log"
 	"sort"
 	"time"
+
+	"github.com/cri-multiplex/pkg/engine"
 )
 
 const podStatePath = "agentenv.pods"
@@ -207,12 +209,13 @@ func preparePodRecord(record *podRecord, now time.Time) {
 
 // podMutation 将并发的独立投影修改合并落盘，调用方仍等待持久化结果。
 type podMutation struct {
-	apply func() (func(), bool)
-	done  chan error
+	apply   func() (func(), bool)
+	routeID string
+	done    chan error
 }
 
-func (e *Engine) mutatePod(apply func() (func(), bool)) error {
-	request := podMutation{apply: apply, done: make(chan error, 1)}
+func (e *Engine) mutatePod(routeID string, apply func() (func(), bool)) error {
+	request := podMutation{apply: apply, routeID: routeID, done: make(chan error, 1)}
 	e.updateMu.Lock()
 	e.updateQueue = append(e.updateQueue, request)
 	if !e.updateRunning {
@@ -242,11 +245,15 @@ func (e *Engine) persistPodMutations(batch []podMutation) {
 	e.podMu.Lock()
 	rollbacks := make([]func(), 0, len(batch))
 	changed := make([]bool, len(batch))
+	var routeIDs []string
 	for i, request := range batch {
 		rollback, ok := request.apply()
 		changed[i] = ok
 		if ok {
 			rollbacks = append(rollbacks, rollback)
+			if request.routeID != "" {
+				routeIDs = append(routeIDs, request.routeID)
+			}
 		}
 	}
 	var err error
@@ -255,7 +262,7 @@ func (e *Engine) persistPodMutations(batch []podMutation) {
 			for i := len(rollbacks) - 1; i >= 0; i-- {
 				rollbacks[i]()
 			}
-		})
+		}, routeIDs...)
 	}
 	e.podMu.Unlock()
 	for i, request := range batch {
@@ -268,10 +275,14 @@ func (e *Engine) persistPodMutations(batch []podMutation) {
 }
 
 func (e *Engine) putPod(record podRecord) error {
+	return e.putPodWithRoute(record, "")
+}
+
+func (e *Engine) putPodWithRoute(record podRecord, routeID string) error {
 	if err := validatePodRecord(record); err != nil {
 		return err
 	}
-	return e.mutatePod(func() (func(), bool) {
+	return e.mutatePod(routeID, func() (func(), bool) {
 		preparePodRecord(&record, time.Now())
 		previous, existed := e.pods[record.CRISandboxID]
 		e.pods[record.CRISandboxID] = &record
@@ -296,7 +307,7 @@ func (e *Engine) setPodRuntimeDeleted(criSandboxID string) error {
 }
 
 func (e *Engine) setPodStateWithRuntimeDeleted(criSandboxID, state string, runtimeDeleted *bool) error {
-	return e.mutatePod(func() (func(), bool) {
+	return e.mutatePod("", func() (func(), bool) {
 		record, ok := e.pods[criSandboxID]
 		if !ok {
 			return nil, false
@@ -419,11 +430,23 @@ func (e *Engine) persistPodDeletions(batch []podDeletion) {
 }
 
 // persistPodStateLocked 由调用方持有 podMu，失败时恢复内存投影。
-func (e *Engine) persistPodStateLocked(rollback func()) error {
+func (e *Engine) persistPodStateLocked(rollback func(), routeIDs ...string) error {
 	if e.store == nil {
 		return nil
 	}
-	if err := e.store.SaveBackendState(podStatePath, e.snapshotPodStateLocked()); err != nil {
+	snapshot := e.snapshotPodStateLocked()
+	var err error
+	if len(routeIDs) == 0 {
+		err = e.store.SaveBackendState(podStatePath, snapshot)
+	} else {
+		store, ok := e.store.(*engine.JSONStateStore)
+		if !ok || store == nil {
+			rollback()
+			return fmt.Errorf("agentenv pods: shared JSON state store required to persist pod routes")
+		}
+		err = store.SaveBackendStateWithPodRoutes(podStatePath, snapshot, engine.EngineTypeAgentENV, routeIDs)
+	}
+	if err != nil {
 		rollback()
 		// 共享 StateStore 先改内存再落盘，恢复旧快照以免后续写入带入失败状态。
 		if restoreErr := e.store.SaveBackendState(podStatePath, e.snapshotPodStateLocked()); restoreErr != nil {

@@ -82,6 +82,29 @@ type createPlan struct {
 
 // RunPodSandbox 是 AgentENV 的 CRI 创建主路径，只接受 template source。
 func (e *Engine) RunPodSandbox(ctx context.Context, req *runtime.RunPodSandboxRequest) (*runtime.RunPodSandboxResponse, error) {
+	return e.runPodSandbox(ctx, req, e.putPod)
+}
+
+// RunPodSandboxWithRoute 在共用状态文件时，把新建 Pod 的 ready 状态与路由一并持久化。
+func (e *Engine) RunPodSandboxWithRoute(ctx context.Context, req *runtime.RunPodSandboxRequest, routes *engine.RouteTable) (*runtime.RunPodSandboxResponse, bool, error) {
+	store, ok := e.store.(*engine.JSONStateStore)
+	if !ok || !routes.UsesJSONStateStore(store) {
+		resp, err := e.RunPodSandbox(ctx, req)
+		return resp, false, err
+	}
+	routeSaved := false
+	resp, err := e.runPodSandbox(ctx, req, func(record podRecord) error {
+		if err := e.putPodWithRoute(record, record.CRISandboxID); err != nil {
+			return err
+		}
+		routes.SetPodInMemory(record.CRISandboxID, engine.EngineTypeAgentENV)
+		routeSaved = true
+		return nil
+	})
+	return resp, routeSaved, err
+}
+
+func (e *Engine) runPodSandbox(ctx context.Context, req *runtime.RunPodSandboxRequest, persistReady func(podRecord) error) (*runtime.RunPodSandboxResponse, error) {
 	plan, err := buildCreatePlan(req)
 	if err != nil {
 		return nil, err
@@ -156,7 +179,7 @@ func (e *Engine) RunPodSandbox(ctx context.Context, req *runtime.RunPodSandboxRe
 					"reclaim stale AgentENV sandbox %s: %v", existing.CRISandboxID, err)
 			}
 		} else {
-			return e.completePodCreate(ctx, plan, existing, fingerprint)
+			return e.completePodCreate(ctx, plan, existing, fingerprint, persistReady)
 		}
 	}
 	now := time.Now()
@@ -183,7 +206,7 @@ func (e *Engine) RunPodSandbox(ctx context.Context, req *runtime.RunPodSandboxRe
 		return nil, status.Errorf(codes.Internal, "persist pending AgentENV CRI sandbox: %v", err)
 	}
 	completeStarted := time.Now()
-	response, err := e.completePodCreate(ctx, plan, record, fingerprint)
+	response, err := e.completePodCreate(ctx, plan, record, fingerprint, persistReady)
 	log.Printf("[PerfTrace] sandbox=%s network_mode=runtime-managed lock_wait_ms=%d runpod_total_ms=%d success=%t", plan.criID, lockWaitMs, time.Since(completeStarted).Milliseconds(), err == nil)
 	return response, err
 }
@@ -211,7 +234,7 @@ func matchesCreateRequest(record podRecord, plan *createPlan, fingerprint []byte
 		record.Attempt == plan.attempt && record.kubeletManaged() == plan.managed
 }
 
-func (e *Engine) completePodCreate(ctx context.Context, plan *createPlan, record podRecord, fingerprint []byte) (*runtime.RunPodSandboxResponse, error) {
+func (e *Engine) completePodCreate(ctx context.Context, plan *createPlan, record podRecord, fingerprint []byte, persistReady func(podRecord) error) (*runtime.RunPodSandboxResponse, error) {
 	adapterStarted := time.Now()
 	plan.spec.RuntimeNetwork = nil
 	createCtx, cancel := context.WithTimeout(ctx, defaultCRIOperationTimeoutSeconds*time.Second)
@@ -304,7 +327,7 @@ func (e *Engine) completePodCreate(ctx context.Context, plan *createPlan, record
 	record.RequestFingerprintHex = hex.EncodeToString(fingerprint)
 	record.LegacyFingerprint = ""
 	persistStarted := time.Now()
-	if err := e.putPod(record); err != nil {
+	if err := persistReady(record); err != nil {
 		return nil, e.rollbackFailedCreate(ctx, record,
 			status.Errorf(codes.Internal, "persist AgentENV CRI sandbox state: %v", err))
 	}
@@ -532,20 +555,26 @@ func (e *Engine) StopPodSandbox(ctx context.Context, req *runtime.StopPodSandbox
 		log.Printf("[PerfTrace] sandbox=%s stop_total_ms=%d lock_wait_ms=%d success=%t",
 			criID, time.Since(started).Milliseconds(), lockWaitMs, retErr == nil)
 	}()
-	return e.stopPodSandboxLocked(ctx, req)
+	deletedRuntime, err := e.stopPodSandboxLocked(ctx, criID)
+	if err != nil {
+		return nil, err
+	}
+	if deletedRuntime {
+		if err := e.setPodRuntimeDeleted(criID); err != nil {
+			return nil, status.Errorf(codes.Internal, "persist stopped AgentENV CRI sandbox: %v", err)
+		}
+	}
+	return &runtime.StopPodSandboxResponse{}, nil
 }
 
-func (e *Engine) stopPodSandboxLocked(ctx context.Context, req *runtime.StopPodSandboxRequest) (*runtime.StopPodSandboxResponse, error) {
-	criID := req.GetPodSandboxId()
+// stopPodSandboxLocked 确认本次 Runtime Delete 的结果，调用方按 Stop 或 Remove 提交投影。
+func (e *Engine) stopPodSandboxLocked(ctx context.Context, criID string) (bool, error) {
 	if criID == "" {
-		return nil, status.Error(codes.InvalidArgument, "pod sandbox id is required")
+		return false, status.Error(codes.InvalidArgument, "pod sandbox id is required")
 	}
 	record, found := e.getPod(criID)
-	if !found {
-		return &runtime.StopPodSandboxResponse{}, nil
-	}
-	if record.State == criStateNotReady && record.RuntimeDeleted {
-		return &runtime.StopPodSandboxResponse{}, nil
+	if !found || (record.State == criStateNotReady && record.RuntimeDeleted) {
+		return false, nil
 	}
 	if record.NativeSandboxID == "" {
 		if record.CreateOperationID != "" {
@@ -553,16 +582,16 @@ func (e *Engine) stopPodSandboxLocked(ctx context.Context, req *runtime.StopPodS
 			if record.State != criStateCleanupPending {
 				record.State = criStateCleanupPending
 				if err := e.putPod(record); err != nil {
-					return nil, status.Errorf(codes.Internal, "persist pending AgentENV cleanup: %v", err)
+					return false, status.Errorf(codes.Internal, "persist pending AgentENV cleanup: %v", err)
 				}
 			}
 		} else if err := e.deletePod(criID); err != nil {
-			return nil, status.Errorf(codes.Internal, "remove incomplete AgentENV sandbox: %v", err)
+			return false, status.Errorf(codes.Internal, "remove incomplete AgentENV sandbox: %v", err)
 		}
-		return &runtime.StopPodSandboxResponse{}, nil
+		return false, nil
 	}
 	if err := e.ensureClients(); err != nil {
-		return nil, e.mapRuntimeError(err)
+		return false, e.mapRuntimeError(err)
 	}
 	// CRI ID 可复用。新版键绑定原生实例，并满足 Runtime 的操作键长度限制。
 	operationID := fmt.Sprintf("cri-stop-v2:%x", sha256.Sum256([]byte(criID+"\x00"+record.NativeSandboxID)))
@@ -576,17 +605,14 @@ func (e *Engine) stopPodSandboxLocked(ctx context.Context, req *runtime.StopPodS
 	log.Printf("[PerfTrace] sandbox=%s runtime_delete_ms=%d success=%t",
 		criID, time.Since(deleteStarted).Milliseconds(), deleteOK)
 	if err != nil && status.Code(e.mapRuntimeError(err)) != codes.NotFound {
-		return nil, e.mapRuntimeError(err)
+		return false, e.mapRuntimeError(err)
 	}
 	if err == nil {
 		if err := validateDeleteOperationStatus(operationID, operation); err != nil {
-			return nil, err
+			return false, err
 		}
 	}
-	if err := e.setPodRuntimeDeleted(criID); err != nil {
-		return nil, status.Errorf(codes.Internal, "persist stopped AgentENV CRI sandbox: %v", err)
-	}
-	return &runtime.StopPodSandboxResponse{}, nil
+	return true, nil
 }
 
 func (e *Engine) RemovePodSandbox(ctx context.Context, req *runtime.RemovePodSandboxRequest) (resp *runtime.RemovePodSandboxResponse, retErr error) {
@@ -603,21 +629,21 @@ func (e *Engine) RemovePodSandbox(ctx context.Context, req *runtime.RemovePodSan
 		log.Printf("[PerfTrace] sandbox=%s remove_total_ms=%d lock_wait_ms=%d success=%t",
 			criID, time.Since(removeStarted).Milliseconds(), lockWaitMs, retErr == nil)
 	}()
-	if criID == "" {
-		return nil, status.Error(codes.InvalidArgument, "pod sandbox id is required")
-	}
-	if _, err := e.stopPodSandboxLocked(ctx, &runtime.StopPodSandboxRequest{PodSandboxId: criID}); err != nil {
+	deletedRuntime, err := e.stopPodSandboxLocked(ctx, criID)
+	if err != nil {
 		return nil, err
 	}
-	if record, found := e.getPod(criID); found && record.State == criStateCleanupPending && record.NativeSandboxID == "" {
+	if record, found := e.getPod(criID); !found || (record.State == criStateCleanupPending && record.NativeSandboxID == "") {
 		return &runtime.RemovePodSandboxResponse{}, nil
 	}
-	var errs []error
 	if err := e.deletePod(criID); err != nil {
-		errs = append(errs, err)
-	}
-	if len(errs) > 0 {
-		return nil, status.Errorf(codes.Internal, "remove AgentENV CRI sandbox: %v", errors.Join(errs...))
+		if deletedRuntime {
+			// 删除投影失败时记住 Runtime 已删除，避免重试再次发送 Delete。
+			if persistErr := e.setPodRuntimeDeleted(criID); persistErr != nil {
+				err = errors.Join(err, fmt.Errorf("persist stopped AgentENV CRI sandbox: %w", persistErr))
+			}
+		}
+		return nil, status.Errorf(codes.Internal, "remove AgentENV CRI sandbox: %v", err)
 	}
 	return &runtime.RemovePodSandboxResponse{}, nil
 }
