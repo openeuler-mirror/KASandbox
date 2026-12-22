@@ -63,6 +63,28 @@ func TestLinuxRestoreCommand(t *testing.T) {
 	require.NotContains(t, restoreWithTapFD.Value, "fd=4")
 	require.NotContains(t, restore.PrepareArgv, "-mem-path")
 
+	svVersionsDir := t.TempDir()
+	svBinDir := filepath.Join(svVersionsDir, versions.StratoVirtVersion)
+	require.NoError(t, os.MkdirAll(svBinDir, 0o755))
+	svBinPath := filepath.Join(svBinDir, StratoVirtBinaryName)
+	probeConfig := config
+	probeConfig.StratoVirtVersionsDir = svVersionsDir
+	probeBuilder := NewCommandBuilder(probeConfig)
+
+	require.NoError(t, os.WriteFile(svBinPath, []byte("older stratovirt without preset options"), 0o755))
+	legacyRestore := probeBuilder.Build(versions, files, slot, bootArgs, false, 1024, 1, false, incoming, 3, 4, "")
+	require.Contains(t, legacyRestore.PrepareArgv, "tap,id=netdev,fd=4")
+
+	require.NoError(t, os.WriteFile(svBinPath, []byte("partial stratovirt build with "+stratoVirtPresetVnetHdrOption), 0o755))
+	partialRestore := probeBuilder.Build(versions, files, slot, bootArgs, false, 1024, 1, false, incoming, 3, 4, "")
+	require.Contains(t, partialRestore.PrepareArgv, "tap,id=netdev,fd=4")
+
+	require.NoError(t, os.WriteFile(svBinPath, []byte("stratovirt supporting "+stratoVirtPresetVnetHdrOption+" and "+stratoVirtPresetOffloadOption), 0o755))
+	presetRestore := probeBuilder.Build(versions, files, slot, bootArgs, false, 1024, 1, false, incoming, 3, 4, "")
+	require.Contains(t, presetRestore.PrepareArgv, "tap,id=netdev,fd=4,preset-vnet-hdr=12,preset-offload=0x17")
+	require.Contains(t, presetRestore.Value, quoteShellArg("tap,id=netdev,ifname="+slot.TapName()))
+	require.NotContains(t, presetRestore.Value, "preset-vnet-hdr")
+
 	// A shared memfd baseline must reach StratoVirt on both the helper and the
 	// shell launcher paths.
 	sharedMem := builder.Build(versions, files, slot, bootArgs, false, 1024, 1, false, incoming, 3, 0, "/proc/1/fd/7")
@@ -82,8 +104,9 @@ func TestLinuxRestoreCommand(t *testing.T) {
 func TestLinuxNetdevArg(t *testing.T) {
 	t.Parallel()
 
-	assert.Equal(t, "tap,id=netdev,ifname=tap0", linuxNetdevArg("tap0", 0))
-	assert.Equal(t, "tap,id=netdev,fd=4", linuxNetdevArg("tap0", 4))
+	assert.Equal(t, "tap,id=netdev,ifname=tap0", linuxNetdevArg("tap0", 0, false))
+	assert.Equal(t, "tap,id=netdev,fd=4", linuxNetdevArg("tap0", 4, false))
+	assert.Equal(t, "tap,id=netdev,fd=4,preset-vnet-hdr=12,preset-offload=0x17", linuxNetdevArg("tap0", 4, true))
 }
 
 func TestDefaultKernelArgsUsesSerialConsoleForVirt(t *testing.T) {

@@ -27,6 +27,8 @@ import (
 const (
 	// TapQueueOffload is what Firecracker sets for a guest that negotiates GUEST_CSUM, TSO4, TSO6 and UFO.
 	TapQueueOffload = unix.TUN_F_CSUM | unix.TUN_F_TSO4 | unix.TUN_F_TSO6 | unix.TUN_F_UFO
+	// TapQueueVnetHdrSize is the sizeof(struct virtio_net_hdr_v1) that --tap-keeper sets via TUNSETVNETHDRSZ.
+	TapQueueVnetHdrSize = 12
 )
 
 // tapHold has the tap keeper hold each slot's TAP queue, outside the orchestrator, whose fd table every fork copies;

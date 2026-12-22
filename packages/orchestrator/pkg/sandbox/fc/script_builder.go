@@ -10,7 +10,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"sync"
 	txtTemplate "text/template"
 
 	"go.opentelemetry.io/otel"
@@ -230,45 +229,9 @@ func (sb *StartScriptBuilder) PrepareVMArgv(
 
 const fcTapFDEnv = "FC_TAP_FD"
 
-// fcBinaryMarkers caches what firecrackerHas found, by binary and marker: builds of one version differ in features.
-var fcBinaryMarkers sync.Map
-
-type fcBinaryKey struct {
-	path   string
-	size   int64
-	mtime  int64
-	marker string
-}
-
-type binaryProbe struct {
-	once  sync.Once
-	found bool
-}
-
 // firecrackerHas reports whether the Firecracker binary at path contains marker, read once per path, size and mtime.
 func firecrackerHas(path, marker string) bool {
-	info, err := os.Stat(path)
-	if err != nil {
-		return false
-	}
-	key := fcBinaryKey{path: path, size: info.Size(), mtime: info.ModTime().UnixNano(), marker: marker}
-	v, ok := fcBinaryMarkers.Load(key)
-	if !ok {
-		v, _ = fcBinaryMarkers.LoadOrStore(key, &binaryProbe{})
-	}
-	probe := v.(*binaryProbe)
-	probe.once.Do(func() {
-		data, err := os.ReadFile(path)
-		if err != nil {
-			// Do not cache a failed read either: the next start reads again.
-			fcBinaryMarkers.CompareAndDelete(key, probe)
-
-			return
-		}
-		probe.found = bytes.Contains(data, []byte(marker))
-	})
-
-	return probe.found
+	return vmm.BinaryHas(path, marker)
 }
 
 func buildStartCommand(
