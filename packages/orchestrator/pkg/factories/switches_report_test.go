@@ -55,6 +55,7 @@ func TestCheckSwitchesReadsFormerNames(t *testing.T) {
 	t.Parallel()
 	set, problems, unknown, renamed := checkSwitches([]string{
 		"E2B_FC_SPAWNER=4",       // read as E2B_VMM_SPAWNER
+		"E2B_FC_SETPGID=1",       // read as E2B_VMM_SETPGID
 		"E2B_FC_SLIM_MOUNT_NS=1", // read as E2B_VMM_SLIM_MOUNT_NS, which E2B_FW_STICKY_CONN needs
 		"E2B_FW_STICKY_CONN=true",
 		"E2B_FC_EXIT_NETPOLL=ture", // read, and its value checked, as E2B_VMM_EXIT_NETPOLL
@@ -66,10 +67,12 @@ func TestCheckSwitchesReadsFormerNames(t *testing.T) {
 	assert.Equal(t, []string{
 		"E2B_FC_DIRECT_HELPER is ignored: E2B_VMM_DIRECT_HELPER is set",
 		"E2B_FC_EXIT_NETPOLL is read as E2B_VMM_EXIT_NETPOLL; rename it",
+		"E2B_FC_SETPGID is read as E2B_VMM_SETPGID; rename it",
 		"E2B_FC_SLIM_MOUNT_NS is read as E2B_VMM_SLIM_MOUNT_NS; rename it",
 		"E2B_FC_SPAWNER is read as E2B_VMM_SPAWNER; rename it",
 	}, renamed)
 	assert.Contains(t, set, "E2B_VMM_SPAWNER=4")
+	assert.Contains(t, set, "E2B_VMM_SETPGID=1")
 	assert.Contains(t, set, "E2B_VMM_DIRECT_HELPER=false")
 	assert.Equal(t, []string{`E2B_VMM_EXIT_NETPOLL="ture" is neither true nor false, so it is off`}, problems)
 }
@@ -80,7 +83,7 @@ func TestSwitchOnTakesTrueAndOne(t *testing.T) {
 		"true": true, "TRUE": true, " true ": true, "1": true, "yes": true, "on": true,
 		"false": false, "0": false, "": false, "off": false, "ture": false, "2": false,
 	} {
-		assert.Equal(t, on, switchOn("E2B_FC_SETPGID", value), "E2B_FC_SETPGID=%q", value)
+		assert.Equal(t, on, switchOn("E2B_VMM_SETPGID", value), "E2B_VMM_SETPGID=%q", value)
 		assert.Equal(t, on, switchOn("E2B_VMM_DIRECT_HELPER", value), "E2B_VMM_DIRECT_HELPER=%q", value)
 	}
 }

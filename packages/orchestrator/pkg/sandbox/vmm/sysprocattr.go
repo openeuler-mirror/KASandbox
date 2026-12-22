@@ -13,7 +13,7 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/env"
 )
 
-// vmmSetpgid (E2B_FC_SETPGID) starts a VMM process in a process group of its own instead of a session of its own,
+// vmmSetpgid (E2B_VMM_SETPGID, formerly E2B_FC_SETPGID) starts a VMM process in a process group of its own instead of a session of its own,
 // unless the orchestrator has a controlling terminal or a session would decide how the VMM is scheduled. setsid() also
 // builds a scheduler autogroup whatever kernel.sched_autogroup_enabled says, which walks the runqueue of every possible
 // CPU (0.6 to 1 ms with 384 CPUs) on the path of every start and resume. Without a terminal the new session adds
@@ -21,7 +21,7 @@ import (
 // and the startup reclaim still kills it by group. With a terminal it keeps a session of its own, so it never shares
 // that terminal; where the autogroup schedules it (see sessionSchedules), it keeps one so that each VM keeps its own
 // share of the CPU.
-var vmmSetpgid = env.SwitchOn("E2B_FC_SETPGID")
+var vmmSetpgid = env.SwitchOn("E2B_VMM_SETPGID")
 
 // sessionSchedules reports whether a session of its own changes how a VMM is scheduled: the kernel schedules a task by
 // the autogroup of its session only while kernel.sched_autogroup_enabled is 1 and the task is in the root cpu cgroup.

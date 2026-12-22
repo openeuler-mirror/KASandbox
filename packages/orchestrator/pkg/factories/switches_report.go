@@ -44,7 +44,7 @@ var switchSpecs = map[string]switchSpec{
 	"E2B_VMM_DIRECT_HELPER":       {kind: kindBool, needs: []string{"E2B_VMM_PREPARE_VM"}},
 	"E2B_VMM_SLIM_MOUNT_NS":       {kind: kindBool},
 	"E2B_VMM_SPAWNER":             {kind: kindInt},
-	"E2B_FC_SETPGID":              {kind: kindBool},
+	"E2B_VMM_SETPGID":             {kind: kindBool},
 	"E2B_VMM_EXIT_NETPOLL":        {kind: kindBool},
 	"SOCKET_WAIT_TIMEOUT_SECONDS": {kind: kindInt},
 	// Network slots and firewall (the pool sizes are checked with the rest of the configuration)
