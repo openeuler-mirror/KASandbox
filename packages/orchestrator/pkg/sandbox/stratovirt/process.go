@@ -214,7 +214,7 @@ func (p *Process) Create(
 	if p.slot != nil {
 		p.slot.ReleaseHeldTap(ctx)
 	}
-	sysProcAttr := &syscall.SysProcAttr{Setsid: true}
+	sysProcAttr := vmm.SysProcAttr()
 	if cgroupFD >= 0 {
 		sysProcAttr.UseCgroupFD = true
 		sysProcAttr.CgroupFD = cgroupFD
@@ -359,7 +359,7 @@ func (p *Process) Resume(
 	})
 	defer closeStartFiles()
 	applyStratoVirtLogLevel(cmd, false, env.IsDebug())
-	sysProcAttr := &syscall.SysProcAttr{Setsid: true}
+	sysProcAttr := vmm.SysProcAttr()
 	if cgroupFD >= 0 {
 		sysProcAttr.UseCgroupFD = true
 		sysProcAttr.CgroupFD = cgroupFD
