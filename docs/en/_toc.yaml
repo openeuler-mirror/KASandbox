@@ -1,0 +1,8 @@
+label: E2B User Guide
+isManual: true
+description: A sandbox execution platform based on Firecracker microVMs that runs user code safely in isolated environments
+sections:
+  - label: E2B User Guide
+    href: ./e2b_user_guide.md
+  - label: E2B with StratoVirt for Android Sandbox User Guide
+    href: ./e2b_android_user_guide.md
