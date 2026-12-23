@@ -12,6 +12,7 @@ import (
 	"os"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/metric/noop"
@@ -734,4 +735,29 @@ func TestChunker_CacheFileGone(t *testing.T) {
 	require.NoError(t, os.Remove(c.cache.filePath))
 	_, err := c.Slice(t.Context(), 0, testBlockSize, &fakeSeekable{data: data}, nil)
 	require.ErrorIs(t, err, os.ErrNotExist)
+}
+
+// TestChunker_BufferWaitTimesOut: a fetch that gets no buffer within the fetch timeout fails, and the next one works.
+//
+//nolint:paralleltest // takes every pwrite buffer
+func TestChunker_BufferWaitTimesOut(t *testing.T) {
+	data := makeTestData(testFileSize)
+	file := &fakeSeekable{data: data}
+	c := newTestChunker(t, int64(len(data)))
+	defer c.Close()
+
+	c.fetchTimeout = 50 * time.Millisecond
+	for range pwriteBufCount {
+		pwriteSlots <- struct{}{}
+	}
+	_, err := c.Slice(t.Context(), 0, testBlockSize, file, nil)
+	for range pwriteBufCount {
+		<-pwriteSlots
+	}
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+
+	c.fetchTimeout = defaultFetchTimeout
+	got, err := c.Slice(t.Context(), 0, testBlockSize, file, nil)
+	require.NoError(t, err)
+	require.True(t, bytes.Equal(data[:testBlockSize], got))
 }

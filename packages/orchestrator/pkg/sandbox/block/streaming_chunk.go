@@ -334,18 +334,22 @@ func (c *Chunker) progressiveFetch(ctx context.Context, s *fetchSession, mmapSli
 	// faults in kernel mode, where the fault takes the process-wide mmap_lock, and the fetches of many templates queue
 	// on it. Other sources decode or receive into the destination and would copy twice.
 	if source == storage.SourceFS && !ft.IsCompressed() {
+		// Held for the whole chunk: if taken per read, each read would queue behind every other waiting fetch.
+		select {
+		case pwriteSlots <- struct{}{}:
+		case <-ctx.Done():
+			return res, fmt.Errorf("wait for a pwrite buffer: %w", ctx.Err())
+		}
+		defer func() { <-pwriteSlots }()
+		buf := pwriteBufs.Get().(*[]byte)
+		defer pwriteBufs.Put(buf)
+
 		// The caller holds the cache's read lock, so Close cannot remove the file before the last write.
 		out, openErr := os.OpenFile(c.cache.filePath, os.O_WRONLY, 0)
 		if openErr != nil {
 			return res, fmt.Errorf("open cache file for pwrite: %w", openErr)
 		}
 		defer out.Close()
-
-		// Held for the whole chunk: if taken per read, each read would queue behind every other waiting fetch.
-		pwriteSlots <- struct{}{}
-		defer func() { <-pwriteSlots }()
-		buf := pwriteBufs.Get().(*[]byte)
-		defer pwriteBufs.Put(buf)
 
 		fill = func(from, to int64) (int, error) { return readIntoFile(out, reader, *buf, s.chunkOff+from, to-from) }
 	}
