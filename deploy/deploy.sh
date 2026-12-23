@@ -360,7 +360,7 @@ setup_webhook_certificates() {
 # same switch as in helm/values-template.yaml (apiEnabled, edgeEnabled, redisEnabled,
 # postgresEnabled, webhook.enabled): add a line here when the chart gains a component.
 wait_for_pods() {
-    local deploys=() d deadline left
+    local deploys=() pending=() d deadline left
     [ "${ENABLE_API:-}" = "true" ] && deploys+=(api)
     [ "${ENABLE_EDGE:-}" = "true" ] && deploys+=(edge)
     [ "${ENABLE_REDIS:-}" = "true" ] && deploys+=(redis)
@@ -372,13 +372,26 @@ wait_for_pods() {
     fi
     info "waiting for the enabled deployments: ${deploys[*]} (timeout: 5min)..."
     deadline=$(( $(date +%s) + 300 ))
-    for d in "${deploys[@]}"; do
-        left=$(( deadline - $(date +%s) ))
-        if [ "$left" -le 0 ] || ! kubectl rollout status "deployment/$d" -n e2b --timeout="${left}s"; then
-            echo "==> ERROR: deployment $d is not ready"
-            echo "==> current status:"
-            kubectl get deploy,pods -n e2b || true
-            exit 1
+    pending=("${deploys[@]}")
+    while [ "${#pending[@]}" -gt 0 ]; do
+        for d in "${pending[@]}"; do
+            left=$(( deadline - $(date +%s) ))
+            if [ "$left" -le 0 ] || ! kubectl rollout status "deployment/$d" -n e2b --timeout="${left}s"; then
+                echo "==> ERROR: deployment $d is not ready"
+                echo "==> current status:"
+                kubectl get deploy,pods -n e2b || true
+                exit 1
+            fi
+        done
+        # One found ready earlier can lose readiness (a container restart, say) while the
+        # later ones are waited for: check them all again, and wait once more, within the
+        # same 5 minutes, for those that are no longer ready.
+        pending=()
+        for d in "${deploys[@]}"; do
+            kubectl rollout status "deployment/$d" -n e2b --timeout=1s >/dev/null 2>&1 || pending+=("$d")
+        done
+        if [ "${#pending[@]}" -gt 0 ]; then
+            info "no longer ready: ${pending[*]}, waiting again..."
         fi
     done
     info "all enabled deployments are ready!"
