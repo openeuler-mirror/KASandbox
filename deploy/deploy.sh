@@ -384,47 +384,46 @@ setup_webhook_certificates() {
     fi
 }
 
-# 等待所有 Pod 就绪，超时 5 分钟
+# Wait for the deployments this run enables, 5 minutes in all. Each one is guarded by the
+# same switch as in helm/values-template.yaml (apiEnabled, edgeEnabled, redisEnabled,
+# postgresEnabled, webhook.enabled): add a line here when the chart gains a component.
 wait_for_pods() {
-    info "waiting for all pods to be running (timeout: 5min)..."
-    local timeout=300 start_time current_time elapsed pod_status not_ready
-    start_time=$(date +%s)
-
-    while true; do
-        current_time=$(date +%s)
-        elapsed=$((current_time - start_time))
-        if [ "$elapsed" -gt "$timeout" ]; then
-            echo "==> ERROR: timeout waiting for pods to be running"
-            echo "==> current pod status:"
-            kubectl get pods -n e2b || true
-            exit 1
+    local deploys=() pending=() d deadline left
+    [ "${ENABLE_API:-}" = "true" ] && deploys+=(api)
+    [ "${ENABLE_EDGE:-}" = "true" ] && deploys+=(edge)
+    [ "${ENABLE_REDIS:-}" = "true" ] && deploys+=(redis)
+    [ "${ENABLE_POSTGRES:-}" = "true" ] && deploys+=(postgres)
+    [ "${ENABLE_WEBHOOK:-}" = "true" ] && deploys+=(e2b-webhook)
+    if [ "${#deploys[@]}" -eq 0 ]; then
+        info "no component is enabled, nothing to wait for"
+        return 0
+    fi
+    info "waiting for the enabled deployments: ${deploys[*]} (timeout: 5min)..."
+    deadline=$(( $(date +%s) + 300 ))
+    pending=("${deploys[@]}")
+    while [ "${#pending[@]}" -gt 0 ]; do
+        for d in "${pending[@]}"; do
+            left=$(( deadline - $(date +%s) ))
+            if [ "$left" -le 0 ] || ! kubectl rollout status "deployment/$d" -n e2b --timeout="${left}s"; then
+                echo "==> ERROR: deployment $d is not ready"
+                echo "==> current status:"
+                kubectl get deploy,pods -n e2b || true
+                exit 1
+            fi
+        done
+        # One found ready earlier can lose readiness (a container restart, say) while the
+        # later ones are waited for: check them all again, and wait once more, within the
+        # same 5 minutes, for those that are no longer ready.
+        pending=()
+        for d in "${deploys[@]}"; do
+            kubectl rollout status "deployment/$d" -n e2b --timeout=1s >/dev/null 2>&1 || pending+=("$d")
+        done
+        if [ "${#pending[@]}" -gt 0 ]; then
+            info "no longer ready: ${pending[*]}, waiting again..."
         fi
-
-        # 已结束的 Pod（Succeeded/Failed，如一次性 Job）不会再就绪，不计入等待
-        pod_status=$(kubectl get pods -n e2b --no-headers --field-selector=status.phase!=Succeeded,status.phase!=Failed 2>/dev/null || true)
-        if [ -z "$pod_status" ]; then
-            echo "----> no pods found yet, waiting..."
-            sleep 5
-            continue
-        fi
-
-        # 统计未就绪 Pod 数量（ready 列 x/y 不相等）
-        not_ready=$(echo "$pod_status" | awk '
-            NF {
-                split($2, ready, "/")
-                if (ready[1] != ready[2]) { count++ }
-            }
-            END { print count+0 }
-        ')
-
-        if [ "$not_ready" -eq 0 ]; then
-            info "all pods are running!"
-            kubectl get pods -n e2b || true
-            break
-        fi
-        echo "----> waiting for pods... ($not_ready not ready, elapsed: ${elapsed}s)"
-        sleep 5
     done
+    info "all enabled deployments are ready!"
+    kubectl get pods -n e2b || true
 }
 
 deploy_k8s() (
