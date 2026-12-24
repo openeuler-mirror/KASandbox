@@ -32,8 +32,8 @@ Unless a row says otherwise:
 - `E2B_VMM_PREPARE_VM` (`E2B_FC_PREPARE_VM`), `E2B_VMM_DIRECT_HELPER`
   (`E2B_FC_DIRECT_HELPER`), `E2B_VMM_SLIM_MOUNT_NS` (`E2B_FC_SLIM_MOUNT_NS`),
   `E2B_FW_STICKY_CONN`, `E2B_NBD_ASYNC_TEARDOWN`, `E2B_NBD_WRITE_BUF_POOL`,
-  `E2B_NBD_FAIL_FAST`, `E2B_NBD_QUIET_DISCONNECT`
-  and `E2B_VMM_EXIT_NETPOLL` (`E2B_FC_EXIT_NETPOLL`)
+  `E2B_NBD_FAIL_FAST`, `E2B_NBD_QUIET_DISCONNECT`, `E2B_VMM_EXIT_NETPOLL`
+  (`E2B_FC_EXIT_NETPOLL`) and `E2B_FC_SETPGID`
   were removed: what they turned on is always on.
   Setting one has no effect, and the same warning asks to remove it.
 - `E2B_UFFD_MINOR_MAX_STARTING` and the flag `uffd-minor` were removed with the
@@ -71,7 +71,6 @@ variable left out of `.env` empty.
 | `E2B_VMM_NETNS_EXEC_HELPER` (packaged) | `/opt/e2b-infra/bin/vmm-netns-exec` | path | The `vmm-netns-exec` binary. Each feature of the helper is probed at start; when a probe fails, the start chain keeps the older steps for that feature: `nsenter` and `unshare` in front of a helper that cannot enter the pinned mount namespace itself, the bash script for one that cannot make the mounts, down to `ip netns exec` when the helper is missing. `disabled` turns the helper off, and with it all of the shortened start chain. Use the helper built from the same tree as the orchestrator. | |
 | `SOCKET_WAIT_TIMEOUT_SECONDS` (packaged) | 300 | positive integer | Upper bound of each socket wait, independent of the caller's deadline; an explicit cancellation still ends the wait. A value that does not parse, or is 0 or less, is read as 300 and logged once as a warning. | |
 | `E2B_VMM_SPAWNER` | off | 1 to 16 | Starts VMM processes from N small spawner processes, the orchestrator binary run again with only its control socket, which take the starts in turn instead of the orchestrator forking itself. A spawner forks with `CLONE_PARENT`, so the VMM is still a child of the orchestrator; fewer forks share one descriptor table. A start that cannot reach a spawner falls back to the plain start. | |
-| `E2B_FC_SETPGID` | off | `true` | Firecracker is started in a process group of its own instead of a session of its own, unless the orchestrator has a controlling terminal, or `kernel.sched_autogroup_enabled` is 1 and the orchestrator is in the root cpu cgroup (there the kernel schedules each session as a group, so every VM keeps its own session and its own share of the CPU). `setsid()` also builds a scheduler autogroup, whatever `kernel.sched_autogroup_enabled` says, by walking the runqueue of every possible CPU: 0.6 to 1 ms per start with 384 CPUs, on the path of every create and resume. Without a terminal the session adds nothing: Firecracker still leads a group whose id is its pid, which the startup reclaim kills by group, and signals to the orchestrator's group do not reach it. | |
 
 ## Network slots and firewall
 

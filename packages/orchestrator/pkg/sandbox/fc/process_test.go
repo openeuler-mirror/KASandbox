@@ -245,22 +245,19 @@ func TestWaitSocketAccepting(t *testing.T) {
 }
 
 func TestFcSysProcAttrChoosesGroupOrSession(t *testing.T) {
-	oldSet, oldNoTTY, oldSched := fcSetpgid, noControllingTerminal, sessionSchedules
-	t.Cleanup(func() { fcSetpgid, noControllingTerminal, sessionSchedules = oldSet, oldNoTTY, oldSched })
+	oldNoTTY, oldSched := noControllingTerminal, sessionSchedules
+	t.Cleanup(func() { noControllingTerminal, sessionSchedules = oldNoTTY, oldSched })
 	yes := func() bool { return true }
 	no := func() bool { return false }
 
-	fcSetpgid, noControllingTerminal, sessionSchedules = false, yes, no
-	require.Equal(t, &syscall.SysProcAttr{Setsid: true}, fcSysProcAttr(), "off: a session of its own as before")
+	noControllingTerminal, sessionSchedules = yes, no
+	require.Equal(t, &syscall.SysProcAttr{Setpgid: true}, fcSysProcAttr(), "no terminal: only a group of its own")
 
-	fcSetpgid, noControllingTerminal, sessionSchedules = true, yes, no
-	require.Equal(t, &syscall.SysProcAttr{Setpgid: true}, fcSysProcAttr(), "on, no terminal: only a group of its own")
+	noControllingTerminal, sessionSchedules = no, no
+	require.Equal(t, &syscall.SysProcAttr{Setsid: true}, fcSysProcAttr(), "from a terminal: still off the terminal")
 
-	fcSetpgid, noControllingTerminal, sessionSchedules = true, no, no
-	require.Equal(t, &syscall.SysProcAttr{Setsid: true}, fcSysProcAttr(), "on, from a terminal: still off the terminal")
-
-	fcSetpgid, noControllingTerminal, sessionSchedules = true, yes, yes
-	require.Equal(t, &syscall.SysProcAttr{Setsid: true}, fcSysProcAttr(), "on, autogroup schedules by session: keeps one")
+	noControllingTerminal, sessionSchedules = yes, yes
+	require.Equal(t, &syscall.SysProcAttr{Setsid: true}, fcSysProcAttr(), "autogroup schedules by session: keeps one")
 }
 
 func TestAutogroupOn(t *testing.T) {

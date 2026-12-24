@@ -40,13 +40,11 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
 	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
-
-	"github.com/e2b-dev/infra/packages/shared/pkg/env"
 )
 
 var tracer = otel.Tracer("github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/fc")
 
-// fcSetpgid (E2B_FC_SETPGID=1) starts Firecracker in a process group of its own instead of a session of its own, unless
+// fcSysProcAttr starts Firecracker in a process group of its own instead of a session of its own, unless
 // the orchestrator has a controlling terminal or a session would decide how Firecracker is scheduled. setsid() also
 // builds a scheduler autogroup whatever kernel.sched_autogroup_enabled says, which walks the runqueue of every possible
 // CPU (0.6 to 1 ms with 384 CPUs) on the path of every start and resume. Without a terminal the new session adds
@@ -54,7 +52,13 @@ var tracer = otel.Tracer("github.com/e2b-dev/infra/packages/orchestrator/pkg/san
 // and the startup reclaim still kills it by group. With a terminal it keeps a session of its own, so it never shares
 // that terminal; where the autogroup schedules it (see sessionSchedules), it keeps one so that each VM keeps its own
 // share of the CPU.
-var fcSetpgid = env.SwitchOn("E2B_FC_SETPGID")
+func fcSysProcAttr() *syscall.SysProcAttr {
+	if noControllingTerminal() && !sessionSchedules() {
+		return &syscall.SysProcAttr{Setpgid: true}
+	}
+
+	return &syscall.SysProcAttr{Setsid: true} // Create a new session
+}
 
 // sessionSchedules reports whether a session of its own changes how Firecracker is scheduled: the kernel schedules a
 // task by the autogroup of its session only while kernel.sched_autogroup_enabled is 1 and the task is in the root cpu
@@ -122,15 +126,6 @@ var noControllingTerminal = sync.OnceValue(func() bool {
 
 	return false
 })
-
-// fcSysProcAttr is how a Firecracker process detaches from the orchestrator: a new process group, or a new session.
-func fcSysProcAttr() *syscall.SysProcAttr {
-	if fcSetpgid && noControllingTerminal() && !sessionSchedules() {
-		return &syscall.SysProcAttr{Setpgid: true}
-	}
-
-	return &syscall.SysProcAttr{Setsid: true} // Create a new session
-}
 
 // fcLogFilter wraps an io.Writer and suppresses Firecracker FlushMetrics
 // request/response log line pairs that fire every few seconds and create

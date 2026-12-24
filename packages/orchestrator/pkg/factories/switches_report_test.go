@@ -75,7 +75,7 @@ func TestSwitchOnTakesTrueAndOne(t *testing.T) {
 		"true": true, "TRUE": true, " true ": true, "1": true, "yes": true, "on": true,
 		"false": false, "0": false, "": false, "off": false, "ture": false, "2": false,
 	} {
-		assert.Equal(t, on, switchOn("E2B_FC_SETPGID", value), "E2B_FC_SETPGID=%q", value)
+		assert.Equal(t, on, switchOn("E2B_SLOT_DISABLE_IPV6", value), "E2B_SLOT_DISABLE_IPV6=%q", value)
 		assert.Equal(t, on, switchOn("E2B_FS_STORE_LINK", value), "E2B_FS_STORE_LINK=%q", value)
 	}
 }
