@@ -31,14 +31,10 @@ import (
 
 const tableName = "slot-firewall"
 
-// fwPerOpConn opens the slot firewall's netlink socket per operation, so an idle pooled slot holds no descriptor; on
-// with E2B_VMM_SLIM_MOUNT_NS.
-var fwPerOpConn = env.SwitchOn("E2B_VMM_SLIM_MOUNT_NS")
-
 // fwKeeperClose has the tap keeper close lasting sockets, so a Firecracker forked meanwhile never runs their release.
 var fwKeeperClose = env.SwitchOn("E2B_FW_KEEPER_CLOSE")
 
-func keeperCloseActive() bool { return fwPerOpConn && fwKeeperClose && activeKeeper() != nil }
+func keeperCloseActive() bool { return fwKeeperClose && activeKeeper() != nil }
 
 // fwStickyConn (E2B_FW_STICKY_CONN) keeps one lasting socket per slot firewall, so a commit does not land in the
 // previous one's release. With it a deny-egress throwaway's conntrack table is flushed through that socket, not one of
@@ -46,7 +42,7 @@ func keeperCloseActive() bool { return fwPerOpConn && fwKeeperClose && activeKee
 // close gate).
 var fwStickyConn = env.SwitchOn("E2B_FW_STICKY_CONN")
 
-func stickyConnActive() bool { return fwPerOpConn && fwStickyConn }
+func stickyConnActive() bool { return fwStickyConn }
 
 // ipctnlMsgCtDelete is IPCTNL_MSG_CT_DELETE of linux/netfilter/nfnetlink_conntrack.h.
 const ipctnlMsgCtDelete = 2
@@ -257,11 +253,10 @@ type Firewall struct {
 	// mu serializes the shared conn buffer, which is committed on Flush().
 	mu sync.Mutex
 
+	// conn dials for each operation, so an idle pooled slot holds no descriptor.
 	conn  *nftables.Conn
 	table *nftables.Table
 
-	// lasting is set while conn is a lasting socket opened in the slot namespace; a transient conn dials per operation.
-	lasting bool
 	// sticky, if not nil, is a lasting connection of the slot namespace that each operation swaps in for conn.
 	sticky   *nftables.Conn
 	stickyNL *netlink.Conn
@@ -289,12 +284,8 @@ type Firewall struct {
 }
 
 func NewFirewall(tapIf string, orchestratorInternalIP string, extraAllowedCIDRs, extraDeniedCIDRs []string, userRulesAllProtocols bool) (_ *Firewall, err error) {
-	// A per-operation conn dials in the calling thread's namespace; callers run all firewall operations in the slot's.
-	var opts []nftables.ConnOption
-	if !fwPerOpConn {
-		opts = append(opts, nftables.AsLasting())
-	}
-	conn, err := newNftConn(opts...)
+	// The conn dials per operation in the calling thread's namespace; callers run all firewall operations in the slot's.
+	conn, err := newNftConn()
 	if err != nil {
 		return nil, fmt.Errorf("new nftables conn: %w", err)
 	}
@@ -361,7 +352,6 @@ func NewFirewall(tapIf string, orchestratorInternalIP string, extraAllowedCIDRs,
 	fw := &Firewall{
 		conn:               conn,
 		table:              table,
-		lasting:            !fwPerOpConn,
 		predefinedDenySet:  alwaysDenySet,
 		predefinedAllowSet: alwaysAllowSet,
 		userDenySet:        denySet,
@@ -427,7 +417,7 @@ func (fw *Firewall) inSlotNamespace() bool {
 	fw.mu.Lock()
 	defer fw.mu.Unlock()
 
-	return fw.lasting || fw.sticky != nil
+	return fw.sticky != nil
 }
 
 // closeConn closes only the sockets, for a slot namespace already gone with its table, which they would keep alive.
@@ -443,60 +433,20 @@ func (fw *Firewall) closeConn() error {
 // buffered messages and any sticky serialization error — nftables.Conn has no
 // API for that (see https://github.com/google/nftables/pull/324).
 func (fw *Firewall) resetConn(ctx context.Context) error {
-	if fwPerOpConn {
-		// The sticky conn may hold the failed batch or its error as well.
-		fw.releaseStickyLocked(true)
-		conn, err := newNftConn()
-		if err != nil {
-			logger.L().Error(ctx, "firewall nftables conn reset failed; reusing the old conn",
-				zap.String("tap_interface", fw.tapInterface), zap.Error(err))
-
-			return fmt.Errorf("open nftables conn: %w", err)
-		}
-		fw.conn = conn
-		logger.L().Warn(ctx, "firewall nftables conn reset after apply failure",
-			zap.String("tap_interface", fw.tapInterface))
-
-		return nil
-	}
-
-	closeErr := fw.conn.CloseLasting()
-
-	conn, err := nftables.New(nftables.AsLasting())
+	// The sticky conn may hold the failed batch or its error as well.
+	fw.releaseStickyLocked(true)
+	conn, err := newNftConn()
 	if err != nil {
-		err = fmt.Errorf("open new lasting nftables conn: %w", err)
-
-		// Fall back to a transient conn.
-		var transientErr error
-		conn, transientErr = nftables.New()
-		if transientErr != nil {
-			err = errors.Join(err, fmt.Errorf("open transient nftables conn: %w", transientErr))
-		}
-	}
-
-	resetErr := errors.Join(closeErr, err)
-	switch {
-	case conn == nil:
-		// Both the lasting and transient constructors failed. Keep the old
-		// (already closed, possibly poisoned) conn rather than storing nil and
-		// panicking on next use; the firewall is left in a degraded state.
-		// Closed, it dials per operation like a transient conn.
-		fw.lasting = false
 		logger.L().Error(ctx, "firewall nftables conn reset failed; reusing the old conn",
-			zap.String("tap_interface", fw.tapInterface), zap.Error(resetErr))
-	case resetErr != nil:
-		fw.conn = conn
-		fw.lasting = err == nil
-		logger.L().Error(ctx, "firewall nftables conn reset after apply failure encountered errors",
-			zap.String("tap_interface", fw.tapInterface), zap.Error(resetErr))
-	default:
-		fw.conn = conn
-		fw.lasting = err == nil
-		logger.L().Warn(ctx, "firewall nftables conn reset after apply failure",
-			zap.String("tap_interface", fw.tapInterface))
-	}
+			zap.String("tap_interface", fw.tapInterface), zap.Error(err))
 
-	return resetErr
+		return fmt.Errorf("open nftables conn: %w", err)
+	}
+	fw.conn = conn
+	logger.L().Warn(ctx, "firewall nftables conn reset after apply failure",
+		zap.String("tap_interface", fw.tapInterface))
+
+	return nil
 }
 
 // tapIfaceMatch returns expressions that match packets from the tap interface.

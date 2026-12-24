@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -18,8 +17,6 @@ import (
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/cfg"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/network"
 	"github.com/e2b-dev/infra/packages/shared/pkg/fallback"
-
-	"github.com/e2b-dev/infra/packages/shared/pkg/env"
 )
 
 // The start script needs its own mount namespace (it mounts a private tmpfs on
@@ -60,13 +57,6 @@ const vmmNetnsFDEnv = "E2B_VMM_NETNS_FD"
 
 // helperGoMaxProcsEnv: with a P per host core, vmm-netns-exec's threads wake each other and spin. Firecracker ignores it.
 const helperGoMaxProcsEnv = "GOMAXPROCS=1"
-
-// mountPrivateEnv lets vmm-netns-exec --prepare-vm skip mount --make-rprivate /; an older helper ignores it.
-const mountPrivateEnv = "E2B_VMM_MOUNT_PRIVATE"
-
-// slimMountNS (E2B_VMM_SLIM_MOUNT_NS) makes the pinned mount namespace cheaper to copy at every start. The switch also
-// has the slot firewall open its socket per operation (network/firewall.go).
-var slimMountNS = env.SwitchOn("E2B_VMM_SLIM_MOUNT_NS")
 
 var pinnedMountNS struct {
 	once        sync.Once
@@ -265,16 +255,6 @@ func BuildStartCommand(
 	}
 
 	noteStartChainSteps(ctx, opts.MetricPrefix, opts.PrepareArgv)
-	// The slim holder and its copy are private already; unshare's default would walk the table again under namespace_sem.
-	unshare := []string{"unshare", "-m", "--"}
-	if slimMountNS {
-		unshare = []string{"unshare", "-m", "--propagation", "unchanged", "--"}
-	}
-	inner := append(slices.Clone(unshare), "bash", "-c", opts.StartScript)
-	if usePrep {
-		inner = append(slices.Clone(unshare), opts.PrepareArgv...)
-	}
-
 	var cmd *exec.Cmd
 	if useDirect {
 		// PrepareArgv is the helper, --prepare-vm and the rest; -mntns goes right after --prepare-vm.
@@ -282,8 +262,14 @@ func BuildStartCommand(
 			opts.PrepareArgv[0], append([]string{opts.PrepareArgv[1], "-mntns", pinPath}, opts.PrepareArgv[2:]...)...,
 		)
 	} else {
+		// The holder and its copy are private already; unshare's default would walk the table again under namespace_sem.
+		wrapper := []string{"--mount=" + pinPath, "unshare", "-m", "--propagation", "unchanged", "--"}
+		inner := []string{"bash", "-c", opts.StartScript}
+		if usePrep {
+			inner = opts.PrepareArgv
+		}
 		cmd = exec.CommandContext(execCtx,
-			"nsenter", append([]string{"--mount=" + pinPath}, inner...)...,
+			"nsenter", append(wrapper, inner...)...,
 		)
 	}
 	cmd.ExtraFiles = []*os.File{netnsFile}
@@ -295,9 +281,6 @@ func BuildStartCommand(
 // extendStartCommand adds the helper's env and an optional tap queue at fd 4 (the helper closes only fd 3); its close runs once.
 func extendStartCommand(cmd *exec.Cmd, netnsFile, tapQueue *os.File, tapEnv []string) func() {
 	cmd.Env = append(cmd.Env, helperGoMaxProcsEnv)
-	if slimMountNS {
-		cmd.Env = append(cmd.Env, mountPrivateEnv+"=1")
-	}
 	if tapQueue == nil {
 		return sync.OnceFunc(func() { netnsFile.Close() })
 	}
@@ -411,13 +394,9 @@ func setupPinnedMountNS(ctx context.Context, helper string) (string, error) {
 	// the host; it first unmounts /run/netns so it references no netns (the
 	// start chain enters the netns by fd and does not need the directory); then
 	// it blocks reading stdin and exits on EOF when the orchestrator exits
-	script := "umount -l /run/netns 2>/dev/null; read _ || true"
-	if slimMountNS {
-		script = holderScript
-	}
 	cmd := exec.CommandContext(context.Background(),
 		"unshare", "-m", "--propagation", "private", "--",
-		"sh", "-c", script,
+		"sh", "-c", holderScript,
 	)
 	cmd.Stdin = pipeR
 

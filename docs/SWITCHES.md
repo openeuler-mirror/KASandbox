@@ -25,12 +25,13 @@ Unless a row says otherwise:
 - An on/off switch is on when set to `true` and off when set to `false`. `1`/`0`,
   `yes`/`no` and `on`/`off` are taken too, in any case and with surrounding
   spaces ignored. Any other value leaves it off; so does none, or an empty one.
-- `E2B_VMM_SPAWNER`, `E2B_VMM_EXIT_NETPOLL` and `E2B_VMM_SLIM_MOUNT_NS` were
-  named `E2B_FC_...` before the start chain was shared with StratoVirt. The
-  former name is still read while the new one is unset or empty, and the start
-  check logs a warning `switches renamed or removed` asking to rename it.
-- `E2B_VMM_PREPARE_VM` (`E2B_FC_PREPARE_VM`) and `E2B_VMM_DIRECT_HELPER`
-  (`E2B_FC_DIRECT_HELPER`) were removed: what they turned on is always on.
+- `E2B_VMM_SPAWNER` and `E2B_VMM_EXIT_NETPOLL` were named `E2B_FC_...` before
+  the start chain was shared with StratoVirt. The former name is still read
+  while the new one is unset or empty, and the start check logs a warning
+  `switches renamed or removed` asking to rename it.
+- `E2B_VMM_PREPARE_VM` (`E2B_FC_PREPARE_VM`), `E2B_VMM_DIRECT_HELPER`
+  (`E2B_FC_DIRECT_HELPER`) and `E2B_VMM_SLIM_MOUNT_NS`
+  (`E2B_FC_SLIM_MOUNT_NS`) were removed: what they turned on is always on.
   Setting one has no effect, and the same warning asks to remove it.
 - A number that does not parse, or is out of the range given, is read as the
   default.
@@ -60,7 +61,6 @@ variable left out of `.env` empty.
 | Variable | Default | Values | Effect | Needs |
 |---|---|---|---|---|
 | `E2B_VMM_NETNS_EXEC_HELPER` (packaged) | `/opt/e2b-infra/bin/vmm-netns-exec` | path | The `vmm-netns-exec` binary. Each feature of the helper is probed at start; when a probe fails, the start chain keeps the older steps for that feature: `nsenter` and `unshare` in front of a helper that cannot enter the pinned mount namespace itself, the bash script for one that cannot make the mounts, down to `ip netns exec` when the helper is missing. `disabled` turns the helper off, and with it all of the shortened start chain. Use the helper built from the same tree as the orchestrator. | |
-| `E2B_VMM_SLIM_MOUNT_NS` | off | `true` | The holder of the pinned mount namespace also unmounts the system mounts Firecracker never uses, each start copies it without making it private again, and the helper skips `mount --make-rprivate /`. Each of those steps walks the mount table under the global `namespace_sem`. Without it the holder only unmounts `/run/netns`. It also has the slot firewall open its netlink socket for each operation instead of keeping one per slot (`network/firewall.go`), so an idle pooled slot holds no descriptor in the orchestrator (about 800 with a full pool, copied by every fork). | |
 | `E2B_VMM_EXIT_NETPOLL` | off | `true` | The goroutine that waits for the VMM to exit parks on a non-blocking pidfd in the Go runtime's network poller and reaps the process only after it has exited, instead of sitting in a blocking `waitid` for the whole life of the VM. A goroutine in a blocking system call keeps its P until sysmon takes it back, which waits up to 10 ms while another P is idle or a thread spins; at 100 concurrent resumes these waits held about a third of the Ps at the start of a batch. When the pidfd cannot be opened non-blocking or polled, the wait blocks as without the switch. | |
 | `SOCKET_WAIT_TIMEOUT_SECONDS` (packaged) | 300 | positive integer | Upper bound of each socket wait, independent of the caller's deadline; an explicit cancellation still ends the wait. A value that does not parse, or is 0 or less, is read as 300 and logged once as a warning. | |
 | `E2B_VMM_SPAWNER` | off | 1 to 16 | Starts VMM processes from N small spawner processes, the orchestrator binary run again with only its control socket, which take the starts in turn instead of the orchestrator forking itself. A spawner forks with `CLONE_PARENT`, so the VMM is still a child of the orchestrator; fewer forks share one descriptor table. A start that cannot reach a spawner falls back to the plain start. | |
@@ -71,8 +71,8 @@ variable left out of `.env` empty.
 | Variable | Default | Values | Effect | Needs |
 |---|---|---|---|---|
 | `E2B_SLOT_DISABLE_IPV6` | off | `true` | Two things. It turns IPv6 off in each slot's network namespace and on the host end of its veth, so slot interfaces add no link-local addresses and neighbour entries; attaching a tap scans the host-wide neighbour table under rtnl. Without it, raise the IPv6 `gc_thresh1` to `gc_thresh3` together with the IPv4 ones. And it keeps one copy of the template's memory per NUMA node and fills pages from the copy on the caller's node (`block/numa_mirror.go`). One template is mirrored at a time, at the cost of a device-sized buffer per node (2 GiB per node for a 2 GiB template); every failure falls back to the template itself. A mirror is built only while MemAvailable is at least twice its size, and released, with a warning, once MemAvailable falls below its size, checked every 10 s; no mirror is then built for 10 minutes. | |
-| `E2B_FW_KEEPER_CLOSE` | off | `true` | Lasting firewall sockets are passed to the tap keeper, which closes them 1 s later, so a Firecracker forked in the meantime never runs the release; creating and deleting the slot table take the same route. | `E2B_VMM_SLIM_MOUNT_NS`, `E2B_PAUSE_DEFER_FC_EXIT` |
-| `E2B_FW_STICKY_CONN` | off | `true` | Three things, all in `network/firewall.go`. Each slot firewall keeps one lasting socket, opened in the slot namespace by its first rule change, and commits every later rule change and the table delete through it. It is closed after the table delete, and when the pool hands the slot to a tenant without rules. A slot's next commit then no longer lands in the release of the previous operation's socket. Before its next commit, a slot firewall waits in user space until the release of the last socket it left to a background close or to the tap keeper has returned, instead of queueing in the kernel behind it with the global `nfnl_lock` held (the close gate). The wait ends with the operation's context, and after 10 s in any case, logged as a warning. And a deny-egress throwaway of the prefetch harvest empties the conntrack table of its slot namespace through the sticky socket instead of a netfilter socket of its own, whose release a Firecracker start forked meanwhile could otherwise run, waiting for an RCU grace period under the namespace's `commit_mutex`. When that request fails, the sticky socket is released and the flush goes through its own socket as before. | `E2B_VMM_SLIM_MOUNT_NS` |
+| `E2B_FW_KEEPER_CLOSE` | off | `true` | Lasting firewall sockets are passed to the tap keeper, which closes them 1 s later, so a Firecracker forked in the meantime never runs the release; creating and deleting the slot table take the same route. | `E2B_PAUSE_DEFER_FC_EXIT` |
+| `E2B_FW_STICKY_CONN` | off | `true` | Three things, all in `network/firewall.go`. Each slot firewall keeps one lasting socket, opened in the slot namespace by its first rule change, and commits every later rule change and the table delete through it. It is closed after the table delete, and when the pool hands the slot to a tenant without rules. A slot's next commit then no longer lands in the release of the previous operation's socket. Before its next commit, a slot firewall waits in user space until the release of the last socket it left to a background close or to the tap keeper has returned, instead of queueing in the kernel behind it with the global `nfnl_lock` held (the close gate). The wait ends with the operation's context, and after 10 s in any case, logged as a warning. And a deny-egress throwaway of the prefetch harvest empties the conntrack table of its slot namespace through the sticky socket instead of a netfilter socket of its own, whose release a Firecracker start forked meanwhile could otherwise run, waiting for an RCU grace period under the namespace's `commit_mutex`. When that request fails, the sticky socket is released and the flush goes through its own socket as before. | |
 | `E2B_THROWAWAY_SLOT_RETURN_NOW` | off | `true` | The slot of a harvest throwaway returns to the pool as soon as its Firecracker has exited, instead of after `ReturnDelay`; a throwaway is not routed, so there is nothing to drain. | `pause-resume-prefetch-harvest` |
 
 ## NBD rootfs
@@ -139,7 +139,6 @@ starts.
 
 | Variable | Read by | Meaning |
 |---|---|---|
-| `E2B_VMM_MOUNT_PRIVATE` | `vmm-netns-exec` | The mount namespace was copied from the private holder, so `mount --make-rprivate /` can be skipped. |
 | `E2B_VMM_NETNS_FD` | `vmm-netns-exec` | The slot's network namespace is inherited as this descriptor. |
 | `FC_SNAPSHOT_SKIP_FSYNC` | Firecracker | `1` with `E2B_CACHE_META_SKIP_FSYNC` on, unset otherwise: a snapshot does not fsync the microVM state file. |
 | `FC_TAP_FD`, `FC_TAP_OFFLOAD` | Firecracker | The inherited tap queue and the offload flags already set on it (`E2B_PAUSE_DEFER_FC_EXIT`). |
