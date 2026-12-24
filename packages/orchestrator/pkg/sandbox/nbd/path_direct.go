@@ -147,7 +147,7 @@ type DirectPathMount struct {
 	keptServer *keptEnds
 	// disconnectSent is set by SendDisconnect; Teardown then only waits for the device to be released.
 	disconnectSent bool
-	// watch is nil unless failFastDeadConn is set and Open has succeeded.
+	// watch is nil until Open has succeeded.
 	watch *connWatch
 
 	handlersWg sync.WaitGroup
@@ -486,10 +486,8 @@ func (d *DirectPathMount) Open(ctx context.Context) (retDeviceIndex uint32, err 
 
 	d.deviceFile = deviceFile
 
-	if failFastDeadConn {
-		d.watch = watch
-		watch.arm(deviceIndex, func(idx uint32) { d.disconnectDead(ctx, idx) })
-	}
+	d.watch = watch
+	watch.arm(deviceIndex, func(idx uint32) { d.disconnectDead(ctx, idx) })
 
 	return deviceIndex, nil
 }
@@ -941,10 +939,11 @@ func (k *keptEnds) guard(grace time.Duration) (stop func()) {
 	return func() { t.Stop() }
 }
 
-// failFastDeadConn disconnects a device as soon as no handler serves its connections, failing its commands at once.
-var failFastDeadConn = env.SwitchOn("E2B_NBD_FAIL_FAST")
-
-// connWatch, once armed, calls onDead at most once, when the last handler of a connect attempt stops on its own.
+// connWatch disconnects a device as soon as no handler serves its connections, for instance after the kernel gave one up
+// on a "Double reply on req": its commands then fail at once instead of after the I/O timeout, which a sync of the device
+// would wait out while holding the device.
+//
+// Once armed, it calls onDead at most once, when the last handler of a connect attempt stops on its own.
 // onDead runs under mu, so after disarm returns it is neither running nor going to run.
 type connWatch struct {
 	mu      sync.Mutex

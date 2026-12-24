@@ -21,7 +21,7 @@ func TestCheckSwitches(t *testing.T) {
 		"E2B_INHERIT_PREFETCH=checkpoints",
 		"E2B_PAUSE_DEFER_FC_EXITT=1",
 		"E2B_API_KEY=secret", // not a switch, not reported
-		"E2B_NBD_FAIL_FAST=ture",
+		"E2B_FS_STORE_LINK=ture",
 		"E2B_SLOT_DISABLE_IPV6=",         // empty: the default, as a rendered template leaves it
 		"MAX_STARTING_INSTANCES_SCOPE= ", // likewise
 	})
@@ -31,7 +31,7 @@ func TestCheckSwitches(t *testing.T) {
 	assert.NotContains(t, strings.Join(set, " "), "MAX_STARTING_INSTANCES_SCOPE")
 	assert.Equal(t, []string{"E2B_PAUSE_DEFER_FC_EXITT"}, unknown)
 	assert.ElementsMatch(t, []string{
-		`E2B_NBD_FAIL_FAST="ture" is neither true nor false, so it is off`,
+		`E2B_FS_STORE_LINK="ture" is neither true nor false, so it is off`,
 		`SOCKET_WAIT_TIMEOUT_SECONDS="30s" is not an integer: the switch keeps its default`,
 		`E2B_INHERIT_PREFETCH="checkpoints" is none of checkpoint, pause, all: the switch keeps its default`,
 	}, problems)
@@ -74,7 +74,7 @@ func TestSwitchOnTakesTrueAndOne(t *testing.T) {
 		"false": false, "0": false, "": false, "off": false, "ture": false, "2": false,
 	} {
 		assert.Equal(t, on, switchOn("E2B_FC_SETPGID", value), "E2B_FC_SETPGID=%q", value)
-		assert.Equal(t, on, switchOn("E2B_NBD_FAIL_FAST", value), "E2B_NBD_FAIL_FAST=%q", value)
+		assert.Equal(t, on, switchOn("E2B_FS_STORE_LINK", value), "E2B_FS_STORE_LINK=%q", value)
 	}
 }
 

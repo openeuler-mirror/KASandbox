@@ -50,7 +50,6 @@ var switchSpecs = map[string]switchSpec{
 	"E2B_THROWAWAY_SLOT_RETURN_NOW": {kind: kindBool},
 	// NBD rootfs
 	"E2B_NBD_QUIET_DISCONNECT": {kind: kindBool},
-	"E2B_NBD_FAIL_FAST":        {kind: kindBool},
 	// Guest memory and the memfd export
 	"E2B_UFFD_PREFETCH_COPIERS":     {kind: kindInt},
 	"E2B_NUMA_SPREAD_WORKERS":       {kind: kindBool},
@@ -88,6 +87,7 @@ var removedSwitches = []string{
 	"E2B_UFFD_MINOR_MAX_STARTING",
 	"E2B_NBD_ASYNC_TEARDOWN",
 	"E2B_NBD_WRITE_BUF_POOL",
+	"E2B_NBD_FAIL_FAST",
 }
 
 // otherE2BVariables are the E2B_ variables that are no orchestrator switch: set by it for its helpers, or read by
