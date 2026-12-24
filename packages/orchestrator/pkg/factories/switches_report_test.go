@@ -20,7 +20,7 @@ func TestCheckSwitches(t *testing.T) {
 		"E2B_VMM_SLIM_MOUNT_NS=1",
 		"SOCKET_WAIT_TIMEOUT_SECONDS=30s",
 		"E2B_INHERIT_PREFETCH=checkpoints",
-		"E2B_VMM_DIRECT_HELPER=yes", // E2B_VMM_PREPARE_VM is on by default
+		"E2B_VMM_DIRECT_HELPER=yes",
 		"E2B_PAUSE_DEFER_FC_EXITT=1",
 		"E2B_API_KEY=secret",   // not a switch, not reported
 		"E2B_FW_STICKY_CONN=0", // off, needs nothing
@@ -42,16 +42,15 @@ func TestCheckSwitches(t *testing.T) {
 	}, problems)
 	assert.Empty(t, renamed)
 	_, problems, _, _ = checkSwitches([]string{
-		"E2B_VMM_DIRECT_HELPER=1", "E2B_VMM_PREPARE_VM=off", "E2B_PAUSE_DEFER_FC_EXIT=1", "E2B_FW_STICKY_CONN=1",
+		"E2B_PAUSE_DEFER_FC_EXIT=1", "E2B_FW_STICKY_CONN=1",
 	})
 	assert.ElementsMatch(t, []string{
-		"E2B_VMM_DIRECT_HELPER is on but has no effect without E2B_VMM_PREPARE_VM",
 		"E2B_PAUSE_DEFER_FC_EXIT is on but has no effect without E2B_NBD_ASYNC_TEARDOWN",
 		"E2B_FW_STICKY_CONN is on but has no effect without E2B_VMM_SLIM_MOUNT_NS",
 	}, problems)
 }
 
-func TestCheckSwitchesReadsFormerNames(t *testing.T) {
+func TestCheckSwitchesReportsRenamedAndRemoved(t *testing.T) {
 	t.Parallel()
 	set, problems, unknown, renamed := checkSwitches([]string{
 		"E2B_FC_SPAWNER=4",       // read as E2B_VMM_SPAWNER
@@ -60,7 +59,8 @@ func TestCheckSwitchesReadsFormerNames(t *testing.T) {
 		"E2B_FC_EXIT_NETPOLL=ture", // read, and its value checked, as E2B_VMM_EXIT_NETPOLL
 		"E2B_FC_DIRECT_HELPER=1",   // ignored: the new name is set
 		"E2B_VMM_DIRECT_HELPER=false",
-		"E2B_FC_PREPARE_VM=", // empty: nothing to read
+		"E2B_FC_PREPARE_VM=", // empty: nothing to report
+		"E2B_VMM_PREPARE_VM=off",
 	})
 	assert.Empty(t, unknown)
 	assert.Equal(t, []string{
@@ -68,6 +68,7 @@ func TestCheckSwitchesReadsFormerNames(t *testing.T) {
 		"E2B_FC_EXIT_NETPOLL is read as E2B_VMM_EXIT_NETPOLL; rename it",
 		"E2B_FC_SLIM_MOUNT_NS is read as E2B_VMM_SLIM_MOUNT_NS; rename it",
 		"E2B_FC_SPAWNER is read as E2B_VMM_SPAWNER; rename it",
+		"E2B_VMM_PREPARE_VM=off is ignored: what it turned on is always on now; remove it",
 	}, renamed)
 	assert.Contains(t, set, "E2B_VMM_SPAWNER=4")
 	assert.Contains(t, set, "E2B_VMM_DIRECT_HELPER=false")
@@ -97,6 +98,10 @@ func TestSwitchTableMatchesTheDocs(t *testing.T) {
 		documented[m[1]] = true
 	}
 	require.NotEmpty(t, documented)
+	for _, name := range removedSwitches {
+		assert.Contains(t, doc, "`"+name+"`", "removed without a word in SWITCHES.md")
+		assert.NotContains(t, switchSpecs, name)
+	}
 	for name := range switchSpecs {
 		if strings.HasPrefix(name, "E2B_FF_") {
 			continue // the E2B_FF_* variables are described in prose

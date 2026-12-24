@@ -67,12 +67,6 @@ const mountPrivateEnv = "E2B_VMM_MOUNT_PRIVATE"
 // has the slot firewall open its socket per operation (network/firewall.go).
 var slimMountNS = env.SwitchOn("E2B_VMM_SLIM_MOUNT_NS")
 
-// prepareVMEnv controls whether vmm-netns-exec --prepare-vm replaces the bash
-// preparation chain (mount, mkdir and ln processes become direct system calls
-// in the helper). On by default, 0/false turns it off; a helper that fails the
-// probe also falls back to the script.
-const prepareVMEnv = "E2B_VMM_PREPARE_VM"
-
 // directHelper (E2B_VMM_DIRECT_HELPER) starts the --prepare-vm helper directly, which enters the pinned namespace (-mntns).
 var directHelper = env.SwitchOn("E2B_VMM_DIRECT_HELPER")
 
@@ -89,15 +83,6 @@ var pinnedMountNS struct {
 	// From then on its pid may belong to an unrelated process, so
 	// /proc/<pid>/ns/mnt must not be used even if the path exists.
 	holderGone atomic.Bool
-}
-
-func prepareVMEnabled() bool {
-	switch strings.ToLower(strings.TrimSpace(env.SwitchValue(prepareVMEnv))) {
-	case "0", "false", "no", "off":
-		return false
-	}
-
-	return true
 }
 
 var (
@@ -159,7 +144,7 @@ func DirectPrepareReady(ctx context.Context, helper string) bool {
 	if helper == "" || helper == "disabled" || helper == "ip-netns-exec" {
 		return false
 	}
-	if !NetnsExecHelperUsable(helper) || !prepareVMEnabled() {
+	if !NetnsExecHelperUsable(helper) {
 		return false
 	}
 	if _, err := pinnedMountNSPath(ctx, helper); err != nil {
@@ -261,7 +246,7 @@ func BuildStartCommand(
 		return fallback()
 	}
 
-	usePrep := len(opts.PrepareArgv) > 0 && pinnedMountNS.prepareVMOK && prepareVMEnabled()
+	usePrep := len(opts.PrepareArgv) > 0 && pinnedMountNS.prepareVMOK
 	useDirect := usePrep && pinnedMountNS.directOK
 	if opts.TapQueue != nil && opts.TapRequireDirect && !useDirect {
 		// PrepareArgv was rendered for a pre-opened TAP fd that only direct exec can safely inherit.
@@ -366,7 +351,7 @@ func noteStartChain(ctx context.Context, prefix, reason string) {
 
 // noteStartChainSteps counts a pinned start that keeps a step the switches leave out, the helper having failed its probe.
 func noteStartChainSteps(ctx context.Context, prefix string, prepArgv []string) {
-	if len(prepArgv) == 0 || !prepareVMEnabled() {
+	if len(prepArgv) == 0 {
 		return
 	}
 	p := startChainMetricPrefix(prefix)
@@ -513,8 +498,8 @@ func setupPinnedMountNS(ctx context.Context, helper string) (string, error) {
 		return "", fmt.Errorf("helper %s does not support %s mode: %w (%s)", helper, vmmNetnsFDEnv, probeErr, strings.TrimSpace(string(out)))
 	}
 
-	// Probe 3: does the helper support --prepare-vm. Not fatal: without it the
-	// start falls back to the bash script (exactly the behavior before)
+	// Probe 3: does the helper support --prepare-vm, which makes the mounts, directories and links with system calls
+	// instead of a process each. Not fatal: without it the start falls back to the bash script
 	prepProbe := exec.CommandContext(ctx, helper, "--prepare-vm", "--probe")
 	if out, err := prepProbe.CombinedOutput(); err != nil {
 		zap.L().Warn("helper does not support --prepare-vm, falling back to bash start script", zap.String("helper", helper), zap.Error(err), zap.String("output", strings.TrimSpace(string(out))))
@@ -524,7 +509,7 @@ func setupPinnedMountNS(ctx context.Context, helper string) (string, error) {
 	}
 
 	// Probe 4: can the helper enter the pinned mount namespace itself (-mntns, E2B_VMM_DIRECT_HELPER)
-	if pinnedMountNS.prepareVMOK && prepareVMEnabled() && directHelper {
+	if pinnedMountNS.prepareVMOK && directHelper {
 		directProbe := exec.CommandContext(ctx, helper, "--prepare-vm", "-mntns", nsPath, "--probe")
 		if out, err := directProbe.CombinedOutput(); err != nil {
 			zap.L().Warn("helper cannot enter the pinned mount namespace itself, keeping nsenter and unshare", zap.String("helper", helper), zap.Error(err), zap.String("output", strings.TrimSpace(string(out))))

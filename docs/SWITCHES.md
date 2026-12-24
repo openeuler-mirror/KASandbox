@@ -25,11 +25,13 @@ Unless a row says otherwise:
 - An on/off switch is on when set to `true` and off when set to `false`. `1`/`0`,
   `yes`/`no` and `on`/`off` are taken too, in any case and with surrounding
   spaces ignored. Any other value leaves it off; so does none, or an empty one.
-- `E2B_VMM_SPAWNER`, `E2B_VMM_EXIT_NETPOLL`, `E2B_VMM_DIRECT_HELPER`,
-  `E2B_VMM_SLIM_MOUNT_NS` and `E2B_VMM_PREPARE_VM` were named `E2B_FC_...`
+- `E2B_VMM_SPAWNER`, `E2B_VMM_EXIT_NETPOLL`, `E2B_VMM_DIRECT_HELPER` and
+  `E2B_VMM_SLIM_MOUNT_NS` were named `E2B_FC_...`
   before the start chain was shared with StratoVirt. The former name is still
   read while the new one is unset or empty, and the start check logs a warning
-  `switches set under their former name` asking to rename it.
+  `switches renamed or removed` asking to rename it.
+- `E2B_VMM_PREPARE_VM` (`E2B_FC_PREPARE_VM`) was removed: what it turned on is
+  always on. Setting it has no effect, and the same warning asks to remove it.
 - A number that does not parse, or is out of the range given, is read as the
   default.
 - The default is the behaviour of the packaged release. Every new switch is off
@@ -57,9 +59,8 @@ variable left out of `.env` empty.
 
 | Variable | Default | Values | Effect | Needs |
 |---|---|---|---|---|
-| `E2B_VMM_NETNS_EXEC_HELPER` (packaged) | `/opt/e2b-infra/bin/vmm-netns-exec` | path | The `vmm-netns-exec` binary. Each feature of the helper is probed at start; when a probe fails, the start chain keeps the older steps for that feature, down to `ip netns exec` when the helper is missing. Use the helper built from the same tree as the orchestrator. | |
-| `E2B_VMM_PREPARE_VM` (packaged) | on | `0`, `false`, `no`, `off` turn it off | `vmm-netns-exec --prepare-vm` makes the mounts, directories and links of a start with system calls instead of five tool processes. | |
-| `E2B_VMM_DIRECT_HELPER` | off | `true` | Two things. A resume starts `vmm-netns-exec` directly; the helper enters the pinned mount namespace and copies a private one itself, saving the `nsenter` and `unshare` execs. Firecracker still runs in its own mount namespace and the slot's network namespace. And the waits for the Firecracker and uffd socket files watch their directory instead of polling every 10 ms (`socket/socket.go`), falling back to polling when inotify cannot be used. | `E2B_VMM_PREPARE_VM` on, for the direct start |
+| `E2B_VMM_NETNS_EXEC_HELPER` (packaged) | `/opt/e2b-infra/bin/vmm-netns-exec` | path | The `vmm-netns-exec` binary. Each feature of the helper is probed at start; when a probe fails, the start chain keeps the older steps for that feature, down to `ip netns exec` when the helper is missing. `disabled` turns the helper off, and with it all of the shortened start chain. Use the helper built from the same tree as the orchestrator. | |
+| `E2B_VMM_DIRECT_HELPER` | off | `true` | Two things. A resume starts `vmm-netns-exec` directly; the helper enters the pinned mount namespace and copies a private one itself, saving the `nsenter` and `unshare` execs. Firecracker still runs in its own mount namespace and the slot's network namespace. And the waits for the Firecracker and uffd socket files watch their directory instead of polling every 10 ms (`socket/socket.go`), falling back to polling when inotify cannot be used. | |
 | `E2B_VMM_SLIM_MOUNT_NS` | off | `true` | The holder of the pinned mount namespace also unmounts the system mounts Firecracker never uses, each start copies it without making it private again, and the helper skips `mount --make-rprivate /`. Each of those steps walks the mount table under the global `namespace_sem`. Without it the holder only unmounts `/run/netns`. It also has the slot firewall open its netlink socket for each operation instead of keeping one per slot (`network/firewall.go`), so an idle pooled slot holds no descriptor in the orchestrator (about 800 with a full pool, copied by every fork). | |
 | `E2B_VMM_EXIT_NETPOLL` | off | `true` | The goroutine that waits for the VMM to exit parks on a non-blocking pidfd in the Go runtime's network poller and reaps the process only after it has exited, instead of sitting in a blocking `waitid` for the whole life of the VM. A goroutine in a blocking system call keeps its P until sysmon takes it back, which waits up to 10 ms while another P is idle or a thread spins; at 100 concurrent resumes these waits held about a third of the Ps at the start of a batch. When the pidfd cannot be opened non-blocking or polled, the wait blocks as without the switch. | |
 | `SOCKET_WAIT_TIMEOUT_SECONDS` (packaged) | 300 | positive integer | Upper bound of each socket wait, independent of the caller's deadline; an explicit cancellation still ends the wait. A value that does not parse, or is 0 or less, is read as 300 and logged once as a warning. | |

@@ -21,7 +21,7 @@ type switchKind int
 const (
 	kindBool   switchKind = iota // true or false (1/0, yes/no, on/off also taken, see env.SwitchValues); unset or empty is off
 	kindInt                      // an integer; the meaning of 0 and less depends on the switch
-	kindTruthy                   // 1/true/yes/on, 0/false/no/off; for the switches on unless turned off
+	kindTruthy                   // 1/true/yes/on, 0/false/no/off
 	kindEnum                     // one of values
 	kindAny                      // any value
 )
@@ -40,8 +40,7 @@ var switchSpecs = map[string]switchSpec{
 	"E2B_SNAPSHOT_SLOT_SCOPE_VM":      {kind: kindBool},
 	// Start chain
 	"E2B_VMM_NETNS_EXEC_HELPER":   {kind: kindAny},
-	"E2B_VMM_PREPARE_VM":          {kind: kindTruthy},
-	"E2B_VMM_DIRECT_HELPER":       {kind: kindBool, needs: []string{"E2B_VMM_PREPARE_VM"}},
+	"E2B_VMM_DIRECT_HELPER":       {kind: kindBool},
 	"E2B_VMM_SLIM_MOUNT_NS":       {kind: kindBool},
 	"E2B_VMM_SPAWNER":             {kind: kindInt},
 	"E2B_FC_SETPGID":              {kind: kindBool},
@@ -87,6 +86,12 @@ var switchSpecs = map[string]switchSpec{
 	"E2B_FF_RESUME_PREFETCH_SOURCE":        {kind: kindAny},
 }
 
+// removedSwitches are the switches whose behaviour is always on now, with their former names. A configuration written for
+// an older orchestrator may still set them.
+var removedSwitches = []string{
+	"E2B_VMM_PREPARE_VM", "E2B_FC_PREPARE_VM",
+}
+
 // otherE2BVariables are the E2B_ variables that are no orchestrator switch: set by it for its helpers, or read by
 // tools, tests or other services.
 var otherE2BVariables = []string{
@@ -110,10 +115,6 @@ func switchOn(name, value string) bool {
 
 		return err == nil && n > 0
 	case kindTruthy:
-		if name == "E2B_VMM_PREPARE_VM" { // on unless turned off
-			return !slices.Contains(truthyOff, v)
-		}
-
 		return slices.Contains(truthyOn, v)
 	default:
 		return v != ""
@@ -148,7 +149,8 @@ func valueProblem(name, value string, spec switchSpec) string {
 
 // checkSwitches returns the switches set in environ as NAME=VALUE in name order, the problems (a value a switch does not
 // take, a switch on without one it needs), the names of the E2B_ variables that are no switch, and a note for each
-// switch set under its former name (env.LegacySwitchNames), which is read as the switch unless the new name is set.
+// switch set under its former name (env.LegacySwitchNames), which is read as the switch unless the new name is set, and
+// for each removed one.
 func checkSwitches(environ []string) (set, problems, unknown, renamed []string) {
 	values := map[string]string{}
 	formerOf := map[string]string{}
@@ -172,6 +174,13 @@ func checkSwitches(environ []string) (set, problems, unknown, renamed []string) 
 			// An empty value is the default: deployment templates render a variable left out of .env as empty.
 			if strings.TrimSpace(v) != "" {
 				values[k] = v
+			}
+
+			continue
+		}
+		if slices.Contains(removedSwitches, k) {
+			if strings.TrimSpace(v) != "" {
+				renamed = append(renamed, fmt.Sprintf("%s=%s is ignored: what it turned on is always on now; remove it", k, v))
 			}
 
 			continue
@@ -222,7 +231,7 @@ func checkSwitches(environ []string) (set, problems, unknown, renamed []string) 
 func ReportSwitches(ctx context.Context) {
 	set, problems, unknown, renamed := checkSwitches(os.Environ())
 	if len(renamed) > 0 {
-		logger.L().Warn(ctx, "switches set under their former name", zap.Strings("renamed", renamed))
+		logger.L().Warn(ctx, "switches renamed or removed", zap.Strings("renamed", renamed))
 	}
 	for _, p := range problems {
 		logger.L().Error(ctx, "switch misconfigured", zap.String("problem", p))
