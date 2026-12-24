@@ -146,6 +146,25 @@ check_install() {
                 ;;
         esac
 
+        # 与 build.sh download_packages 的剔除清单保持一致：
+        # k8s 模式 --download all 不产出 docker/compose/nomad/consul 离线包，
+        # 完整性检查同样跳过这四项，避免把已就绪的 k8s 节点误报为缺失
+        if [ "$DEPLOY_MODE" = "k8s" ]; then
+            local filtered=()
+            local _entry
+            for _entry in "${required_files[@]}"; do
+                case "${_entry%%|*}" in
+                    docker-*.tgz|docker-compose-*|nomad_*.zip|consul_*.zip)
+                        info "K8S 模式：跳过 ${_entry##*|} 完整性检查（--download all 不下载该包）"
+                        ;;
+                    *)
+                        filtered+=("$_entry")
+                        ;;
+                esac
+            done
+            required_files=("${filtered[@]}")
+        fi
+
         local entry fname desc
         for entry in "${required_files[@]}"; do
             fname="${entry%%|*}"; desc="${entry##*|}"
