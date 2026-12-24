@@ -82,8 +82,8 @@ var (
 	active *placement
 )
 
-// get reads the switch and the topology on the first call, from HomeFor on a thread no Pin has narrowed (every
-// Pin restores the mask before it lets go of the thread), so the affinity it reads is the process's.
+// get reads the switch and the topology on the first call, from HomeFor or Interleave on a thread no Pin has narrowed
+// (every Pin restores the mask before it lets go of the thread), so the affinity it reads is the process's.
 func get() *placement {
 	setupOnce.Do(func() {
 		if !env.SwitchOn("E2B_NUMA_SPREAD_WORKERS") {
@@ -260,8 +260,9 @@ func Pin(ctx context.Context) (unpin func()) {
 }
 
 const (
-	mpolDefault   = 0
-	mpolPreferred = 1
+	mpolDefault    = 0
+	mpolPreferred  = 1
+	mpolInterleave = 3
 )
 
 func setMempolicy(mode int, mask *uint64, maxnode uintptr) error {
@@ -283,10 +284,31 @@ func Prefer(ctx context.Context) (undo func()) {
 	if p == nil || p.cpus[node] == nil {
 		return noop
 	}
+
+	return setPolicy(mpolPreferred, uint64(1)<<node)
+}
+
+// Interleave makes the thread allocate from all nodes in turn until undo, called as with Pin. It is for pages that
+// many sandboxes read, such as those of a template: left to the policy of the thread they all end up on its node.
+func Interleave() (undo func()) {
+	p := get()
+	if p == nil {
+		return noop
+	}
+	var mask uint64
+	for _, node := range p.nodes {
+		if node < 64 {
+			mask |= uint64(1) << node
+		}
+	}
+
+	return setPolicy(mpolInterleave, mask)
+}
+
+func setPolicy(mode int, mask uint64) (undo func()) {
 	runtime.LockOSThread()
-	mask := uint64(1) << node
 	// The kernel reads maxnode-1 bits, so 65 covers the 64 bits of mask (as libnuma does).
-	if err := setMempolicy(mpolPreferred, &mask, 65); err != nil {
+	if err := setMempolicy(mode, &mask, 65); err != nil {
 		runtime.UnlockOSThread()
 
 		return noop

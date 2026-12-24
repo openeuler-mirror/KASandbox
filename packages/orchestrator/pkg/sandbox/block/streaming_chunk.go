@@ -14,6 +14,7 @@ import (
 
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/block/metrics"
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
+	"github.com/e2b-dev/infra/packages/shared/pkg/numaspread"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
 )
 
@@ -311,6 +312,12 @@ func (c *Chunker) progressiveFetch(ctx context.Context, s *fetchSession, mmapSli
 		}
 		storage.RecordReadRead(ctx, readDur, readBytes, attrs)
 	}()
+
+	// All sandboxes of the build read the pages this fetch puts in the page cache. Only for local files: their reads
+	// block the thread anyway, while a remote read would hold the thread it locks for as long as the network takes.
+	if source == storage.SourceFS {
+		defer numaspread.Interleave()()
+	}
 
 	blockSize := c.cache.BlockSize()
 	readBatch := max(blockSize, int64(c.featureFlags.IntFlag(ctx, featureflags.MinChunkerReadSizeKB))*1024)
