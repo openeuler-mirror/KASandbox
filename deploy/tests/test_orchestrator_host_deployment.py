@@ -17,6 +17,141 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 
 
+def _is_yaml_doc_marker(line, marker):
+    return line == marker or (line.startswith(marker) and line[3:4] in (" ", "\t"))
+
+
+def _split_yaml_documents(text):
+    docs = []
+    current = []
+    for line in text.splitlines():
+        if _is_yaml_doc_marker(line, "---"):
+            if current:
+                docs.append(current)
+                current = []
+            continue
+        if _is_yaml_doc_marker(line, "..."):
+            if current:
+                docs.append(current)
+                current = []
+            continue
+        current.append(line)
+    if current:
+        docs.append(current)
+    return docs
+
+
+def _parse_yaml_scalar(raw):
+    text = raw.strip()
+    if not text:
+        return "", False
+    if text[0] == '"':
+        buf = []
+        escaped = False
+        for idx in range(1, len(text)):
+            ch = text[idx]
+            if escaped:
+                buf.append(ch)
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                trailing = text[idx + 1:].strip()
+                if not trailing or trailing.startswith("#"):
+                    return "".join(buf), True
+                break
+            else:
+                buf.append(ch)
+    elif text[0] == "'":
+        buf = []
+        idx = 1
+        while idx < len(text):
+            if text[idx] == "'":
+                if idx + 1 < len(text) and text[idx + 1] == "'":
+                    buf.append("'")
+                    idx += 2
+                    continue
+                trailing = text[idx + 1:].strip()
+                if not trailing or trailing.startswith("#"):
+                    return "".join(buf), True
+                break
+            buf.append(text[idx])
+            idx += 1
+    # Unquoted scalar: strip comment starting at '#' preceded by whitespace (or at start).
+    if text.startswith("#"):
+        return "", False
+    for idx, ch in enumerate(text):
+        if ch == "#" and idx > 0 and text[idx - 1] in (" ", "\t"):
+            return text[:idx].rstrip(" \t"), False
+    return text, False
+
+
+def _extract_workload_sa_info(lines, *, allow_template_directives=False):
+    kinds = []
+    names = []
+    sa_names = []
+    stack = []
+    block_scalar_indent = None
+
+    for line in lines:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if allow_template_directives and stripped.startswith("{{") and stripped.endswith("}}"):
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        if block_scalar_indent is not None:
+            if indent > block_scalar_indent:
+                continue
+            block_scalar_indent = None
+
+        while stack and stack[-1][0] >= indent:
+            stack.pop()
+
+        content = line[indent:]
+        if content == "-" or content.startswith(("- ", "-\t")):
+            stack.append((indent, None))
+            continue
+
+        colon = -1
+        for idx, ch in enumerate(content):
+            if ch == ":" and (idx + 1 == len(content) or content[idx + 1] in (" ", "\t")):
+                colon = idx
+                break
+        if colon <= 0:
+            stack.append((indent, None))
+            continue
+
+        key = content[:colon].strip()
+        val, is_quoted = _parse_yaml_scalar(content[colon + 1:])
+        if all(entry is not None for _, entry in stack):
+            path = tuple(entry for _, entry in stack) + (key,)
+            if path == ("kind",):
+                kinds.append(val)
+            elif path == ("metadata", "name"):
+                names.append(val)
+            elif path == ("spec", "template", "spec", "serviceAccountName"):
+                sa_names.append(val)
+
+        if not is_quoted and val == "":
+            stack.append((indent, key))
+        elif not is_quoted and val[:1] in ("|", ">"):
+            block_scalar_indent = indent
+
+    return kinds, names, sa_names
+
+
+def _find_api_deployments_sa_names(text, *, allow_template_directives=False):
+    matches = []
+    for doc_lines in _split_yaml_documents(text):
+        kinds, names, sa_names = _extract_workload_sa_info(
+            doc_lines, allow_template_directives=allow_template_directives,
+        )
+        if kinds == ["Deployment"] and names == ["api"]:
+            matches.append(sa_names)
+    return matches
+
+
 class HostOrchestratorDeploymentTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -428,12 +563,45 @@ main "$@"
                 self.assertNotIn("kind: DaemonSet", manifest)
                 self.assertNotIn("template-manager", manifest)
                 self.assertNotIn("e2b-orchestrator", manifest)
+                self.assertNotIn("rbac-orchestrator", manifest)
                 self.assertNotIn("SERVICE_DISCOVERY_ORCHESTRATOR", manifest)
                 self.assertNotIn("K8S_ORCHESTRATOR", manifest)
                 types = re.findall(r'name: ORCHESTRATOR_TYPE\s+value: "([^\"]+)"', manifest)
                 self.assertTrue(types)
                 self.assertEqual(set(types), {"systemd"})
                 self.assertIn('value: "node1=192.0.2.1"', manifest)
+
+    def test_api_template_explicitly_sets_default_service_account(self):
+        template = (ROOT / "helm/templates/api.yaml").read_text()
+        self.assertNotIn("e2b-orchestrator", template)
+        self.assertNotIn("rbac-orchestrator", template)
+        matches = _find_api_deployments_sa_names(template, allow_template_directives=True)
+        self.assertEqual(matches, [["default"]], template)
+
+    @unittest.skipUnless(shutil.which("helm") and shutil.which("envsubst"), "needs helm and envsubst")
+    def test_api_deployment_renders_default_service_account(self):
+        self.configure_env("systemd")
+        chart = self.render_chart()
+        for overrides in (
+            (),
+            ("--set", "redisEnabled=true,postgresEnabled=true,edgeEnabled=true"),
+            (
+                "--set",
+                "redisEnabled=true,postgresEnabled=true,edgeEnabled=true,"
+                "webhook.enabled=true,webhook.registerAdmission=true,webhook.caBundle=dGVzdA==",
+            ),
+        ):
+            with self.subTest(overrides=overrides):
+                result = subprocess.run(
+                    ["helm", "template", "e2b", str(chart), "--namespace", "e2b", *overrides],
+                    capture_output=True, text=True, timeout=30,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                manifest = result.stdout
+                self.assertNotIn("e2b-orchestrator", manifest)
+                self.assertNotIn("rbac-orchestrator", manifest)
+                matches = _find_api_deployments_sa_names(manifest)
+                self.assertEqual(matches, [["default"]], manifest)
 
 
 if __name__ == "__main__":

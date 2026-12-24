@@ -20,6 +20,8 @@ spec:
       labels:
         app: api
     spec:
+      # 显式指定 default，避免旧版 helm upgrade 时 kube-apiserver 通过镜像的 serviceAccount 字段回填已删除的旧 SA
+      serviceAccountName: default
       affinity:
         nodeAffinity:
           requiredDuringSchedulingIgnoredDuringExecution:
