@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io/fs"
 	"maps"
-	"os"
 	"slices"
 	"sync"
 	"time"
@@ -983,7 +982,7 @@ func (s *Server) Pause(ctx context.Context, in *orchestrator.SandboxPauseRequest
 		return nil, status.Errorf(codes.Internal, "error snapshotting sandbox '%s': %s", in.GetSandboxId(), err)
 	}
 
-	if inheritPrefetchFor("pause") && !in.GetFilesystemOnly() {
+	if !in.GetFilesystemOnly() {
 		s.inheritParentPrefetch(ctx, sbx, in.GetBuildId())
 	}
 	s.uploadSnapshotAsync(ctx, sbx, res)
@@ -1309,9 +1308,9 @@ func (s *Server) checkpointInPlace(ctx context.Context, sbx *sandbox.Sandbox, in
 	// template over-prefetch. res.meta.Prefetch stays nil. The sandbox was already
 	// resumed in place inside Pause, so there is no resume-fresh / lifecycle setup
 	// / envd-upgrade / markSandboxLive here — the original sandbox keeps running.
-	// E2B_INHERIT_PREFETCH instead gives the produced template the source template's build-time init trace, without the
-	// over-prefetch above; only with E2B_INPLACE_CHECKPOINT, so the use_sync_wp in-place path is unchanged without it.
-	if inPlaceCheckpointForced && inheritPrefetchFor("checkpoint") {
+	// E2B_INPLACE_CHECKPOINT instead gives the produced template the source template's build-time init trace, without the
+	// over-prefetch above; the use_sync_wp in-place path is unchanged without it.
+	if inPlaceCheckpointForced {
 		s.inheritParentPrefetch(ctx, sbx, in.GetBuildId())
 	}
 
@@ -1378,9 +1377,7 @@ func (s *Server) checkpointResumeFresh(ctx context.Context, sbx *sandbox.Sandbox
 	if checkpointExpediteExport && res.expediteMemoryExport != nil {
 		res.expediteMemoryExport()
 	}
-	if inheritPrefetchFor("checkpoint") {
-		s.inheritParentPrefetch(ctx, sbx, in.GetBuildId())
-	}
+	s.inheritParentPrefetch(ctx, sbx, in.GetBuildId())
 	// Get the template for resume
 	template, err := s.templateCache.GetTemplate(ctx, in.GetBuildId(), true, false,
 		sbxtemplate.GetTemplateOpts{MaxSandboxLengthHours: sbx.Config.MaxSandboxLengthHours})
@@ -2527,15 +2524,9 @@ func pinUploadDiffs(buildID string) func() {
 	return build.PinUploads(build.GetDiffStoreKey(buildID, build.Memfile), build.GetDiffStoreKey(buildID, build.Rootfs))
 }
 
-// E2B_INHERIT_PREFETCH (checkpoint, pause or all) gives the snapshots of those operations the startup prefetch list
-// of the source template, which SameVersionTemplate drops; the memory layout is unchanged, so its offsets still apply.
-var inheritPrefetch = os.Getenv("E2B_INHERIT_PREFETCH")
-
-func inheritPrefetchFor(kind string) bool {
-	return inheritPrefetch == "all" || inheritPrefetch == kind
-}
-
-// inheritParentPrefetch overlays the prefetch list of sbx's template on buildID, whose snapshot is already cached.
+// inheritParentPrefetch overlays the startup prefetch list of sbx's template, which SameVersionTemplate drops, on
+// buildID, whose snapshot is already cached; the memory layout is unchanged, so its offsets still apply. A list collected
+// later replaces it.
 func (s *Server) inheritParentPrefetch(ctx context.Context, sbx *sandbox.Sandbox, buildID string) {
 	meta, err := sbx.Template.Metadata()
 	if err != nil || meta.Prefetch == nil || meta.Prefetch.Memory == nil {

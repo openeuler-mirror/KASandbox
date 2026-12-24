@@ -18,22 +18,22 @@ func TestCheckSwitches(t *testing.T) {
 		"E2B_PAUSE_DEFER_FC_EXIT=true",
 		"E2B_FW_KEEPER_CLOSE=1", // true turns the one it needs on
 		"SOCKET_WAIT_TIMEOUT_SECONDS=30s",
-		"E2B_INHERIT_PREFETCH=checkpoints",
+		"MAX_STARTING_INSTANCES_SCOPE=node",
 		"E2B_PAUSE_DEFER_FC_EXITT=1",
 		"E2B_API_KEY=secret", // not a switch, not reported
 		"E2B_FS_STORE_LINK=ture",
-		"E2B_SLOT_DISABLE_IPV6=",         // empty: the default, as a rendered template leaves it
-		"MAX_STARTING_INSTANCES_SCOPE= ", // likewise
+		"E2B_SLOT_DISABLE_IPV6=",       // empty: the default, as a rendered template leaves it
+		"E2B_SNAPSHOT_SLOT_SCOPE_VM= ", // likewise
 	})
 	assert.Contains(t, set, "E2B_PAUSE_DEFER_FC_EXIT=true")
 	assert.NotContains(t, strings.Join(set, " "), "secret")
 	assert.NotContains(t, strings.Join(set, " "), "E2B_SLOT_DISABLE_IPV6")
-	assert.NotContains(t, strings.Join(set, " "), "MAX_STARTING_INSTANCES_SCOPE")
+	assert.NotContains(t, strings.Join(set, " "), "E2B_SNAPSHOT_SLOT_SCOPE_VM")
 	assert.Equal(t, []string{"E2B_PAUSE_DEFER_FC_EXITT"}, unknown)
 	assert.ElementsMatch(t, []string{
 		`E2B_FS_STORE_LINK="ture" is neither true nor false, so it is off`,
 		`SOCKET_WAIT_TIMEOUT_SECONDS="30s" is not an integer: the switch keeps its default`,
-		`E2B_INHERIT_PREFETCH="checkpoints" is none of checkpoint, pause, all: the switch keeps its default`,
+		`MAX_STARTING_INSTANCES_SCOPE="node" is none of create, vm: the switch keeps its default`,
 	}, problems)
 	assert.Empty(t, renamed)
 	_, problems, _, _ = checkSwitches([]string{
