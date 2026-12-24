@@ -312,21 +312,13 @@ func (p *Process) ReleaseStartFiles() {
 	}
 }
 
-// orchestrator.helper.alive reports the spawners and the mount namespace holder. The holder is not started again: a
-// later one would copy the host mounts of that moment, such as a template build's, and keep them alive.
+// orchestrator.helper.alive reports the spawners.
 var _ = utils.Must(otel.Meter("github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/fc").
 	Int64ObservableGauge("orchestrator.helper.alive",
 		metric.WithDescription("Helper processes that run: helper, and for the spawners also the places"),
 		metric.WithInt64Callback(func(_ context.Context, o metric.Int64Observer) error {
 			if configured, live := vmm.SpawnerStatus(); configured > 0 {
 				o.Observe(live, metric.WithAttributes(attribute.String("helper", "vmm_spawner"), attribute.Int("of", configured)))
-			}
-			if started, running := vmm.MountNSHolderStatus(); started {
-				var alive int64
-				if running {
-					alive = 1
-				}
-				o.Observe(alive, metric.WithAttributes(attribute.String("helper", "mount_ns_holder")))
 			}
 
 			return nil

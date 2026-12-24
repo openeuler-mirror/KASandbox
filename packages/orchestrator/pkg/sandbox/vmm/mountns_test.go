@@ -1,38 +1,41 @@
 package vmm
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/require"
 )
 
-// Once the holder has exited and been reaped, holderGone is set, so starts
-// stop using /proc/<pid>/ns/mnt: the pid may already belong to another
-// process.
-func TestWatchHolderMarksHolderGone(t *testing.T) { //nolint:paralleltest // pinnedMountNS is process-wide
-	pinnedMountNS.holderGone.Store(false)
-	t.Cleanup(func() { pinnedMountNS.holderGone.Store(false) })
-
-	cmd := exec.Command("true")
-	require.NoError(t, cmd.Start())
-	watchHolder(cmd)
-
-	require.Eventually(t, pinnedMountNS.holderGone.Load, 5*time.Second, 10*time.Millisecond)
+// The namespace is made by a child that is gone afterwards; it has to stay usable through the open file alone.
+func TestPinnedMountNSOutlivesItsChild(t *testing.T) {
+	t.Parallel()
+	if os.Geteuid() != 0 {
+		t.Skip("needs root")
+	}
+	ns, err := newPinnedMountNS(t.Context())
+	require.NoError(t, err)
+	defer ns.Close()
+	path := fmt.Sprintf("/proc/%d/fd/%d", os.Getpid(), ns.Fd())
+	inside, err := exec.Command("nsenter", "--mount="+path, "readlink", "/proc/self/ns/mnt").Output()
+	require.NoError(t, err)
+	host, err := os.Readlink("/proc/self/ns/mnt")
+	require.NoError(t, err)
+	require.NotEqual(t, host, strings.TrimSpace(string(inside)))
 }
 
-func TestHolderScriptDropsContainerMounts(t *testing.T) {
+func TestPinScriptDropsContainerMounts(t *testing.T) {
 	t.Parallel()
 	awk, err := exec.LookPath("awk")
 	if err != nil {
 		t.Skip("awk not found")
 	}
-	start := strings.Index(holderScript, "awk '")
+	start := strings.Index(pinScript, "awk '")
 	require.GreaterOrEqual(t, start, 0)
-	prog := holderScript[start+len("awk '"):]
+	prog := pinScript[start+len("awk '"):]
 	prog = prog[:strings.Index(prog, "'")]
 	// /proc/self/mountinfo lines: the fifth field is the mount point
 	mountinfo := strings.Join([]string{
@@ -61,11 +64,9 @@ func TestHolderScriptDropsContainerMounts(t *testing.T) {
 func TestDirectPrepareReadyChecksFlagsAndState(t *testing.T) { //nolint:paralleltest // mutates package-wide probe state
 	origPrepOK := pinnedMountNS.prepareVMOK
 	origDirectOK := pinnedMountNS.directOK
-	origHolderGone := pinnedMountNS.holderGone.Load()
 	t.Cleanup(func() {
 		pinnedMountNS.prepareVMOK = origPrepOK
 		pinnedMountNS.directOK = origDirectOK
-		pinnedMountNS.holderGone.Store(origHolderGone)
 	})
 
 	require.False(t, DirectPrepareReady(t.Context(), ""))
@@ -74,12 +75,7 @@ func TestDirectPrepareReadyChecksFlagsAndState(t *testing.T) { //nolint:parallel
 
 	pinnedMountNS.prepareVMOK = true
 	pinnedMountNS.directOK = false
-	pinnedMountNS.holderGone.Store(false)
 	require.False(t, DirectPrepareReady(t.Context(), "/nonexistent-helper"))
-
-	pinnedMountNS.directOK = true
-	pinnedMountNS.holderGone.Store(true)
-	require.False(t, DirectPrepareReady(t.Context(), "/bin/true"))
 }
 
 func TestExtendStartCommandClosesFilesOnce(t *testing.T) {

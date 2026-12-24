@@ -168,15 +168,14 @@ starts.
 | Metric | Tells |
 |---|---|
 | `orchestrator.fallback{path,reason}` | An optimization fell back to the slower path, for example `vmm.spawner`, `fc.start_chain`, `network.tap_hold`, `network.tap_keeper`, `uffd.minor`, `block.skip_unchanged`, `storage.fs_link`, `nbd.fail_fast`, `server.checkpoint_slot`. A path that keeps counting runs degraded. |
-| `orchestrator.helper.alive{helper}` | The VMM spawners (with `of`, how many there should be), the tap keeper and the mount namespace holder that run. Spawners and the keeper are started again after a backoff; the holder is not, and its starts count as `fc.start_chain` `holder_gone` until a restart. Spawners and the keeper write to the orchestrator's log (`component` `vmm-spawner`, `tap-keeper`, through `pkg/childlog`), not to its stdout and stderr, and the shutdown stops them, waiting up to 2 s before it kills them: none outlives the orchestrator on the task's log FIFO, which nomad's logmon would otherwise stop reading after a restart. |
+| `orchestrator.helper.alive{helper}` | The VMM spawners (with `of`, how many there should be) and the tap keeper that run. They are started again after a backoff. They write to the orchestrator's log (`component` `vmm-spawner`, `tap-keeper`, through `pkg/childlog`), not to its stdout and stderr, and the shutdown stops them, waiting up to 2 s before it kills them: none outlives the orchestrator on the task's log FIFO, which nomad's logmon would otherwise stop reading after a restart. |
 | `orchestrator.resume.memory_mode{mode,reason}` | Resumes on `memfd-minor`, `memfd-copy` or `private` memory, and why not on `memfd-minor`. |
 | `orchestrator.background.inflight{kind}` | Background teardowns and deferred cleanups not ended. |
 | `orchestrator.memfd.export_failed` | Background memory exports that failed: the snapshot of that pause is lost. |
 
 Log lines to know: `switch misconfigured` and `effective switches` at start;
 `vmm spawner gone, starting it again after a backoff`; `tap keeper exited` and
-`tap keeper did not answer, killing it`; `pinned mount namespace holder
-exited`; `memory export to the local cache failed`; `numa template mirror
+`tap keeper did not answer, killing it`; `memory export to the local cache failed`; `numa template mirror
 released: the node is short of memory`.
 
 ### After a crash or a kill

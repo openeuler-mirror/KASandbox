@@ -8,8 +8,6 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
-	"sync/atomic"
-	"syscall"
 	"time"
 
 	"go.uber.org/zap"
@@ -29,24 +27,22 @@ import (
 //
 // Instead:
 //  1. At startup the orchestrator creates a pinned minimal mount namespace: a
-//     holder child unshares with private propagation and first unmounts
-//     /run/netns in its own view (so it references no netns). Its mount table
-//     is frozen from then on and does not grow with the host.
-//  2. A sandbox starts with `vmm-netns-exec --prepare-vm -mntns <holder ns>`:
-//     it enters the holder's namespace and unshares the sandbox's private mount
+//     child unshares with private propagation and unmounts /run/netns in its
+//     own view (so it references no netns). Its mount table is frozen from then
+//     on and does not grow with the host.
+//  2. A sandbox starts with `vmm-netns-exec --prepare-vm -mntns <pinned ns>`:
+//     it enters the pinned namespace and unshares the sandbox's private mount
 //     namespace from there, copying the small frozen table instead of thousands
 //     of host entries, at a constant cost. A helper that cannot is started by
-//     `nsenter -m <holder ns> unshare -m --`, or bash with the script is.
+//     `nsenter -m <pinned ns> unshare -m --`, or bash with the script is.
 //  3. The orchestrator opens the target netns in the host view and passes it
 //     through ExtraFiles (fd 3 in the child; E2B_VMM_NETNS_FD tells
 //     vmm-netns-exec in the script to setns by fd), so the start does not rely
 //     on /run/netns being visible in the new mount namespace.
 //
-// The holder lives as long as a pipe: its stdin is the read end of a pipe whose
-// write end the orchestrator keeps open. When the orchestrator exits (SIGKILL
-// included) the write end closes, the holder reads EOF and exits, with no pid
-// file and no risk of killing an unrelated process. Pdeathsig is not used: in
-// Go it is tied to the forking thread, whose exit would kill the holder.
+// The orchestrator keeps the namespace open as a file and the child is gone once
+// it is set up: no process has to stay alive for it, and the kernel drops the
+// namespace when the orchestrator exits (SIGKILL included).
 //
 // Go cannot setns(CLONE_NEWNS) itself: the kernel refuses mount namespace
 // changes in a multi-threaded process. Any failure falls back to the plain
@@ -62,15 +58,10 @@ var pinnedMountNS struct {
 	once        sync.Once
 	path        string
 	err         error
-	cmd         *exec.Cmd
-	keepOpen    *os.File // write end of the pipe, open as long as the orchestrator runs
+	ns          *os.File // keeps the namespace alive as long as the orchestrator runs
 	prepareVMOK bool     // result of the helper --prepare-vm probe
 	directOK    bool     // result of the helper -mntns probe
 	warnOnce    sync.Once
-	// holderGone is set as soon as the holder has exited and been reaped.
-	// From then on its pid may belong to an unrelated process, so
-	// /proc/<pid>/ns/mnt must not be used even if the path exists.
-	holderGone atomic.Bool
 }
 
 var (
@@ -139,9 +130,7 @@ func DirectPrepareReady(ctx context.Context, helper string) bool {
 		return false
 	}
 
-	return pinnedMountNS.prepareVMOK &&
-		pinnedMountNS.directOK &&
-		!pinnedMountNS.holderGone.Load()
+	return pinnedMountNS.prepareVMOK && pinnedMountNS.directOK
 }
 
 // StartCommandOptions describes a VMM launch wrapped by BuildStartCommand.
@@ -214,26 +203,6 @@ func BuildStartCommand(
 		return fallback()
 	}
 
-	// If the holder died, fall back instead of failing the start. Checking only
-	// that /proc/<pid>/ns/mnt exists is not enough: once the holder is reaped
-	// its pid can be reused by an unrelated process.
-	if pinnedMountNS.holderGone.Load() {
-		pinnedMountNS.warnOnce.Do(func() {
-			zap.L().Warn("pinned mount namespace holder has exited, falling back to plain unshare for all sandboxes", zap.String("path", pinPath))
-		})
-		noteStartChain(ctx, opts.MetricPrefix, "holder_gone")
-
-		return fallback()
-	}
-	if _, err := os.Stat(pinPath); err != nil {
-		pinnedMountNS.warnOnce.Do(func() {
-			zap.L().Warn("pinned mount namespace holder is gone, falling back to plain unshare for all sandboxes", zap.String("path", pinPath), zap.Error(err))
-		})
-		noteStartChain(ctx, opts.MetricPrefix, "holder_gone")
-
-		return fallback()
-	}
-
 	usePrep := len(opts.PrepareArgv) > 0 && pinnedMountNS.prepareVMOK
 	useDirect := usePrep && pinnedMountNS.directOK
 	if opts.TapQueue != nil && opts.TapRequireDirect && !useDirect {
@@ -262,7 +231,7 @@ func BuildStartCommand(
 			opts.PrepareArgv[0], append([]string{opts.PrepareArgv[1], "-mntns", pinPath}, opts.PrepareArgv[2:]...)...,
 		)
 	} else {
-		// The holder and its copy are private already; unshare's default would walk the table again under namespace_sem.
+		// The pinned namespace and its copy are private already; unshare's default would walk the table again under namespace_sem.
 		wrapper := []string{"--mount=" + pinPath, "unshare", "-m", "--propagation", "unchanged", "--"}
 		inner := []string{"bash", "-c", opts.StartScript}
 		if usePrep {
@@ -348,7 +317,7 @@ func noteStartChainSteps(ctx context.Context, prefix string, prepArgv []string) 
 
 // WarmupPinnedMountNS creates the pinned minimal mount namespace early at
 // startup. Call it after /run/netns is isolated and leftover netns are cleaned
-// up, and before the network pool fills, so the holder's frozen mount table is
+// up, and before the network pool fills, so its frozen mount table is
 // minimal and references no netns. If it is unavailable it only logs, and
 // sandbox starts fall back to plain unshare -m.
 func WarmupPinnedMountNS(ctx context.Context, builderConfig cfg.BuilderConfig) {
@@ -376,82 +345,64 @@ func pinnedMountNSPath(ctx context.Context, helper string) (string, error) {
 	return pinnedMountNS.path, pinnedMountNS.err
 }
 
-// holderScript also unmounts the system mounts Firecracker never uses: every start copies the table under the global
-// namespace_sem, and the helper's Go runtime reading mountinfo makes a cgroup path per mount under css_set_lock. The
-// mounts of the containers and pods running at startup go too: the holder does not see them unmounted on the host, so it
-// would keep a deleted pod's volume in use for as long as the orchestrator runs.
-const holderScript = `umount -l /run/netns 2>/dev/null
-awk '$5 ~ "^/(var/lib/(docker|containerd|containers|kubelet)|run/(docker|containerd|containers))/|/overlay2/[^/]+/merged$|/alloc/[^/]+/[^/]+/(secrets|private)$|^/sys/fs/cgroup(/|$)|^/sys/kernel/(debug|tracing|security|config)(/|$)|^/sys/fs/(bpf|selinux|fuse)(/|$)|^/sys/firmware/|^/proc/sys/fs/binfmt_misc$|^/boot(/|$)" {print $5}' /proc/self/mountinfo | sort -r | while read -r m; do umount -l "$m" 2>/dev/null; done
-read _ || true`
+// pinScript waits until its namespace has been opened, then unmounts what no start needs. That includes the system
+// mounts Firecracker never uses: every start copies the table under the global namespace_sem, and the helper's Go
+// runtime reading mountinfo makes a cgroup path per mount under css_set_lock. The mounts of the containers and pods
+// running at startup go too: the pinned namespace does not see them unmounted on the host, so it would keep a deleted
+// pod's volume in use for as long as the orchestrator runs.
+const pinScript = `echo
+read _
+umount -l /run/netns 2>/dev/null
+awk '$5 ~ "^/(var/lib/(docker|containerd|containers|kubelet)|run/(docker|containerd|containers))/|/overlay2/[^/]+/merged$|/alloc/[^/]+/[^/]+/(secrets|private)$|^/sys/fs/cgroup(/|$)|^/sys/kernel/(debug|tracing|security|config)(/|$)|^/sys/fs/(bpf|selinux|fuse)(/|$)|^/sys/firmware/|^/proc/sys/fs/binfmt_misc$|^/boot(/|$)" {print $5}' /proc/self/mountinfo | sort -r | while read -r m; do umount -l "$m" 2>/dev/null; done`
 
-func setupPinnedMountNS(ctx context.Context, helper string) (string, error) {
-	pipeR, pipeW, err := os.Pipe()
+// newPinnedMountNS has a child make the namespace, private so that it does not grow with the host, and returns it open.
+func newPinnedMountNS(ctx context.Context) (*os.File, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "unshare", "-m", "--propagation", "private", "--", "sh", "-c", pinScript)
+	stdin, err := cmd.StdinPipe()
 	if err != nil {
-		return "", fmt.Errorf("create holder lifetime pipe: %w", err)
+		return nil, err
 	}
-
-	// The holder: private propagation keeps its mount table from growing with
-	// the host; it first unmounts /run/netns so it references no netns (the
-	// start chain enters the netns by fd and does not need the directory); then
-	// it blocks reading stdin and exits on EOF when the orchestrator exits
-	cmd := exec.CommandContext(context.Background(),
-		"unshare", "-m", "--propagation", "private", "--",
-		"sh", "-c", holderScript,
-	)
-	cmd.Stdin = pipeR
-
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
 	if err := cmd.Start(); err != nil {
-		pipeR.Close()
-		pipeW.Close()
-
-		return "", fmt.Errorf("start mount ns holder: %w", err)
+		return nil, err
 	}
-	// The child has its copy of the read end; close the parent's. The write end
-	// stays open until the orchestrator exits
-	pipeR.Close()
-
-	teardown := func() {
-		pipeW.Close()
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
+	var ns *os.File
+	// The script has started, so the child has its own namespace.
+	if _, err = stdout.Read(make([]byte, 1)); err == nil {
+		ns, err = os.Open(fmt.Sprintf("/proc/%d/ns/mnt", cmd.Process.Pid))
 	}
-
-	nsPath := fmt.Sprintf("/proc/%d/ns/mnt", cmd.Process.Pid)
-
-	// Wait until the child has really unshared (its mnt ns inode differs from
-	// the host's)
-	selfNS, err := os.Stat("/proc/self/ns/mnt")
+	stdin.Close()
+	waitErr := cmd.Wait()
 	if err != nil {
-		teardown()
-
-		return "", fmt.Errorf("stat self mount ns: %w", err)
+		return nil, errors.Join(err, waitErr)
 	}
-	selfStat := selfNS.Sys().(*syscall.Stat_t)
+	if ctx.Err() != nil {
+		zap.L().Warn("unmounting in the pinned mount namespace did not end, it keeps some host mounts", zap.Error(waitErr))
+	}
 
-	deadline := time.Now().Add(5 * time.Second)
-	unshared := false
-	for time.Now().Before(deadline) {
-		if childNS, err := os.Stat(nsPath); err == nil {
-			childStat := childNS.Sys().(*syscall.Stat_t)
-			if childStat.Ino != selfStat.Ino || childStat.Dev != selfStat.Dev {
-				unshared = true
+	return ns, nil
+}
 
-				break
-			}
+func setupPinnedMountNS(ctx context.Context, helper string) (nsPath string, err error) {
+	ns, err := newPinnedMountNS(ctx)
+	if err != nil {
+		return "", fmt.Errorf("make the pinned mount namespace: %w", err)
+	}
+	defer func() {
+		if err != nil {
+			ns.Close()
 		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if !unshared {
-		teardown()
-
-		return "", fmt.Errorf("wait for mount ns holder unshare: timeout")
-	}
+	}()
+	nsPath = fmt.Sprintf("/proc/%d/fd/%d", os.Getpid(), ns.Fd())
 
 	// Probe 1: can nsenter enter the pinned mount namespace (absolute path, the
 	// unix.Exec family does no PATH lookup)
 	if out, err := exec.CommandContext(ctx, "nsenter", "--mount="+nsPath, "/bin/true").CombinedOutput(); err != nil {
-		teardown()
-
 		return "", fmt.Errorf("nsenter pinned mount ns failed: %w (%s)", err, strings.TrimSpace(string(out)))
 	}
 
@@ -460,8 +411,6 @@ func setupPinnedMountNS(ctx context.Context, helper string) (string, error) {
 	// back entirely, so the start chain does not rely on a missing capability)
 	selfNetNS, err := os.Open("/proc/self/ns/net")
 	if err != nil {
-		teardown()
-
 		return "", fmt.Errorf("open self netns for helper probe: %w", err)
 	}
 	probe := exec.CommandContext(ctx, helper, "self", "/bin/true")
@@ -470,8 +419,6 @@ func setupPinnedMountNS(ctx context.Context, helper string) (string, error) {
 	out, probeErr := probe.CombinedOutput()
 	selfNetNS.Close()
 	if probeErr != nil {
-		teardown()
-
 		return "", fmt.Errorf("helper %s does not support %s mode: %w (%s)", helper, vmmNetnsFDEnv, probeErr, strings.TrimSpace(string(out)))
 	}
 
@@ -495,31 +442,9 @@ func setupPinnedMountNS(ctx context.Context, helper string) (string, error) {
 			zap.L().Info("helper enters the pinned mount namespace itself, nsenter and unshare dropped from the start chain", zap.String("helper", helper))
 		}
 	}
-	pinnedMountNS.cmd = cmd
-	pinnedMountNS.keepOpen = pipeW
+	pinnedMountNS.ns = ns
 
-	watchHolder(cmd)
-	mountNSHolderStarted.Store(true)
-
-	zap.L().Sugar().Infof("pinned minimal mount namespace via holder pid %d (%s)", cmd.Process.Pid, nsPath)
+	zap.L().Sugar().Infof("pinned minimal mount namespace %s", nsPath)
 
 	return nsPath, nil
-}
-
-// watchHolder reaps the holder. It normally exits with the orchestrator; an
-// early exit means something killed it. holderGone is set right after the
-// reap, before its pid can have been handed out again in practice.
-func watchHolder(cmd *exec.Cmd) {
-	go func() {
-		err := cmd.Wait()
-		pinnedMountNS.holderGone.Store(true)
-		zap.L().Warn("pinned mount namespace holder exited, sandbox start falls back to plain unshare", zap.Int("pid", cmd.Process.Pid), zap.Error(err))
-	}()
-}
-
-var mountNSHolderStarted atomic.Bool
-
-// MountNSHolderStatus reports whether the shared holder was started and is still alive.
-func MountNSHolderStatus() (started, alive bool) {
-	return mountNSHolderStarted.Load(), !pinnedMountNS.holderGone.Load()
 }
