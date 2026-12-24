@@ -20,6 +20,7 @@ import (
 
 const (
 	waitInterval              = 10 * time.Millisecond
+	recheckInterval           = time.Second
 	defaultWaitTimeoutSeconds = 300
 )
 
@@ -80,7 +81,7 @@ func waitInotify(ctx context.Context, socketPath string) (bool, error) {
 	if !env.SwitchOn("E2B_VMM_DIRECT_HELPER") {
 		return false, nil
 	}
-	err := waitCreated(ctx, socketPath)
+	err := created.wait(ctx, socketPath)
 	if errors.Is(err, errNoNotify) {
 		fallback.Note(ctx, "socket.inotify", "unavailable")
 
@@ -90,35 +91,85 @@ func waitInotify(ctx context.Context, socketPath string) (bool, error) {
 	return true, err
 }
 
-func waitCreated(ctx context.Context, path string) error {
-	fd, err := unix.InotifyInit1(unix.IN_CLOEXEC | unix.IN_NONBLOCK)
-	if err != nil {
-		return errNoNotify
+// watcher wakes the waits when something is created in a directory they watch. The process has one, as the inotify
+// instances are limited per user (fs.inotify.max_user_instances, 128 by default), a limit the kubelet and systemd share,
+// and every start waits for two sockets at a time.
+type watcher struct {
+	mu      sync.Mutex
+	fd      int
+	changed chan struct{} // closed and replaced at every event; nil before the first wait
+	err     error         // why reading the events ended; the waits poll from then on
+}
+
+var created watcher
+
+func (w *watcher) add(dir string) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.changed == nil {
+		fd, err := unix.InotifyInit1(unix.IN_CLOEXEC | unix.IN_NONBLOCK)
+		if err != nil {
+			return err
+		}
+		w.fd, w.changed = fd, make(chan struct{})
+		// A non-blocking fd goes through the runtime poller: the read parks a goroutine, not a thread.
+		go w.read(os.NewFile(uintptr(fd), "inotify"))
 	}
-	// A non-blocking fd goes through the runtime poller: Read parks the goroutine and honours the read deadline.
-	f := os.NewFile(uintptr(fd), "inotify")
-	defer f.Close()
-	if _, err := unix.InotifyAddWatch(fd, filepath.Dir(path), unix.IN_CREATE|unix.IN_MOVED_TO); err != nil {
-		return errNoNotify
+	if w.err != nil {
+		return w.err
 	}
-	// The file may have been created before the watch was added.
-	if _, err := os.Stat(path); err == nil {
-		return nil
-	}
-	stop := context.AfterFunc(ctx, func() { _ = f.SetReadDeadline(time.Now()) })
-	defer stop()
+	// A directory watched already keeps its watch.
+	_, err := unix.InotifyAddWatch(w.fd, dir, unix.IN_CREATE|unix.IN_MOVED_TO)
+
+	return err
+}
+
+// read wakes the waits at every event, whatever it is about: each checks its own file.
+func (w *watcher) read(f *os.File) {
 	buf := make([]byte, 64*(unix.SizeofInotifyEvent+unix.NAME_MAX+1))
 	for {
-		if _, err := f.Read(buf); err != nil {
-			if ctx.Err() != nil {
-				return fmt.Errorf("cancelled wait for socket '%s': %w, cause: %w", path, ctx.Err(), context.Cause(ctx))
-			}
+		_, err := f.Read(buf)
+		w.mu.Lock()
+		close(w.changed)
+		w.changed, w.err = make(chan struct{}), err
+		if err != nil {
+			f.Close()
+		}
+		w.mu.Unlock()
+		if err != nil {
+			return
+		}
+	}
+}
 
+func (w *watcher) next() (<-chan struct{}, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	return w.changed, w.err
+}
+
+func (w *watcher) wait(ctx context.Context, path string) error {
+	if err := w.add(filepath.Dir(path)); err != nil {
+		return errNoNotify
+	}
+	// Should an event be missed, as when the directory is replaced, the file is still found.
+	recheck := time.NewTicker(recheckInterval)
+	defer recheck.Stop()
+	for {
+		changed, err := w.next()
+		if err != nil {
 			return errNoNotify
 		}
-		// Any event, for this file, another one or a queue overflow: check the file itself.
+		// Checked after taking the channel, which a file created since then closes.
 		if _, err := os.Stat(path); err == nil {
 			return nil
+		}
+		select {
+		case <-changed:
+		case <-recheck.C:
+		case <-ctx.Done():
+			return fmt.Errorf("cancelled wait for socket '%s': %w, cause: %w", path, ctx.Err(), context.Cause(ctx))
 		}
 	}
 }
