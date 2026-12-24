@@ -9,79 +9,80 @@ use std::io;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 
-use event_manager::{MutEventSubscriber, SubscriberOps};
-use libc::EFD_NONBLOCK;
+use event_manager::SubscriberOps;
 use linux_loader::cmdline::Cmdline as LoaderKernelCmdline;
 use userfaultfd::Uffd;
 use utils::time::TimestampUs;
-#[cfg(target_arch = "aarch64")]
-use vm_superio::Rtc;
-use vm_superio::Serial;
-use vmm_sys_util::eventfd::EventFd;
+use vm_allocator::AllocPolicy;
+use vm_memory::GuestAddress;
 
+#[cfg(target_arch = "aarch64")]
+use crate::Vcpu;
 use crate::arch::{ConfigurationError, configure_system_for_boot, load_kernel};
 #[cfg(target_arch = "aarch64")]
 use crate::construct_kvm_mpidrs;
-use crate::cpu_config::templates::{
-    GetCpuTemplate, GetCpuTemplateError, GuestConfigError, KvmCapability,
-};
-use crate::device_manager::acpi::ACPIDeviceManager;
+use crate::cpu_config::templates::{GetCpuTemplate, GetCpuTemplateError, GuestConfigError};
 #[cfg(target_arch = "x86_64")]
-use crate::device_manager::legacy::PortIODeviceManager;
-use crate::device_manager::mmio::{MMIODeviceManager, MmioError};
-use crate::device_manager::persist::{
-    ACPIDeviceManagerConstructorArgs, ACPIDeviceManagerRestoreError, MMIODevManagerConstructorArgs,
+use crate::device_manager;
+use crate::device_manager::pci_mngr::PciManagerError;
+use crate::device_manager::{
+    AttachDeviceError, DeviceManager, DeviceManagerCreateError, DevicePersistError,
+    DeviceRestoreArgs,
 };
-use crate::device_manager::resources::ResourceAllocator;
-use crate::devices::BusDevice;
-use crate::devices::acpi::vmgenid::{VmGenId, VmGenIdError};
-#[cfg(target_arch = "aarch64")]
-use crate::devices::legacy::RTCDevice;
-use crate::devices::legacy::serial::SerialOut;
-use crate::devices::legacy::{EventFdTrigger, SerialEventsWrapper, SerialWrapper};
 use crate::devices::virtio::balloon::Balloon;
 use crate::devices::virtio::block::device::Block;
-use crate::devices::virtio::device::VirtioDevice;
-use crate::devices::virtio::mmio::MmioTransport;
+use crate::devices::virtio::mem::{VIRTIO_MEM_DEFAULT_SLOT_SIZE_MIB, VirtioMem};
 use crate::devices::virtio::net::Net;
+use crate::devices::virtio::pmem::device::Pmem;
 use crate::devices::virtio::rng::Entropy;
 use crate::devices::virtio::vsock::{Vsock, VsockUnixBackend};
 #[cfg(feature = "gdb")]
 use crate::gdb;
 use crate::initrd::{InitrdConfig, InitrdError};
-use crate::logger::{debug, error};
+use crate::logger::debug;
 use crate::persist::{MicrovmState, MicrovmStateError};
 use crate::resources::VmResources;
 use crate::seccomp::BpfThreadMap;
 use crate::snapshot::Persist;
+use crate::utils::mib_to_bytes;
 use crate::vmm_config::instance_info::InstanceInfo;
 use crate::vmm_config::machine_config::MachineConfigError;
-use crate::vstate::kvm::Kvm;
+use crate::vmm_config::memory_hotplug::MemoryHotplugConfig;
+use crate::vstate::kvm::{Kvm, KvmError};
 use crate::vstate::memory::GuestRegionMmap;
-use crate::vstate::vcpu::{Vcpu, VcpuError};
-use crate::vstate::vm::Vm;
-use crate::{EventManager, Vmm, VmmError, device_manager};
+#[cfg(target_arch = "aarch64")]
+use crate::vstate::resources::ResourceAllocator;
+use crate::vstate::vcpu::VcpuError;
+use crate::vstate::vm::{Vm, VmError};
+use crate::{EventManager, Vmm, VmmError};
 
 /// Errors associated with starting the instance.
 #[derive(Debug, thiserror::Error, displaydoc::Display)]
 pub enum StartMicrovmError {
     /// Unable to attach block device to Vmm: {0}
     AttachBlockDevice(io::Error),
-    /// Unable to attach the VMGenID device: {0}
-    AttachVmgenidDevice(kvm_ioctls::Error),
+    /// Could not attach device: {0}
+    AttachDevice(#[from] AttachDeviceError),
     /// System configuration error: {0}
     ConfigureSystem(#[from] ConfigurationError),
+    /// Failed to create device manager: {0}
+    CreateDeviceManager(#[from] DeviceManagerCreateError),
     /// Failed to create guest config: {0}
     CreateGuestConfig(#[from] GuestConfigError),
     /// Cannot create network device: {0}
     CreateNetDevice(crate::devices::virtio::net::NetError),
+    /// Cannot create pmem device: {0}
+    CreatePmemDevice(#[from] crate::devices::virtio::pmem::device::PmemError),
     /// Cannot create RateLimiter: {0}
     CreateRateLimiter(io::Error),
     /// Error creating legacy device: {0}
     #[cfg(target_arch = "x86_64")]
     CreateLegacyDevice(device_manager::legacy::LegacyDeviceError),
-    /// Error creating VMGenID device: {0}
-    CreateVMGenID(VmGenIdError),
+    /// Error enabling PCIe support: {0}
+    EnablePciDevices(#[from] PciManagerError),
+    /// Error enabling pvtime on vcpu: {0}
+    #[cfg(target_arch = "aarch64")]
+    EnablePVTime(crate::arch::VcpuArchError),
     /// Invalid Memory Configuration: {0}
     GuestMemory(crate::vstate::memory::MemoryError),
     /// Error with initrd initialization: {0}.
@@ -92,6 +93,8 @@ pub enum StartMicrovmError {
     GetCpuTemplate(#[from] GetCpuTemplateError),
     /// Invalid kernel command line: {0}
     KernelCmdline(String),
+    /// Kvm error: {0}
+    Kvm(#[from] KvmError),
     /// Cannot load command line string: {0}
     LoadCommandline(linux_loader::loader::Error),
     /// Cannot start microvm without kernel configuration.
@@ -104,8 +107,6 @@ pub enum StartMicrovmError {
     NetDeviceNotConfigured,
     /// Cannot open the block device backing file: {0}
     OpenBlockDevice(io::Error),
-    /// Cannot initialize a MMIO Device or add a device to the MMIO Bus or cmdline: {0}
-    RegisterMmioDevice(#[from] device_manager::mmio::MmioError),
     /// Cannot restore microvm state: {0}
     RestoreMicrovmState(MicrovmStateError),
     /// Cannot set vm resources: {0}
@@ -114,12 +115,14 @@ pub enum StartMicrovmError {
     CreateEntropyDevice(crate::devices::virtio::rng::EntropyError),
     /// Failed to allocate guest resource: {0}
     AllocateResources(#[from] vm_allocator::Error),
-    /// Error starting GDB debug session
+    /// Error starting GDB debug session: {0}
     #[cfg(feature = "gdb")]
     GdbServer(gdb::target::GdbTargetError),
     /// Error cloning Vcpu fds
     #[cfg(feature = "gdb")]
     VcpuFdCloneError(#[from] crate::vstate::vcpu::CopyKvmFdError),
+    /// Error with the Vm object: {0}
+    Vm(#[from] VmError),
 }
 
 /// It's convenient to automatically convert `linux_loader::cmdline::Error`s
@@ -130,65 +133,16 @@ impl std::convert::From<linux_loader::cmdline::Error> for StartMicrovmError {
     }
 }
 
-#[cfg_attr(target_arch = "aarch64", allow(unused))]
-fn create_vmm_and_vcpus(
-    instance_info: &InstanceInfo,
-    event_manager: &mut EventManager,
-    vcpu_count: u8,
-    kvm_capabilities: Vec<KvmCapability>,
-) -> Result<(Vmm, Vec<Vcpu>), VmmError> {
-    let kvm = Kvm::new(kvm_capabilities)?;
-    // Set up Kvm Vm and register memory regions.
-    // Build custom CPU config if a custom template is provided.
-    let mut vm = Vm::new(&kvm)?;
-
-    let resource_allocator = ResourceAllocator::new()?;
-
-    // Instantiate the MMIO device manager.
-    let mmio_device_manager = MMIODeviceManager::new();
-
-    // Instantiate ACPI device manager.
-    let acpi_device_manager = ACPIDeviceManager::new();
-
-    let (vcpus, vcpus_exit_evt) = vm.create_vcpus(vcpu_count)?;
-
-    #[cfg(target_arch = "x86_64")]
-    let pio_device_manager = {
-        // Make stdout non blocking.
-        set_stdout_nonblocking();
-
-        // Serial device setup.
-        let serial_device = setup_serial_device(event_manager, std::io::stdin(), io::stdout())?;
-
-        // x86_64 uses the i8042 reset event as the Vmm exit event.
-        let reset_evt = vcpus_exit_evt.try_clone().map_err(VmmError::EventFd)?;
-
-        // create pio dev manager with legacy devices
-        let mut pio_dev_mgr =
-            PortIODeviceManager::new(serial_device, reset_evt).map_err(VmmError::LegacyIOBus)?;
-        pio_dev_mgr
-            .register_devices(vm.fd())
-            .map_err(VmmError::LegacyIOBus)?;
-        pio_dev_mgr
-    };
-
-    let vmm = Vmm {
-        events_observer: Some(std::io::stdin()),
-        instance_info: instance_info.clone(),
-        shutdown_exit_code: None,
-        kvm,
-        vm,
-        uffd: None,
-        vcpus_handles: Vec::new(),
-        vcpus_exit_evt,
-        resource_allocator,
-        mmio_device_manager,
-        #[cfg(target_arch = "x86_64")]
-        pio_device_manager,
-        acpi_device_manager,
-    };
-
-    Ok((vmm, vcpus))
+/// Resolves the GDB unix socket path. An explicit `machine-config.gdb_socket_path`
+/// takes precedence; otherwise fall back to the `FIRECRACKER_GDB_SOCKET` environment
+/// variable. The env fallback lets tooling that launches Firecracker (e.g. the e2b
+/// orchestrator / resume-build, which inherit the environment) enable GDB without
+/// setting machine-config.
+#[cfg(feature = "gdb")]
+fn resolve_gdb_socket_path(configured: &Option<String>) -> Option<String> {
+    configured
+        .clone()
+        .or_else(|| std::env::var("FIRECRACKER_GDB_SOCKET").ok())
 }
 
 /// Builds and starts a microVM based on the current Firecracker VmResources configuration.
@@ -202,8 +156,6 @@ pub fn build_microvm_for_boot(
     event_manager: &mut EventManager,
     seccomp_filters: &BpfThreadMap,
 ) -> Result<Arc<Mutex<Vmm>>, StartMicrovmError> {
-    use self::StartMicrovmError::*;
-
     // Timestamp for measuring microVM boot duration.
     let request_ts = TimestampUs::default();
 
@@ -211,7 +163,7 @@ pub fn build_microvm_for_boot(
         .boot_source
         .builder
         .as_ref()
-        .ok_or(MissingKernelConfig)?;
+        .ok_or(StartMicrovmError::MissingKernelConfig)?;
 
     let guest_memory = vm_resources
         .allocate_guest_memory()
@@ -226,72 +178,141 @@ pub fn build_microvm_for_boot(
         .cpu_template
         .get_cpu_template()?;
 
-    let (mut vmm, mut vcpus) = create_vmm_and_vcpus(
-        instance_info,
+    let kvm = Kvm::new(cpu_template.kvm_capabilities.clone())?;
+    // Set up Kvm Vm and register memory regions.
+    // Build custom CPU config if a custom template is provided.
+    let mut vm = Vm::new(&kvm)?;
+    let (mut vcpus, vcpus_exit_evt) = vm.create_vcpus(vm_resources.machine_config.vcpu_count)?;
+    vm.register_dram_memory_regions(guest_memory)?;
+
+    // Allocate memory as soon as possible to make hotpluggable memory available to all consumers,
+    // before they clone the GuestMemoryMmap object
+    let virtio_mem_addr = if let Some(memory_hotplug) = &vm_resources.memory_hotplug {
+        let addr = allocate_virtio_mem_address(&vm, memory_hotplug.total_size_mib)?;
+        let hotplug_memory_region = vm_resources
+            .allocate_memory_region(addr, mib_to_bytes(memory_hotplug.total_size_mib))
+            .map_err(StartMicrovmError::GuestMemory)?;
+        vm.register_hotpluggable_memory_region(
+            hotplug_memory_region,
+            mib_to_bytes(memory_hotplug.slot_size_mib),
+        )?;
+        Some(addr)
+    } else {
+        None
+    };
+
+    let mut device_manager = DeviceManager::new(
         event_manager,
-        vm_resources.machine_config.vcpu_count,
-        cpu_template.kvm_capabilities.clone(),
+        &vcpus_exit_evt,
+        &vm,
+        vm_resources.serial_out_path.as_ref(),
     )?;
 
-    vmm.vm
-        .register_memory_regions(guest_memory)
-        .map_err(VmmError::Vm)?;
-    vmm.vm.setup_dirty_tracking().map_err(VmmError::Vm)?;
+    let vm = Arc::new(vm);
 
-    let entry_point = load_kernel(&boot_config.kernel_file, vmm.vm.guest_memory())?;
-    let initrd = InitrdConfig::from_config(boot_config, vmm.vm.guest_memory())?;
+    let entry_point = load_kernel(&boot_config.kernel_file, vm.guest_memory())?;
+    let initrd = InitrdConfig::from_config(boot_config, vm.guest_memory())?;
 
-    #[cfg(feature = "gdb")]
-    let (gdb_tx, gdb_rx) = mpsc::channel();
-    #[cfg(feature = "gdb")]
-    vcpus
-        .iter_mut()
-        .for_each(|vcpu| vcpu.attach_debug_info(gdb_tx.clone()));
-    #[cfg(feature = "gdb")]
-    let vcpu_fds = vcpus
-        .iter()
-        .map(|vcpu| vcpu.copy_kvm_vcpu_fd(vmm.vm()))
-        .collect::<Result<Vec<_>, _>>()?;
+    if vm_resources.pci_enabled {
+        device_manager.enable_pci(&vm)?;
+    } else {
+        boot_cmdline.insert("pci", "off")?;
+    }
 
     // The boot timer device needs to be the first device attached in order
     // to maintain the same MMIO address referenced in the documentation
     // and tests.
     if vm_resources.boot_timer {
-        attach_boot_timer_device(&mut vmm, request_ts)?;
+        device_manager.attach_boot_timer_device(&vm, request_ts)?;
     }
 
     if let Some(balloon) = vm_resources.balloon.get() {
-        attach_balloon_device(&mut vmm, &mut boot_cmdline, balloon, event_manager)?;
+        attach_balloon_device(
+            &mut device_manager,
+            &vm,
+            &mut boot_cmdline,
+            balloon,
+            event_manager,
+        )?;
     }
 
     attach_block_devices(
-        &mut vmm,
+        &mut device_manager,
+        &vm,
         &mut boot_cmdline,
         vm_resources.block.devices.iter(),
         event_manager,
     )?;
     attach_net_devices(
-        &mut vmm,
+        &mut device_manager,
+        &vm,
         &mut boot_cmdline,
         vm_resources.net_builder.iter(),
         event_manager,
     )?;
+    attach_pmem_devices(
+        &mut device_manager,
+        &vm,
+        &mut boot_cmdline,
+        vm_resources.pmem.devices.iter(),
+        event_manager,
+    )?;
 
     if let Some(unix_vsock) = vm_resources.vsock.get() {
-        attach_unixsock_vsock_device(&mut vmm, &mut boot_cmdline, unix_vsock, event_manager)?;
+        attach_unixsock_vsock_device(
+            &mut device_manager,
+            &vm,
+            &mut boot_cmdline,
+            unix_vsock,
+            event_manager,
+        )?;
     }
 
     if let Some(entropy) = vm_resources.entropy.get() {
-        attach_entropy_device(&mut vmm, &mut boot_cmdline, entropy, event_manager)?;
+        attach_entropy_device(
+            &mut device_manager,
+            &vm,
+            &mut boot_cmdline,
+            entropy,
+            event_manager,
+        )?;
+    }
+
+    // Attach virtio-mem device if configured
+    if let Some(memory_hotplug) = &vm_resources.memory_hotplug {
+        attach_virtio_mem_device(
+            &mut device_manager,
+            &vm,
+            &mut boot_cmdline,
+            memory_hotplug,
+            event_manager,
+            virtio_mem_addr.expect("address should be allocated"),
+        )?;
     }
 
     #[cfg(target_arch = "aarch64")]
-    attach_legacy_devices_aarch64(event_manager, &mut vmm, &mut boot_cmdline)?;
+    device_manager.attach_legacy_devices_aarch64(
+        &vm,
+        event_manager,
+        &mut boot_cmdline,
+        vm_resources.serial_out_path.as_ref(),
+    )?;
 
-    attach_vmgenid_device(&mut vmm)?;
+    device_manager.attach_vmgenid_device(&vm)?;
+    #[cfg(target_arch = "x86_64")]
+    device_manager.attach_vmclock_device(&vm)?;
+
+    #[cfg(target_arch = "aarch64")]
+    if vcpus[0].kvm_vcpu.supports_pvtime() {
+        setup_pvtime(&mut vm.resource_allocator(), &mut vcpus)?;
+    } else {
+        log::warn!("Vcpus do not support pvtime, steal time will not be reported to guest");
+    }
 
     configure_system_for_boot(
-        &mut vmm,
+        &kvm,
+        &vm,
+        &mut device_manager,
         vcpus.as_mut(),
         &vm_resources.machine_config,
         &cpu_template,
@@ -300,21 +321,26 @@ pub fn build_microvm_for_boot(
         boot_cmdline,
     )?;
 
+    let vmm = Vmm {
+        instance_info: instance_info.clone(),
+        shutdown_exit_code: None,
+        kvm,
+        vm,
+        uffd: None,
+        vcpus_handles: Vec::new(),
+        vcpus_exit_evt,
+        device_manager,
+        page_size: vm_resources.machine_config.huge_pages.page_size(),
+    };
     let vmm = Arc::new(Mutex::new(vmm));
 
     #[cfg(feature = "gdb")]
-    if let Some(gdb_socket_path) = &vm_resources.machine_config.gdb_socket_path {
-        gdb::gdb_thread(
-            vmm.clone(),
-            vcpu_fds,
-            gdb_rx,
-            entry_point.entry_addr,
-            gdb_socket_path,
-        )
-        .map_err(GdbServer)?;
-    } else {
-        debug!("No GDB socket provided not starting gdb server.");
-    }
+    let (gdb_tx, gdb_rx) = mpsc::channel();
+
+    #[cfg(feature = "gdb")]
+    vcpus
+        .iter_mut()
+        .for_each(|vcpu| vcpu.attach_debug_info(gdb_tx.clone()));
 
     // Move vcpus to their own threads and start their state machine in the 'Paused' state.
     vmm.lock()
@@ -323,10 +349,25 @@ pub fn build_microvm_for_boot(
             vcpus,
             seccomp_filters
                 .get("vcpu")
-                .ok_or_else(|| MissingSeccompFilters("vcpu".to_string()))?
+                .ok_or_else(|| StartMicrovmError::MissingSeccompFilters("vcpu".to_string()))?
                 .clone(),
         )
         .map_err(VmmError::VcpuStart)?;
+
+    #[cfg(feature = "gdb")]
+    if let Some(gdb_socket_path) =
+        resolve_gdb_socket_path(&vm_resources.machine_config.gdb_socket_path)
+    {
+        gdb::gdb_thread(
+            vmm.clone(),
+            gdb_rx,
+            entry_point.entry_addr,
+            &gdb_socket_path,
+        )
+        .map_err(StartMicrovmError::GdbServer)?;
+    } else {
+        debug!("No GDB socket provided not starting gdb server.");
+    }
 
     // Load seccomp filters for the VMM thread.
     // Execution panics if filters cannot be loaded, use --no-seccomp if skipping filters
@@ -335,7 +376,7 @@ pub fn build_microvm_for_boot(
     crate::seccomp::apply_filter(
         seccomp_filters
             .get("vmm")
-            .ok_or_else(|| MissingSeccompFilters("vmm".to_string()))?,
+            .ok_or_else(|| StartMicrovmError::MissingSeccompFilters("vmm".to_string()))?,
     )
     .map_err(VmmError::SeccompFilters)?;
 
@@ -400,10 +441,10 @@ pub enum BuildMicrovmFromSnapshotError {
     MissingVmmSeccompFilters,
     /// Failed to apply VMM secccomp filter: {0}
     SeccompFiltersInternal(#[from] crate::seccomp::InstallationError),
-    /// Failed to restore ACPI device manager: {0}
-    ACPIDeviManager(#[from] ACPIDeviceManagerRestoreError),
-    /// VMGenID update failed: {0}
-    VMGenIDUpdate(std::io::Error),
+    /// Failed to restore devices: {0}
+    RestoreDevices(#[from] DevicePersistError),
+    /// clock_realtime is not supported on aarch64.
+    UnsupportedClockRealtime,
 }
 
 /// Builds and starts a microVM based on the provided MicrovmState.
@@ -419,26 +460,23 @@ pub fn build_microvm_from_snapshot(
     uffd: Option<Uffd>,
     seccomp_filters: &BpfThreadMap,
     vm_resources: &mut VmResources,
+    clock_realtime: bool,
 ) -> Result<Arc<Mutex<Vmm>>, BuildMicrovmFromSnapshotError> {
     // Build Vmm.
     debug!("event_start: build microvm from snapshot");
-    let (mut vmm, mut vcpus) = create_vmm_and_vcpus(
-        instance_info,
-        event_manager,
-        vm_resources.machine_config.vcpu_count,
-        microvm_state.kvm_state.kvm_cap_modifiers.clone(),
-    )
-    .map_err(StartMicrovmError::Internal)?;
 
-    vmm.vm
-        .register_memory_regions(guest_memory)
-        .map_err(VmmError::Vm)
-        .map_err(StartMicrovmError::Internal)?;
-    vmm.vm
-        .setup_dirty_tracking()
-        .map_err(VmmError::Vm)
-        .map_err(StartMicrovmError::Internal)?;
-    vmm.uffd = uffd;
+    let kvm = Kvm::new(microvm_state.kvm_state.kvm_cap_modifiers.clone())
+        .map_err(StartMicrovmError::Kvm)?;
+    // Set up Kvm Vm and register memory regions.
+    // Build custom CPU config if a custom template is provided.
+    let mut vm = Vm::new(&kvm).map_err(StartMicrovmError::Vm)?;
+
+    let (mut vcpus, vcpus_exit_evt) = vm
+        .create_vcpus(vm_resources.machine_config.vcpu_count)
+        .map_err(StartMicrovmError::Vm)?;
+
+    vm.restore_memory_regions(guest_memory, &microvm_state.vm_state.memory)
+        .map_err(StartMicrovmError::Vm)?;
 
     #[cfg(target_arch = "x86_64")]
     {
@@ -464,51 +502,75 @@ pub fn build_microvm_from_snapshot(
 
     #[cfg(target_arch = "aarch64")]
     {
+        if clock_realtime {
+            return Err(BuildMicrovmFromSnapshotError::UnsupportedClockRealtime);
+        }
         let mpidrs = construct_kvm_mpidrs(&microvm_state.vcpu_states);
         // Restore kvm vm state.
-        vmm.vm.restore_state(&mpidrs, &microvm_state.vm_state)?;
+        vm.restore_state(&mpidrs, &microvm_state.vm_state)?;
     }
 
     // Restore kvm vm state.
     #[cfg(target_arch = "x86_64")]
-    vmm.vm.restore_state(&microvm_state.vm_state)?;
+    vm.restore_state(&microvm_state.vm_state, clock_realtime)?;
 
     // Restore the boot source config paths.
     vm_resources.boot_source.config = microvm_state.vm_info.boot_source;
 
+    let vm = Arc::new(vm);
+
     // Restore devices states.
-    let mmio_ctor_args = MMIODevManagerConstructorArgs {
-        mem: vmm.vm.guest_memory(),
-        vm: vmm.vm.fd(),
+    // Restoring VMGenID injects an interrupt in the guest to notify it about the new generation
+    // ID. As a result, we need to restore DeviceManager after restoring the KVM state, otherwise
+    // the injected interrupt will be overwritten.
+    let device_ctor_args = DeviceRestoreArgs {
+        mem: vm.guest_memory(),
+        vm: &vm,
         event_manager,
-        resource_allocator: &mut vmm.resource_allocator,
         vm_resources,
         instance_id: &instance_info.id,
-        restored_from_file: vmm.uffd.is_none(),
+        vcpus_exit_evt: &vcpus_exit_evt,
+    };
+    #[allow(unused_mut)]
+    let mut device_manager =
+        DeviceManager::restore(device_ctor_args, &microvm_state.device_states)?;
+
+    let mut vmm = Vmm {
+        instance_info: instance_info.clone(),
+        shutdown_exit_code: None,
+        kvm,
+        vm,
+        uffd,
+        vcpus_handles: Vec::new(),
+        vcpus_exit_evt,
+        device_manager,
+        page_size: vm_resources.machine_config.huge_pages.page_size(),
     };
 
-    vmm.mmio_device_manager =
-        MMIODeviceManager::restore(mmio_ctor_args, &microvm_state.device_states)
-            .map_err(MicrovmStateError::RestoreDevices)?;
-    vmm.emulate_serial_init()?;
+    // GDB debug support for restored microVMs (x86_64 only). Mirror the boot
+    // path: attach the debug-event channel to every restored vCPU before they
+    // start, then start the GDB server thread once the vCPUs are running. The
+    // server arms a hardware breakpoint at the restored instruction pointer so
+    // GDB takes control at the resume point on the first continue.
+    //
+    // Only wire the channel up when a GDB socket is actually configured: with no
+    // socket, no server thread drains the receiver, so a vCPU debug event would
+    // `send` on a dropped receiver and panic. Gating the attach keeps the channel
+    // paired with its consumer (and leaves the vCPUs' gdb_event as None otherwise).
+    #[cfg(all(feature = "gdb", target_arch = "x86_64"))]
+    let gdb_socket_path =
+        resolve_gdb_socket_path(&vm_resources.machine_config.gdb_socket_path);
 
-    {
-        let acpi_ctor_args = ACPIDeviceManagerConstructorArgs {
-            mem: vmm.vm.guest_memory(),
-            resource_allocator: &mut vmm.resource_allocator,
-            vm: vmm.vm.fd(),
-        };
-
-        vmm.acpi_device_manager =
-            ACPIDeviceManager::restore(acpi_ctor_args, &microvm_state.acpi_dev_state)?;
-
-        // Inject the notification to VMGenID that we have resumed from a snapshot.
-        // This needs to happen before we resume vCPUs, so that we minimize the time between vCPUs
-        // resuming and notification being handled by the driver.
-        vmm.acpi_device_manager
-            .notify_vmgenid()
-            .map_err(BuildMicrovmFromSnapshotError::VMGenIDUpdate)?;
-    }
+    #[cfg(all(feature = "gdb", target_arch = "x86_64"))]
+    let gdb_rx = if gdb_socket_path.is_some() {
+        let (gdb_tx, gdb_rx) = mpsc::channel();
+        vcpus
+            .iter_mut()
+            .for_each(|vcpu| vcpu.attach_debug_info(gdb_tx.clone()));
+        Some(gdb_rx)
+    } else {
+        None
+    };
 
     // Move vcpus to their own threads and start their state machine in the 'Paused' state.
     vmm.start_vcpus(
@@ -522,6 +584,17 @@ pub fn build_microvm_from_snapshot(
     let vmm = Arc::new(Mutex::new(vmm));
     event_manager.add_subscriber(vmm.clone());
 
+    #[cfg(all(feature = "gdb", target_arch = "x86_64"))]
+    if let Some(gdb_socket_path) = gdb_socket_path {
+        // On restore the vCPUs resume at their saved RIP; arm the entry
+        // breakpoint there so GDB stops at the resume point.
+        let entry_addr = GuestAddress(microvm_state.vcpu_states[0].regs.rip);
+        gdb::gdb_thread(vmm.clone(), gdb_rx.unwrap(), entry_addr, &gdb_socket_path)
+            .map_err(StartMicrovmError::GdbServer)?;
+    } else {
+        debug!("No GDB socket provided not starting gdb server.");
+    }
+
     // Load seccomp filters for the VMM thread.
     // Keep this as the last step of the building process.
     crate::seccomp::apply_filter(
@@ -534,134 +607,110 @@ pub fn build_microvm_from_snapshot(
     Ok(vmm)
 }
 
-/// Sets up the serial device.
-pub fn setup_serial_device(
-    event_manager: &mut EventManager,
-    input: std::io::Stdin,
-    out: std::io::Stdout,
-) -> Result<Arc<Mutex<BusDevice>>, VmmError> {
-    let interrupt_evt = EventFdTrigger::new(EventFd::new(EFD_NONBLOCK).map_err(VmmError::EventFd)?);
-    let kick_stdin_read_evt =
-        EventFdTrigger::new(EventFd::new(EFD_NONBLOCK).map_err(VmmError::EventFd)?);
-    let serial = Arc::new(Mutex::new(BusDevice::Serial(SerialWrapper {
-        serial: Serial::with_events(
-            interrupt_evt,
-            SerialEventsWrapper {
-                buffer_ready_event_fd: Some(kick_stdin_read_evt),
-            },
-            SerialOut::Stdout(out),
-        ),
-        input: Some(input),
-    })));
-    event_manager.add_subscriber(serial.clone());
-    Ok(serial)
-}
-
+/// 64 bytes due to alignment requirement in 3.1 of https://www.kernel.org/doc/html/v5.8/virt/kvm/devices/vcpu.html#attribute-kvm-arm-vcpu-pvtime-ipa
 #[cfg(target_arch = "aarch64")]
-fn attach_legacy_devices_aarch64(
-    event_manager: &mut EventManager,
-    vmm: &mut Vmm,
-    cmdline: &mut LoaderKernelCmdline,
-) -> Result<(), VmmError> {
-    // Serial device setup.
-    let cmdline_contains_console = cmdline
-        .as_cstring()
-        .map_err(|_| VmmError::Cmdline)?
-        .into_string()
-        .map_err(|_| VmmError::Cmdline)?
-        .contains("console=");
+const STEALTIME_STRUCT_MEM_SIZE: u64 = 64;
 
-    if cmdline_contains_console {
-        // Make stdout non-blocking.
-        set_stdout_nonblocking();
-        let serial = setup_serial_device(event_manager, std::io::stdin(), std::io::stdout())?;
-        vmm.mmio_device_manager
-            .register_mmio_serial(vmm.vm.fd(), &mut vmm.resource_allocator, serial, None)
-            .map_err(VmmError::RegisterMMIODevice)?;
-        vmm.mmio_device_manager
-            .add_mmio_serial_to_cmdline(cmdline)
-            .map_err(VmmError::RegisterMMIODevice)?;
+/// Helper method to allocate steal time region
+#[cfg(target_arch = "aarch64")]
+fn allocate_pvtime_region(
+    resource_allocator: &mut ResourceAllocator,
+    vcpu_count: usize,
+    policy: vm_allocator::AllocPolicy,
+) -> Result<GuestAddress, StartMicrovmError> {
+    let size = STEALTIME_STRUCT_MEM_SIZE * vcpu_count as u64;
+    let addr = resource_allocator
+        .allocate_system_memory(size, STEALTIME_STRUCT_MEM_SIZE, policy)
+        .map_err(StartMicrovmError::AllocateResources)?;
+    Ok(GuestAddress(addr))
+}
+
+/// Sets up pvtime for all vcpus
+#[cfg(target_arch = "aarch64")]
+fn setup_pvtime(
+    resource_allocator: &mut ResourceAllocator,
+    vcpus: &mut [Vcpu],
+) -> Result<(), StartMicrovmError> {
+    // Alloc sys mem for steal time region
+    let pvtime_mem: GuestAddress = allocate_pvtime_region(
+        resource_allocator,
+        vcpus.len(),
+        vm_allocator::AllocPolicy::LastMatch,
+    )?;
+
+    // Register all vcpus with pvtime device
+    for (i, vcpu) in vcpus.iter_mut().enumerate() {
+        vcpu.kvm_vcpu
+            .enable_pvtime(GuestAddress(
+                pvtime_mem.0 + i as u64 * STEALTIME_STRUCT_MEM_SIZE,
+            ))
+            .map_err(StartMicrovmError::EnablePVTime)?;
     }
-
-    let rtc = RTCDevice(Rtc::with_events(
-        &crate::devices::legacy::rtc_pl031::METRICS,
-    ));
-    vmm.mmio_device_manager
-        .register_mmio_rtc(&mut vmm.resource_allocator, rtc, None)
-        .map_err(VmmError::RegisterMMIODevice)
-}
-
-/// Attaches a VirtioDevice device to the device manager and event manager.
-fn attach_virtio_device<T: 'static + VirtioDevice + MutEventSubscriber + Debug>(
-    event_manager: &mut EventManager,
-    vmm: &mut Vmm,
-    id: String,
-    device: Arc<Mutex<T>>,
-    cmdline: &mut LoaderKernelCmdline,
-    is_vhost_user: bool,
-) -> Result<(), MmioError> {
-    event_manager.add_subscriber(device.clone());
-
-    // The device mutex mustn't be locked here otherwise it will deadlock.
-    let device = MmioTransport::new(vmm.vm.guest_memory().clone(), device, is_vhost_user);
-    vmm.mmio_device_manager
-        .register_mmio_virtio_for_boot(
-            vmm.vm.fd(),
-            &mut vmm.resource_allocator,
-            id,
-            device,
-            cmdline,
-        )
-        .map(|_| ())
-}
-
-pub(crate) fn attach_boot_timer_device(
-    vmm: &mut Vmm,
-    request_ts: TimestampUs,
-) -> Result<(), MmioError> {
-    let boot_timer = crate::devices::pseudo::BootTimer::new(request_ts);
-
-    vmm.mmio_device_manager
-        .register_mmio_boot_timer(&mut vmm.resource_allocator, boot_timer)?;
-
-    Ok(())
-}
-
-fn attach_vmgenid_device(vmm: &mut Vmm) -> Result<(), StartMicrovmError> {
-    let vmgenid = VmGenId::new(vmm.vm.guest_memory(), &mut vmm.resource_allocator)
-        .map_err(StartMicrovmError::CreateVMGenID)?;
-
-    vmm.acpi_device_manager
-        .attach_vmgenid(vmgenid, vmm.vm.fd())
-        .map_err(StartMicrovmError::AttachVmgenidDevice)?;
 
     Ok(())
 }
 
 fn attach_entropy_device(
-    vmm: &mut Vmm,
+    device_manager: &mut DeviceManager,
+    vm: &Arc<Vm>,
     cmdline: &mut LoaderKernelCmdline,
     entropy_device: &Arc<Mutex<Entropy>>,
     event_manager: &mut EventManager,
-) -> Result<(), MmioError> {
+) -> Result<(), AttachDeviceError> {
     let id = entropy_device
         .lock()
         .expect("Poisoned lock")
         .id()
         .to_string();
 
-    attach_virtio_device(
-        event_manager,
-        vmm,
-        id,
-        entropy_device.clone(),
-        cmdline,
-        false,
-    )
+    event_manager.add_subscriber(entropy_device.clone());
+    device_manager.attach_virtio_device(vm, id, entropy_device.clone(), cmdline, false)
+}
+
+fn allocate_virtio_mem_address(
+    vm: &Vm,
+    total_size_mib: usize,
+) -> Result<GuestAddress, StartMicrovmError> {
+    let addr = vm
+        .resource_allocator()
+        .past_mmio64_memory
+        .allocate(
+            mib_to_bytes(total_size_mib) as u64,
+            mib_to_bytes(VIRTIO_MEM_DEFAULT_SLOT_SIZE_MIB) as u64,
+            AllocPolicy::FirstMatch,
+        )?
+        .start();
+    Ok(GuestAddress(addr))
+}
+
+fn attach_virtio_mem_device(
+    device_manager: &mut DeviceManager,
+    vm: &Arc<Vm>,
+    cmdline: &mut LoaderKernelCmdline,
+    config: &MemoryHotplugConfig,
+    event_manager: &mut EventManager,
+    addr: GuestAddress,
+) -> Result<(), StartMicrovmError> {
+    let virtio_mem = Arc::new(Mutex::new(
+        VirtioMem::new(
+            Arc::clone(vm),
+            addr,
+            config.total_size_mib,
+            config.block_size_mib,
+            config.slot_size_mib,
+        )
+        .map_err(|e| StartMicrovmError::Internal(VmmError::VirtioMem(e)))?,
+    ));
+
+    let id = virtio_mem.lock().expect("Poisoned lock").id().to_string();
+    event_manager.add_subscriber(virtio_mem.clone());
+    device_manager.attach_virtio_device(vm, id, virtio_mem.clone(), cmdline, false)?;
+    Ok(())
 }
 
 fn attach_block_devices<'a, I: Iterator<Item = &'a Arc<Mutex<Block>>> + Debug>(
-    vmm: &mut Vmm,
+    device_manager: &mut DeviceManager,
+    vm: &Arc<Vm>,
     cmdline: &mut LoaderKernelCmdline,
     blocks: I,
     event_manager: &mut EventManager,
@@ -682,66 +731,80 @@ fn attach_block_devices<'a, I: Iterator<Item = &'a Arc<Mutex<Block>>> + Debug>(
             (locked.id().to_string(), locked.is_vhost_user())
         };
         // The device mutex mustn't be locked here otherwise it will deadlock.
-        attach_virtio_device(
-            event_manager,
-            vmm,
-            id,
-            block.clone(),
-            cmdline,
-            is_vhost_user,
-        )?;
+        event_manager.add_subscriber(block.clone());
+        device_manager.attach_virtio_device(vm, id, block.clone(), cmdline, is_vhost_user)?;
     }
     Ok(())
 }
 
 fn attach_net_devices<'a, I: Iterator<Item = &'a Arc<Mutex<Net>>> + Debug>(
-    vmm: &mut Vmm,
+    device_manager: &mut DeviceManager,
+    vm: &Arc<Vm>,
     cmdline: &mut LoaderKernelCmdline,
     net_devices: I,
     event_manager: &mut EventManager,
 ) -> Result<(), StartMicrovmError> {
     for net_device in net_devices {
         let id = net_device.lock().expect("Poisoned lock").id().clone();
+        event_manager.add_subscriber(net_device.clone());
         // The device mutex mustn't be locked here otherwise it will deadlock.
-        attach_virtio_device(event_manager, vmm, id, net_device.clone(), cmdline, false)?;
+        device_manager.attach_virtio_device(vm, id, net_device.clone(), cmdline, false)?;
+    }
+    Ok(())
+}
+
+fn attach_pmem_devices<'a, I: Iterator<Item = &'a Arc<Mutex<Pmem>>> + Debug>(
+    device_manager: &mut DeviceManager,
+    vm: &Arc<Vm>,
+    cmdline: &mut LoaderKernelCmdline,
+    pmem_devices: I,
+    event_manager: &mut EventManager,
+) -> Result<(), StartMicrovmError> {
+    for (i, device) in pmem_devices.enumerate() {
+        let id = {
+            let mut locked_dev = device.lock().expect("Poisoned lock");
+            if locked_dev.config.root_device {
+                cmdline.insert_str(format!("root=/dev/pmem{i}"))?;
+                match locked_dev.config.read_only {
+                    true => cmdline.insert_str("ro")?,
+                    false => cmdline.insert_str("rw")?,
+                }
+            }
+            locked_dev.alloc_region(vm.as_ref());
+            locked_dev.set_mem_region(vm.as_ref())?;
+            locked_dev.config.id.to_string()
+        };
+
+        event_manager.add_subscriber(device.clone());
+        device_manager.attach_virtio_device(vm, id, device.clone(), cmdline, false)?;
     }
     Ok(())
 }
 
 fn attach_unixsock_vsock_device(
-    vmm: &mut Vmm,
+    device_manager: &mut DeviceManager,
+    vm: &Arc<Vm>,
     cmdline: &mut LoaderKernelCmdline,
     unix_vsock: &Arc<Mutex<Vsock<VsockUnixBackend>>>,
     event_manager: &mut EventManager,
-) -> Result<(), MmioError> {
+) -> Result<(), AttachDeviceError> {
     let id = String::from(unix_vsock.lock().expect("Poisoned lock").id());
+    event_manager.add_subscriber(unix_vsock.clone());
     // The device mutex mustn't be locked here otherwise it will deadlock.
-    attach_virtio_device(event_manager, vmm, id, unix_vsock.clone(), cmdline, false)
+    device_manager.attach_virtio_device(vm, id, unix_vsock.clone(), cmdline, false)
 }
 
 fn attach_balloon_device(
-    vmm: &mut Vmm,
+    device_manager: &mut DeviceManager,
+    vm: &Arc<Vm>,
     cmdline: &mut LoaderKernelCmdline,
     balloon: &Arc<Mutex<Balloon>>,
     event_manager: &mut EventManager,
-) -> Result<(), MmioError> {
+) -> Result<(), AttachDeviceError> {
     let id = String::from(balloon.lock().expect("Poisoned lock").id());
+    event_manager.add_subscriber(balloon.clone());
     // The device mutex mustn't be locked here otherwise it will deadlock.
-    attach_virtio_device(event_manager, vmm, id, balloon.clone(), cmdline, false)
-}
-
-// Adds `O_NONBLOCK` to the stdout flags.
-pub(crate) fn set_stdout_nonblocking() {
-    // SAFETY: Call is safe since parameters are valid.
-    let flags = unsafe { libc::fcntl(libc::STDOUT_FILENO, libc::F_GETFL, 0) };
-    if flags < 0 {
-        error!("Could not get Firecracker stdout flags.");
-    }
-    // SAFETY: Call is safe since parameters are valid.
-    let rc = unsafe { libc::fcntl(libc::STDOUT_FILENO, libc::F_SETFL, flags | libc::O_NONBLOCK) };
-    if rc < 0 {
-        error!("Could not set Firecracker stdout to non-blocking.");
-    }
+    device_manager.attach_virtio_device(vm, id, balloon.clone(), cmdline, false)
 }
 
 #[cfg(test)]
@@ -751,12 +814,12 @@ pub(crate) mod tests {
     use vmm_sys_util::tempfile::TempFile;
 
     use super::*;
-    use crate::arch::DeviceType;
-    use crate::device_manager::resources::ResourceAllocator;
+    use crate::arch::host_page_size;
+    use crate::device_manager::tests::default_device_manager;
     use crate::devices::virtio::block::CacheType;
+    use crate::devices::virtio::generated::virtio_ids;
     use crate::devices::virtio::rng::device::ENTROPY_DEV_ID;
-    use crate::devices::virtio::vsock::{TYPE_VSOCK, VSOCK_DEV_ID};
-    use crate::devices::virtio::{TYPE_BALLOON, TYPE_BLOCK, TYPE_RNG};
+    use crate::devices::virtio::vsock::VSOCK_DEV_ID;
     use crate::mmds::data_store::{Mmds, MmdsVersion};
     use crate::mmds::ns::MmdsNetworkStack;
     use crate::utils::mib_to_bytes;
@@ -765,6 +828,7 @@ pub(crate) mod tests {
     use crate::vmm_config::drive::{BlockBuilder, BlockDeviceConfig};
     use crate::vmm_config::entropy::{EntropyDeviceBuilder, EntropyDeviceConfig};
     use crate::vmm_config::net::{NetBuilder, NetworkInterfaceConfig};
+    use crate::vmm_config::pmem::{PmemBuilder, PmemConfig};
     use crate::vmm_config::vsock::tests::default_config;
     use crate::vmm_config::vsock::{VsockBuilder, VsockDeviceConfig};
     use crate::vstate::vm::tests::setup_vm_with_memory;
@@ -825,40 +889,18 @@ pub(crate) mod tests {
     pub(crate) fn default_vmm() -> Vmm {
         let (kvm, mut vm) = setup_vm_with_memory(mib_to_bytes(128));
 
-        let mmio_device_manager = MMIODeviceManager::new();
-        let acpi_device_manager = ACPIDeviceManager::new();
-        #[cfg(target_arch = "x86_64")]
-        let pio_device_manager = PortIODeviceManager::new(
-            Arc::new(Mutex::new(BusDevice::Serial(SerialWrapper {
-                serial: Serial::with_events(
-                    EventFdTrigger::new(EventFd::new(EFD_NONBLOCK).unwrap()),
-                    SerialEventsWrapper {
-                        buffer_ready_event_fd: None,
-                    },
-                    SerialOut::Sink(std::io::sink()),
-                ),
-                input: None,
-            }))),
-            EventFd::new(libc::EFD_NONBLOCK).unwrap(),
-        )
-        .unwrap();
-
         let (_, vcpus_exit_evt) = vm.create_vcpus(1).unwrap();
 
         Vmm {
-            events_observer: Some(std::io::stdin()),
             instance_info: InstanceInfo::default(),
             shutdown_exit_code: None,
             kvm,
-            vm,
+            vm: Arc::new(vm),
             uffd: None,
             vcpus_handles: Vec::new(),
             vcpus_exit_evt,
-            resource_allocator: ResourceAllocator::new().unwrap(),
-            mmio_device_manager,
-            #[cfg(target_arch = "x86_64")]
-            pio_device_manager,
-            acpi_device_manager,
+            device_manager: default_device_manager(),
+            page_size: host_page_size(),
         }
     }
 
@@ -895,11 +937,14 @@ pub(crate) mod tests {
                 socket: None,
             };
 
-            block_dev_configs.insert(block_device_config).unwrap();
+            block_dev_configs
+                .insert(block_device_config, false)
+                .unwrap();
         }
 
         attach_block_devices(
-            vmm,
+            &mut vmm.device_manager,
+            &vmm.vm,
             cmdline,
             block_dev_configs.devices.iter(),
             event_manager,
@@ -917,7 +962,13 @@ pub(crate) mod tests {
         let mut net_builder = NetBuilder::new();
         net_builder.build(net_config).unwrap();
 
-        let res = attach_net_devices(vmm, cmdline, net_builder.iter(), event_manager);
+        let res = attach_net_devices(
+            &mut vmm.device_manager,
+            &vmm.vm,
+            cmdline,
+            net_builder.iter(),
+            event_manager,
+        );
         res.unwrap();
     }
 
@@ -932,13 +983,20 @@ pub(crate) mod tests {
         net_builder.build(net_config).unwrap();
         let net = net_builder.iter().next().unwrap();
         let mut mmds = Mmds::default();
-        mmds.set_version(mmds_version).unwrap();
+        mmds.set_version(mmds_version);
         net.lock().unwrap().configure_mmds_network_stack(
             MmdsNetworkStack::default_ipv4_addr(),
             Arc::new(Mutex::new(mmds)),
         );
 
-        attach_net_devices(vmm, cmdline, net_builder.iter(), event_manager).unwrap();
+        attach_net_devices(
+            &mut vmm.device_manager,
+            &vmm.vm,
+            cmdline,
+            net_builder.iter(),
+            event_manager,
+        )
+        .unwrap();
     }
 
     pub(crate) fn insert_vsock_device(
@@ -951,11 +1009,18 @@ pub(crate) mod tests {
         let vsock = VsockBuilder::create_unixsock_vsock(vsock_config).unwrap();
         let vsock = Arc::new(Mutex::new(vsock));
 
-        attach_unixsock_vsock_device(vmm, cmdline, &vsock, event_manager).unwrap();
+        attach_unixsock_vsock_device(
+            &mut vmm.device_manager,
+            &vmm.vm,
+            cmdline,
+            &vsock,
+            event_manager,
+        )
+        .unwrap();
 
         assert!(
-            vmm.mmio_device_manager
-                .get_device(DeviceType::Virtio(TYPE_VSOCK), &vsock_dev_id)
+            vmm.device_manager
+                .get_virtio_device(virtio_ids::VIRTIO_ID_VSOCK, &vsock_dev_id)
                 .is_some()
         );
     }
@@ -969,19 +1034,58 @@ pub(crate) mod tests {
         let mut builder = EntropyDeviceBuilder::new();
         let entropy = builder.build(entropy_config).unwrap();
 
-        attach_entropy_device(vmm, cmdline, &entropy, event_manager).unwrap();
+        attach_entropy_device(
+            &mut vmm.device_manager,
+            &vmm.vm,
+            cmdline,
+            &entropy,
+            event_manager,
+        )
+        .unwrap();
 
         assert!(
-            vmm.mmio_device_manager
-                .get_device(DeviceType::Virtio(TYPE_RNG), ENTROPY_DEV_ID)
+            vmm.device_manager
+                .get_virtio_device(virtio_ids::VIRTIO_ID_RNG, ENTROPY_DEV_ID)
                 .is_some()
         );
     }
 
+    pub(crate) fn insert_pmem_devices(
+        vmm: &mut Vmm,
+        cmdline: &mut Cmdline,
+        event_manager: &mut EventManager,
+        configs: Vec<PmemConfig>,
+    ) -> Vec<TempFile> {
+        let mut builder = PmemBuilder::default();
+        let mut files = Vec::new();
+        for mut config in configs {
+            let tmp_file = TempFile::new().unwrap();
+            tmp_file.as_file().set_len(0x20_0000).unwrap();
+            let tmp_file_path = tmp_file.as_path().to_str().unwrap().to_string();
+            files.push(tmp_file);
+            config.path_on_host = tmp_file_path;
+            builder.build(config, false).unwrap();
+        }
+
+        attach_pmem_devices(
+            &mut vmm.device_manager,
+            &vmm.vm,
+            cmdline,
+            builder.devices.iter(),
+            event_manager,
+        )
+        .unwrap();
+        files
+    }
+
     #[cfg(target_arch = "x86_64")]
     pub(crate) fn insert_vmgenid_device(vmm: &mut Vmm) {
-        attach_vmgenid_device(vmm).unwrap();
-        assert!(vmm.acpi_device_manager.vmgenid.is_some());
+        vmm.device_manager.attach_vmgenid_device(&vmm.vm).unwrap();
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn insert_vmclock_device(vmm: &mut Vmm) {
+        vmm.device_manager.attach_vmclock_device(&vmm.vm).unwrap();
     }
 
     pub(crate) fn insert_balloon_device(
@@ -994,11 +1098,18 @@ pub(crate) mod tests {
         builder.set(balloon_config).unwrap();
         let balloon = builder.get().unwrap();
 
-        attach_balloon_device(vmm, cmdline, balloon, event_manager).unwrap();
+        attach_balloon_device(
+            &mut vmm.device_manager,
+            &vmm.vm,
+            cmdline,
+            balloon,
+            event_manager,
+        )
+        .unwrap();
 
         assert!(
-            vmm.mmio_device_manager
-                .get_device(DeviceType::Virtio(TYPE_BALLOON), BALLOON_DEV_ID)
+            vmm.device_manager
+                .get_virtio_device(virtio_ids::VIRTIO_ID_BALLOON, BALLOON_DEV_ID)
                 .is_some()
         );
     }
@@ -1048,8 +1159,8 @@ pub(crate) mod tests {
             insert_block_devices(&mut vmm, &mut cmdline, &mut event_manager, block_configs);
             assert!(cmdline_contains(&cmdline, "root=/dev/vda ro"));
             assert!(
-                vmm.mmio_device_manager
-                    .get_device(DeviceType::Virtio(TYPE_BLOCK), drive_id.as_str())
+                vmm.device_manager
+                    .get_virtio_device(virtio_ids::VIRTIO_ID_BLOCK, drive_id.as_str())
                     .is_some()
             );
         }
@@ -1069,8 +1180,8 @@ pub(crate) mod tests {
             insert_block_devices(&mut vmm, &mut cmdline, &mut event_manager, block_configs);
             assert!(cmdline_contains(&cmdline, "root=PARTUUID=0eaa91a0-01 rw"));
             assert!(
-                vmm.mmio_device_manager
-                    .get_device(DeviceType::Virtio(TYPE_BLOCK), drive_id.as_str())
+                vmm.device_manager
+                    .get_virtio_device(virtio_ids::VIRTIO_ID_BLOCK, drive_id.as_str())
                     .is_some()
             );
         }
@@ -1091,8 +1202,8 @@ pub(crate) mod tests {
             assert!(!cmdline_contains(&cmdline, "root=PARTUUID="));
             assert!(!cmdline_contains(&cmdline, "root=/dev/vda"));
             assert!(
-                vmm.mmio_device_manager
-                    .get_device(DeviceType::Virtio(TYPE_BLOCK), drive_id.as_str())
+                vmm.device_manager
+                    .get_virtio_device(virtio_ids::VIRTIO_ID_BLOCK, drive_id.as_str())
                     .is_some()
             );
         }
@@ -1128,18 +1239,18 @@ pub(crate) mod tests {
 
             assert!(cmdline_contains(&cmdline, "root=PARTUUID=0eaa91a0-01 rw"));
             assert!(
-                vmm.mmio_device_manager
-                    .get_device(DeviceType::Virtio(TYPE_BLOCK), "root")
+                vmm.device_manager
+                    .get_virtio_device(virtio_ids::VIRTIO_ID_BLOCK, "root")
                     .is_some()
             );
             assert!(
-                vmm.mmio_device_manager
-                    .get_device(DeviceType::Virtio(TYPE_BLOCK), "secondary")
+                vmm.device_manager
+                    .get_virtio_device(virtio_ids::VIRTIO_ID_BLOCK, "secondary")
                     .is_some()
             );
             assert!(
-                vmm.mmio_device_manager
-                    .get_device(DeviceType::Virtio(TYPE_BLOCK), "third")
+                vmm.device_manager
+                    .get_virtio_device(virtio_ids::VIRTIO_ID_BLOCK, "third")
                     .is_some()
             );
 
@@ -1147,8 +1258,8 @@ pub(crate) mod tests {
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             assert!(cmdline_contains(
                 &cmdline,
-                "virtio_mmio.device=4K@0xd0000000:5 virtio_mmio.device=4K@0xd0001000:6 \
-                 virtio_mmio.device=4K@0xd0002000:7"
+                "virtio_mmio.device=4K@0xc0001000:5 virtio_mmio.device=4K@0xc0002000:6 \
+                 virtio_mmio.device=4K@0xc0003000:7"
             ));
         }
 
@@ -1167,8 +1278,8 @@ pub(crate) mod tests {
             insert_block_devices(&mut vmm, &mut cmdline, &mut event_manager, block_configs);
             assert!(cmdline_contains(&cmdline, "root=/dev/vda rw"));
             assert!(
-                vmm.mmio_device_manager
-                    .get_device(DeviceType::Virtio(TYPE_BLOCK), drive_id.as_str())
+                vmm.device_manager
+                    .get_virtio_device(virtio_ids::VIRTIO_ID_BLOCK, drive_id.as_str())
                     .is_some()
             );
         }
@@ -1188,8 +1299,8 @@ pub(crate) mod tests {
             insert_block_devices(&mut vmm, &mut cmdline, &mut event_manager, block_configs);
             assert!(cmdline_contains(&cmdline, "root=PARTUUID=0eaa91a0-01 ro"));
             assert!(
-                vmm.mmio_device_manager
-                    .get_device(DeviceType::Virtio(TYPE_BLOCK), drive_id.as_str())
+                vmm.device_manager
+                    .get_virtio_device(virtio_ids::VIRTIO_ID_BLOCK, drive_id.as_str())
                     .is_some()
             );
         }
@@ -1209,11 +1320,33 @@ pub(crate) mod tests {
             insert_block_devices(&mut vmm, &mut cmdline, &mut event_manager, block_configs);
             assert!(cmdline_contains(&cmdline, "root=/dev/vda rw"));
             assert!(
-                vmm.mmio_device_manager
-                    .get_device(DeviceType::Virtio(TYPE_BLOCK), drive_id.as_str())
+                vmm.device_manager
+                    .get_virtio_device(virtio_ids::VIRTIO_ID_BLOCK, drive_id.as_str())
                     .is_some()
             );
         }
+    }
+
+    #[test]
+    fn test_attach_pmem_devices() {
+        let mut event_manager = EventManager::new().expect("Unable to create EventManager");
+
+        let id = String::from("root");
+        let configs = vec![PmemConfig {
+            id: id.clone(),
+            path_on_host: "".into(),
+            root_device: true,
+            read_only: true,
+        }];
+        let mut vmm = default_vmm();
+        let mut cmdline = default_kernel_cmdline();
+        _ = insert_pmem_devices(&mut vmm, &mut cmdline, &mut event_manager, configs);
+        assert!(cmdline_contains(&cmdline, "root=/dev/pmem0 ro"));
+        assert!(
+            vmm.device_manager
+                .get_virtio_device(virtio_ids::VIRTIO_ID_PMEM, id.as_str())
+                .is_some()
+        );
     }
 
     #[test]
@@ -1221,13 +1354,11 @@ pub(crate) mod tests {
         let mut vmm = default_vmm();
         let request_ts = TimestampUs::default();
 
-        let res = attach_boot_timer_device(&mut vmm, request_ts);
+        let res = vmm
+            .device_manager
+            .attach_boot_timer_device(&vmm.vm, request_ts);
         res.unwrap();
-        assert!(
-            vmm.mmio_device_manager
-                .get_device(DeviceType::BootTimer, &DeviceType::BootTimer.to_string())
-                .is_some()
-        );
+        assert!(vmm.device_manager.mmio_devices.boot_timer.is_some());
     }
 
     #[test]
@@ -1239,6 +1370,8 @@ pub(crate) mod tests {
             amount_mib: 0,
             deflate_on_oom: false,
             stats_polling_interval_s: 0,
+            free_page_hinting: false,
+            free_page_reporting: false,
         };
 
         let mut cmdline = default_kernel_cmdline();
@@ -1247,7 +1380,7 @@ pub(crate) mod tests {
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         assert!(cmdline_contains(
             &cmdline,
-            "virtio_mmio.device=4K@0xd0000000:5"
+            "virtio_mmio.device=4K@0xc0001000:5"
         ));
     }
 
@@ -1264,7 +1397,7 @@ pub(crate) mod tests {
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         assert!(cmdline_contains(
             &cmdline,
-            "virtio_mmio.device=4K@0xd0000000:5"
+            "virtio_mmio.device=4K@0xc0001000:5"
         ));
     }
 
@@ -1283,7 +1416,46 @@ pub(crate) mod tests {
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         assert!(cmdline_contains(
             &cmdline,
-            "virtio_mmio.device=4K@0xd0000000:5"
+            "virtio_mmio.device=4K@0xc0001000:5"
+        ));
+    }
+
+    pub(crate) fn insert_virtio_mem_device(
+        vmm: &mut Vmm,
+        cmdline: &mut Cmdline,
+        event_manager: &mut EventManager,
+        config: MemoryHotplugConfig,
+    ) {
+        attach_virtio_mem_device(
+            &mut vmm.device_manager,
+            &vmm.vm,
+            cmdline,
+            &config,
+            event_manager,
+            GuestAddress(512 << 30),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn test_attach_virtio_mem_device() {
+        let mut event_manager = EventManager::new().expect("Unable to create EventManager");
+        let mut vmm = default_vmm();
+
+        let config = MemoryHotplugConfig {
+            total_size_mib: 1024,
+            block_size_mib: 2,
+            slot_size_mib: 128,
+        };
+
+        let mut cmdline = default_kernel_cmdline();
+        insert_virtio_mem_device(&mut vmm, &mut cmdline, &mut event_manager, config);
+
+        // Check if the vsock device is described in kernel_cmdline.
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        assert!(cmdline_contains(
+            &cmdline,
+            "virtio_mmio.device=4K@0xc0001000:5"
         ));
     }
 }

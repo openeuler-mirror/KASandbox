@@ -6,15 +6,16 @@
 
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
+use std::sync::Arc;
 
 use vhost::vhost_user::message::*;
 use vhost::vhost_user::{Frontend, VhostUserFrontend};
 use vhost::{Error as VhostError, VhostBackend, VhostUserMemoryRegionInfo, VringConfigData};
-use vm_memory::{Address, Error as MmapError, GuestMemory, GuestMemoryError, GuestMemoryRegion};
+use vm_memory::{Address, GuestMemory, GuestMemoryError, GuestMemoryRegion};
 use vmm_sys_util::eventfd::EventFd;
 
-use crate::devices::virtio::device::IrqTrigger;
 use crate::devices::virtio::queue::Queue;
+use crate::devices::virtio::transport::{VirtioInterrupt, VirtioInterruptType};
 use crate::vstate::memory::GuestMemoryMmap;
 
 /// vhost-user error.
@@ -50,8 +51,8 @@ pub enum VhostUserError {
     VhostUserSetVringKick(VhostError),
     /// Set vring enable failed: {0}
     VhostUserSetVringEnable(VhostError),
-    /// Failed to read vhost eventfd: {0}
-    VhostUserMemoryRegion(MmapError),
+    /// Failed to read vhost eventfd: No memory region found
+    VhostUserNoMemoryRegion,
     /// Invalid used address
     UsedAddress(GuestMemoryError),
 }
@@ -306,17 +307,16 @@ impl<T: VhostUserHandleBackend> VhostUserHandleImpl<T> {
         acked_features: u64,
         acked_protocol_features: u64,
     ) -> Result<(), VhostUserError> {
-        if acked_features & VhostUserVirtioFeatures::PROTOCOL_FEATURES.bits() != 0 {
-            if let Some(acked_protocol_features) =
+        if acked_features & VhostUserVirtioFeatures::PROTOCOL_FEATURES.bits() != 0
+            && let Some(acked_protocol_features) =
                 VhostUserProtocolFeatures::from_bits(acked_protocol_features)
-            {
-                self.vu
-                    .set_protocol_features(acked_protocol_features)
-                    .map_err(VhostUserError::VhostUserSetProtocolFeatures)?;
+        {
+            self.vu
+                .set_protocol_features(acked_protocol_features)
+                .map_err(VhostUserError::VhostUserSetProtocolFeatures)?;
 
-                if acked_protocol_features.contains(VhostUserProtocolFeatures::REPLY_ACK) {
-                    self.vu.set_hdr_flags(VhostUserHeaderFlag::NEED_REPLY);
-                }
+            if acked_protocol_features.contains(VhostUserProtocolFeatures::REPLY_ACK) {
+                self.vu.set_hdr_flags(VhostUserHeaderFlag::NEED_REPLY);
             }
         }
 
@@ -371,16 +371,14 @@ impl<T: VhostUserHandleBackend> VhostUserHandleImpl<T> {
             let (mmap_handle, mmap_offset) = match region.file_offset() {
                 Some(_file_offset) => (_file_offset.file().as_raw_fd(), _file_offset.start()),
                 None => {
-                    return Err(VhostUserError::VhostUserMemoryRegion(
-                        MmapError::NoMemoryRegion,
-                    ));
+                    return Err(VhostUserError::VhostUserNoMemoryRegion);
                 }
             };
 
             let vhost_user_net_reg = VhostUserMemoryRegionInfo {
                 guest_phys_addr: region.start_addr().raw_value(),
                 memory_size: region.len(),
-                userspace_addr: region.as_ptr() as u64,
+                userspace_addr: region.inner.as_ptr() as u64,
                 mmap_offset,
                 mmap_handle,
             };
@@ -400,7 +398,7 @@ impl<T: VhostUserHandleBackend> VhostUserHandleImpl<T> {
         &mut self,
         mem: &GuestMemoryMmap,
         queues: &[(usize, &Queue, &EventFd)],
-        irq_trigger: &IrqTrigger,
+        interrupt: Arc<dyn VirtioInterrupt>,
     ) -> Result<(), VhostUserError> {
         // Provide the memory table to the backend.
         self.update_mem_table(mem)?;
@@ -442,7 +440,17 @@ impl<T: VhostUserHandleBackend> VhostUserHandleImpl<T> {
             // No matter the queue, we set irq_evt for signaling the guest that buffers were
             // consumed.
             self.vu
-                .set_vring_call(*queue_index, &irq_trigger.irq_evt)
+                .set_vring_call(
+                    *queue_index,
+                    interrupt
+                        .notifier(VirtioInterruptType::Queue(
+                            (*queue_index).try_into().unwrap_or_else(|_| {
+                                panic!("vhost-user: invalid queue index: {}", *queue_index)
+                            }),
+                        ))
+                        .as_ref()
+                        .unwrap(),
+                )
                 .map_err(VhostUserError::VhostUserSetVringCall)?;
 
             self.vu
@@ -467,19 +475,23 @@ pub(crate) mod tests {
     use vmm_sys_util::tempfile::TempFile;
 
     use super::*;
+    use crate::devices::virtio::test_utils::default_interrupt;
     use crate::test_utils::create_tmp_socket;
     use crate::vstate::memory;
-    use crate::vstate::memory::GuestAddress;
+    use crate::vstate::memory::{GuestAddress, GuestRegionMmapExt};
 
     pub(crate) fn create_mem(file: File, regions: &[(GuestAddress, usize)]) -> GuestMemoryMmap {
         GuestMemoryMmap::from_regions(
             memory::create(
                 regions.iter().copied(),
                 libc::MAP_PRIVATE,
-                Some(file),
+                Some(Arc::new(file)),
                 false,
             )
-            .unwrap(),
+            .unwrap()
+            .into_iter()
+            .map(|region| GuestRegionMmapExt::dram_from_mmap_region(region, 0))
+            .collect(),
         )
         .unwrap()
     }
@@ -789,7 +801,7 @@ pub(crate) mod tests {
             .map(|region| VhostUserMemoryRegionInfo {
                 guest_phys_addr: region.start_addr().raw_value(),
                 memory_size: region.len(),
-                userspace_addr: region.as_ptr() as u64,
+                userspace_addr: region.inner.as_ptr() as u64,
                 mmap_offset: region.file_offset().unwrap().start(),
                 mmap_handle: region.file_offset().unwrap().file().as_raw_fd(),
             })
@@ -849,22 +861,22 @@ pub(crate) mod tests {
                 queue_index: usize,
                 config_data: &VringConfigData,
             ) -> Result<(), vhost::Error> {
-                unsafe { (*self.vrings.get())[queue_index].config = *config_data };
+                unsafe { (&mut (*self.vrings.get()))[queue_index].config = *config_data };
                 Ok(())
             }
 
             fn set_vring_base(&self, queue_index: usize, base: u16) -> Result<(), vhost::Error> {
-                unsafe { (*self.vrings.get())[queue_index].base = base };
+                unsafe { (&mut (*self.vrings.get()))[queue_index].base = base };
                 Ok(())
             }
 
             fn set_vring_call(&self, queue_index: usize, fd: &EventFd) -> Result<(), vhost::Error> {
-                unsafe { (*self.vrings.get())[queue_index].call = fd.as_raw_fd() };
+                unsafe { (&mut (*self.vrings.get()))[queue_index].call = fd.as_raw_fd() };
                 Ok(())
             }
 
             fn set_vring_kick(&self, queue_index: usize, fd: &EventFd) -> Result<(), vhost::Error> {
-                unsafe { (*self.vrings.get())[queue_index].kick = fd.as_raw_fd() };
+                unsafe { (&mut (*self.vrings.get()))[queue_index].kick = fd.as_raw_fd() };
                 Ok(())
             }
 
@@ -895,25 +907,27 @@ pub(crate) mod tests {
 
         let guest_memory = create_mem(file, &regions);
 
-        let mut queue = Queue::new(69);
+        let mut queue = Queue::new(128);
+        queue.ready = true;
+        queue.size = queue.max_size;
         queue.initialize(&guest_memory).unwrap();
 
         let event_fd = EventFd::new(0).unwrap();
-        let irq_trigger = IrqTrigger::new().unwrap();
 
         let queues = [(0, &queue, &event_fd)];
 
-        vuh.setup_backend(&guest_memory, &queues, &irq_trigger)
+        let interrupt = default_interrupt();
+        vuh.setup_backend(&guest_memory, &queues, interrupt.clone())
             .unwrap();
 
         // VhostUserHandleImpl should correctly send memory and queues information to
         // the backend.
         let expected_config = VringData {
             index: 0,
-            size: 0,
+            size: 128,
             config: VringConfigData {
-                queue_max_size: 69,
-                queue_size: 0,
+                queue_max_size: 128,
+                queue_size: 128,
                 flags: 0,
                 desc_table_addr: guest_memory
                     .get_host_address(queue.desc_table_address)
@@ -927,7 +941,11 @@ pub(crate) mod tests {
                 log_addr: None,
             },
             base: queue.avail_ring_idx_get(),
-            call: irq_trigger.irq_evt.as_raw_fd(),
+            call: interrupt
+                .notifier(VirtioInterruptType::Queue(0u16))
+                .as_ref()
+                .unwrap()
+                .as_raw_fd(),
             kick: event_fd.as_raw_fd(),
             enable: true,
         };

@@ -8,16 +8,14 @@ import os
 import platform
 import re
 import resource
-import time
 from pathlib import Path
 
-import packaging.version
 import pytest
+import semver
 
 import host_tools.drive as drive_tools
 import host_tools.network as net_tools
 from framework import utils, utils_cpuid
-from framework.microvm import HugePagesConfig
 from framework.utils import get_firecracker_version_from_toml
 from framework.utils_cpu_templates import SUPPORTED_CPU_TEMPLATES
 
@@ -774,7 +772,7 @@ def test_send_ctrl_alt_del(uvm_plain_any):
 def _drive_patch(test_microvm, io_engine):
     """Exercise drive patch test scenarios."""
     # Patches without mandatory fields for virtio block are not allowed.
-    expected_msg = "Unable to patch the block device: Device manager error: Running method expected different backend. Please verify the request arguments"
+    expected_msg = "Running method expected different backend."
     with pytest.raises(RuntimeError, match=expected_msg):
         test_microvm.api.drive.patch(drive_id="scratch")
 
@@ -816,7 +814,7 @@ def _drive_patch(test_microvm, io_engine):
         )
 
     # Updates to `path_on_host` with an invalid path are not allowed.
-    expected_msg = f"Unable to patch the block device: Device manager error: Virtio backend error: Error manipulating the backing file: No such file or directory (os error 2) {drive_path} Please verify the request arguments"
+    expected_msg = f"Error manipulating the backing file: No such file or directory (os error 2) {drive_path}"
     with pytest.raises(RuntimeError, match=re.escape(expected_msg)):
         test_microvm.api.drive.patch(drive_id="scratch", path_on_host=drive_path)
 
@@ -925,14 +923,12 @@ def test_api_version(uvm_plain):
     assert preboot_response.json() == postboot_response.json()
 
     cargo_version = get_firecracker_version_from_toml()
-    api_version = packaging.version.parse(
-        preboot_response.json()["firecracker_version"]
-    )
+    api_version = semver.Version.parse(preboot_response.json()["firecracker_version"])
 
     # Cargo version should match FC API version
     assert cargo_version == api_version
 
-    binary_version = packaging.version.parse(test_microvm.firecracker_version)
+    binary_version = semver.Version.parse(test_microvm.firecracker_version)
     assert api_version == binary_version
 
 
@@ -985,6 +981,49 @@ def test_api_entropy(uvm_plain):
         test_microvm.api.entropy.put()
 
 
+def test_api_memory_hotplug(uvm_plain_6_1):
+    """
+    Test hotplug related API commands.
+    """
+    test_microvm = uvm_plain_6_1
+    test_microvm.spawn()
+    test_microvm.basic_config()
+    test_microvm.add_net_iface()
+
+    # Adding hotplug memory region should be OK.
+    test_microvm.api.memory_hotplug.put(
+        total_size_mib=1024, block_size_mib=128, slot_size_mib=1024
+    )
+
+    # Overwriting an existing should be OK.
+    # Omitting optional values should be ok
+    test_microvm.api.memory_hotplug.put(total_size_mib=1024)
+
+    # Get API should be rejected before boot
+    with pytest.raises(AssertionError):
+        test_microvm.api.memory_hotplug.get()
+
+    # Patch API should be rejected before boot
+    with pytest.raises(RuntimeError, match=NOT_SUPPORTED_BEFORE_START):
+        test_microvm.api.memory_hotplug.patch(requested_size_mib=512)
+
+    # Start the microvm
+    test_microvm.start()
+
+    # Put API should be rejected after boot
+    with pytest.raises(RuntimeError, match=NOT_SUPPORTED_AFTER_START):
+        test_microvm.api.memory_hotplug.put(total_size_mib=1024)
+
+    # Get API should work after boot
+    status = test_microvm.api.memory_hotplug.get().json()
+    assert status["total_size_mib"] == 1024
+
+    # Patch API should work after boot
+    test_microvm.api.memory_hotplug.patch(requested_size_mib=512)
+    status = test_microvm.api.memory_hotplug.get().json()
+    assert status["requested_size_mib"] == 512
+
+
 def test_api_balloon(uvm_nano):
     """
     Test balloon related API commands.
@@ -1021,11 +1060,8 @@ def test_api_balloon(uvm_nano):
         )
 
     # Start the microvm.
+    test_microvm.add_net_iface()
     test_microvm.start()
-
-    # Give the balloon driver time to initialize.
-    # 500 ms is the maximum acceptable boot time.
-    time.sleep(0.5)
 
     # But updating should be OK.
     test_microvm.api.balloon.patch(amount_mib=4)
@@ -1049,6 +1085,67 @@ def test_api_balloon(uvm_nano):
     # requesting u32::MAX / 128.
     with pytest.raises(RuntimeError):
         test_microvm.api.balloon.patch(amount_mib=33554432)
+
+
+def test_pmem_api(uvm_plain_any, rootfs):
+    """
+    Test virtio-pmem API commands
+    """
+
+    vm = uvm_plain_any
+    vm.spawn()
+    vm.basic_config(add_root_device=False)
+
+    invalid_pmem_path_on_host = os.path.join(vm.fsfiles, "invalid_scratch")
+    utils.check_output(f"touch {invalid_pmem_path_on_host}")
+    invalid_pmem_file_path = vm.create_jailed_resource(str(invalid_pmem_path_on_host))
+
+    pmem_size_mb = 2
+    pmem_path_on_host = drive_tools.FilesystemFile(
+        os.path.join(vm.fsfiles, "scratch"), size=pmem_size_mb
+    )
+    pmem_file_path = vm.create_jailed_resource(pmem_path_on_host.path)
+
+    # Try to add pmem without setting `path_on_host`
+    expected_msg = re.escape(
+        "An error occurred when deserializing the json body of a request: missing field `path_on_host`"
+    )
+    with pytest.raises(RuntimeError, match=expected_msg):
+        vm.api.pmem.put(id="pmem")
+
+    # Try to add pmem with 0 sized backing file
+    expected_msg = re.escape("Error backing file size is 0")
+    with pytest.raises(RuntimeError, match=expected_msg):
+        vm.api.pmem.put(id="pmem", path_on_host=invalid_pmem_file_path)
+
+    # Try to add pmem as root while block is set as root
+    vm.api.drive.put(drive_id="drive", path_on_host=pmem_file_path, is_root_device=True)
+    expected_msg = re.escape(
+        "Attempt to add pmem as a root device while the root device defined as a block device"
+    )
+    with pytest.raises(RuntimeError, match=expected_msg):
+        vm.api.pmem.put(id="pmem", path_on_host=pmem_file_path, root_device=True)
+
+    # Reset block from being root
+    vm.api.drive.put(
+        drive_id="drive", path_on_host=pmem_file_path, is_root_device=False
+    )
+
+    # Try to add pmem as root twice
+    vm.api.pmem.put(id="pmem", path_on_host=pmem_file_path, root_device=True)
+    expected_msg = re.escape("A root pmem device already exist")
+    with pytest.raises(RuntimeError, match=expected_msg):
+        vm.api.pmem.put(id="pmem2", path_on_host=pmem_file_path, root_device=True)
+
+    # Reset pmem from being root
+    vm.api.pmem.put(id="pmem", path_on_host=pmem_file_path, root_device=False)
+
+    # Add a rootfs to boot a vm
+    vm.add_pmem("rootfs", rootfs, True, True)
+
+    # No post boot API calls to pmem
+    with pytest.raises(RuntimeError):
+        vm.api.pmem.put(id="pmem")
 
 
 def test_get_full_config_after_restoring_snapshot(microvm_factory, uvm_nano):
@@ -1092,17 +1189,41 @@ def test_get_full_config_after_restoring_snapshot(microvm_factory, uvm_nano):
         }
     ]
 
+    uvm_nano.api.pmem.put(
+        id="pmem",
+        path_on_host="/" + uvm_nano.rootfs_file.name,
+        root_device=False,
+        read_only=False,
+    )
+    setup_cfg["pmem"] = [
+        {
+            "id": "pmem",
+            "path_on_host": "/" + uvm_nano.rootfs_file.name,
+            "root_device": False,
+            "read_only": False,
+        }
+    ]
+
     # Add a memory balloon device.
     uvm_nano.api.balloon.put(amount_mib=1, deflate_on_oom=True)
     setup_cfg["balloon"] = {
         "amount_mib": 1,
         "deflate_on_oom": True,
         "stats_polling_interval_s": 0,
+        "free_page_reporting": False,
+        "free_page_hinting": False,
     }
 
     # Add a vsock device.
     uvm_nano.api.vsock.put(guest_cid=15, uds_path="vsock.sock")
     setup_cfg["vsock"] = {"guest_cid": 15, "uds_path": "vsock.sock"}
+
+    setup_cfg["memory-hotplug"] = {
+        "total_size_mib": 1024,
+        "block_size_mib": 128,
+        "slot_size_mib": 1024,
+    }
+    uvm_nano.api.memory_hotplug.put(**setup_cfg["memory-hotplug"])
 
     setup_cfg["logger"] = None
     setup_cfg["metrics"] = None
@@ -1143,14 +1264,17 @@ def test_get_full_config_after_restoring_snapshot(microvm_factory, uvm_nano):
     expected_cfg["boot-source"] = {
         "kernel_image_path": uvm_nano.get_jailed_resource(uvm_nano.kernel_file),
         "initrd_path": None,
-        "boot_args": None,
+        "boot_args": "reboot=k panic=1 nomodule swiotlb=noforce console=ttyS0",
     }
+    if not uvm_nano.pci_enabled:
+        expected_cfg["boot-source"]["boot_args"] += " pci=off"
 
-    # no ipv4 specified during PUT /mmds/config so we expect the default
+    # no ipv4_address or imds_compat specified during PUT /mmds/config so we expect the default
     expected_cfg["mmds-config"] = {
         "version": "V1",
         "ipv4_address": "169.254.169.254",
         "network_interfaces": [net_iface.dev_name],
+        "imds_compat": False,
     }
 
     # We should expect a null entropy device
@@ -1200,17 +1324,42 @@ def test_get_full_config(uvm_plain):
         }
     ]
 
+    test_microvm.api.pmem.put(
+        id="pmem",
+        path_on_host="/" + test_microvm.rootfs_file.name,
+        root_device=False,
+        read_only=False,
+    )
+    expected_cfg["pmem"] = [
+        {
+            "id": "pmem",
+            "path_on_host": "/" + test_microvm.rootfs_file.name,
+            "root_device": False,
+            "read_only": False,
+        }
+    ]
+
     # Add a memory balloon device.
     test_microvm.api.balloon.put(amount_mib=1, deflate_on_oom=True)
     expected_cfg["balloon"] = {
         "amount_mib": 1,
         "deflate_on_oom": True,
         "stats_polling_interval_s": 0,
+        "free_page_reporting": False,
+        "free_page_hinting": False,
     }
 
     # Add a vsock device.
     response = test_microvm.api.vsock.put(guest_cid=15, uds_path="vsock.sock")
     expected_cfg["vsock"] = {"guest_cid": 15, "uds_path": "vsock.sock"}
+
+    # Add hot-pluggable memory.
+    expected_cfg["memory-hotplug"] = {
+        "total_size_mib": 1024,
+        "block_size_mib": 128,
+        "slot_size_mib": 1024,
+    }
+    test_microvm.api.memory_hotplug.put(**expected_cfg["memory-hotplug"])
 
     # Add a net device.
     iface_id = "1"
@@ -1242,6 +1391,7 @@ def test_get_full_config(uvm_plain):
         "version": "V2",
         "ipv4_address": "169.254.169.250",
         "network_interfaces": ["1"],
+        "imds_compat": True,
     }
     response = test_microvm.api.mmds_config.put(**mmds_config)
 
@@ -1251,6 +1401,7 @@ def test_get_full_config(uvm_plain):
         "version": "V2",
         "ipv4_address": "169.254.169.250",
         "network_interfaces": ["1"],
+        "imds_compat": True,
     }
 
     # We should expect a null entropy device
@@ -1356,239 +1507,3 @@ def test_negative_snapshot_load_api(microvm_factory):
     # The snapshot/memory files above don't exist, but the request is otherwise syntactically valid.
     # In this case, Firecracker exits.
     vm.mark_killed()
-
-
-def test_memory_mappings_pre_boot(uvm_plain):
-    """Test that memory mappings endpoint is not available before boot."""
-    test_microvm = uvm_plain
-    test_microvm.spawn()
-    test_microvm.basic_config()
-
-    # Use session directly since get() asserts on 200
-    url = test_microvm.api.endpoint + "/memory/mappings"
-    res = test_microvm.api.session.get(url)
-    assert res.status_code == 400
-    assert NOT_SUPPORTED_BEFORE_START in res.json()["fault_message"]
-
-
-def test_memory_pre_boot(uvm_plain):
-    """Test that memory endpoint is not available before boot."""
-    test_microvm = uvm_plain
-    test_microvm.spawn()
-    test_microvm.basic_config()
-
-    # Use session directly since get() asserts on 200
-    url = test_microvm.api.endpoint + "/memory"
-    res = test_microvm.api.session.get(url)
-    assert res.status_code == 400
-    assert NOT_SUPPORTED_BEFORE_START in res.json()["fault_message"]
-
-
-def test_memory_mappings_post_boot(uvm_plain):
-    """Test that memory mappings endpoint works after boot with hugepages."""
-    test_microvm = uvm_plain
-    test_microvm.spawn()
-    test_microvm.basic_config(huge_pages=HugePagesConfig.HUGETLBFS_2MB)
-    test_microvm.start()
-
-    response = test_microvm.api.memory_mappings.get()
-    assert response.status_code == 200
-
-    data = response.json()
-    assert isinstance(data, dict)
-    assert "mappings" in data
-    mappings = data["mappings"]
-    assert isinstance(mappings, list)
-    assert len(mappings) > 0
-
-    # Verify structure of each mapping
-    for mapping in mappings:
-        assert "base_host_virt_addr" in mapping
-        assert "size" in mapping
-        assert "offset" in mapping
-        assert "page_size" in mapping
-        assert isinstance(mapping["base_host_virt_addr"], int)
-        assert isinstance(mapping["size"], int)
-        assert isinstance(mapping["offset"], int)
-        assert isinstance(mapping["page_size"], int)
-        assert mapping["size"] > 0
-        # Verify page size is 2MB (2097152 bytes) for hugepages
-        assert mapping["page_size"] == 2 * 1024 * 1024
-
-
-def test_memory_post_boot(uvm_plain):
-    """Test that memory endpoint works after boot with hugepages."""
-    test_microvm = uvm_plain
-    test_microvm.spawn()
-    test_microvm.basic_config(huge_pages=HugePagesConfig.HUGETLBFS_2MB)
-    test_microvm.start()
-
-    # Get memory mappings to determine page size and total memory
-    mappings_response = test_microvm.api.memory_mappings.get()
-    assert mappings_response.status_code == 200
-    mappings_data = mappings_response.json()
-    assert isinstance(mappings_data, dict)
-    assert "mappings" in mappings_data
-    mappings = mappings_data["mappings"]
-    assert len(mappings) > 0
-
-    # All regions should have the same page size (2MB for hugepages)
-    page_size = mappings[0]["page_size"]
-    assert page_size == 2 * 1024 * 1024, "Expected 2MB page size for hugepages"
-
-    # Verify all regions have the same page size
-    for mapping in mappings:
-        assert (
-            mapping["page_size"] == page_size
-        ), "All regions must have the same page size"
-
-    total_memory_size = sum(mapping["size"] for mapping in mappings)
-    total_pages = total_memory_size // page_size
-    expected_bitmap_size = (total_pages + 63) // 64  # ceil(total_pages / 64)
-
-    # Get memory info
-    response = test_microvm.api.memory.get()
-    assert response.status_code == 200
-
-    data = response.json()
-    assert isinstance(data, dict)
-    assert "resident" in data
-    assert "empty" in data
-    resident_bitmap = data["resident"]
-    empty_bitmap = data["empty"]
-    assert isinstance(resident_bitmap, list)
-    assert isinstance(empty_bitmap, list)
-    assert len(resident_bitmap) == expected_bitmap_size
-    assert len(empty_bitmap) == expected_bitmap_size
-
-    # Verify all values are valid u64 integers
-    for value in resident_bitmap:
-        assert isinstance(value, int)
-        assert value >= 0
-        assert value <= 0xFFFFFFFFFFFFFFFF  # Max u64 value
-
-    for value in empty_bitmap:
-        assert isinstance(value, int)
-        assert value >= 0
-        assert value <= 0xFFFFFFFFFFFFFFFF  # Max u64 value
-
-    # After boot, there should be at least one resident page
-    has_resident_page = any(value != 0 for value in resident_bitmap)
-    assert has_resident_page, "Expected at least one resident page after VM boot"
-
-    # Empty pages should be a subset of resident pages
-    # (empty_bitmap & resident_bitmap) == empty_bitmap
-    for i in range(len(empty_bitmap)):
-        assert (empty_bitmap[i] & resident_bitmap[i]) == empty_bitmap[i], \
-            "Empty pages must be a subset of resident pages"
-
-
-@pytest.mark.nonci
-def test_memory_benchmark(microvm_factory, guest_kernel_linux_6_1, rootfs):
-    """Benchmark the memory endpoint performance (resident + zero page checking)."""
-    test_microvm = microvm_factory.build(guest_kernel_linux_6_1, rootfs)
-    test_microvm.spawn()
-    
-    # Use larger memory size for benchmarking
-    # Check available hugepages and use a size that fits (need at least some headroom)
-    # Default to 256MB if we can't determine, or use available - 64MB headroom
-    try:
-        with open('/sys/kernel/mm/hugepages/hugepages-2048kB/free_hugepages', 'r') as f:
-            free_hugepages = int(f.read().strip())
-            # Each hugepage is 2MB, reserve 32 pages (64MB) for system
-            available_mib = max(128, (free_hugepages - 32) * 2)
-            mem_size_mib = min(1024, available_mib)  # Cap at 1GB for proper benchmark
-    except (FileNotFoundError, ValueError, OSError):
-        # Fallback to 256MB if we can't read hugepage info
-        mem_size_mib = 256
-    test_microvm.basic_config(
-        mem_size_mib=mem_size_mib,
-        huge_pages=HugePagesConfig.HUGETLBFS_2MB
-    )
-    # Add network interface for SSH access
-    test_microvm.add_net_iface()
-    test_microvm.start()
-    
-    # Get memory mappings to determine actual memory size
-    mappings_response = test_microvm.api.memory_mappings.get()
-    assert mappings_response.status_code == 200
-    mappings_data = mappings_response.json()
-    mappings = mappings_data["mappings"]
-    
-    # Calculate total memory size
-    total_memory_bytes = sum(mapping["size"] for mapping in mappings)
-    total_memory_mib = total_memory_bytes / (1024 * 1024)
-    page_size = mappings[0]["page_size"]
-    
-    # Ensure memory is resident by writing zeros to it via guest
-    # This will fault in the pages and make them resident
-    # Using tmpfs (/dev/shm) ensures the memory is actually resident
-    # Allocate a reasonable portion (e.g., 256MB) to avoid freezing the sandbox
-    fault_memory_mib = min(256, int(total_memory_mib * 0.25))  # 25% or max 256MB
-    test_microvm.ssh.run("dd if=/dev/zero of=/dev/shm/zero_mem bs=1M count={} 2>/dev/null || true".format(fault_memory_mib))
-    
-    # Give the system a moment to fault in pages
-    time.sleep(0.1)
-    
-    # Benchmark the /memory endpoint call
-    start_time = time.perf_counter()
-    response = test_microvm.api.memory.get()
-    end_time = time.perf_counter()
-    
-    assert response.status_code == 200
-    data = response.json()
-    assert "resident" in data
-    assert "empty" in data
-    
-    # Verify the response is valid
-    resident_bitmap = data["resident"]
-    empty_bitmap = data["empty"]
-    
-    # Calculate expected bitmap size
-    page_size = mappings[0]["page_size"]
-    total_pages = total_memory_bytes // page_size
-    expected_bitmap_size = (total_pages + 63) // 64
-    
-    assert len(resident_bitmap) == expected_bitmap_size
-    assert len(empty_bitmap) == expected_bitmap_size
-    
-    # Count actual resident pages (faulted-in memory)
-    resident_page_count = 0
-    for bitmap_value in resident_bitmap:
-        # Count set bits in each u64 value
-        resident_page_count += bin(bitmap_value).count('1')
-    
-    # Calculate resident memory size (actual memory that was checked)
-    resident_memory_bytes = resident_page_count * page_size
-    resident_memory_mib = resident_memory_bytes / (1024 * 1024)
-    
-    # Calculate elapsed time and throughput based on actual resident memory
-    elapsed_seconds = end_time - start_time
-    
-    if resident_memory_bytes > 0:
-        throughput_mib_per_sec = resident_memory_mib / elapsed_seconds
-        time_per_mb_ms = (elapsed_seconds * 1000) / resident_memory_mib
-    else:
-        throughput_mib_per_sec = 0
-        time_per_mb_ms = 0
-    
-    # Count empty pages
-    empty_page_count = 0
-    for bitmap_value in empty_bitmap:
-        empty_page_count += bin(bitmap_value).count('1')
-    
-    # Print benchmark results
-    print(f"\n{'='*60}")
-    print(f"Memory Benchmark Results")
-    print(f"{'='*60}")
-    print(f"Total Memory: {total_memory_mib:.2f} MiB ({total_memory_bytes / (1024**3):.3f} GB)")
-    print(f"Resident Pages: {resident_page_count} / {total_pages} ({resident_page_count * 100 / total_pages:.1f}%)")
-    print(f"Resident Memory: {resident_memory_mib:.2f} MiB ({resident_memory_bytes / (1024**3):.3f} GB)")
-    print(f"Empty Pages: {empty_page_count} / {resident_page_count} ({empty_page_count * 100 / resident_page_count if resident_page_count > 0 else 0:.1f}% of resident)")
-    print(f"Elapsed Time: {elapsed_seconds*1000:.2f} ms")
-    print(f"Throughput (resident): {throughput_mib_per_sec:.2f} MiB/s")
-    print(f"Time per MB (resident): {time_per_mb_ms:.3f} ms/MB")
-    print(f"{'='*60}\n")
-    
-    # Verify at least some pages are resident
-    assert resident_page_count > 0, "Expected at least one resident page"

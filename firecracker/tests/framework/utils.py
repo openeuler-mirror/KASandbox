@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Generic utility functions that are used in the framework."""
 import errno
-import functools
 import json
 import logging
 import os
@@ -18,8 +17,9 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Dict
 
-import packaging.version
 import psutil
+import semver
+from packaging import version
 from tenacity import (
     Retrying,
     retry,
@@ -31,16 +31,19 @@ from tenacity import (
 FLUSH_CMD = 'screen -S {session} -X colon "logfile flush 0^M"'
 CommandReturn = namedtuple("CommandReturn", "returncode stdout stderr")
 CMDLOG = logging.getLogger("commands")
-GET_CPU_LOAD = "top -bn1 -H -p {} -w512 | tail -n+8"
 
 
 def get_threads(pid: int) -> dict:
     """Return dict consisting of child threads."""
-    threads_map = defaultdict(list)
-    proc = psutil.Process(pid)
-    for thread in proc.threads():
-        threads_map[psutil.Process(thread.id).name()].append(thread.id)
-    return threads_map
+    try:
+        proc = psutil.Process(pid)
+
+        threads_map = defaultdict(list)
+        for thread in proc.threads():
+            threads_map[psutil.Process(thread.id).name()].append(thread.id)
+        return threads_map
+    except psutil.NoSuchProcess:
+        return {}
 
 
 def get_cpu_affinity(pid: int) -> list:
@@ -54,30 +57,55 @@ def set_cpu_affinity(pid: int, cpulist: list) -> list:
     return psutil.Process(pid).cpu_affinity(real_cpulist)
 
 
-def get_cpu_utilization(pid: int) -> Dict[str, float]:
-    """Return current process per thread CPU utilization."""
-    _, stdout, _ = check_output(GET_CPU_LOAD.format(pid))
-    cpu_utilization = {}
+CpuTimes = namedtuple("CpuTimes", ["user", "system"])
 
-    # Take all except the last line
-    lines = stdout.strip().split(sep="\n")
-    for line in lines:
-        # sometimes the firecracker process will have gone away, in which case top does not return anything
-        if not line:
+
+def get_cpu_times(process: psutil.Process) -> Dict[str, CpuTimes]:
+    """Return a dict mapping thread name to CPU usage (in seconds) since start."""
+    # We're consciously ignoring whatever erorr is returned by psutil and returning
+    # empty {} as result in case of any error retrieving the process threads
+    # information
+    # pylint: disable=locally-disabled, broad-exception-caught
+
+    threads = []
+    try:
+        threads = process.threads()
+    except Exception as exc:
+        logging.warning("Process %d does not exist", process.pid, exc_info=exc)
+        return {}
+
+    cpu_times = {}
+    for thread in threads:
+        try:
+            thread_name = psutil.Process(thread.id).name()
+            cpu_times[thread_name] = CpuTimes(thread.user_time, thread.system_time)
+        except Exception as exc:
+            logging.warning("Thread %d no longer exists", thread.id, exc_info=exc)
             continue
 
-        info = line.strip().split()
-        # We need at least CPU utilization and threads names cols (which
-        # might be two cols e.g `fc_vcpu 0`).
-        info_len = len(info)
-        assert info_len > 11, line
+    return cpu_times
 
-        cpu_percent = float(info[8])
 
-        # Handles `fc_vcpu 0` case as well.
-        thread_name = info[11] + (" " + info[12] if info_len > 12 else "")
-        cpu_utilization[thread_name] = cpu_percent
-
+def get_cpu_utilization(
+    process: psutil.Process,
+    interval: int = 1,
+    split_user_system: bool = False,
+) -> Dict[str, float | CpuTimes]:
+    """Return current process per thread CPU utilization over the interval (seconds)."""
+    cpu_utilization = {}
+    cpu_times_before = get_cpu_times(process)
+    time.sleep(interval)
+    cpu_times_after = get_cpu_times(process)
+    threads = set(cpu_times_before.keys()) & set(cpu_times_after.keys())
+    for thread_name in threads:
+        before = cpu_times_before[thread_name]
+        after = cpu_times_after[thread_name]
+        user = (after.user - before.user) / interval * 100
+        system = (after.system - before.system) / interval * 100
+        if split_user_system:
+            cpu_utilization[thread_name] = CpuTimes(user, system)
+        else:
+            cpu_utilization[thread_name] = user + system
     return cpu_utilization
 
 
@@ -92,19 +120,28 @@ def track_cpu_utilization(
     # Sleep first `omit` secconds
     time.sleep(omit)
 
-    cpu_utilization = {}
+    cpu_utilization = defaultdict(list)
+    process = psutil.Process(pid)
     for _ in range(iterations):
-        current_cpu_utilization = get_cpu_utilization(pid)
+        current_cpu_utilization = get_cpu_utilization(process)
         assert len(current_cpu_utilization) > 0
 
         for thread_name, value in current_cpu_utilization.items():
-            if not cpu_utilization.get(thread_name):
-                cpu_utilization[thread_name] = []
             cpu_utilization[thread_name].append(value)
-
-        # 1 second granularity
-        time.sleep(1)
     return cpu_utilization
+
+
+def get_resident_memory(process: psutil.Process):
+    """Returns current memory utilization in KiB, including used HugeTLBFS"""
+
+    proc_status = Path("/proc", str(process.pid), "status").read_text("utf-8")
+    for line in proc_status.splitlines():
+        if line.startswith("HugetlbPages:"):  # entry is in KiB
+            hugetlbfs_usage = int(line.split()[1])
+            break
+    else:
+        assert False, f"HugetlbPages not found in {str(proc_status)}"
+    return hugetlbfs_usage + process.memory_info().rss // 1024
 
 
 @contextmanager
@@ -162,72 +199,14 @@ class CpuMap:
 
         See this issue for details:
         https://github.com/moby/moby/issues/20770.
+
+        Note that this method is called only once when `CpuMap.arr` is
+        initialized.
         """
-        # The real processor map is found at different paths based on cgroups version:
-        #  - cgroupsv1: /cpuset.cpus
-        #  - cgroupsv2: /cpuset.cpus.effective
-        # For more details, see https://docs.kernel.org/admin-guide/cgroup-v2.html#cpuset-interface-files
-        for path in [
-            Path("/sys/fs/cgroup/cpuset/cpuset.cpus"),
-            Path("/sys/fs/cgroup/cpuset.cpus.effective"),
-        ]:
-            if path.exists():
-                return ListFormatParser(path.read_text("ascii").strip()).parse()
-
-        raise RuntimeError("Could not find cgroups cpuset")
-
-
-class ListFormatParser:
-    """Parser class for LIST FORMAT strings."""
-
-    def __init__(self, content):
-        """Initialize the parser with the content."""
-        self._content = content.strip()
-
-    @classmethod
-    def _is_range(cls, rng):
-        """Return true if the parser content is a range.
-
-        E.g ranges: 0-10.
-        """
-        match = re.search("([0-9][1-9]*)-([0-9][1-9]*)", rng)
-        # Group is a singular value.
-        return match is not None
-
-    @classmethod
-    def _range_to_list(cls, rng):
-        """Return a range of integers based on the content.
-
-        The content respects the LIST FORMAT defined in the
-        cpuset documentation.
-        See: https://man7.org/linux/man-pages/man7/cpuset.7.html.
-        """
-        ends = rng.split("-")
-        if len(ends) != 2:
-            return []
-
-        return list(range(int(ends[0]), int(ends[1]) + 1))
-
-    def parse(self):
-        """Parse list formats for cpuset and mems.
-
-        See LIST FORMAT here:
-        https://man7.org/linux/man-pages/man7/cpuset.7.html.
-        """
-        if len(self._content) == 0:
-            return []
-
-        groups = self._content.split(",")
-        arr = set()
-
-        def func(acc, cpu):
-            if ListFormatParser._is_range(cpu):
-                acc.update(ListFormatParser._range_to_list(cpu))
-            else:
-                acc.add(int(cpu))
-            return acc
-
-        return list(functools.reduce(func, groups, arr))
+        # https://psutil.readthedocs.io/en/latest/#psutil.Process.cpu_affinity
+        # > If no argument is passed it returns the current CPU affinity as a
+        # > list of intergers.
+        return psutil.Process().cpu_affinity()
 
 
 class CmdBuilder:
@@ -276,23 +255,32 @@ def search_output_from_cmd(cmd: str, find_regex: typing.Pattern) -> typing.Match
     )
 
 
-def get_free_mem_ssh(ssh_connection):
+def get_stable_rss_mem(uvm, percentage_delta=1):
     """
-    Get how much free memory in kB a guest sees, over ssh.
+    Get the RSS memory that a guest uses, given the pid of the guest.
 
-    :param ssh_connection: connection to the guest
-    :return: available mem column output of 'free'
+    Wait till the fluctuations in RSS drop below percentage_delta.
+    Or print a warning if this does not happen.
     """
-    _, stdout, stderr = ssh_connection.run("cat /proc/meminfo | grep MemAvailable")
-    assert stderr == ""
 
-    # Split "MemAvailable:   123456 kB" and validate it
-    meminfo_data = stdout.split()
-    if len(meminfo_data) == 3:
-        # Return the middle element in the array
-        return int(meminfo_data[1])
+    first_rss = 0
+    second_rss = 0
+    for _ in range(5):
+        first_rss = get_resident_memory(uvm.ps)
+        time.sleep(1)
+        second_rss = get_resident_memory(uvm.ps)
+        abs_diff = abs(first_rss - second_rss)
+        abs_delta = abs_diff / first_rss * 100
+        print(
+            f"RSS readings (bytes): old: {first_rss} new: {second_rss} abs_diff: {abs_diff} abs_delta: {abs_delta}"
+        )
+        if abs_delta < percentage_delta:
+            return second_rss
 
-    raise Exception("Available memory not found in `/proc/meminfo")
+        time.sleep(1)
+
+    print("WARNING: RSS readings did not stabilize")
+    return second_rss
 
 
 def _format_output_message(proc, stdout, stderr):
@@ -437,7 +425,7 @@ def get_firecracker_version_from_toml():
     """
     cmd = "cd ../src/firecracker && cargo pkgid | cut -d# -f2 | cut -d: -f2"
     _, stdout, _ = check_output(cmd)
-    return packaging.version.parse(stdout)
+    return semver.Version.parse(stdout)
 
 
 def get_kernel_version(level=2):
@@ -453,11 +441,21 @@ def get_kernel_version(level=2):
     return linux_version
 
 
-def generate_mmds_session_token(ssh_connection, ipv4_address, token_ttl):
+def supports_hugetlbfs_discard():
+    """Returns True if the kernel supports hugetlbfs discard"""
+    return version.parse(get_kernel_version()) >= version.parse("5.18.0")
+
+
+def generate_mmds_session_token(
+    ssh_connection, ipv4_address, token_ttl, imds_compat=False
+):
     """Generate session token used for MMDS V2 requests."""
     cmd = "curl -m 2 -s"
     cmd += " -X PUT"
-    cmd += ' -H  "X-metadata-token-ttl-seconds: {}"'.format(token_ttl)
+    if imds_compat:
+        cmd += ' -H "X-aws-ec2-metadata-token-ttl-seconds: {}"'.format(token_ttl)
+    else:
+        cmd += ' -H "X-metadata-token-ttl-seconds: {}"'.format(token_ttl)
     cmd += " http://{}/latest/api/token".format(ipv4_address)
     _, stdout, _ = ssh_connection.run(cmd)
     token = stdout
@@ -465,13 +463,18 @@ def generate_mmds_session_token(ssh_connection, ipv4_address, token_ttl):
     return token
 
 
-def generate_mmds_get_request(ipv4_address, token=None, app_json=True):
+def generate_mmds_get_request(
+    ipv4_address, token=None, app_json=True, imds_compat=False
+):
     """Build `GET` request to fetch metadata from MMDS."""
     cmd = "curl -m 2 -s"
 
     if token is not None:
         cmd += " -X GET"
-        cmd += ' -H  "X-metadata-token: {}"'.format(token)
+        if imds_compat:
+            cmd += ' -H "X-aws-ec2-metadata-token: {}"'.format(token)
+        else:
+            cmd += ' -H "X-metadata-token: {}"'.format(token)
 
     if app_json:
         cmd += ' -H "Accept: application/json"'
@@ -481,7 +484,9 @@ def generate_mmds_get_request(ipv4_address, token=None, app_json=True):
     return cmd
 
 
-def configure_mmds(test_microvm, iface_ids, version=None, ipv4_address=None):
+def configure_mmds(
+    test_microvm, iface_ids, version=None, ipv4_address=None, imds_compat=False
+):
     """Configure mmds service."""
     mmds_config = {"network_interfaces": iface_ids}
 
@@ -490,6 +495,9 @@ def configure_mmds(test_microvm, iface_ids, version=None, ipv4_address=None):
 
     if ipv4_address:
         mmds_config["ipv4_address"] = ipv4_address
+
+    if imds_compat is not None:
+        mmds_config["imds_compat"] = imds_compat
 
     response = test_microvm.api.mmds_config.put(**mmds_config)
     return response

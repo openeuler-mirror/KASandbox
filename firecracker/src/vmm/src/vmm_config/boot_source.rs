@@ -9,14 +9,14 @@ use serde::{Deserialize, Serialize};
 /// Default guest kernel command line:
 /// - `reboot=k` shut down the guest on reboot, instead of well... rebooting;
 /// - `panic=1` on panic, reboot after 1 second;
-/// - `pci=off` do not scan for PCI devices (save boot time);
 /// - `nomodule` disable loadable kernel module support;
 /// - `8250.nr_uarts=0` disable 8250 serial interface;
 /// - `i8042.noaux` do not probe the i8042 controller for an attached mouse (save boot time);
 /// - `i8042.nomux` do not probe i8042 for a multiplexing controller (save boot time);
 /// - `i8042.dumbkbd` do not attempt to control kbd state via the i8042 (save boot time).
-pub const DEFAULT_KERNEL_CMDLINE: &str =
-    "reboot=k panic=1 pci=off nomodule 8250.nr_uarts=0 i8042.noaux i8042.nomux i8042.dumbkbd";
+/// - `swiotlb=noforce` disable software bounce buffers (SWIOTLB)
+pub const DEFAULT_KERNEL_CMDLINE: &str = "reboot=k panic=1 nomodule 8250.nr_uarts=0 i8042.noaux \
+                                          i8042.nomux i8042.dumbkbd swiotlb=noforce";
 
 /// Strongly typed data structure used to configure the boot source of the
 /// microvm.
@@ -129,8 +129,12 @@ pub(crate) mod tests {
         };
 
         let mut snapshot_data = vec![0u8; 1000];
-        Snapshot::serialize(&mut snapshot_data.as_mut_slice(), &boot_src_cfg).unwrap();
-        let restored_boot_cfg = Snapshot::deserialize(&mut snapshot_data.as_slice()).unwrap();
+        Snapshot::new(&boot_src_cfg)
+            .save(&mut snapshot_data.as_mut_slice())
+            .unwrap();
+        let restored_boot_cfg = Snapshot::load_without_crc_check(snapshot_data.as_slice())
+            .unwrap()
+            .data;
         assert_eq!(boot_src_cfg, restored_boot_cfg);
     }
 }

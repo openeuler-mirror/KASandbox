@@ -4,16 +4,16 @@
 //! Defines the structures needed for saving/restoring net devices.
 
 use std::io;
-use std::sync::atomic::AtomicU32;
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
 use super::device::{Net, RxBuffers};
 use super::{NET_NUM_QUEUES, NET_QUEUE_MAX_SIZE, RX_INDEX, TapError};
-use crate::devices::virtio::TYPE_NET;
-use crate::devices::virtio::device::DeviceState;
+use crate::devices::virtio::device::{ActiveState, DeviceState};
+use crate::devices::virtio::generated::virtio_ids::VIRTIO_ID_NET;
 use crate::devices::virtio::persist::{PersistError as VirtioStateError, VirtioDeviceState};
+use crate::devices::virtio::transport::VirtioInterrupt;
 use crate::mmds::data_store::Mmds;
 use crate::mmds::ns::MmdsNetworkStack;
 use crate::mmds::persist::MmdsNetworkStackState;
@@ -30,25 +30,14 @@ pub struct NetConfigSpaceState {
     guest_mac: Option<MacAddr>,
 }
 
-/// Information about the parsed RX buffers
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct RxBufferState {
     // Number of iovecs we have parsed from the guest
-    pub(crate) parsed_descriptor_chains_nr: u16,
+    parsed_descriptor_chains_nr: u16,
     // Number of used descriptors
-    pub(crate) used_descriptors: u16,
+    used_descriptors: u16,
     // Number of used bytes
-    pub(crate) used_bytes: u32,
-}
-
-impl RxBufferState {
-    fn from_rx_buffers(rx_buffer: &RxBuffers) -> Self {
-        RxBufferState {
-            parsed_descriptor_chains_nr: rx_buffer.parsed_descriptors.len().try_into().unwrap(),
-            used_descriptors: rx_buffer.used_descriptors,
-            used_bytes: rx_buffer.used_bytes,
-        }
-    }
+    used_bytes: u32,
 }
 
 /// Information about the network device that are saved
@@ -57,26 +46,13 @@ impl RxBufferState {
 pub struct NetState {
     pub id: String,
     pub tap_if_name: String,
-    rx_rate_limiter_state: RateLimiterState,
-    tx_rate_limiter_state: RateLimiterState,
+    pub rx_rate_limiter_state: RateLimiterState,
+    pub tx_rate_limiter_state: RateLimiterState,
     /// The associated MMDS network stack.
     pub mmds_ns: Option<MmdsNetworkStackState>,
-    config_space: NetConfigSpaceState,
-    virtio_state: VirtioDeviceState,
-    rx_buffers_state: RxBufferState,
-}
-
-impl NetState {
-    /// The generic virtio half of this state, used by in-place rollback.
-    pub(crate) fn virtio_state(&self) -> &VirtioDeviceState {
-        &self.virtio_state
-    }
-
-    /// The RX descriptor-cache counters, used by in-place rollback to rebuild
-    /// the live device's parsed-chain cache.
-    pub(crate) fn rx_buffers_state(&self) -> &RxBufferState {
-        &self.rx_buffers_state
-    }
+    pub config_space: NetConfigSpaceState,
+    pub virtio_state: VirtioDeviceState,
+    pub rx_buffers_state: RxBufferState,
 }
 
 /// Auxiliary structure for creating a device when resuming from a snapshot.
@@ -119,7 +95,7 @@ impl Persist<'_> for Net {
                 guest_mac: self.guest_mac,
             },
             virtio_state: VirtioDeviceState::from_device(self),
-            rx_buffers_state: RxBufferState::from_rx_buffers(&self.rx_buffer),
+            rx_buffers_state: RxBufferState::default(),
         }
     }
 
@@ -157,28 +133,15 @@ impl Persist<'_> for Net {
 
         net.queues = state.virtio_state.build_queues_checked(
             &constructor_args.mem,
-            TYPE_NET,
+            VIRTIO_ID_NET,
             NET_NUM_QUEUES,
             NET_QUEUE_MAX_SIZE,
         )?;
-        net.irq_trigger.irq_status = Arc::new(AtomicU32::new(state.virtio_state.interrupt_status));
         net.avail_features = state.virtio_state.avail_features;
         net.acked_features = state.virtio_state.acked_features;
 
         if state.virtio_state.activated {
-            let supported_flags: u32 = Net::build_tap_offload_features(net.acked_features);
-            net.tap
-                .set_offload(supported_flags)
-                .map_err(NetPersistError::TapSetOffload)?;
-
-            net.device_state = DeviceState::Activated(constructor_args.mem);
-
-            // Recreate `Net::rx_buffer`. We do it by re-parsing the RX queue. We're temporarily
-            // rolling back `next_avail` in the RX queue and call `parse_rx_descriptors`.
             net.queues[RX_INDEX].next_avail -= state.rx_buffers_state.parsed_descriptor_chains_nr;
-            net.parse_rx_descriptors();
-            net.rx_buffer.used_descriptors = state.rx_buffers_state.used_descriptors;
-            net.rx_buffer.used_bytes = state.rx_buffers_state.used_bytes;
         }
 
         Ok(net)
@@ -187,12 +150,11 @@ impl Persist<'_> for Net {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::Ordering;
 
     use super::*;
     use crate::devices::virtio::device::VirtioDevice;
     use crate::devices::virtio::net::test_utils::{default_net, default_net_no_mmds};
-    use crate::devices::virtio::test_utils::default_mem;
+    use crate::devices::virtio::test_utils::{default_interrupt, default_mem};
     use crate::snapshot::Snapshot;
 
     fn validate_save_and_restore(net: Net, mmds_ds: Option<Arc<Mutex<Mmds>>>) {
@@ -207,7 +169,9 @@ mod tests {
 
         // Create and save the net device.
         {
-            Snapshot::serialize(&mut mem.as_mut_slice(), &net.save()).unwrap();
+            Snapshot::new(net.save())
+                .save(&mut mem.as_mut_slice())
+                .unwrap();
 
             // Save some fields that we want to check later.
             id = net.id.clone();
@@ -227,17 +191,15 @@ mod tests {
                     mem: guest_mem,
                     mmds: mmds_ds,
                 },
-                &Snapshot::deserialize(&mut mem.as_slice()).unwrap(),
+                &Snapshot::load_without_crc_check(mem.as_slice())
+                    .unwrap()
+                    .data,
             ) {
                 Ok(restored_net) => {
                     // Test that virtio specific fields are the same.
-                    assert_eq!(restored_net.device_type(), TYPE_NET);
+                    assert_eq!(restored_net.device_type(), VIRTIO_ID_NET);
                     assert_eq!(restored_net.avail_features(), virtio_state.avail_features);
                     assert_eq!(restored_net.acked_features(), virtio_state.acked_features);
-                    assert_eq!(
-                        restored_net.interrupt_status().load(Ordering::Relaxed),
-                        virtio_state.interrupt_status
-                    );
                     assert_eq!(restored_net.is_activated(), virtio_state.activated);
 
                     // Test that net specific fields are the same.

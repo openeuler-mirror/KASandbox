@@ -5,15 +5,15 @@
 
 use std::fmt::Debug;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU32;
 
 use serde::{Deserialize, Serialize};
 
 use super::*;
-use crate::devices::virtio::device::DeviceState;
+use crate::devices::virtio::device::{ActiveState, DeviceState};
+use crate::devices::virtio::generated::virtio_ids::{self, VIRTIO_ID_VSOCK};
 use crate::devices::virtio::persist::VirtioDeviceState;
 use crate::devices::virtio::queue::FIRECRACKER_MAX_QUEUE_SIZE;
-use crate::devices::virtio::vsock::TYPE_VSOCK;
+use crate::devices::virtio::transport::VirtioInterrupt;
 use crate::snapshot::Persist;
 use crate::vstate::memory::GuestMemoryMmap;
 
@@ -29,9 +29,9 @@ pub struct VsockState {
 /// The Vsock frontend serializable state.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VsockFrontendState {
-    /// Context IDentifier.
+    /// Context Identifier.
     pub cid: u64,
-    virtio_state: VirtioDeviceState,
+    pub virtio_state: VirtioDeviceState,
 }
 
 /// An enum for the serializable backend state types.
@@ -112,7 +112,7 @@ where
             .virtio_state
             .build_queues_checked(
                 &constructor_args.mem,
-                TYPE_VSOCK,
+                VIRTIO_ID_VSOCK,
                 defs::VSOCK_NUM_QUEUES,
                 FIRECRACKER_MAX_QUEUE_SIZE,
             )
@@ -121,13 +121,7 @@ where
 
         vsock.acked_features = state.virtio_state.acked_features;
         vsock.avail_features = state.virtio_state.avail_features;
-        vsock.irq_trigger.irq_status =
-            Arc::new(AtomicU32::new(state.virtio_state.interrupt_status));
-        vsock.device_state = if state.virtio_state.activated {
-            DeviceState::Activated(constructor_args.mem)
-        } else {
-            DeviceState::Inactive
-        };
+        vsock.device_state = DeviceState::Inactive;
         Ok(vsock)
     }
 }
@@ -137,6 +131,7 @@ pub(crate) mod tests {
     use super::device::AVAIL_FEATURES;
     use super::*;
     use crate::devices::virtio::device::VirtioDevice;
+    use crate::devices::virtio::test_utils::default_interrupt;
     use crate::devices::virtio::vsock::defs::uapi;
     use crate::devices::virtio::vsock::test_utils::{TestBackend, TestContext};
     use crate::snapshot::Snapshot;
@@ -183,9 +178,11 @@ pub(crate) mod tests {
             frontend: ctx.device.save(),
         };
 
-        Snapshot::serialize(&mut mem.as_mut_slice(), &state).unwrap();
+        Snapshot::new(&state).save(&mut mem.as_mut_slice()).unwrap();
 
-        let restored_state: VsockState = Snapshot::deserialize(&mut mem.as_slice()).unwrap();
+        let restored_state: VsockState = Snapshot::load_without_crc_check(mem.as_slice())
+            .unwrap()
+            .data;
         let mut restored_device = Vsock::restore(
             VsockConstructorArgs {
                 mem: ctx.mem.clone(),
@@ -200,7 +197,7 @@ pub(crate) mod tests {
         )
         .unwrap();
 
-        assert_eq!(restored_device.device_type(), uapi::VIRTIO_ID_VSOCK);
+        assert_eq!(restored_device.device_type(), VIRTIO_ID_VSOCK);
         assert_eq!(restored_device.avail_features_by_page(0), device_pages[0]);
         assert_eq!(restored_device.avail_features_by_page(1), device_pages[1]);
         assert_eq!(restored_device.avail_features_by_page(2), 0);

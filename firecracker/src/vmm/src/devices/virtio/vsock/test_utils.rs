@@ -5,6 +5,7 @@
 #![doc(hidden)]
 
 use std::os::unix::io::{AsRawFd, RawFd};
+use std::sync::Arc;
 
 use vmm_sys_util::epoll::EventSet;
 use vmm_sys_util::eventfd::EventFd;
@@ -12,7 +13,8 @@ use vmm_sys_util::eventfd::EventFd;
 use super::packet::{VsockPacketRx, VsockPacketTx};
 use crate::devices::virtio::device::VirtioDevice;
 use crate::devices::virtio::queue::{VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE};
-use crate::devices::virtio::test_utils::VirtQueue as GuestQ;
+use crate::devices::virtio::test_utils::{VirtQueue as GuestQ, default_interrupt};
+use crate::devices::virtio::transport::VirtioInterrupt;
 use crate::devices::virtio::vsock::device::{RXQ_INDEX, TXQ_INDEX};
 use crate::devices::virtio::vsock::packet::VSOCK_PKT_HDR_SIZE;
 use crate::devices::virtio::vsock::{
@@ -117,6 +119,7 @@ impl VsockBackend for TestBackend {}
 pub struct TestContext {
     pub cid: u64,
     pub mem: GuestMemoryMmap,
+    pub interrupt: Arc<dyn VirtioInterrupt>,
     pub mem_size: usize,
     pub device: Vsock<TestBackend>,
 }
@@ -126,15 +129,21 @@ impl TestContext {
         const CID: u64 = 52;
         const MEM_SIZE: usize = 1024 * 1024 * 128;
         let mem = single_region_mem(MEM_SIZE);
+        let mut device = Vsock::new(CID, TestBackend::new()).unwrap();
+        for q in device.queues_mut() {
+            q.ready = true;
+            q.size = q.max_size;
+        }
         Self {
             cid: CID,
             mem,
+            interrupt: default_interrupt(),
             mem_size: MEM_SIZE,
-            device: Vsock::new(CID, TestBackend::new()).unwrap(),
+            device,
         }
     }
 
-    pub fn create_event_handler_context(&self) -> EventHandlerContext {
+    pub fn create_event_handler_context(&self) -> EventHandlerContext<'_> {
         const QSIZE: u16 = 256;
 
         let guest_rxvq = GuestQ::new(GuestAddress(0x0010_0000), &self.mem, QSIZE);
@@ -191,9 +200,9 @@ pub struct EventHandlerContext<'a> {
 }
 
 impl EventHandlerContext<'_> {
-    pub fn mock_activate(&mut self, mem: GuestMemoryMmap) {
+    pub fn mock_activate(&mut self, mem: GuestMemoryMmap, interrupt: Arc<dyn VirtioInterrupt>) {
         // Artificially activate the device.
-        self.device.activate(mem).unwrap();
+        self.device.activate(mem, interrupt).unwrap();
     }
 
     pub fn signal_txq_event(&mut self) {

@@ -8,15 +8,19 @@
 use std::collections::VecDeque;
 use std::mem::{self};
 use std::net::Ipv4Addr;
+use std::num::Wrapping;
+use std::ops::Deref;
 use std::sync::{Arc, Mutex};
 
 use libc::{EAGAIN, iovec};
-use log::error;
+use log::{error, info};
 use vmm_sys_util::eventfd::EventFd;
 
 use super::NET_QUEUE_MAX_SIZE;
-use crate::devices::virtio::device::{DeviceState, IrqTrigger, IrqType, VirtioDevice};
+use crate::devices::virtio::ActivateError;
+use crate::devices::virtio::device::{ActiveState, DeviceState, VirtioDevice};
 use crate::devices::virtio::generated::virtio_config::VIRTIO_F_VERSION_1;
+use crate::devices::virtio::generated::virtio_ids::VIRTIO_ID_NET;
 use crate::devices::virtio::generated::virtio_net::{
     VIRTIO_NET_F_CSUM, VIRTIO_NET_F_GUEST_CSUM, VIRTIO_NET_F_GUEST_TSO4, VIRTIO_NET_F_GUEST_TSO6,
     VIRTIO_NET_F_GUEST_UFO, VIRTIO_NET_F_HOST_TSO4, VIRTIO_NET_F_HOST_TSO6, VIRTIO_NET_F_HOST_UFO,
@@ -31,11 +35,12 @@ use crate::devices::virtio::net::tap::Tap;
 use crate::devices::virtio::net::{
     MAX_BUFFER_SIZE, NET_QUEUE_SIZES, NetError, NetQueue, RX_INDEX, TX_INDEX, generated,
 };
-use crate::devices::virtio::queue::{DescriptorChain, Queue};
-use crate::devices::virtio::{ActivateError, TYPE_NET};
+use crate::devices::virtio::queue::{DescriptorChain, InvalidAvailIdx, Queue};
+use crate::devices::virtio::transport::{VirtioInterrupt, VirtioInterruptType};
 use crate::devices::{DeviceError, report_net_event_fail};
 use crate::dumbo::pdu::arp::ETH_IPV4_FRAME_LEN;
 use crate::dumbo::pdu::ethernet::{EthernetFrame, PAYLOAD_OFFSET};
+use crate::impl_device_type;
 use crate::logger::{IncMetric, METRICS};
 use crate::mmds::data_store::Mmds;
 use crate::mmds::ns::MmdsNetworkStack;
@@ -249,8 +254,6 @@ pub struct Net {
 
     tx_frame_headers: [u8; frame_hdr_len()],
 
-    pub(crate) irq_trigger: IrqTrigger,
-
     pub(crate) config_space: ConfigSpace,
     pub(crate) guest_mac: Option<MacAddr>,
 
@@ -313,7 +316,6 @@ impl Net {
             tx_rate_limiter,
             rx_frame_buf: [0u8; MAX_BUFFER_SIZE],
             tx_frame_headers: [0u8; frame_hdr_len()],
-            irq_trigger: IrqTrigger::new().map_err(NetError::EventFd)?,
             config_space,
             guest_mac,
             device_state: DeviceState::Inactive,
@@ -392,15 +394,15 @@ impl Net {
     /// https://docs.oasis-open.org/virtio/virtio/v1.1/csprd01/virtio-v1.1-csprd01.html#x1-320005
     /// 2.6.7.1 Driver Requirements: Used Buffer Notification Suppression
     fn try_signal_queue(&mut self, queue_type: NetQueue) -> Result<(), DeviceError> {
-        let queue = match queue_type {
-            NetQueue::Rx => &mut self.queues[RX_INDEX],
-            NetQueue::Tx => &mut self.queues[TX_INDEX],
+        let qidx = match queue_type {
+            NetQueue::Rx => RX_INDEX,
+            NetQueue::Tx => TX_INDEX,
         };
-        queue.advance_used_ring_idx();
+        self.queues[qidx].advance_used_ring_idx();
 
-        if queue.prepare_kick() {
-            self.irq_trigger
-                .trigger_irq(IrqType::Vring)
+        if self.queues[qidx].prepare_kick() {
+            self.interrupt_trigger()
+                .trigger(VirtioInterruptType::Queue(qidx.try_into().unwrap()))
                 .map_err(|err| {
                     self.metrics.event_fails.inc();
                     DeviceError::FailedSignalingIrq(err)
@@ -462,39 +464,11 @@ impl Net {
     }
 
     /// Parse available RX `DescriptorChains` from the queue
-    /// Rebuilds the parsed-RX-descriptor cache from a snapshot's counters.
-    ///
-    /// Mirrors what a snapshot-built device does on a process-replacing
-    /// restore: drop the chains parsed on the timeline being discarded, rewind
-    /// next_avail past the ones the snapshot had parsed, and re-parse them out
-    /// of the avail ring, which the caller has already reverted.
-    pub(crate) fn rollback_rx_buffers(
-        &mut self,
-        parsed_descriptor_chains_nr: u16,
-        used_descriptors: u16,
-        used_bytes: u32,
-    ) {
-        // Cleared in place rather than rebuilt: a fresh RxBuffers would mmap a
-        // new IovDeque, and the vmm thread's seccomp filter has no
-        // memfd_create rule — that syscall is only ever made before the
-        // filters are installed.
-        self.rx_buffer.iovec.clear();
-        self.rx_buffer.parsed_descriptors.clear();
-        self.rx_buffer.used_descriptors = 0;
-        self.rx_buffer.used_bytes = 0;
-        self.rx_buffer.min_buffer_size = 0;
-
-        self.queues[RX_INDEX].next_avail -= parsed_descriptor_chains_nr;
-        self.parse_rx_descriptors();
-        self.rx_buffer.used_descriptors = used_descriptors;
-        self.rx_buffer.used_bytes = used_bytes;
-    }
-
-    pub fn parse_rx_descriptors(&mut self) {
+    pub fn parse_rx_descriptors(&mut self) -> Result<(), InvalidAvailIdx> {
         // This is safe since we checked in the event handler that the device is activated.
-        let mem = self.device_state.mem().unwrap();
+        let mem = &self.device_state.active_state().unwrap().mem;
         let queue = &mut self.queues[RX_INDEX];
-        while let Some(head) = queue.pop_or_enable_notification() {
+        while let Some(head) = queue.pop_or_enable_notification()? {
             let index = head.index;
             // SAFETY: we are only using this `DescriptorChain` here.
             if let Err(err) = unsafe { self.rx_buffer.add_buffer(mem, head) } {
@@ -520,6 +494,8 @@ impl Net {
                 self.rx_buffer.used_descriptors += 1;
             }
         }
+
+        Ok(())
     }
 
     // Tries to detour the frame to MMDS and if MMDS doesn't accept it, sends it on the host TAP.
@@ -549,23 +525,23 @@ impl Net {
             net_metrics.tx_malformed_frames.inc();
         })?;
 
-        if let Some(ns) = mmds_ns {
-            if ns.is_mmds_frame(headers) {
-                let mut frame = vec![0u8; frame_iovec.len() as usize - vnet_hdr_len()];
-                // Ok to unwrap here, because we are passing a buffer that has the exact size
-                // of the `IoVecBuffer` minus the VNET headers.
-                frame_iovec
-                    .read_exact_volatile_at(&mut frame, vnet_hdr_len())
-                    .unwrap();
-                let _ = ns.detour_frame(&frame);
-                METRICS.mmds.rx_accepted.inc();
+        if let Some(ns) = mmds_ns
+            && ns.is_mmds_frame(headers)
+        {
+            let mut frame = vec![0u8; frame_iovec.len() as usize - vnet_hdr_len()];
+            // Ok to unwrap here, because we are passing a buffer that has the exact size
+            // of the `IoVecBuffer` minus the VNET headers.
+            frame_iovec
+                .read_exact_volatile_at(&mut frame, vnet_hdr_len())
+                .unwrap();
+            let _ = ns.detour_frame(&frame);
+            METRICS.mmds.rx_accepted.inc();
 
-                // MMDS frames are not accounted by the rate limiter.
-                Self::rate_limiter_replenish_op(rate_limiter, u64::from(frame_iovec.len()));
+            // MMDS frames are not accounted by the rate limiter.
+            Self::rate_limiter_replenish_op(rate_limiter, u64::from(frame_iovec.len()));
 
-                // MMDS consumed the frame.
-                return Ok(true);
-            }
+            // MMDS consumed the frame.
+            return Ok(true);
         }
 
         // This frame goes to the TAP.
@@ -603,7 +579,7 @@ impl Net {
         // * MAX_BUFFER_SIZE is constant and fits into u32
         #[allow(clippy::cast_possible_truncation)]
         if self.rx_buffer.capacity() < MAX_BUFFER_SIZE as u32 {
-            self.parse_rx_descriptors();
+            self.parse_rx_descriptors()?;
 
             // If after parsing the RX queue we still don't have enough capacity, stop processing RX
             // frames.
@@ -612,31 +588,30 @@ impl Net {
             }
         }
 
-        if let Some(ns) = self.mmds_ns.as_mut() {
-            if let Some(len) =
+        if let Some(ns) = self.mmds_ns.as_mut()
+            && let Some(len) =
                 ns.write_next_frame(frame_bytes_from_buf_mut(&mut self.rx_frame_buf)?)
-            {
-                let len = len.get();
-                METRICS.mmds.tx_frames.inc();
-                METRICS.mmds.tx_bytes.add(len as u64);
-                init_vnet_hdr(&mut self.rx_frame_buf);
-                self.rx_buffer
-                    .iovec
-                    .write_all_volatile_at(&self.rx_frame_buf[..vnet_hdr_len() + len], 0)?;
-                // SAFETY:
-                // * len will never be bigger that u32::MAX because mmds is bound
-                // by the size of `self.rx_frame_buf` which is MAX_BUFFER_SIZE size.
-                let len: u32 = (vnet_hdr_len() + len).try_into().unwrap();
+        {
+            let len = len.get();
+            METRICS.mmds.tx_frames.inc();
+            METRICS.mmds.tx_bytes.add(len as u64);
+            init_vnet_hdr(&mut self.rx_frame_buf);
+            self.rx_buffer
+                .iovec
+                .write_all_volatile_at(&self.rx_frame_buf[..vnet_hdr_len() + len], 0)?;
+            // SAFETY:
+            // * len will never be bigger that u32::MAX because mmds is bound
+            // by the size of `self.rx_frame_buf` which is MAX_BUFFER_SIZE size.
+            let len: u32 = (vnet_hdr_len() + len).try_into().unwrap();
 
-                // SAFETY:
-                // * We checked that `rx_buffer` includes at least one `DescriptorChain`
-                // * `rx_frame_buf` has size of `MAX_BUFFER_SIZE` and all `DescriptorChain` objects
-                //   are at least that big.
-                unsafe {
-                    self.rx_buffer.mark_used(len, &mut self.queues[RX_INDEX]);
-                }
-                return Ok(Some(len));
+            // SAFETY:
+            // * We checked that `rx_buffer` includes at least one `DescriptorChain`
+            // * `rx_frame_buf` has size of `MAX_BUFFER_SIZE` and all `DescriptorChain` objects are
+            //   at least that big.
+            unsafe {
+                self.rx_buffer.mark_used(len, &mut self.queues[RX_INDEX]);
             }
+            return Ok(Some(len));
         }
 
         // SAFETY:
@@ -685,6 +660,9 @@ impl Net {
                     };
                     break;
                 }
+                Err(NetError::InvalidAvailIdx(err)) => {
+                    return Err(DeviceError::InvalidAvailIdx(err));
+                }
                 Err(err) => {
                     error!("Spurious error in network RX: {:?}", err);
                 }
@@ -709,7 +687,7 @@ impl Net {
 
     fn process_tx(&mut self) -> Result<(), DeviceError> {
         // This is safe since we checked in the event handler that the device is activated.
-        let mem = self.device_state.mem().unwrap();
+        let mem = &self.device_state.active_state().unwrap().mem;
 
         // The MMDS network stack works like a state machine, based on synchronous calls, and
         // without being added to any event loop. If any frame is accepted by the MMDS, we also
@@ -719,7 +697,7 @@ impl Net {
         let mut used_any = false;
         let tx_queue = &mut self.queues[TX_INDEX];
 
-        while let Some(head) = tx_queue.pop_or_enable_notification() {
+        while let Some(head) = tx_queue.pop_or_enable_notification()? {
             self.metrics
                 .tx_remaining_reqs_count
                 .add(tx_queue.len().into());
@@ -730,9 +708,7 @@ impl Net {
             // are live at the same time, meaning this has exclusive ownership over the memory
             if unsafe { self.tx_buffer.load_descriptor_chain(mem, head).is_err() } {
                 self.metrics.tx_fails.inc();
-                tx_queue
-                    .add_used(head_index, 0)
-                    .map_err(DeviceError::QueueError)?;
+                tx_queue.add_used(head_index, 0)?;
                 continue;
             };
 
@@ -740,9 +716,7 @@ impl Net {
             if self.tx_buffer.len() as usize > MAX_BUFFER_SIZE {
                 error!("net: received too big frame from driver");
                 self.metrics.tx_malformed_frames.inc();
-                tx_queue
-                    .add_used(head_index, 0)
-                    .map_err(DeviceError::QueueError)?;
+                tx_queue.add_used(head_index, 0)?;
                 continue;
             }
 
@@ -770,9 +744,7 @@ impl Net {
                 process_rx_for_mmds = true;
             }
 
-            tx_queue
-                .add_used(head_index, 0)
-                .map_err(DeviceError::QueueError)?;
+            tx_queue.add_used(head_index, 0)?;
             used_any = true;
         }
 
@@ -875,7 +847,7 @@ impl Net {
             self.metrics.event_fails.inc();
             return;
         } else {
-            self.parse_rx_descriptors();
+            self.parse_rx_descriptors().unwrap();
         }
 
         if self.rx_rate_limiter.is_blocked() {
@@ -956,13 +928,21 @@ impl Net {
     }
 
     /// Process device virtio queue(s).
-    pub fn process_virtio_queues(&mut self) {
-        let _ = self.resume_rx();
-        let _ = self.process_tx();
+    pub fn process_virtio_queues(&mut self) -> Result<(), InvalidAvailIdx> {
+        if let Err(DeviceError::InvalidAvailIdx(err)) = self.resume_rx() {
+            return Err(err);
+        }
+        if let Err(DeviceError::InvalidAvailIdx(err)) = self.process_tx() {
+            return Err(err);
+        }
+
+        Ok(())
     }
 }
 
 impl VirtioDevice for Net {
+    impl_device_type!(VIRTIO_ID_NET);
+
     fn avail_features(&self) -> u64 {
         self.avail_features
     }
@@ -973,10 +953,6 @@ impl VirtioDevice for Net {
 
     fn set_acked_features(&mut self, acked_features: u64) {
         self.acked_features = acked_features;
-    }
-
-    fn device_type(&self) -> u32 {
-        TYPE_NET
     }
 
     fn queues(&self) -> &[Queue] {
@@ -991,9 +967,14 @@ impl VirtioDevice for Net {
         &self.queue_evts
     }
 
-    fn interrupt_trigger(&self) -> &IrqTrigger {
-        &self.irq_trigger
+    fn interrupt_trigger(&self) -> &dyn VirtioInterrupt {
+        self.device_state
+            .active_state()
+            .expect("Device is not implemented")
+            .interrupt
+            .deref()
     }
+
     fn read_config(&self, offset: u64, data: &mut [u8]) {
         if let Some(config_space_bytes) = self.config_space.as_slice().get(u64_to_usize(offset)..) {
             let len = config_space_bytes.len().min(data.len());
@@ -1022,7 +1003,11 @@ impl VirtioDevice for Net {
         self.metrics.mac_address_updates.inc();
     }
 
-    fn activate(&mut self, mem: GuestMemoryMmap) -> Result<(), ActivateError> {
+    fn activate(
+        &mut self,
+        mem: GuestMemoryMmap,
+        interrupt: Arc<dyn VirtioInterrupt>,
+    ) -> Result<(), ActivateError> {
         for q in self.queues.iter_mut() {
             q.initialize(&mem)
                 .map_err(ActivateError::QueueMemoryError)?;
@@ -1046,12 +1031,43 @@ impl VirtioDevice for Net {
             self.metrics.activate_fails.inc();
             return Err(ActivateError::EventFd);
         }
-        self.device_state = DeviceState::Activated(mem);
+        self.device_state = DeviceState::Activated(ActiveState { mem, interrupt });
         Ok(())
     }
 
     fn is_activated(&self) -> bool {
         self.device_state.is_activated()
+    }
+
+    fn kick(&mut self) {
+        // If device is activated, kick the net queue(s) to make up for any
+        // pending or in-flight epoll events we may have not captured in snapshot.
+        // No need to kick Ratelimiters because they are restored 'unblocked' so
+        // any inflight `timer_fd` events can be safely discarded.
+        if self.is_activated() {
+            info!("kick net {}.", self.id());
+            self.process_virtio_queues();
+        }
+    }
+
+    /// Prepare saving state
+    fn prepare_save(&mut self) {
+        // We shouldn't be messing with the queue if the device is not activated.
+        // Anyways, if it isn't there's nothing to prepare; we haven't parsed any
+        // descriptors yet from it and we can't have a deferred frame.
+        if !self.is_activated() {
+            return;
+        }
+
+        // Give potential deferred RX frame to guest
+        self.rx_buffer.finish_frame(&mut self.queues[RX_INDEX]);
+        // Reset the parsed available descriptors, so we will re-parse them
+        self.queues[RX_INDEX].next_avail -=
+            Wrapping(u16::try_from(self.rx_buffer.parsed_descriptors.len()).unwrap());
+        self.rx_buffer.parsed_descriptors.clear();
+        self.rx_buffer.iovec.clear();
+        self.rx_buffer.used_bytes = 0;
+        self.rx_buffer.used_descriptors = 0;
     }
 }
 
@@ -1137,42 +1153,7 @@ pub mod tests {
     fn test_virtio_device_type() {
         let mut net = default_net();
         set_mac(&mut net, MacAddr::from_str("11:22:33:44:55:66").unwrap());
-        assert_eq!(net.device_type(), TYPE_NET);
-    }
-
-    #[test]
-    fn test_virtio_device_features() {
-        let mut net = default_net();
-        set_mac(&mut net, MacAddr::from_str("11:22:33:44:55:66").unwrap());
-
-        // Test `features()` and `ack_features()`.
-        let features = (1 << VIRTIO_NET_F_GUEST_CSUM)
-            | (1 << VIRTIO_NET_F_CSUM)
-            | (1 << VIRTIO_NET_F_GUEST_TSO4)
-            | (1 << VIRTIO_NET_F_GUEST_TSO6)
-            | (1 << VIRTIO_NET_F_MAC)
-            | (1 << VIRTIO_NET_F_GUEST_UFO)
-            | (1 << VIRTIO_NET_F_HOST_TSO4)
-            | (1 << VIRTIO_NET_F_HOST_TSO6)
-            | (1 << VIRTIO_NET_F_HOST_UFO)
-            | (1 << VIRTIO_F_VERSION_1)
-            | (1 << VIRTIO_NET_F_MRG_RXBUF)
-            | (1 << VIRTIO_RING_F_EVENT_IDX);
-
-        assert_eq!(
-            net.avail_features_by_page(0),
-            (features & 0xFFFFFFFF) as u32,
-        );
-        assert_eq!(net.avail_features_by_page(1), (features >> 32) as u32);
-        for i in 2..10 {
-            assert_eq!(net.avail_features_by_page(i), 0u32);
-        }
-
-        for i in 0..10 {
-            net.ack_features_by_page(i, u32::MAX);
-        }
-
-        assert_eq!(net.acked_features, features);
+        assert_eq!(net.device_type(), VIRTIO_ID_NET);
     }
 
     #[test]
@@ -1424,7 +1405,12 @@ pub mod tests {
 
         // Check that the used queue has advanced.
         assert_eq!(th.rxq.used.idx.get(), 4);
-        assert!(&th.net().irq_trigger.has_pending_irq(IrqType::Vring));
+        assert!(
+            th.net()
+                .interrupt_trigger()
+                .has_pending_interrupt(VirtioInterruptType::Queue(RX_INDEX as u16))
+        );
+
         // Check that the invalid descriptor chains have been discarded
         th.rxq.check_used_elem(0, 0, 0);
         th.rxq.check_used_elem(1, 3, 0);
@@ -1481,7 +1467,11 @@ pub mod tests {
         assert!(th.net().rx_buffer.used_descriptors == 0);
         // Check that the used queue has advanced.
         assert_eq!(th.rxq.used.idx.get(), 1);
-        assert!(&th.net().irq_trigger.has_pending_irq(IrqType::Vring));
+        assert!(
+            th.net()
+                .interrupt_trigger()
+                .has_pending_interrupt(VirtioInterruptType::Queue(RX_INDEX as u16))
+        );
         // Check that the frame has been written successfully to the Rx descriptor chain.
         header_set_num_buffers(frame.as_mut_slice(), 1);
         th.rxq
@@ -1544,7 +1534,11 @@ pub mod tests {
         assert!(th.net().rx_buffer.used_bytes == 0);
         // Check that the used queue has advanced.
         assert_eq!(th.rxq.used.idx.get(), 2);
-        assert!(&th.net().irq_trigger.has_pending_irq(IrqType::Vring));
+        assert!(
+            th.net()
+                .interrupt_trigger()
+                .has_pending_interrupt(VirtioInterruptType::Queue(RX_INDEX as u16))
+        );
         // Check that the 1st frame was written successfully to the 1st Rx descriptor chain.
         header_set_num_buffers(frame_1.as_mut_slice(), 1);
         th.rxq
@@ -1602,7 +1596,11 @@ pub mod tests {
         assert!(th.net().rx_buffer.used_bytes == 0);
         // Check that the used queue has advanced.
         assert_eq!(th.rxq.used.idx.get(), 2);
-        assert!(&th.net().irq_trigger.has_pending_irq(IrqType::Vring));
+        assert!(
+            th.net()
+                .interrupt_trigger()
+                .has_pending_interrupt(VirtioInterruptType::Queue(RX_INDEX as u16))
+        );
         // 2 chains should be used for the packet.
         header_set_num_buffers(frame.as_mut_slice(), 2);
 
@@ -1667,7 +1665,11 @@ pub mod tests {
 
         // Check that the used queue advanced.
         assert_eq!(th.txq.used.idx.get(), 1);
-        assert!(&th.net().irq_trigger.has_pending_irq(IrqType::Vring));
+        assert!(
+            th.net()
+                .interrupt_trigger()
+                .has_pending_interrupt(VirtioInterruptType::Queue(TX_INDEX as u16))
+        );
         th.txq.check_used_elem(0, 0, 0);
         // Check that the frame was skipped.
         assert!(!tap_traffic_simulator.pop_rx_packet(&mut []));
@@ -1690,7 +1692,11 @@ pub mod tests {
 
         // Check that the used queue advanced.
         assert_eq!(th.txq.used.idx.get(), 1);
-        assert!(&th.net().irq_trigger.has_pending_irq(IrqType::Vring));
+        assert!(
+            th.net()
+                .interrupt_trigger()
+                .has_pending_interrupt(VirtioInterruptType::Queue(TX_INDEX as u16))
+        );
         th.txq.check_used_elem(0, 0, 0);
         // Check that the frame was skipped.
         assert!(!tap_traffic_simulator.pop_rx_packet(&mut []));
@@ -1717,7 +1723,11 @@ pub mod tests {
 
         // Check that the used queue advanced.
         assert_eq!(th.txq.used.idx.get(), 1);
-        assert!(&th.net().irq_trigger.has_pending_irq(IrqType::Vring));
+        assert!(
+            th.net()
+                .interrupt_trigger()
+                .has_pending_interrupt(VirtioInterruptType::Queue(TX_INDEX as u16))
+        );
         th.txq.check_used_elem(0, 0, 0);
         // Check that the frame was skipped.
         assert!(!tap_traffic_simulator.pop_rx_packet(&mut []));
@@ -1740,7 +1750,11 @@ pub mod tests {
 
         // Check that the used queue advanced.
         assert_eq!(th.txq.used.idx.get(), 1);
-        assert!(&th.net().irq_trigger.has_pending_irq(IrqType::Vring));
+        assert!(
+            th.net()
+                .interrupt_trigger()
+                .has_pending_interrupt(VirtioInterruptType::Queue(TX_INDEX as u16))
+        );
         th.txq.check_used_elem(0, 0, 0);
         // Check that the frame was skipped.
         assert!(!tap_traffic_simulator.pop_rx_packet(&mut []));
@@ -1779,7 +1793,11 @@ pub mod tests {
 
         // Check that the used queue advanced.
         assert_eq!(th.txq.used.idx.get(), 4);
-        assert!(&th.net().irq_trigger.has_pending_irq(IrqType::Vring));
+        assert!(
+            th.net()
+                .interrupt_trigger()
+                .has_pending_interrupt(VirtioInterruptType::Queue(TX_INDEX as u16))
+        );
         th.txq.check_used_elem(3, 4, 0);
         // Check that the valid frame was sent to the tap.
         let mut buf = vec![0; 1000];
@@ -1810,7 +1828,11 @@ pub mod tests {
 
         // Check that the used queue advanced.
         assert_eq!(th.txq.used.idx.get(), 1);
-        assert!(&th.net().irq_trigger.has_pending_irq(IrqType::Vring));
+        assert!(
+            th.net()
+                .interrupt_trigger()
+                .has_pending_interrupt(VirtioInterruptType::Queue(TX_INDEX as u16))
+        );
         th.txq.check_used_elem(0, 3, 0);
         // Check that the frame was sent to the tap.
         let mut buf = vec![0; 1000];
@@ -1839,7 +1861,11 @@ pub mod tests {
 
         // Check that the used queue advanced.
         assert_eq!(th.txq.used.idx.get(), 1);
-        assert!(&th.net().irq_trigger.has_pending_irq(IrqType::Vring));
+        assert!(
+            th.net()
+                .interrupt_trigger()
+                .has_pending_interrupt(VirtioInterruptType::Queue(TX_INDEX as u16))
+        );
         th.txq.check_used_elem(0, 0, 0);
 
         // dropping th would double close the tap fd, so leak it
@@ -1870,7 +1896,11 @@ pub mod tests {
 
         // Check that the used queue advanced.
         assert_eq!(th.txq.used.idx.get(), 2);
-        assert!(&th.net().irq_trigger.has_pending_irq(IrqType::Vring));
+        assert!(
+            th.net()
+                .interrupt_trigger()
+                .has_pending_interrupt(VirtioInterruptType::Queue(TX_INDEX as u16))
+        );
         th.txq.check_used_elem(0, 0, 0);
         th.txq.check_used_elem(1, 3, 0);
         // Check that the first frame was sent to the tap.
@@ -2222,7 +2252,11 @@ pub mod tests {
                 assert_eq!(th.net().metrics.rx_rate_limiter_throttled.count(), 1);
                 assert!(th.net().rx_buffer.used_descriptors != 0);
                 // assert that no operation actually completed (limiter blocked it)
-                assert!(&th.net().irq_trigger.has_pending_irq(IrqType::Vring));
+                assert!(
+                    th.net()
+                        .interrupt_trigger()
+                        .has_pending_interrupt(VirtioInterruptType::Queue(RX_INDEX as u16))
+                );
                 // make sure the data is still queued for processing
                 assert_eq!(th.rxq.used.idx.get(), 0);
             }
@@ -2250,7 +2284,11 @@ pub mod tests {
                 // validate the rate_limiter is no longer blocked
                 assert!(!th.net().rx_rate_limiter.is_blocked());
                 // make sure the virtio queue operation completed this time
-                assert!(&th.net().irq_trigger.has_pending_irq(IrqType::Vring));
+                assert!(
+                    th.net()
+                        .interrupt_trigger()
+                        .has_pending_interrupt(VirtioInterruptType::Queue(RX_INDEX as u16))
+                );
                 // make sure the data queue advanced
                 assert_eq!(th.rxq.used.idx.get(), 1);
                 th.rxq
@@ -2347,14 +2385,22 @@ pub mod tests {
                 assert!(th.net().metrics.rx_rate_limiter_throttled.count() >= 1);
                 assert!(th.net().rx_buffer.used_descriptors != 0);
                 // assert that no operation actually completed (limiter blocked it)
-                assert!(&th.net().irq_trigger.has_pending_irq(IrqType::Vring));
+                assert!(
+                    th.net()
+                        .interrupt_trigger()
+                        .has_pending_interrupt(VirtioInterruptType::Queue(RX_INDEX as u16))
+                );
                 // make sure the data is still queued for processing
                 assert_eq!(th.rxq.used.idx.get(), 0);
 
                 // trigger the RX handler again, this time it should do the limiter fast path exit
                 th.simulate_event(NetEvent::Tap);
                 // assert that no operation actually completed, that the limiter blocked it
-                assert!(!&th.net().irq_trigger.has_pending_irq(IrqType::Vring));
+                assert!(
+                    !th.net()
+                        .interrupt_trigger()
+                        .has_pending_interrupt(VirtioInterruptType::Queue(RX_INDEX as u16))
+                );
                 // make sure the data is still queued for processing
                 assert_eq!(th.rxq.used.idx.get(), 0);
             }
@@ -2367,7 +2413,11 @@ pub mod tests {
             {
                 th.simulate_event(NetEvent::RxRateLimiter);
                 // make sure the virtio queue operation completed this time
-                assert!(&th.net().irq_trigger.has_pending_irq(IrqType::Vring));
+                assert!(
+                    th.net()
+                        .interrupt_trigger()
+                        .has_pending_interrupt(VirtioInterruptType::Queue(RX_INDEX as u16))
+                );
                 // make sure the data queue advanced
                 assert_eq!(th.rxq.used.idx.get(), 1);
                 th.rxq
@@ -2437,7 +2487,14 @@ pub mod tests {
         assert_eq!(net.queue_events().len(), NET_QUEUE_SIZES.len());
 
         // Test interrupts.
-        assert!(!&net.irq_trigger.has_pending_irq(IrqType::Vring));
+        assert!(
+            !net.interrupt_trigger()
+                .has_pending_interrupt(VirtioInterruptType::Queue(RX_INDEX as u16))
+        );
+        assert!(
+            !net.interrupt_trigger()
+                .has_pending_interrupt(VirtioInterruptType::Queue(TX_INDEX as u16))
+        );
     }
 
     #[test]

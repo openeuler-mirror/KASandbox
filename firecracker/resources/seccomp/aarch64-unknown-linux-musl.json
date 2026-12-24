@@ -26,11 +26,10 @@
                 "syscall": "read"
             },
             {
-                "syscall": "pread64",
-                "comment": "GET /memory/dirty reads /proc/self/pagemap positionally to tell dirty pages from clean ones; without it the endpoint trips seccomp and the VM is shut down with BadSyscall"
+                "syscall": "write"
             },
             {
-                "syscall": "write"
+                "syscall": "mincore"
             },
             {
                 "syscall": "writev",
@@ -42,6 +41,10 @@
             },
             {
                 "syscall": "fsync"
+            },
+            {
+                "syscall": "fallocate",
+                "comment": "Used by the block device for VIRTIO_BLK_F_DISCARD (FALLOC_FL_PUNCH_HOLE)"
             },
             {
                 "syscall": "close"
@@ -217,8 +220,17 @@
                 "comment": "Used by the VirtIO balloon device and by musl for some customer workloads. It is also used by aws-lc during random number generation. They setup a memory page that mark with MADV_WIPEONFORK to be able to detect forks. They also call it with -1 to see if madvise is supported in certain platforms."
             },
             {
-                "syscall": "mincore",
-                "comment": "Used by get_memory_dirty_bitmap to check if memory pages are resident"
+                "syscall": "msync",
+                "comment": "Used by the VirtIO pmem device to sync the file content with the backing file.",
+                "args": [
+                    {
+                        "index": 2,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 4,
+                        "comment": "libc::MS_SYNC"
+                    }
+                ]
             },
             {
                 "syscall": "mmap",
@@ -438,6 +450,18 @@
                 ]
             },
             {
+                "syscall": "ioctl",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 1075883590,
+                        "comment": "KVM_SET_USER_MEMORY_REGION, used to (un)plug memory for the virtio-mem device"
+                    }
+                ]
+            },
+            {
                 "syscall": "sched_yield",
                 "comment": "Used by the rust standard library in std::sync::mpmc. Firecracker uses mpsc channels from this module for inter-thread communication"
             },
@@ -452,6 +476,14 @@
             {
                 "syscall": "restart_syscall",
                 "comment": "automatically issued by the kernel when specific timing-related syscalls (e.g. nanosleep) get interrupted by SIGSTOP"
+            },
+            {
+                "syscall": "mprotect",
+                "comment": "Used by memory hotplug to protect access to underlying host memory"
+            },
+            {
+                "syscall": "pread64",
+                "comment": "Used when reading pagemap to get dirty memory"
             }
         ]
     },
@@ -1028,53 +1060,44 @@
             },
             {
                 "syscall": "ioctl",
-                "comment": "In-place snapshot rollback writes registers back on the running vcpu fd",
                 "args": [
                     {
                         "index": 1,
                         "type": "dword",
                         "op": "eq",
-                        "val": 1074835116,
-                        "comment": "KVM_SET_ONE_REG"
+                        "val": 44547,
+                        "comment": "KVM_CHECK_EXTENSION"
+                    },
+                    {
+                        "index": 2,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 131,
+                        "comment": "KVM_CAP_MSI_DEVID"
                     }
                 ]
             },
             {
                 "syscall": "ioctl",
-                "comment": "In-place snapshot rollback restores the vcpu's mp state",
                 "args": [
                     {
                         "index": 1,
                         "type": "dword",
                         "op": "eq",
-                        "val": 1074048665,
-                        "comment": "KVM_SET_MP_STATE"
+                        "val": 1074310762,
+                        "comment": "KVM_SET_GSI_ROUTING"
                     }
                 ]
             },
             {
                 "syscall": "ioctl",
-                "comment": "Rollback route A re-inits the vcpu (a KVM-defined reset) before writing registers",
                 "args": [
                     {
                         "index": 1,
                         "type": "dword",
                         "op": "eq",
-                        "val": 1075883694,
-                        "comment": "KVM_ARM_VCPU_INIT"
-                    }
-                ]
-            },
-            {
-                "syscall": "ioctl",
-                "comment": "Rollback route A re-finalizes SVE state after re-init",
-                "args": [
-                    {
-                        "index": 1,
-                        "type": "dword",
-                        "op": "eq",
-                        "val": 1074048706,
-                        "comment": "KVM_ARM_VCPU_FINALIZE"
+                        "val": 1075883638,
+                        "comment": "KVM_IRQFD"
                     }
                 ]
             }

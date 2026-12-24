@@ -7,46 +7,57 @@ use std::fmt::{self, Debug};
 use std::sync::{Arc, Mutex};
 
 use event_manager::{MutEventSubscriber, SubscriberOps};
-use kvm_ioctls::VmFd;
 use log::{error, warn};
 use serde::{Deserialize, Serialize};
-use vm_allocator::AllocPolicy;
 
 use super::acpi::ACPIDeviceManager;
 use super::mmio::*;
-use super::resources::ResourceAllocator;
-use crate::EventManager;
 #[cfg(target_arch = "aarch64")]
 use crate::arch::DeviceType;
-use crate::devices::acpi::vmgenid::{VMGenIDState, VMGenIdConstructorArgs, VmGenId, VmGenIdError};
+use crate::device_manager::acpi::ACPIDeviceError;
+#[cfg(target_arch = "x86_64")]
+use crate::devices::acpi::vmclock::{VmClock, VmClockState};
+use crate::devices::acpi::vmgenid::{VMGenIDState, VmGenId};
+#[cfg(target_arch = "aarch64")]
+use crate::devices::legacy::RTCDevice;
+use crate::devices::virtio::ActivateError;
 use crate::devices::virtio::balloon::persist::{BalloonConstructorArgs, BalloonState};
 use crate::devices::virtio::balloon::{Balloon, BalloonError};
 use crate::devices::virtio::block::BlockError;
 use crate::devices::virtio::block::device::Block;
 use crate::devices::virtio::block::persist::{BlockConstructorArgs, BlockState};
 use crate::devices::virtio::device::VirtioDevice;
-use crate::devices::virtio::mmio::MmioTransport;
+use crate::devices::virtio::generated::virtio_ids;
+use crate::devices::virtio::mem::VirtioMem;
+use crate::devices::virtio::mem::persist::{
+    VirtioMemConstructorArgs, VirtioMemPersistError, VirtioMemState,
+};
 use crate::devices::virtio::net::Net;
 use crate::devices::virtio::net::persist::{
     NetConstructorArgs, NetPersistError as NetError, NetState,
 };
 use crate::devices::virtio::persist::{MmioTransportConstructorArgs, MmioTransportState};
+use crate::devices::virtio::pmem::device::Pmem;
+use crate::devices::virtio::pmem::persist::{
+    PmemConstructorArgs, PmemPersistError as PmemError, PmemState,
+};
 use crate::devices::virtio::rng::Entropy;
 use crate::devices::virtio::rng::persist::{
     EntropyConstructorArgs, EntropyPersistError as EntropyError, EntropyState,
 };
+use crate::devices::virtio::transport::mmio::{IrqTrigger, MmioTransport};
 use crate::devices::virtio::vsock::persist::{
     VsockConstructorArgs, VsockState, VsockUdsConstructorArgs,
 };
-use crate::devices::virtio::vsock::{
-    TYPE_VSOCK, Vsock, VsockError, VsockUnixBackend, VsockUnixBackendError,
-};
-use crate::devices::virtio::{TYPE_BALLOON, TYPE_BLOCK, TYPE_NET, TYPE_RNG};
+use crate::devices::virtio::vsock::{Vsock, VsockError, VsockUnixBackend, VsockUnixBackendError};
 use crate::mmds::data_store::MmdsVersion;
-use crate::resources::{ResourcesError, VmResources};
+use crate::resources::VmResources;
 use crate::snapshot::Persist;
+use crate::vmm_config::memory_hotplug::MemoryHotplugConfig;
 use crate::vmm_config::mmds::MmdsConfigError;
+use crate::vstate::bus::BusError;
 use crate::vstate::memory::GuestMemoryMmap;
+use crate::{EventManager, Vm};
 
 /// Errors for (de)serialization of the MMIO device manager.
 #[derive(Debug, thiserror::Error, displaydoc::Display)]
@@ -59,9 +70,11 @@ pub enum DevicePersistError {
     DeviceManager(#[from] super::mmio::MmioError),
     /// Mmio transport
     MmioTransport,
+    /// Bus error: {0}
+    Bus(#[from] BusError),
     #[cfg(target_arch = "aarch64")]
     /// Legacy: {0}
-    Legacy(#[from] crate::VmmError),
+    Legacy(#[from] std::io::Error),
     /// Net: {0}
     Net(#[from] NetError),
     /// Vsock: {0}
@@ -72,69 +85,21 @@ pub enum DevicePersistError {
     MmdsConfig(#[from] MmdsConfigError),
     /// Entropy: {0}
     Entropy(#[from] EntropyError),
-    /// Resource misconfiguration: {0}. Is the snapshot file corrupted?
-    ResourcesError(#[from] ResourcesError),
+    /// Pmem: {0}
+    Pmem(#[from] PmemError),
+    /// virtio-mem: {0}
+    VirtioMem(#[from] VirtioMemPersistError),
+    /// Could not activate device: {0}
+    DeviceActivation(#[from] ActivateError),
 }
 
-/// Holds the state of a balloon device connected to the MMIO space.
+/// Holds the state of a MMIO VirtIO device
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ConnectedBalloonState {
+pub struct VirtioDeviceState<T> {
     /// Device identifier.
     pub device_id: String,
     /// Device state.
-    pub device_state: BalloonState,
-    /// Mmio transport state.
-    pub transport_state: MmioTransportState,
-    /// VmmResources.
-    pub device_info: MMIODeviceInfo,
-}
-
-/// Holds the state of a virtio block device connected to the MMIO space.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ConnectedBlockState {
-    /// Device identifier.
-    pub device_id: String,
-    /// Device state.
-    pub device_state: BlockState,
-    /// Mmio transport state.
-    pub transport_state: MmioTransportState,
-    /// VmmResources.
-    pub device_info: MMIODeviceInfo,
-}
-
-/// Holds the state of a net device connected to the MMIO space.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ConnectedNetState {
-    /// Device identifier.
-    pub device_id: String,
-    /// Device state.
-    pub device_state: NetState,
-    /// Mmio transport state.
-    pub transport_state: MmioTransportState,
-    /// VmmResources.
-    pub device_info: MMIODeviceInfo,
-}
-
-/// Holds the state of a vsock device connected to the MMIO space.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ConnectedVsockState {
-    /// Device identifier.
-    pub device_id: String,
-    /// Device state.
-    pub device_state: VsockState,
-    /// Mmio transport state.
-    pub transport_state: MmioTransportState,
-    /// VmmResources.
-    pub device_info: MMIODeviceInfo,
-}
-
-/// Holds the state of an entropy device connected to the MMIO space.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ConnectedEntropyState {
-    /// Device identifier.
-    pub device_id: String,
-    /// Device state.
-    pub device_state: EntropyState,
+    pub device_state: T,
     /// Mmio transport state.
     pub transport_state: MmioTransportState,
     /// VmmResources.
@@ -151,29 +116,10 @@ pub struct ConnectedLegacyState {
     pub device_info: MMIODeviceInfo,
 }
 
-/// Holds the MMDS data store version.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum MmdsVersionState {
-    V1,
-    V2,
-}
-
-impl From<MmdsVersionState> for MmdsVersion {
-    fn from(state: MmdsVersionState) -> Self {
-        match state {
-            MmdsVersionState::V1 => MmdsVersion::V1,
-            MmdsVersionState::V2 => MmdsVersion::V2,
-        }
-    }
-}
-
-impl From<MmdsVersion> for MmdsVersionState {
-    fn from(version: MmdsVersion) -> Self {
-        match version {
-            MmdsVersion::V1 => MmdsVersionState::V1,
-            MmdsVersion::V2 => MmdsVersionState::V2,
-        }
-    }
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MmdsState {
+    pub version: MmdsVersion,
+    pub imds_compat: bool,
 }
 
 /// Holds the device states.
@@ -183,38 +129,29 @@ pub struct DeviceStates {
     // State of legacy devices in MMIO space.
     pub legacy_devices: Vec<ConnectedLegacyState>,
     /// Block device states.
-    pub block_devices: Vec<ConnectedBlockState>,
+    pub block_devices: Vec<VirtioDeviceState<BlockState>>,
     /// Net device states.
-    pub net_devices: Vec<ConnectedNetState>,
+    pub net_devices: Vec<VirtioDeviceState<NetState>>,
     /// Vsock device state.
-    pub vsock_device: Option<ConnectedVsockState>,
+    pub vsock_device: Option<VirtioDeviceState<VsockState>>,
     /// Balloon device state.
-    pub balloon_device: Option<ConnectedBalloonState>,
+    pub balloon_device: Option<VirtioDeviceState<BalloonState>>,
     /// Mmds version.
-    pub mmds_version: Option<MmdsVersionState>,
+    pub mmds: Option<MmdsState>,
     /// Entropy device state.
-    pub entropy_device: Option<ConnectedEntropyState>,
-}
-
-/// A type used to extract the concrete `Arc<Mutex<T>>` for each of the device
-/// types when restoring from a snapshot.
-#[derive(Debug)]
-pub enum SharedDeviceType {
-    VirtioBlock(Arc<Mutex<Block>>),
-    Network(Arc<Mutex<Net>>),
-    Balloon(Arc<Mutex<Balloon>>),
-    Vsock(Arc<Mutex<Vsock<VsockUnixBackend>>>),
-    Entropy(Arc<Mutex<Entropy>>),
+    pub entropy_device: Option<VirtioDeviceState<EntropyState>>,
+    /// Pmem device states.
+    pub pmem_devices: Vec<VirtioDeviceState<PmemState>>,
+    /// Memory device state.
+    pub memory_device: Option<VirtioDeviceState<VirtioMemState>>,
 }
 
 pub struct MMIODevManagerConstructorArgs<'a> {
     pub mem: &'a GuestMemoryMmap,
-    pub vm: &'a VmFd,
+    pub vm: &'a Arc<Vm>,
     pub event_manager: &'a mut EventManager,
-    pub resource_allocator: &'a mut ResourceAllocator,
     pub vm_resources: &'a mut VmResources,
     pub instance_id: &'a str,
-    pub restored_from_file: bool,
 }
 impl fmt::Debug for MMIODevManagerConstructorArgs<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -231,50 +168,35 @@ impl fmt::Debug for MMIODevManagerConstructorArgs<'_> {
 
 #[derive(Default, Debug, Clone, Serialize, Deserialize)]
 pub struct ACPIDeviceManagerState {
-    vmgenid: Option<VMGenIDState>,
-}
-
-pub struct ACPIDeviceManagerConstructorArgs<'a> {
-    pub mem: &'a GuestMemoryMmap,
-    pub resource_allocator: &'a mut ResourceAllocator,
-    pub vm: &'a VmFd,
-}
-
-#[derive(Debug, thiserror::Error, displaydoc::Display)]
-pub enum ACPIDeviceManagerRestoreError {
-    /// Could not register device: {0}
-    Interrupt(#[from] kvm_ioctls::Error),
-    /// Could not create VMGenID device: {0}
-    VMGenID(#[from] VmGenIdError),
+    pub vmgenid: VMGenIDState,
+    #[cfg(target_arch = "x86_64")]
+    pub vmclock: VmClockState,
 }
 
 impl<'a> Persist<'a> for ACPIDeviceManager {
     type State = ACPIDeviceManagerState;
-    type ConstructorArgs = ACPIDeviceManagerConstructorArgs<'a>;
-    type Error = ACPIDeviceManagerRestoreError;
+    type ConstructorArgs = &'a Vm;
+    type Error = ACPIDeviceError;
 
     fn save(&self) -> Self::State {
         ACPIDeviceManagerState {
-            vmgenid: self.vmgenid.as_ref().map(|dev| dev.save()),
+            vmgenid: self.vmgenid.save(),
+            #[cfg(target_arch = "x86_64")]
+            vmclock: self.vmclock.save(),
         }
     }
 
-    fn restore(
-        constructor_args: Self::ConstructorArgs,
-        state: &Self::State,
-    ) -> std::result::Result<Self, Self::Error> {
-        let mut dev_manager = ACPIDeviceManager::new();
-        if let Some(vmgenid_args) = &state.vmgenid {
-            let vmgenid = VmGenId::restore(
-                VMGenIdConstructorArgs {
-                    mem: constructor_args.mem,
-                    resource_allocator: constructor_args.resource_allocator,
-                },
-                vmgenid_args,
-            )?;
-            dev_manager.attach_vmgenid(vmgenid, constructor_args.vm)?;
-        }
-        Ok(dev_manager)
+    fn restore(vm: Self::ConstructorArgs, state: &Self::State) -> Result<Self, Self::Error> {
+        let acpi_devices = ACPIDeviceManager {
+            // Safe to unwrap() here, this will never return an error.
+            vmgenid: VmGenId::restore((), &state.vmgenid).unwrap(),
+            // Safe to unwrap() here, this will never return an error.
+            #[cfg(target_arch = "x86_64")]
+            vmclock: VmClock::restore(vm.guest_memory(), &state.vmclock).unwrap(),
+        };
+
+        acpi_devices.attach_vmgenid(vm)?;
+        Ok(acpi_devices)
     }
 }
 
@@ -285,48 +207,51 @@ impl<'a> Persist<'a> for MMIODeviceManager {
 
     fn save(&self) -> Self::State {
         let mut states = DeviceStates::default();
-        let _: Result<(), ()> = self.for_each_device(|devtype, devid, device_info, bus_dev| {
-            if *devtype == crate::arch::DeviceType::BootTimer {
-                // No need to save BootTimer state.
-                return Ok(());
+
+        #[cfg(target_arch = "aarch64")]
+        {
+            if let Some(device) = &self.serial {
+                states.legacy_devices.push(ConnectedLegacyState {
+                    type_: DeviceType::Serial,
+                    device_info: device.resources,
+                });
             }
 
-            #[cfg(target_arch = "aarch64")]
-            {
-                if *devtype == DeviceType::Serial || *devtype == DeviceType::Rtc {
-                    states.legacy_devices.push(ConnectedLegacyState {
-                        type_: *devtype,
-                        device_info: device_info.clone(),
-                    });
-                    return Ok(());
-                }
+            if let Some(device) = &self.rtc {
+                states.legacy_devices.push(ConnectedLegacyState {
+                    type_: DeviceType::Rtc,
+                    device_info: device.resources,
+                });
             }
+        }
 
-            let locked_bus_dev = bus_dev.lock().expect("Poisoned lock");
+        let _: Result<(), ()> = self.for_each_virtio_device(|_, devid, device| {
+            let mmio_transport_locked = device.inner.lock().expect("Poisoned lock");
+            let mut locked_device = mmio_transport_locked.locked_device();
+            // We need to call `prepare_save()` on the device before saving the transport
+            // so that, if we modify the transport state while preparing the device, e.g. sending
+            // an interrupt to the guest, this is correctly captured in the saved transport state.
+            locked_device.prepare_save();
+            let transport_state = mmio_transport_locked.save();
+            let device_info = device.resources;
+            let device_id = devid.clone();
 
-            let mmio_transport = locked_bus_dev
-                .mmio_transport_ref()
-                .expect("Unexpected device type");
-
-            let transport_state = mmio_transport.save();
-
-            let mut locked_device = mmio_transport.locked_device();
             match locked_device.device_type() {
-                TYPE_BALLOON => {
-                    let balloon_state = locked_device
+                virtio_ids::VIRTIO_ID_BALLOON => {
+                    let device_state = locked_device
                         .as_any()
                         .downcast_ref::<Balloon>()
                         .unwrap()
                         .save();
-                    states.balloon_device = Some(ConnectedBalloonState {
-                        device_id: devid.clone(),
-                        device_state: balloon_state,
+                    states.balloon_device = Some(VirtioDeviceState {
+                        device_id,
+                        device_state,
                         transport_state,
-                        device_info: device_info.clone(),
+                        device_info,
                     });
                 }
                 // Both virtio-block and vhost-user-block share same device type.
-                TYPE_BLOCK => {
+                virtio_ids::VIRTIO_ID_BLOCK => {
                     let block = locked_device.as_mut_any().downcast_mut::<Block>().unwrap();
                     if block.is_vhost_user() {
                         warn!(
@@ -334,32 +259,34 @@ impl<'a> Persist<'a> for MMIODeviceManager {
                              snapshotting yet"
                         );
                     } else {
-                        block.prepare_save();
-                        states.block_devices.push(ConnectedBlockState {
-                            device_id: devid.clone(),
-                            device_state: block.save(),
+                        let device_state = block.save();
+                        states.block_devices.push(VirtioDeviceState {
+                            device_id,
+                            device_state,
                             transport_state,
-                            device_info: device_info.clone(),
-                        })
+                            device_info,
+                        });
                     }
                 }
-                TYPE_NET => {
-                    let net = locked_device.as_any().downcast_ref::<Net>().unwrap();
-                    if let (Some(mmds_ns), None) =
-                        (net.mmds_ns.as_ref(), states.mmds_version.as_ref())
-                    {
-                        states.mmds_version =
-                            Some(mmds_ns.mmds.lock().expect("Poisoned lock").version().into());
+                virtio_ids::VIRTIO_ID_NET => {
+                    let net = locked_device.as_mut_any().downcast_mut::<Net>().unwrap();
+                    if let (Some(mmds_ns), None) = (net.mmds_ns.as_ref(), states.mmds.as_ref()) {
+                        let mmds_guard = mmds_ns.mmds.lock().expect("Poisoned lock");
+                        states.mmds = Some(MmdsState {
+                            version: mmds_guard.version(),
+                            imds_compat: mmds_guard.imds_compat(),
+                        });
                     }
 
-                    states.net_devices.push(ConnectedNetState {
-                        device_id: devid.clone(),
-                        device_state: net.save(),
+                    let device_state = net.save();
+                    states.net_devices.push(VirtioDeviceState {
+                        device_id,
+                        device_state,
                         transport_state,
-                        device_info: device_info.clone(),
+                        device_info,
                     });
                 }
-                TYPE_VSOCK => {
+                virtio_ids::VIRTIO_ID_VSOCK => {
                     let vsock = locked_device
                         .as_mut_any()
                         // Currently, VsockUnixBackend is the only implementation of VsockBackend.
@@ -376,29 +303,54 @@ impl<'a> Persist<'a> for MMIODeviceManager {
 
                     // Save state after potential notification to the guest. This
                     // way we save changes to the queue the notification can cause.
-                    let vsock_state = VsockState {
+                    let device_state = VsockState {
                         backend: vsock.backend().save(),
                         frontend: vsock.save(),
                     };
 
-                    states.vsock_device = Some(ConnectedVsockState {
-                        device_id: devid.clone(),
-                        device_state: vsock_state,
+                    states.vsock_device = Some(VirtioDeviceState {
+                        device_id,
+                        device_state,
                         transport_state,
-                        device_info: device_info.clone(),
+                        device_info,
                     });
                 }
-                TYPE_RNG => {
+                virtio_ids::VIRTIO_ID_RNG => {
                     let entropy = locked_device
                         .as_mut_any()
                         .downcast_mut::<Entropy>()
                         .unwrap();
+                    let device_state = entropy.save();
 
-                    states.entropy_device = Some(ConnectedEntropyState {
-                        device_id: devid.clone(),
-                        device_state: entropy.save(),
+                    states.entropy_device = Some(VirtioDeviceState {
+                        device_id,
+                        device_state,
                         transport_state,
-                        device_info: device_info.clone(),
+                        device_info,
+                    });
+                }
+                virtio_ids::VIRTIO_ID_PMEM => {
+                    let pmem = locked_device.as_mut_any().downcast_mut::<Pmem>().unwrap();
+                    let device_state = pmem.save();
+                    states.pmem_devices.push(VirtioDeviceState {
+                        device_id,
+                        device_state,
+                        transport_state,
+                        device_info,
+                    })
+                }
+                virtio_ids::VIRTIO_ID_MEM => {
+                    let mem = locked_device
+                        .as_mut_any()
+                        .downcast_mut::<VirtioMem>()
+                        .unwrap();
+                    let device_state = mem.save();
+
+                    states.memory_device = Some(VirtioDeviceState {
+                        device_id,
+                        device_state,
+                        transport_state,
+                        device_info,
                     });
                 }
                 _ => unreachable!(),
@@ -421,54 +373,22 @@ impl<'a> Persist<'a> for MMIODeviceManager {
         {
             for state in &state.legacy_devices {
                 if state.type_ == DeviceType::Serial {
-                    let serial = crate::builder::setup_serial_device(
+                    let serial = crate::DeviceManager::setup_serial_device(
                         constructor_args.event_manager,
-                        std::io::stdin(),
-                        std::io::stdout(),
+                        constructor_args.vm_resources.serial_out_path.as_ref(),
                     )?;
 
-                    constructor_args
-                        .resource_allocator
-                        .allocate_mmio_memory(
-                            MMIO_LEN,
-                            MMIO_LEN,
-                            AllocPolicy::ExactMatch(state.device_info.addr),
-                        )
-                        .map_err(|e| {
-                            DevicePersistError::DeviceManager(super::mmio::MmioError::Allocator(e))
-                        })?;
-
-                    dev_manager.register_mmio_serial(
-                        vm,
-                        constructor_args.resource_allocator,
-                        serial,
-                        Some(state.device_info.clone()),
-                    )?;
+                    dev_manager.register_mmio_serial(vm, serial, Some(state.device_info))?;
                 }
                 if state.type_ == DeviceType::Rtc {
-                    let rtc = crate::devices::legacy::RTCDevice(vm_superio::Rtc::with_events(
-                        &crate::devices::legacy::rtc_pl031::METRICS,
-                    ));
-                    constructor_args
-                        .resource_allocator
-                        .allocate_mmio_memory(
-                            MMIO_LEN,
-                            MMIO_LEN,
-                            AllocPolicy::ExactMatch(state.device_info.addr),
-                        )
-                        .map_err(|e| {
-                            DevicePersistError::DeviceManager(super::mmio::MmioError::Allocator(e))
-                        })?;
-                    dev_manager.register_mmio_rtc(
-                        constructor_args.resource_allocator,
-                        rtc,
-                        Some(state.device_info.clone()),
-                    )?;
+                    let rtc = Arc::new(Mutex::new(RTCDevice::new()));
+                    dev_manager.register_mmio_rtc(vm, rtc, Some(state.device_info))?;
                 }
             }
         }
 
         let mut restore_helper = |device: Arc<Mutex<dyn VirtioDevice>>,
+                                  activated: bool,
                                   is_vhost_user: bool,
                                   as_subscriber: Arc<Mutex<dyn MutEventSubscriber>>,
                                   id: &String,
@@ -476,36 +396,33 @@ impl<'a> Persist<'a> for MMIODeviceManager {
                                   device_info: &MMIODeviceInfo,
                                   event_manager: &mut EventManager|
          -> Result<(), Self::Error> {
+            let interrupt = Arc::new(IrqTrigger::new());
             let restore_args = MmioTransportConstructorArgs {
                 mem: mem.clone(),
-                device,
+                interrupt: interrupt.clone(),
+                device: device.clone(),
                 is_vhost_user,
             };
-            let mmio_transport = MmioTransport::restore(restore_args, state)
-                .map_err(|()| DevicePersistError::MmioTransport)?;
+            let mmio_transport = Arc::new(Mutex::new(
+                MmioTransport::restore(restore_args, state)
+                    .map_err(|()| DevicePersistError::MmioTransport)?,
+            ));
 
-            // We do not currently require exact re-allocation of IDs via
-            // `dev_manager.irq_allocator.allocate_id()` and currently cannot do
-            // this effectively as `IdAllocator` does not implement an exact
-            // match API.
-            // In the future we may require preserving `IdAllocator`'s state
-            // after snapshot restore so as to restore the exact interrupt IDs
-            // from the original device's state for implementing hot-plug.
-            // For now this is why we do not restore the state of the
-            // `IdAllocator` under `dev_manager`.
+            dev_manager.register_mmio_virtio(
+                vm,
+                id.clone(),
+                MMIODevice {
+                    resources: *device_info,
+                    inner: mmio_transport,
+                },
+            )?;
 
-            constructor_args
-                .resource_allocator
-                .allocate_mmio_memory(
-                    MMIO_LEN,
-                    MMIO_LEN,
-                    AllocPolicy::ExactMatch(device_info.addr),
-                )
-                .map_err(|e| {
-                    DevicePersistError::DeviceManager(super::mmio::MmioError::Allocator(e))
-                })?;
-
-            dev_manager.register_mmio_virtio(vm, id.clone(), mmio_transport, device_info)?;
+            if activated {
+                device
+                    .lock()
+                    .expect("Poisoned lock")
+                    .activate(mem.clone(), interrupt)?;
+            }
 
             event_manager.add_subscriber(as_subscriber);
             Ok(())
@@ -513,19 +430,18 @@ impl<'a> Persist<'a> for MMIODeviceManager {
 
         if let Some(balloon_state) = &state.balloon_device {
             let device = Arc::new(Mutex::new(Balloon::restore(
-                BalloonConstructorArgs {
-                    mem: mem.clone(),
-                    restored_from_file: constructor_args.restored_from_file,
-                },
+                BalloonConstructorArgs { mem: mem.clone() },
                 &balloon_state.device_state,
             )?));
 
             constructor_args
                 .vm_resources
-                .update_from_restored_device(SharedDeviceType::Balloon(device.clone()))?;
+                .balloon
+                .set_device(device.clone());
 
             restore_helper(
                 device.clone(),
+                balloon_state.device_state.virtio_state.activated,
                 false,
                 device,
                 &balloon_state.device_id,
@@ -543,10 +459,12 @@ impl<'a> Persist<'a> for MMIODeviceManager {
 
             constructor_args
                 .vm_resources
-                .update_from_restored_device(SharedDeviceType::VirtioBlock(device.clone()))?;
+                .block
+                .add_virtio_device(device.clone());
 
             restore_helper(
                 device.clone(),
+                block_state.device_state.is_activated(),
                 false,
                 device,
                 &block_state.device_id,
@@ -556,20 +474,13 @@ impl<'a> Persist<'a> for MMIODeviceManager {
             )?;
         }
 
-        // If the snapshot has the mmds version persisted, initialise the data store with it.
-        if let Some(mmds_version) = &state.mmds_version {
-            constructor_args
-                .vm_resources
-                .set_mmds_version(mmds_version.clone().into(), constructor_args.instance_id)?;
-        } else if state
-            .net_devices
-            .iter()
-            .any(|dev| dev.device_state.mmds_ns.is_some())
-        {
-            // If there's at least one network device having an mmds_ns, it means
-            // that we are restoring from a version that did not persist the `MmdsVersionState`.
-            // Init with the default.
-            constructor_args.vm_resources.mmds_or_default();
+        // Initialize MMDS if MMDS state is included.
+        if let Some(mmds) = &state.mmds {
+            constructor_args.vm_resources.set_mmds_basic_config(
+                mmds.version,
+                mmds.imds_compat,
+                constructor_args.instance_id,
+            )?;
         }
 
         for net_state in &state.net_devices {
@@ -588,10 +499,12 @@ impl<'a> Persist<'a> for MMIODeviceManager {
 
             constructor_args
                 .vm_resources
-                .update_from_restored_device(SharedDeviceType::Network(device.clone()))?;
+                .net_builder
+                .add_device(device.clone());
 
             restore_helper(
                 device.clone(),
+                net_state.device_state.virtio_state.activated,
                 false,
                 device,
                 &net_state.device_id,
@@ -616,10 +529,12 @@ impl<'a> Persist<'a> for MMIODeviceManager {
 
             constructor_args
                 .vm_resources
-                .update_from_restored_device(SharedDeviceType::Vsock(device.clone()))?;
+                .vsock
+                .set_device(device.clone());
 
             restore_helper(
                 device.clone(),
+                vsock_state.device_state.frontend.virtio_state.activated,
                 false,
                 device,
                 &vsock_state.device_id,
@@ -630,7 +545,7 @@ impl<'a> Persist<'a> for MMIODeviceManager {
         }
 
         if let Some(entropy_state) = &state.entropy_device {
-            let ctor_args = EntropyConstructorArgs::new(mem.clone());
+            let ctor_args = EntropyConstructorArgs { mem: mem.clone() };
 
             let device = Arc::new(Mutex::new(Entropy::restore(
                 ctor_args,
@@ -639,15 +554,67 @@ impl<'a> Persist<'a> for MMIODeviceManager {
 
             constructor_args
                 .vm_resources
-                .update_from_restored_device(SharedDeviceType::Entropy(device.clone()))?;
+                .entropy
+                .set_device(device.clone());
 
             restore_helper(
                 device.clone(),
+                entropy_state.device_state.virtio_state.activated,
                 false,
                 device,
                 &entropy_state.device_id,
                 &entropy_state.transport_state,
                 &entropy_state.device_info,
+                constructor_args.event_manager,
+            )?;
+        }
+
+        for pmem_state in &state.pmem_devices {
+            let device = Arc::new(Mutex::new(Pmem::restore(
+                PmemConstructorArgs {
+                    mem,
+                    vm: vm.as_ref(),
+                },
+                &pmem_state.device_state,
+            )?));
+
+            constructor_args
+                .vm_resources
+                .pmem
+                .add_device(device.clone());
+
+            restore_helper(
+                device.clone(),
+                pmem_state.device_state.virtio_state.activated,
+                false,
+                device,
+                &pmem_state.device_id,
+                &pmem_state.transport_state,
+                &pmem_state.device_info,
+                constructor_args.event_manager,
+            )?;
+        }
+
+        if let Some(memory_state) = &state.memory_device {
+            let ctor_args = VirtioMemConstructorArgs::new(Arc::clone(vm));
+            let device = VirtioMem::restore(ctor_args, &memory_state.device_state)?;
+
+            constructor_args.vm_resources.memory_hotplug = Some(MemoryHotplugConfig {
+                total_size_mib: device.total_size_mib(),
+                block_size_mib: device.block_size_mib(),
+                slot_size_mib: device.slot_size_mib(),
+            });
+
+            let arcd_device = Arc::new(Mutex::new(device));
+
+            restore_helper(
+                arcd_device.clone(),
+                memory_state.device_state.virtio_state.activated,
+                false,
+                arcd_device,
+                &memory_state.device_id,
+                &memory_state.transport_state,
+                &memory_state.device_info,
                 constructor_args.event_manager,
             )?;
         }
@@ -662,37 +629,19 @@ mod tests {
 
     use super::*;
     use crate::builder::tests::*;
+    use crate::device_manager;
     use crate::devices::virtio::block::CacheType;
     use crate::resources::VmmConfig;
     use crate::snapshot::Snapshot;
     use crate::vmm_config::balloon::BalloonDeviceConfig;
     use crate::vmm_config::entropy::EntropyDeviceConfig;
+    use crate::vmm_config::memory_hotplug::MemoryHotplugConfig;
     use crate::vmm_config::net::NetworkInterfaceConfig;
+    use crate::vmm_config::pmem::PmemConfig;
     use crate::vmm_config::vsock::VsockDeviceConfig;
 
-    impl PartialEq for ConnectedBalloonState {
-        fn eq(&self, other: &ConnectedBalloonState) -> bool {
-            // Actual device state equality is checked by the device's tests.
-            self.transport_state == other.transport_state && self.device_info == other.device_info
-        }
-    }
-
-    impl PartialEq for ConnectedBlockState {
-        fn eq(&self, other: &ConnectedBlockState) -> bool {
-            // Actual device state equality is checked by the device's tests.
-            self.transport_state == other.transport_state && self.device_info == other.device_info
-        }
-    }
-
-    impl PartialEq for ConnectedNetState {
-        fn eq(&self, other: &ConnectedNetState) -> bool {
-            // Actual device state equality is checked by the device's tests.
-            self.transport_state == other.transport_state && self.device_info == other.device_info
-        }
-    }
-
-    impl PartialEq for ConnectedVsockState {
-        fn eq(&self, other: &ConnectedVsockState) -> bool {
+    impl<T> PartialEq for VirtioDeviceState<T> {
+        fn eq(&self, other: &VirtioDeviceState<T>) -> bool {
             // Actual device state equality is checked by the device's tests.
             self.transport_state == other.transport_state && self.device_info == other.device_info
         }
@@ -704,46 +653,44 @@ mod tests {
                 && self.block_devices == other.block_devices
                 && self.net_devices == other.net_devices
                 && self.vsock_device == other.vsock_device
+                && self.entropy_device == other.entropy_device
+                && self.memory_device == other.memory_device
         }
     }
 
-    impl MMIODeviceManager {
-        fn soft_clone(&self) -> Self {
-            // We can unwrap here as we create with values directly in scope we
-            // know will results in `Ok`
-            let mut clone = MMIODeviceManager::new();
-            // We only care about the device hashmap.
-            clone.id_to_dev_info.clone_from(&self.id_to_dev_info);
-            clone
+    impl<T> PartialEq for MMIODevice<T> {
+        fn eq(&self, other: &Self) -> bool {
+            self.resources == other.resources
         }
     }
 
     impl PartialEq for MMIODeviceManager {
         fn eq(&self, other: &MMIODeviceManager) -> bool {
             // We only care about the device hashmap.
-            if self.id_to_dev_info.len() != other.id_to_dev_info.len() {
+            if self.virtio_devices.len() != other.virtio_devices.len() {
                 return false;
             }
-            for (key, val) in &self.id_to_dev_info {
-                match other.id_to_dev_info.get(key) {
+            for (key, val) in &self.virtio_devices {
+                match other.virtio_devices.get(key) {
                     Some(other_val) if val == other_val => continue,
                     _ => return false,
-                };
+                }
             }
-            true
+
+            self.boot_timer == other.boot_timer
         }
     }
 
     #[test]
     fn test_device_manager_persistence() {
-        let mut buf = vec![0; 16384];
+        let mut buf = vec![0; 65536];
         // These need to survive so the restored blocks find them.
         let _block_files;
+        let _pmem_files;
         let mut tmp_sock_file = TempFile::new().unwrap();
-        let mut resource_allocator = ResourceAllocator::new().unwrap();
         tmp_sock_file.remove().unwrap();
         // Set up a vmm with one of each device, and get the serialized DeviceStates.
-        let original_mmio_device_manager = {
+        {
             let mut event_manager = EventManager::new().expect("Unable to create EventManager");
             let mut vmm = default_vmm();
             let mut cmdline = default_kernel_cmdline();
@@ -753,6 +700,8 @@ mod tests {
                 amount_mib: 123,
                 deflate_on_oom: false,
                 stats_polling_interval_s: 1,
+                free_page_hinting: false,
+                free_page_reporting: false,
             };
             insert_balloon_device(&mut vmm, &mut cmdline, &mut event_manager, balloon_cfg);
             // Add a block device.
@@ -792,36 +741,61 @@ mod tests {
             // Add an entropy device.
             let entropy_config = EntropyDeviceConfig::default();
             insert_entropy_device(&mut vmm, &mut cmdline, &mut event_manager, entropy_config);
+            // Add a pmem device.
+            let pmem_id = String::from("pmem");
+            let pmem_configs = vec![PmemConfig {
+                id: pmem_id,
+                path_on_host: "".into(),
+                root_device: true,
+                read_only: true,
+            }];
+            _pmem_files =
+                insert_pmem_devices(&mut vmm, &mut cmdline, &mut event_manager, pmem_configs);
 
-            Snapshot::serialize(&mut buf.as_mut_slice(), &vmm.mmio_device_manager.save()).unwrap();
+            let memory_hotplug_config = MemoryHotplugConfig {
+                total_size_mib: 1024,
+                block_size_mib: 2,
+                slot_size_mib: 128,
+            };
+            insert_virtio_mem_device(
+                &mut vmm,
+                &mut cmdline,
+                &mut event_manager,
+                memory_hotplug_config,
+            );
 
-            // We only want to keep the device map from the original MmioDeviceManager.
-            vmm.mmio_device_manager.soft_clone()
-        };
+            Snapshot::new(vmm.device_manager.save())
+                .save(&mut buf.as_mut_slice())
+                .unwrap();
+        }
+
         tmp_sock_file.remove().unwrap();
 
         let mut event_manager = EventManager::new().expect("Unable to create EventManager");
         let vmm = default_vmm();
-        let device_states: DeviceStates = Snapshot::deserialize(&mut buf.as_slice()).unwrap();
+        let device_manager_state: device_manager::DevicesState =
+            Snapshot::load_without_crc_check(buf.as_slice())
+                .unwrap()
+                .data;
         let vm_resources = &mut VmResources::default();
         let restore_args = MMIODevManagerConstructorArgs {
             mem: vmm.vm.guest_memory(),
-            vm: vmm.vm.fd(),
+            vm: &vmm.vm,
             event_manager: &mut event_manager,
-            resource_allocator: &mut resource_allocator,
             vm_resources,
             instance_id: "microvm-id",
-            restored_from_file: true,
         };
-        let restored_dev_manager =
-            MMIODeviceManager::restore(restore_args, &device_states).unwrap();
+        let _restored_dev_manager =
+            MMIODeviceManager::restore(restore_args, &device_manager_state.mmio_state).unwrap();
 
         let expected_vm_resources = format!(
             r#"{{
   "balloon": {{
     "amount_mib": 123,
     "deflate_on_oom": false,
-    "stats_polling_interval_s": 1
+    "stats_polling_interval_s": 1,
+    "free_page_hinting": false,
+    "free_page_reporting": false
   }},
   "drives": [
     {{
@@ -856,7 +830,8 @@ mod tests {
     "network_interfaces": [
       "netif"
     ],
-    "ipv4_address": "169.254.169.254"
+    "ipv4_address": "169.254.169.254",
+    "imds_compat": false
   }},
   "network-interfaces": [
     {{
@@ -873,10 +848,24 @@ mod tests {
   }},
   "entropy": {{
     "rate_limiter": null
+  }},
+  "pmem": [
+    {{
+      "id": "pmem",
+      "path_on_host": "{}",
+      "root_device": true,
+      "read_only": true
+    }}
+  ],
+  "memory-hotplug": {{
+    "total_size_mib": 1024,
+    "block_size_mib": 2,
+    "slot_size_mib": 128
   }}
 }}"#,
             _block_files.last().unwrap().as_path().to_str().unwrap(),
-            tmp_sock_file.as_path().to_str().unwrap()
+            tmp_sock_file.as_path().to_str().unwrap(),
+            _pmem_files.last().unwrap().as_path().to_str().unwrap(),
         );
 
         assert_eq!(
@@ -889,9 +878,10 @@ mod tests {
                 .version(),
             MmdsVersion::V2
         );
-        assert_eq!(device_states.mmds_version.unwrap(), MmdsVersion::V2.into());
-
-        assert_eq!(restored_dev_manager, original_mmio_device_manager);
+        assert_eq!(
+            device_manager_state.mmio_state.mmds.unwrap().version,
+            MmdsVersion::V2
+        );
         assert_eq!(
             expected_vm_resources,
             serde_json::to_string_pretty(&VmmConfig::from(&*vm_resources)).unwrap()

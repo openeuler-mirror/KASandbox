@@ -15,6 +15,8 @@ impl Balloon {
     const PROCESS_VIRTQ_DEFLATE: u32 = 2;
     const PROCESS_VIRTQ_STATS: u32 = 3;
     const PROCESS_STATS_TIMER: u32 = 4;
+    const PROCESS_VIRTQ_FREE_PAGE_HINTING: u32 = 5;
+    const PROCESS_VIRTQ_FREE_PAGE_REPORTING: u32 = 6;
 
     fn register_runtime_events(&self, ops: &mut EventOps) {
         if let Err(err) = ops.add(Events::with_data(
@@ -46,6 +48,29 @@ impl Balloon {
             )) {
                 error!("Failed to register stats timerfd event: {}", err);
             }
+        }
+
+        if self.free_page_hinting()
+            && let Err(err) = ops.add(Events::with_data(
+                &self.queue_evts[self.free_page_hinting_idx()],
+                Self::PROCESS_VIRTQ_FREE_PAGE_HINTING,
+                EventSet::IN,
+            ))
+        {
+            error!("Failed to register free page hinting queue event: {}", err);
+        }
+
+        if self.free_page_reporting()
+            && let Err(err) = ops.add(Events::with_data(
+                &self.queue_evts[self.free_page_reporting_idx()],
+                Self::PROCESS_VIRTQ_FREE_PAGE_REPORTING,
+                EventSet::IN,
+            ))
+        {
+            error!(
+                "Failed to register free page reporting queue event: {}",
+                err
+            );
         }
     }
 
@@ -103,6 +128,12 @@ impl MutEventSubscriber for Balloon {
                 Self::PROCESS_STATS_TIMER => self
                     .process_stats_timer_event()
                     .unwrap_or_else(report_balloon_event_fail),
+                Self::PROCESS_VIRTQ_FREE_PAGE_HINTING => self
+                    .process_free_page_hinting_queue_event()
+                    .unwrap_or_else(report_balloon_event_fail),
+                Self::PROCESS_VIRTQ_FREE_PAGE_REPORTING => self
+                    .process_free_page_reporting_queue_event()
+                    .unwrap_or_else(report_balloon_event_fail),
                 _ => {
                     warn!("Balloon: Spurious event received: {:?}", source);
                 }
@@ -136,16 +167,19 @@ pub mod tests {
 
     use super::*;
     use crate::devices::virtio::balloon::test_utils::set_request;
-    use crate::devices::virtio::test_utils::{VirtQueue, default_mem};
+    use crate::devices::virtio::test_utils::{VirtQueue, default_interrupt, default_mem};
     use crate::vstate::memory::GuestAddress;
 
     #[test]
     fn test_event_handler() {
         let mut event_manager = EventManager::new().unwrap();
-        let mut balloon = Balloon::new(0, true, 10, false).unwrap();
+        let mut balloon = Balloon::new(0, true, 10, false, false).unwrap();
         let mem = default_mem();
+        let interrupt = default_interrupt();
         let infq = VirtQueue::new(GuestAddress(0), &mem, 16);
         balloon.set_queue(INFLATE_INDEX, infq.create_queue());
+        balloon.set_queue(DEFLATE_INDEX, infq.create_queue());
+        balloon.set_queue(STATS_INDEX, infq.create_queue());
 
         let balloon = Arc::new(Mutex::new(balloon));
         let _id = event_manager.add_subscriber(balloon.clone());
@@ -177,7 +211,11 @@ pub mod tests {
         }
 
         // Now activate the device.
-        balloon.lock().unwrap().activate(mem.clone()).unwrap();
+        balloon
+            .lock()
+            .unwrap()
+            .activate(mem.clone(), interrupt)
+            .unwrap();
         // Process the activate event.
         let ev_count = event_manager.run_with_timeout(50).unwrap();
         assert_eq!(ev_count, 1);

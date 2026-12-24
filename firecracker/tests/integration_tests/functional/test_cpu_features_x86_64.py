@@ -11,7 +11,6 @@ import platform
 import re
 import shutil
 import sys
-import time
 from difflib import unified_diff
 from pathlib import Path
 
@@ -254,9 +253,9 @@ MSR_SUPPORTED_TEMPLATES = ["T2A", "T2CL", "T2S", "SPR_TO_T2_5.10", "SPR_TO_T2_6.
 
 
 @pytest.mark.timeout(900)
-@pytest.mark.nonci
+@pytest.mark.no_block_pr
 def test_cpu_rdmsr(
-    microvm_factory, cpu_template_any, guest_kernel, rootfs, results_dir
+    msr_reader_bin, microvm_factory, cpu_template_any, guest_kernel, rootfs, results_dir
 ):
     """
     Test MSRs that are available to the guest.
@@ -300,8 +299,8 @@ def test_cpu_rdmsr(
     vm.basic_config(vcpu_count=vcpus, mem_size_mib=guest_mem_mib)
     vm.set_cpu_template(cpu_template_any)
     vm.start()
-    vm.ssh.scp_put(DATA_FILES / "msr_reader.sh", "/tmp/msr_reader.sh")
-    _, stdout, stderr = vm.ssh.run("/tmp/msr_reader.sh", timeout=None)
+    vm.ssh.scp_put(msr_reader_bin, "/tmp/msr_reader")
+    _, stdout, stderr = vm.ssh.run("/tmp/msr_reader")
     assert stderr == ""
 
     # Load results read from the microvm
@@ -332,8 +331,6 @@ def test_cpu_rdmsr(
 SNAPSHOT_RESTORE_SHARED_NAMES = {
     "snapshot_artifacts_root_dir_wrmsr": "snapshot_artifacts/wrmsr",
     "snapshot_artifacts_root_dir_cpuid": "snapshot_artifacts/cpuid",
-    "msr_reader_host_fname":             DATA_FILES / "msr_reader.sh",
-    "msr_reader_guest_fname":            "/tmp/msr_reader.sh",
     "msrs_before_fname":                 "msrs_before.txt",
     "msrs_after_fname":                  "msrs_after.txt",
     "cpuid_before_fname":                "cpuid_before.txt",
@@ -342,16 +339,12 @@ SNAPSHOT_RESTORE_SHARED_NAMES = {
 # fmt: on
 
 
-def dump_msr_state_to_file(dump_fname, ssh_conn, shared_names):
+def dump_msr_state_to_file(msr_reader_bin, dump_fname, ssh_conn):
     """
     Read MSR state via SSH and dump it into a file.
     """
-    ssh_conn.scp_put(
-        shared_names["msr_reader_host_fname"], shared_names["msr_reader_guest_fname"]
-    )
-    _, stdout, stderr = ssh_conn.run(
-        shared_names["msr_reader_guest_fname"], timeout=None
-    )
+    ssh_conn.scp_put(msr_reader_bin, "/tmp/msr_reader")
+    _, stdout, stderr = ssh_conn.run("/tmp/msr_reader")
     assert stderr == ""
 
     with open(dump_fname, "w", encoding="UTF-8") as file:
@@ -364,7 +357,9 @@ def dump_msr_state_to_file(dump_fname, ssh_conn, shared_names):
 )
 @pytest.mark.timeout(900)
 @pytest.mark.nonci
-def test_cpu_wrmsr_snapshot(microvm_factory, guest_kernel, rootfs, cpu_template_any):
+def test_cpu_wrmsr_snapshot(
+    msr_reader_bin, microvm_factory, guest_kernel, rootfs, cpu_template_any
+):
     """
     This is the first part of the test verifying
     that MSRs retain their values after restoring from a snapshot.
@@ -424,12 +419,7 @@ def test_cpu_wrmsr_snapshot(microvm_factory, guest_kernel, rootfs, cpu_template_
 
     msrs_before_fname = snapshot_artifacts_dir / shared_names["msrs_before_fname"]
 
-    dump_msr_state_to_file(msrs_before_fname, vm.ssh, shared_names)
-    # On T2A, the restore test fails with error "cannot allocate memory" so,
-    # adding delay below as a workaround to unblock the tests for now.
-    # TODO: Debug the issue and remove this delay. Create below issue to track this:
-    # https://github.com/firecracker-microvm/firecracker/issues/3453
-    time.sleep(0.25)
+    dump_msr_state_to_file(msr_reader_bin, msrs_before_fname, vm.ssh)
 
     # Take a snapshot
     snapshot = vm.snapshot_diff()
@@ -470,7 +460,9 @@ def check_msrs_are_equal(before_recs, after_recs):
 )
 @pytest.mark.timeout(900)
 @pytest.mark.nonci
-def test_cpu_wrmsr_restore(microvm_factory, cpu_template_any, guest_kernel):
+def test_cpu_wrmsr_restore(
+    msr_reader_bin, microvm_factory, cpu_template_any, guest_kernel
+):
     """
     This is the second part of the test verifying
     that MSRs retain their values after restoring from a snapshot.
@@ -503,7 +495,7 @@ def test_cpu_wrmsr_restore(microvm_factory, cpu_template_any, guest_kernel):
 
     # Dump MSR state to a file for further comparison
     msrs_after_fname = snapshot_artifacts_dir / shared_names["msrs_after_fname"]
-    dump_msr_state_to_file(msrs_after_fname, vm.ssh, shared_names)
+    dump_msr_state_to_file(msr_reader_bin, msrs_after_fname, vm.ssh)
     msrs_before_fname = snapshot_artifacts_dir / shared_names["msrs_before_fname"]
 
     # Compare the two lists of MSR values and assert they are equal
@@ -541,7 +533,7 @@ def test_cpu_cpuid_snapshot(microvm_factory, guest_kernel, rootfs, cpu_template_
     """
     cpu_template_name = get_cpu_template_name(cpu_template_any)
     if cpu_template_name not in MSR_SUPPORTED_TEMPLATES:
-        pytest.skip("This test does not support {cpu_template_name} template.")
+        pytest.skip(f"This test does not support {cpu_template_name} template.")
 
     shared_names = SNAPSHOT_RESTORE_SHARED_NAMES
 
@@ -611,7 +603,7 @@ def test_cpu_cpuid_restore(microvm_factory, guest_kernel, cpu_template_any):
     """
     cpu_template_name = get_cpu_template_name(cpu_template_any)
     if cpu_template_name not in MSR_SUPPORTED_TEMPLATES:
-        pytest.skip("This test does not support {cpu_template_name} template.")
+        pytest.skip(f"This test does not support {cpu_template_name} template.")
 
     shared_names = SNAPSHOT_RESTORE_SHARED_NAMES
     snapshot_artifacts_dir = (
@@ -646,8 +638,8 @@ def test_cpu_template(uvm_plain_any, cpu_template_any, microvm_factory):
     supported CPU templates.
     """
     cpu_template_name = get_cpu_template_name(cpu_template_any)
-    if cpu_template_name not in ["T2", "T2S", "SPR_TO_T2_5.10", "SPR_TO_T2_6.1" "C3"]:
-        pytest.skip("This test does not support {cpu_template_name} template.")
+    if cpu_template_name not in ["T2", "T2S", "SPR_TO_T2_5.10", "SPR_TO_T2_6.1", "C3"]:
+        pytest.skip(f"This test does not support {cpu_template_name} template.")
 
     test_microvm = uvm_plain_any
     test_microvm.spawn()
@@ -1090,31 +1082,6 @@ def check_enabled_features(test_microvm, cpu_template):
         cpuid_utils.check_guest_cpuid_output(
             test_microvm, "cpuid -1", None, "=", t2_enabled_features
         )
-
-
-def test_c3_on_skylake_show_warning(uvm_plain, cpu_template_any):
-    """
-    This test verifies that the warning message about MMIO stale data mitigation
-    is displayed only on Intel Skylake with static C3 template.
-    """
-    uvm = uvm_plain
-    uvm.spawn()
-    uvm.basic_config(vcpu_count=2, mem_size_mib=256)
-    uvm.add_net_iface()
-    uvm.set_cpu_template(cpu_template_any)
-    uvm.start()
-
-    message = (
-        "On processors that do not enumerate FBSDP_NO, PSDP_NO and "
-        "SBDR_SSDP_NO on IA32_ARCH_CAPABILITIES MSR, the guest kernel "
-        "does not apply the mitigation against MMIO stale data "
-        "vulnerability."
-    )
-
-    if cpu_template_any == "C3" and global_props.cpu_codename == "INTEL_SKYLAKE":
-        assert message in uvm.log_data
-    else:
-        assert message not in uvm.log_data
 
 
 @pytest.mark.skipif(

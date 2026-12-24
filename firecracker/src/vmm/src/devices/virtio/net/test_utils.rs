@@ -12,12 +12,12 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use crate::devices::DeviceError;
 use crate::devices::virtio::net::Net;
 #[cfg(test)]
 use crate::devices::virtio::net::device::vnet_hdr_len;
+use crate::devices::virtio::net::generated::net_device_flags;
 use crate::devices::virtio::net::tap::{IfReqBuilder, Tap};
-use crate::devices::virtio::queue::{Queue, QueueError};
+use crate::devices::virtio::queue::Queue;
 use crate::devices::virtio::test_utils::VirtQueue;
 use crate::mmds::data_store::Mmds;
 use crate::mmds::ns::MmdsNetworkStack;
@@ -104,7 +104,7 @@ impl TapTrafficSimulator {
 
         let send_addr_ptr = &mut storage as *mut libc::sockaddr_storage;
 
-        // SAFETY: `sock_addr` is a valid pointer and safe to derference.
+        // SAFETY: `sock_addr` is a valid pointer and safe to dereference.
         unsafe {
             let sock_addr: *mut libc::sockaddr_ll = send_addr_ptr.cast::<libc::sockaddr_ll>();
             (*sock_addr).sll_family = libc::sa_family_t::try_from(libc::AF_PACKET).unwrap();
@@ -199,7 +199,7 @@ pub fn create_socket() -> File {
 }
 
 // Returns handles to virtio queues creation/activation and manipulation.
-pub fn virtqueues(mem: &GuestMemoryMmap) -> (VirtQueue, VirtQueue) {
+pub fn virtqueues(mem: &GuestMemoryMmap) -> (VirtQueue<'_>, VirtQueue<'_>) {
     let rxq = VirtQueue::new(GuestAddress(0), mem, 16);
     let txq = VirtQueue::new(GuestAddress(0x1000), mem, 16);
     assert!(rxq.end().0 < txq.start().0);
@@ -223,7 +223,7 @@ pub fn if_index(tap: &Tap) -> i32 {
 
 /// Enable the tap interface.
 pub fn enable(tap: &Tap) {
-    // Disable IPv6 router advertisment requests
+    // Disable IPv6 router advertisement requests
     Command::new("sh")
         .arg("-c")
         .arg(format!(
@@ -237,9 +237,9 @@ pub fn enable(tap: &Tap) {
     IfReqBuilder::new()
         .if_name(&tap.if_name)
         .flags(
-            (crate::devices::virtio::net::generated::net_device_flags_IFF_UP
-                | crate::devices::virtio::net::generated::net_device_flags_IFF_RUNNING
-                | crate::devices::virtio::net::generated::net_device_flags_IFF_NOARP)
+            (net_device_flags::IFF_UP
+                | net_device_flags::IFF_RUNNING
+                | net_device_flags::IFF_NOARP)
                 .try_into()
                 .unwrap(),
         )
@@ -263,25 +263,6 @@ pub(crate) fn inject_tap_tx_frame(net: &Net, len: usize) -> Vec<u8> {
     frame.splice(0..0, vec![b'\0'; vnet_hdr_len()]);
 
     frame
-}
-
-pub fn write_element_in_queue(net: &Net, idx: u16, val: u64) -> Result<(), DeviceError> {
-    if idx as usize > net.queue_evts.len() {
-        return Err(DeviceError::QueueError(QueueError::DescIndexOutOfBounds(
-            idx,
-        )));
-    }
-    net.queue_evts[idx as usize].write(val).unwrap();
-    Ok(())
-}
-
-pub fn get_element_from_queue(net: &Net, idx: u16) -> Result<u64, DeviceError> {
-    if idx as usize > net.queue_evts.len() {
-        return Err(DeviceError::QueueError(QueueError::DescIndexOutOfBounds(
-            idx,
-        )));
-    }
-    Ok(u64::try_from(net.queue_evts[idx as usize].as_raw_fd()).unwrap())
 }
 
 pub fn default_guest_mac() -> MacAddr {
@@ -311,7 +292,7 @@ pub mod test {
     use event_manager::{EventManager, SubscriberId, SubscriberOps};
 
     use crate::check_metric_after_block;
-    use crate::devices::virtio::device::{IrqType, VirtioDevice};
+    use crate::devices::virtio::device::VirtioDevice;
     use crate::devices::virtio::net::device::vnet_hdr_len;
     use crate::devices::virtio::net::generated::ETH_HLEN;
     use crate::devices::virtio::net::test_utils::{
@@ -319,7 +300,8 @@ pub mod test {
     };
     use crate::devices::virtio::net::{MAX_BUFFER_SIZE, Net, RX_INDEX, TX_INDEX};
     use crate::devices::virtio::queue::{VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE};
-    use crate::devices::virtio::test_utils::{VirtQueue, VirtqDesc};
+    use crate::devices::virtio::test_utils::{VirtQueue, VirtqDesc, default_interrupt};
+    use crate::devices::virtio::transport::VirtioInterruptType;
     use crate::logger::IncMetric;
     use crate::vstate::memory::{Address, Bytes, GuestAddress, GuestMemoryMmap};
 
@@ -373,12 +355,17 @@ pub mod test {
             }
         }
 
-        pub fn net(&mut self) -> MutexGuard<Net> {
+        pub fn net(&mut self) -> MutexGuard<'_, Net> {
             self.net.lock().unwrap()
         }
 
         pub fn activate_net(&mut self) {
-            self.net.lock().unwrap().activate(self.mem.clone()).unwrap();
+            let interrupt = default_interrupt();
+            self.net
+                .lock()
+                .unwrap()
+                .activate(self.mem.clone(), interrupt)
+                .unwrap();
             // Process the activate event.
             let ev_count = self.event_manager.run_with_timeout(100).unwrap();
             assert_eq!(ev_count, 1);
@@ -455,7 +442,11 @@ pub mod test {
                 old_used_descriptors + 1
             );
 
-            assert!(&self.net().irq_trigger.has_pending_irq(IrqType::Vring));
+            assert!(
+                self.net()
+                    .interrupt_trigger()
+                    .has_pending_interrupt(VirtioInterruptType::Queue(RX_INDEX as u16))
+            );
 
             frame
         }
@@ -481,7 +472,11 @@ pub mod test {
             );
             // Check that the expected frame was sent to the Rx queue eventually.
             assert_eq!(self.rxq.used.idx.get(), used_idx + 1);
-            assert!(&self.net().irq_trigger.has_pending_irq(IrqType::Vring));
+            assert!(
+                self.net()
+                    .interrupt_trigger()
+                    .has_pending_interrupt(VirtioInterruptType::Queue(RX_INDEX as u16))
+            );
             self.rxq
                 .check_used_elem(used_idx, 0, expected_frame.len().try_into().unwrap());
             self.rxq.dtable[0].check_data(expected_frame);

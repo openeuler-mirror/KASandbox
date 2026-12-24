@@ -14,8 +14,8 @@ function make_rootfs {
     local rootfs=$LABEL
     local IMG=$LABEL.ext4
     mkdir $LABEL
-    ctr image pull docker.io/library/$LABEL
-    ctr image mount --rw docker.io/library/$LABEL $LABEL
+    ctr image pull public.ecr.aws/docker/library/$LABEL
+    ctr image mount --rw public.ecr.aws/docker/library/$LABEL $LABEL
     MNT_SIZE=$(du -sb $LABEL |cut -f1)
     SIZE=$(( $MNT_SIZE + 512 * 2**20 ))
 
@@ -24,6 +24,7 @@ function make_rootfs {
         ssh-keygen -f id_rsa -N ""
     fi
     cp id_rsa $rootfs.id_rsa
+    chmod a+r $rootfs.id_rsa
 
     truncate -s "$SIZE" "$IMG"
     mkfs.ext4 -F "$IMG" -d $LABEL
@@ -52,7 +53,7 @@ case \$ID in
 ubuntu)
     export DEBIAN_FRONTEND=noninteractive
     apt update
-    apt install -y openssh-server iproute2
+    apt install -y openssh-server iproute2 udev
     ;;
 alpine)
     apk add openssh openrc
@@ -62,7 +63,7 @@ alpine)
     ;;
 amzn)
     dnf update
-    dnf install -y openssh-server iproute passwd
+    dnf install -y openssh-server iproute passwd systemd-udev
     # re-do this
     ln -svf /etc/systemd/system/fcnet.service /etc/systemd/system/sysinit.target.wants/fcnet.service
     rm -fv /etc/systemd/system/getty.target.wants/getty@tty1.service
@@ -72,9 +73,13 @@ passwd -d root
 EOF
 }
 
+# FIXME: The AL image build procedure is known for keeping changing the ext4 file
+# even after the systemd-nspawn command exits, for unknown reason, causing
+# the subsequent tar command to fail.  Placing it first as a mitigation gives it
+# more time to converge to a stable state.
+make_rootfs amazonlinux:2023
 make_rootfs alpine:latest
 make_rootfs ubuntu:22.04
 make_rootfs ubuntu:24.04
-make_rootfs ubuntu:24.10
-# make_rootfs ubuntu:latest
-make_rootfs amazonlinux:2023
+make_rootfs ubuntu:25.04
+make_rootfs ubuntu:latest

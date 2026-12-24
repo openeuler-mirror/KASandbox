@@ -6,9 +6,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde::{Deserialize, Serialize};
+use vm_memory::GuestAddress;
 
 use crate::cpu_config::templates::CustomCpuTemplate;
-use crate::device_manager::persist::SharedDeviceType;
 use crate::logger::info;
 use crate::mmds;
 use crate::mmds::data_store::{Mmds, MmdsVersion};
@@ -22,12 +22,13 @@ use crate::vmm_config::boot_source::{
 use crate::vmm_config::drive::*;
 use crate::vmm_config::entropy::*;
 use crate::vmm_config::instance_info::InstanceInfo;
-use crate::vmm_config::machine_config::{
-    HugePageConfig, MachineConfig, MachineConfigError, MachineConfigUpdate,
-};
+use crate::vmm_config::machine_config::{MachineConfig, MachineConfigError, MachineConfigUpdate};
+use crate::vmm_config::memory_hotplug::{MemoryHotplugConfig, MemoryHotplugConfigError};
 use crate::vmm_config::metrics::{MetricsConfig, MetricsConfigError, init_metrics};
 use crate::vmm_config::mmds::{MmdsConfig, MmdsConfigError};
 use crate::vmm_config::net::*;
+use crate::vmm_config::pmem::{PmemBuilder, PmemConfig, PmemConfigError};
+use crate::vmm_config::serial::SerialConfig;
 use crate::vmm_config::vsock::*;
 use crate::vstate::memory;
 use crate::vstate::memory::{GuestRegionMmap, MemoryError};
@@ -61,6 +62,17 @@ pub enum ResourcesError {
     VsockDevice(#[from] VsockConfigError),
     /// Entropy device error: {0}
     EntropyDevice(#[from] EntropyDeviceError),
+    /// Pmem device error: {0}
+    PmemDevice(#[from] PmemConfigError),
+    /// Memory hotplug config error: {0}
+    MemoryHotplugConfig(#[from] MemoryHotplugConfigError),
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Eq, Debug)]
+#[serde(untagged)]
+enum CustomCpuTemplateOrPath {
+    Path(PathBuf),
+    Template(CustomCpuTemplate),
 }
 
 /// Used for configuring a vmm from one single json passed to the Firecracker process.
@@ -70,7 +82,7 @@ pub struct VmmConfig {
     balloon: Option<BalloonDeviceConfig>,
     drives: Vec<BlockDeviceConfig>,
     boot_source: BootSourceConfig,
-    cpu_config: Option<PathBuf>,
+    cpu_config: Option<CustomCpuTemplateOrPath>,
     logger: Option<crate::logger::LoggerConfig>,
     machine_config: Option<MachineConfig>,
     metrics: Option<MetricsConfig>,
@@ -79,6 +91,11 @@ pub struct VmmConfig {
     network_interfaces: Vec<NetworkInterfaceConfig>,
     vsock: Option<VsockDeviceConfig>,
     entropy: Option<EntropyDeviceConfig>,
+    #[serde(default, rename = "pmem")]
+    pmem_devices: Vec<PmemConfig>,
+    #[serde(skip)]
+    serial_config: Option<SerialConfig>,
+    memory_hotplug: Option<MemoryHotplugConfig>,
 }
 
 /// A data structure that encapsulates the device configurations
@@ -99,6 +116,10 @@ pub struct VmResources {
     pub net_builder: NetBuilder,
     /// The entropy device builder.
     pub entropy: EntropyDeviceBuilder,
+    /// The pmem devices.
+    pub pmem: PmemBuilder,
+    /// The memory hotplug configuration.
+    pub memory_hotplug: Option<MemoryHotplugConfig>,
     /// The optional Mmds data store.
     // This is initialised on demand (if ever used), so that we don't allocate it unless it's
     // actually used.
@@ -107,6 +128,10 @@ pub struct VmResources {
     pub mmds_size_limit: usize,
     /// Whether or not to load boot timer device.
     pub boot_timer: bool,
+    /// Whether or not to use PCIe transport for VirtIO devices.
+    pub pci_enabled: bool,
+    /// Where serial console output should be written to
+    pub serial_out_path: Option<PathBuf>,
 }
 
 impl VmResources {
@@ -136,11 +161,18 @@ impl VmResources {
             resources.update_machine_config(&machine_config)?;
         }
 
-        if let Some(cpu_config) = vmm_config.cpu_config {
-            let cpu_config_json =
-                std::fs::read_to_string(cpu_config).map_err(ResourcesError::File)?;
-            let cpu_template = CustomCpuTemplate::try_from(cpu_config_json.as_str())?;
-            resources.set_custom_cpu_template(cpu_template);
+        if let Some(either) = vmm_config.cpu_config {
+            match either {
+                CustomCpuTemplateOrPath::Path(path) => {
+                    let cpu_config_json =
+                        std::fs::read_to_string(path).map_err(ResourcesError::File)?;
+                    let cpu_template = CustomCpuTemplate::try_from(cpu_config_json.as_str())?;
+                    resources.set_custom_cpu_template(cpu_template);
+                }
+                CustomCpuTemplateOrPath::Template(template) => {
+                    resources.set_custom_cpu_template(template)
+                }
+            }
         }
 
         resources.build_boot_source(vmm_config.boot_source)?;
@@ -163,7 +195,7 @@ impl VmResources {
 
         // Init the data store from file, if present.
         if let Some(data) = metadata_json {
-            resources.locked_mmds_or_default().put_data(
+            resources.locked_mmds_or_default()?.put_data(
                 serde_json::from_str(data).expect("MMDS error: metadata provided not valid json"),
             )?;
             info!("Successfully added metadata to mmds from file");
@@ -177,55 +209,32 @@ impl VmResources {
             resources.build_entropy_device(entropy_device_config)?;
         }
 
+        for pmem_config in vmm_config.pmem_devices.into_iter() {
+            resources.build_pmem_device(pmem_config)?;
+        }
+
+        if let Some(serial_cfg) = vmm_config.serial_config {
+            resources.serial_out_path = serial_cfg.serial_out_path;
+        }
+
+        if let Some(memory_hotplug_config) = vmm_config.memory_hotplug {
+            resources.set_memory_hotplug_config(memory_hotplug_config)?;
+        }
+
         Ok(resources)
     }
 
     /// If not initialised, create the mmds data store with the default config.
-    pub fn mmds_or_default(&mut self) -> &Arc<Mutex<Mmds>> {
-        self.mmds
-            .get_or_insert(Arc::new(Mutex::new(Mmds::default_with_limit(
-                self.mmds_size_limit,
-            ))))
+    pub fn mmds_or_default(&mut self) -> Result<&Arc<Mutex<Mmds>>, MmdsConfigError> {
+        Ok(self
+            .mmds
+            .get_or_insert(Arc::new(Mutex::new(Mmds::try_new(self.mmds_size_limit)?))))
     }
 
     /// If not initialised, create the mmds data store with the default config.
-    pub fn locked_mmds_or_default(&mut self) -> MutexGuard<'_, Mmds> {
-        let mmds = self.mmds_or_default();
-        mmds.lock().expect("Poisoned lock")
-    }
-
-    /// Updates the resources from a restored device (used for configuring resources when
-    /// restoring from a snapshot).
-    pub fn update_from_restored_device(
-        &mut self,
-        device: SharedDeviceType,
-    ) -> Result<(), ResourcesError> {
-        match device {
-            SharedDeviceType::VirtioBlock(block) => {
-                self.block.add_virtio_device(block);
-            }
-
-            SharedDeviceType::Network(network) => {
-                self.net_builder.add_device(network);
-            }
-
-            SharedDeviceType::Balloon(balloon) => {
-                self.balloon.set_device(balloon);
-
-                if self.machine_config.huge_pages != HugePageConfig::None {
-                    return Err(ResourcesError::BalloonDevice(BalloonConfigError::HugePages));
-                }
-            }
-
-            SharedDeviceType::Vsock(vsock) => {
-                self.vsock.set_device(vsock);
-            }
-            SharedDeviceType::Entropy(entropy) => {
-                self.entropy.set_device(entropy);
-            }
-        }
-
-        Ok(())
+    pub fn locked_mmds_or_default(&mut self) -> Result<MutexGuard<'_, Mmds>, MmdsConfigError> {
+        let mmds = self.mmds_or_default()?;
+        Ok(mmds.lock().expect("Poisoned lock"))
     }
 
     /// Add a custom CPU template to the VM resources
@@ -254,9 +263,6 @@ impl VmResources {
             return Err(MachineConfigError::IncompatibleBalloonSize);
         }
 
-        if self.balloon.get().is_some() && updated.huge_pages != HugePageConfig::None {
-            return Err(MachineConfigError::BalloonAndHugePages);
-        }
         self.machine_config = updated;
 
         Ok(())
@@ -277,10 +283,12 @@ impl VmResources {
             .collect();
 
         if !net_devs_with_mmds.is_empty() {
+            let mmds_guard = mmds.lock().expect("Poisoned lock");
             let mut inner_mmds_config = MmdsConfig {
-                version: mmds.lock().expect("Poisoned lock").version(),
+                version: mmds_guard.version(),
                 network_interfaces: vec![],
                 ipv4_address: None,
+                imds_compat: mmds_guard.imds_compat(),
             };
 
             for net_dev in net_devs_with_mmds {
@@ -311,10 +319,6 @@ impl VmResources {
             return Err(BalloonConfigError::TooManyPagesRequested);
         }
 
-        if self.machine_config.huge_pages != HugePageConfig::None {
-            return Err(BalloonConfigError::HugePages);
-        }
-
         self.balloon.set(config)
     }
 
@@ -338,7 +342,8 @@ impl VmResources {
         &mut self,
         block_device_config: BlockDeviceConfig,
     ) -> Result<(), DriveError> {
-        self.block.insert(block_device_config)
+        let has_pmem_root = self.pmem.has_root_device();
+        self.block.insert(block_device_config, has_pmem_root)
     }
 
     /// Builds a network device to be attached when the VM starts.
@@ -363,6 +368,22 @@ impl VmResources {
         self.entropy.insert(body)
     }
 
+    /// Builds a pmem device to be attached when the VM starts.
+    pub fn build_pmem_device(&mut self, body: PmemConfig) -> Result<(), PmemConfigError> {
+        let has_block_root = self.block.has_root_device();
+        self.pmem.build(body, has_block_root)
+    }
+
+    /// Sets the memory hotplug configuration.
+    pub fn set_memory_hotplug_config(
+        &mut self,
+        config: MemoryHotplugConfig,
+    ) -> Result<(), MemoryHotplugConfigError> {
+        config.validate()?;
+        self.memory_hotplug = Some(config);
+        Ok(())
+    }
+
     /// Setter for mmds config.
     pub fn set_mmds_config(
         &mut self,
@@ -370,21 +391,21 @@ impl VmResources {
         instance_id: &str,
     ) -> Result<(), MmdsConfigError> {
         self.set_mmds_network_stack_config(&config)?;
-        self.set_mmds_version(config.version, instance_id)?;
+        self.set_mmds_basic_config(config.version, config.imds_compat, instance_id)?;
 
         Ok(())
     }
 
-    /// Updates MMDS version.
-    pub fn set_mmds_version(
+    /// Updates MMDS-related config other than MMDS network stack.
+    pub fn set_mmds_basic_config(
         &mut self,
         version: MmdsVersion,
+        imds_compat: bool,
         instance_id: &str,
     ) -> Result<(), MmdsConfigError> {
-        let mut mmds_guard = self.locked_mmds_or_default();
-        mmds_guard
-            .set_version(version)
-            .map_err(|err| MmdsConfigError::MmdsVersion(version, err))?;
+        let mut mmds_guard = self.locked_mmds_or_default()?;
+        mmds_guard.set_version(version);
+        mmds_guard.set_imds_compat(imds_compat);
         mmds_guard.set_aad(instance_id);
 
         Ok(())
@@ -420,12 +441,12 @@ impl VmResources {
         }
 
         // Safe to unwrap because we've just made sure that it's initialised.
-        let mmds = self.mmds_or_default().clone();
+        let mmds = self.mmds_or_default()?.clone();
 
         // Create `MmdsNetworkStack` and configure the IPv4 address for
         // existing built network devices whose names are defined in the
         // network interface ID list.
-        for net_device in self.net_builder.iter_mut() {
+        for net_device in self.net_builder.iter() {
             let mut net_device_lock = net_device.lock().expect("Poisoned lock");
             if network_interfaces.contains(net_device_lock.id()) {
                 net_device_lock.configure_mmds_network_stack(ipv4_addr, mmds.clone());
@@ -437,11 +458,14 @@ impl VmResources {
         Ok(())
     }
 
-    /// Allocates guest memory in a configuration most appropriate for these [`VmResources`].
+    /// Allocates the given guest memory regions.
     ///
     /// If vhost-user-blk devices are in use, allocates memfd-backed shared memory, otherwise
     /// prefers anonymous memory for performance reasons.
-    pub fn allocate_guest_memory(&self) -> Result<Vec<GuestRegionMmap>, MemoryError> {
+    fn allocate_memory_regions(
+        &self,
+        regions: &[(GuestAddress, usize)],
+    ) -> Result<Vec<GuestRegionMmap>, MemoryError> {
         let vhost_user_device_used = self
             .block
             .devices
@@ -457,21 +481,39 @@ impl VmResources {
         // because that would require running a backend process. If in the future we converge to
         // a single way of backing guest memory for vhost-user and non-vhost-user cases,
         // that would not be worth the effort.
-        let regions =
-            crate::arch::arch_memory_regions(0, mib_to_bytes(self.machine_config.mem_size_mib));
         if vhost_user_device_used {
-            memory::memfd_backed(
-                regions.as_ref(),
+            Ok(memory::memfd_backed(
+                regions,
                 self.machine_config.track_dirty_pages,
                 self.machine_config.huge_pages,
-            )
+            )?
+            .0)
         } else {
             memory::anonymous(
-                regions.into_iter(),
+                regions.iter().copied(),
                 self.machine_config.track_dirty_pages,
                 self.machine_config.huge_pages,
             )
         }
+    }
+
+    /// Allocates guest memory in a configuration most appropriate for these [`VmResources`].
+    pub fn allocate_guest_memory(&self) -> Result<Vec<GuestRegionMmap>, MemoryError> {
+        let regions =
+            crate::arch::arch_memory_regions(mib_to_bytes(self.machine_config.mem_size_mib));
+        self.allocate_memory_regions(&regions)
+    }
+
+    /// Allocates a single guest memory region.
+    pub fn allocate_memory_region(
+        &self,
+        start: GuestAddress,
+        size: usize,
+    ) -> Result<GuestRegionMmap, MemoryError> {
+        Ok(self
+            .allocate_memory_regions(&[(start, size)])?
+            .pop()
+            .unwrap())
     }
 }
 
@@ -489,6 +531,10 @@ impl From<&VmResources> for VmmConfig {
             network_interfaces: resources.net_builder.configs(),
             vsock: resources.vsock.config(),
             entropy: resources.entropy.config(),
+            pmem_devices: resources.pmem.configs(),
+            // serial_config is marked serde(skip) so that it doesnt end up in snapshots.
+            serial_config: None,
+            memory_hotplug: resources.memory_hotplug.clone(),
         }
     }
 }
@@ -505,8 +551,8 @@ mod tests {
 
     use super::*;
     use crate::HTTP_MAX_PAYLOAD_SIZE;
+    use crate::cpu_config::templates::test_utils::TEST_TEMPLATE_JSON;
     use crate::cpu_config::templates::{CpuTemplateType, StaticCpuTemplate};
-    use crate::devices::virtio::balloon::Balloon;
     use crate::devices::virtio::block::virtio::VirtioBlockError;
     use crate::devices::virtio::block::{BlockError, CacheType};
     use crate::devices::virtio::vsock::VSOCK_DEV_ID;
@@ -568,7 +614,7 @@ mod tests {
     fn default_blocks() -> BlockBuilder {
         let mut blocks = BlockBuilder::new();
         let (cfg, _file) = default_block_cfg();
-        blocks.insert(cfg).unwrap();
+        blocks.insert(cfg, false).unwrap();
         blocks
     }
 
@@ -598,6 +644,10 @@ mod tests {
             boot_timer: false,
             mmds_size_limit: HTTP_MAX_PAYLOAD_SIZE,
             entropy: Default::default(),
+            pmem: Default::default(),
+            pci_enabled: false,
+            serial_out_path: None,
+            memory_hotplug: Default::default(),
         }
     }
 
@@ -605,6 +655,8 @@ mod tests {
     fn test_from_json() {
         let kernel_file = TempFile::new().unwrap();
         let rootfs_file = TempFile::new().unwrap();
+        let scratch_file = TempFile::new().unwrap();
+        scratch_file.as_file().set_len(0x1000).unwrap();
         let default_instance_info = InstanceInfo::default();
 
         // We will test different scenarios with invalid resources configuration and
@@ -979,6 +1031,14 @@ mod tests {
                             "is_read_only": false
                         }}
                     ],
+                    "pmem": [
+                        {{
+                            "id": "pmem",
+                            "path_on_host": "{}",
+                            "root_device": false,
+                            "read_only": false
+                        }}
+                    ],
                     "network-interfaces": [
                         {{
                             "iface_id": "netif",
@@ -997,6 +1057,7 @@ mod tests {
             }}"#,
             kernel_file.as_path().to_str().unwrap(),
             rootfs_file.as_path().to_str().unwrap(),
+            scratch_file.as_path().to_str().unwrap(),
         );
         let resources = VmResources::from_json(
             json.as_str(),
@@ -1049,6 +1110,43 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(error, ResourcesError::File(_)), "{:?}", error);
+    }
+
+    #[test]
+    fn test_cpu_config_inline() {
+        // Include custom cpu template directly inline in config json
+        let kernel_file = TempFile::new().unwrap();
+        let rootfs_file = TempFile::new().unwrap();
+        let default_instance_info = InstanceInfo::default();
+
+        let json = format!(
+            r#"{{
+                    "boot-source": {{
+                        "kernel_image_path": "{}",
+                        "boot_args": "console=ttyS0 reboot=k panic=1 pci=off"
+                    }},
+                    "cpu-config": {},
+                    "drives": [
+                        {{
+                            "drive_id": "rootfs",
+                            "path_on_host": "{}",
+                            "is_root_device": true,
+                            "is_read_only": false
+                        }}
+                    ]
+            }}"#,
+            kernel_file.as_path().to_str().unwrap(),
+            TEST_TEMPLATE_JSON,
+            rootfs_file.as_path().to_str().unwrap(),
+        );
+
+        VmResources::from_json(
+            json.as_str(),
+            &default_instance_info,
+            HTTP_MAX_PAYLOAD_SIZE,
+            None,
+        )
+        .unwrap();
     }
 
     #[test]
@@ -1368,6 +1466,8 @@ mod tests {
                 amount_mib: 100,
                 deflate_on_oom: false,
                 stats_polling_interval_s: 0,
+                free_page_hinting: false,
+                free_page_reporting: false,
             })
             .unwrap();
         aux_vm_config.mem_size_mib = Some(90);
@@ -1406,6 +1506,8 @@ mod tests {
             amount_mib: 100,
             deflate_on_oom: false,
             stats_polling_interval_s: 0,
+            free_page_hinting: false,
+            free_page_reporting: false,
         };
         assert!(vm_resources.balloon.get().is_none());
         vm_resources
@@ -1429,31 +1531,6 @@ mod tests {
         vm_resources
             .set_balloon_device(new_balloon_cfg)
             .unwrap_err();
-    }
-
-    #[test]
-    fn test_negative_restore_balloon_device_with_huge_pages() {
-        let mut vm_resources = default_vm_resources();
-        vm_resources.balloon = BalloonBuilder::new();
-        vm_resources
-            .update_machine_config(&MachineConfigUpdate {
-                huge_pages: Some(HugePageConfig::Hugetlbfs2M),
-                ..Default::default()
-            })
-            .unwrap();
-        let err = vm_resources
-            .update_from_restored_device(SharedDeviceType::Balloon(Arc::new(Mutex::new(
-                Balloon::new(128, false, 0, true).unwrap(),
-            ))))
-            .unwrap_err();
-        assert!(
-            matches!(
-                err,
-                ResourcesError::BalloonDevice(BalloonConfigError::HugePages)
-            ),
-            "{:?}",
-            err
-        );
     }
 
     #[test]
@@ -1571,5 +1648,21 @@ mod tests {
 
         vm_resources.build_net_device(new_net_device_cfg).unwrap();
         assert_eq!(vm_resources.net_builder.len(), 2);
+    }
+
+    #[test]
+    fn test_set_pmem_device() {
+        let mut vm_resources = default_vm_resources();
+
+        let tmp_file = TempFile::new().unwrap();
+        tmp_file.as_file().set_len(0x1000).unwrap();
+        let cfg = PmemConfig {
+            id: "pmem".to_string(),
+            path_on_host: tmp_file.as_path().to_str().unwrap().to_string(),
+            ..Default::default()
+        };
+        assert_eq!(vm_resources.pmem.devices.len(), 0);
+        vm_resources.build_pmem_device(cfg).unwrap();
+        assert_eq!(vm_resources.pmem.devices.len(), 1);
     }
 }

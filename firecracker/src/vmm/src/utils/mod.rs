@@ -5,15 +5,19 @@
 pub mod byte_order;
 /// Module with network related helpers
 pub mod net;
+/// Module with pagemap utilities
+pub mod pagemap;
 /// Module with external libc functions
 pub mod signal;
 /// Module with state machine
 pub mod sm;
-/// Module with pagemap utilities
-pub mod pagemap;
 
+use std::fs::{File, OpenOptions};
 use std::num::Wrapping;
-use std::result::Result;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
+
+use libc::O_NONBLOCK;
 
 /// How many bits to left-shift by to convert MiB to bytes
 const MIB_TO_BYTES_SHIFT: usize = 20;
@@ -56,6 +60,11 @@ pub const fn mib_to_bytes(mib: usize) -> usize {
     mib << MIB_TO_BYTES_SHIFT
 }
 
+/// Converts Bytes to MiB, truncating any remainder
+pub const fn bytes_to_mib(bytes: usize) -> usize {
+    bytes >> MIB_TO_BYTES_SHIFT
+}
+
 /// Align address up to the aligment.
 pub const fn align_up(addr: u64, align: u64) -> u64 {
     debug_assert!(align != 0);
@@ -66,4 +75,18 @@ pub const fn align_up(addr: u64, align: u64) -> u64 {
 pub const fn align_down(addr: u64, align: u64) -> u64 {
     debug_assert!(align != 0);
     addr & !(align - 1)
+}
+
+/// Create and open a file for both reading and writing to it with a O_NONBLOCK flag.
+/// In case we open a FIFO, we need all READ, WRITE and O_NONBLOCK in order to not block the process
+/// if nobody is consuming the message. Otherwise opening the FIFO with only WRITE and O_NONBLOCK
+/// will fail with ENXIO if there is no reader already attached to it.
+/// NOTE: writing to a pipe will start failing when reaching 64K of unconsumed content.
+pub fn open_file_nonblock(path: &Path) -> Result<File, std::io::Error> {
+    OpenOptions::new()
+        .custom_flags(O_NONBLOCK)
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(path)
 }
