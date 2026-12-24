@@ -3642,14 +3642,6 @@ func pauseProcessMemory(
 	if err != nil {
 		return nil, nil, nil, nil, nil, nil, fmt.Errorf("failed to export memory: %w", err)
 	}
-	// Firecracker's export resolves metaOut on every path; the StratoVirt
-	// export ignores dedup and leaves it unset, so the header goroutine
-	// below would wait forever. The export ran on diffMetadata unchanged.
-	if _, metaErr := metaOut.Result(); errors.As(metaErr, &utils.NotSetError{}) {
-		if setErr := metaOut.SetValue(diffMetadata); setErr != nil {
-			logger.L().Warn(ctx, "set memfile diff metadata", zap.Error(setErr))
-		}
-	}
 
 	diff, err := build.NewLocalDiffFromCache(
 		build.GetDiffStoreKey(buildID.String(), build.Memfile),
@@ -3672,8 +3664,8 @@ func pauseProcessMemory(
 	}
 
 	// Build the diff header on a goroutine so Pause returns without waiting
-	// on memfd-dedup compare. ExportMemory resolves metaOut sync for every
-	// other path, so Wait there is non-blocking; the goroutine is harmless.
+	// on the memfd dedup or skip-unchanged compare. ExportMemory resolves metaOut
+	// sync for every other path, so Wait there is non-blocking; the goroutine is harmless.
 	headerOut := utils.NewSetOnce[*header.Header]()
 	go func() {
 		setHeader := func(h *header.Header, err error) {
