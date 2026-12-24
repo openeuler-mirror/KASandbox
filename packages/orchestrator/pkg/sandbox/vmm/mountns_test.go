@@ -24,7 +24,7 @@ func TestWatchHolderMarksHolderGone(t *testing.T) { //nolint:paralleltest // pin
 	require.Eventually(t, pinnedMountNS.holderGone.Load, 5*time.Second, 10*time.Millisecond)
 }
 
-func TestHolderScriptDropsDockerOverlays(t *testing.T) {
+func TestHolderScriptDropsContainerMounts(t *testing.T) {
 	t.Parallel()
 	awk, err := exec.LookPath("awk")
 	if err != nil {
@@ -40,6 +40,9 @@ func TestHolderScriptDropsDockerOverlays(t *testing.T) {
 		"30 21 0:40 / /var/lib/docker/overlay2/aaa/merged rw - overlay overlay rw",
 		"31 21 0:41 / /home/docker/overlay2/0b83e99d68d3/merged rw - overlay overlay rw",
 		"32 21 259:3 / /orchestrator rw,relatime - ext4 /dev/nvme0n1p2 rw",
+		"35 21 0:44 / /run/containerd/io.containerd.runtime.v2.task/k8s.io/ccc/rootfs rw - overlay overlay rw",
+		"36 21 8:16 / /var/lib/kubelet/pods/ddd/volumes/kubernetes.io~csi/pvc-1/mount rw - ext4 /dev/sdb rw",
+		"37 21 259:4 / /var/lib/kubelet rw - ext4 /dev/nvme0n1p4 rw",
 		"33 21 0:42 / /tmp/templates rw - tmpfs tmpfs rw",
 		"34 21 0:43 / /home/data/overlay2/notes rw - ext4 /dev/nvme0n1p3 rw",
 	}, "\n") + "\n"
@@ -47,7 +50,12 @@ func TestHolderScriptDropsDockerOverlays(t *testing.T) {
 	cmd.Stdin = strings.NewReader(mountinfo)
 	out, err := cmd.Output()
 	require.NoError(t, err)
-	require.Equal(t, "/var/lib/docker/overlay2/aaa/merged\n/home/docker/overlay2/0b83e99d68d3/merged\n", string(out))
+	require.Equal(t, []string{
+		"/var/lib/docker/overlay2/aaa/merged",
+		"/home/docker/overlay2/0b83e99d68d3/merged",
+		"/run/containerd/io.containerd.runtime.v2.task/k8s.io/ccc/rootfs",
+		"/var/lib/kubelet/pods/ddd/volumes/kubernetes.io~csi/pvc-1/mount",
+	}, strings.Fields(string(out)))
 }
 
 func TestDirectPrepareReadyChecksFlagsAndState(t *testing.T) { //nolint:paralleltest // mutates package-wide probe state

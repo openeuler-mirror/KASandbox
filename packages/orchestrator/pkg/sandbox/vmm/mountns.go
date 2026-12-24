@@ -411,9 +411,11 @@ func pinnedMountNSPath(ctx context.Context, helper string) (string, error) {
 }
 
 // holderScript also unmounts the system mounts Firecracker never uses: every start copies the table under the global
-// namespace_sem, and the helper's Go runtime reading mountinfo makes a cgroup path per mount under css_set_lock.
+// namespace_sem, and the helper's Go runtime reading mountinfo makes a cgroup path per mount under css_set_lock. The
+// mounts of the containers and pods running at startup go too: the holder does not see them unmounted on the host, so it
+// would keep a deleted pod's volume in use for as long as the orchestrator runs.
 const holderScript = `umount -l /run/netns 2>/dev/null
-awk '$5 ~ "^/(var/lib/docker|run/docker)/|/overlay2/[^/]+/merged$|/alloc/[^/]+/[^/]+/(secrets|private)$|^/sys/fs/cgroup(/|$)|^/sys/kernel/(debug|tracing|security|config)(/|$)|^/sys/fs/(bpf|selinux|fuse)(/|$)|^/sys/firmware/|^/proc/sys/fs/binfmt_misc$|^/boot(/|$)" {print $5}' /proc/self/mountinfo | sort -r | while read -r m; do umount -l "$m" 2>/dev/null; done
+awk '$5 ~ "^/(var/lib/(docker|containerd|containers|kubelet)|run/(docker|containerd|containers))/|/overlay2/[^/]+/merged$|/alloc/[^/]+/[^/]+/(secrets|private)$|^/sys/fs/cgroup(/|$)|^/sys/kernel/(debug|tracing|security|config)(/|$)|^/sys/fs/(bpf|selinux|fuse)(/|$)|^/sys/firmware/|^/proc/sys/fs/binfmt_misc$|^/boot(/|$)" {print $5}' /proc/self/mountinfo | sort -r | while read -r m; do umount -l "$m" 2>/dev/null; done
 read _ || true`
 
 func setupPinnedMountNS(ctx context.Context, helper string) (string, error) {
