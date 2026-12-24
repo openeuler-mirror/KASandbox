@@ -2,6 +2,7 @@ package stratovirt
 
 import (
 	"fmt"
+	"maps"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -411,6 +412,10 @@ func defaultKernelArgs(initScriptPath string, ipv4 string, options vmm.ProcessOp
 		} else {
 			args["console"] = "ttyAMA0"
 		}
+	}
+
+	if vmm.ValidateCmdlineArgs(options.CmdlineArgs) == nil {
+		maps.Copy(args, options.CmdlineArgs)
 	}
 
 	return args

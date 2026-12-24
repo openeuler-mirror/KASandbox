@@ -103,3 +103,58 @@ func TestDefaultKernelArgsUsesSerialConsoleForVirt(t *testing.T) {
 	_, hasPCIOff := args["pci"]
 	assert.False(t, hasPCIOff)
 }
+
+func TestDefaultKernelArgs_CmdlineArgsOverlaid(t *testing.T) {
+	t.Parallel()
+
+	base := defaultKernelArgs("/sbin/init", "10.0.0.2", vmm.ProcessOptions{})
+	got := defaultKernelArgs("/sbin/init", "10.0.0.2", vmm.ProcessOptions{
+		CmdlineArgs: map[string]string{
+			"psi":                              "1",
+			"systemd.unified_cgroup_hierarchy": "1",
+			"nokaslr":                          "",
+		},
+	})
+
+	require.Equal(t, "1", got["psi"])
+	require.Equal(t, "1", got["systemd.unified_cgroup_hierarchy"])
+	_, hasNoKASLR := got["nokaslr"]
+	require.True(t, hasNoKASLR)
+	assert.Contains(t, got.String(), "psi=1")
+	assert.Contains(t, got.String(), "systemd.unified_cgroup_hierarchy=1")
+	assert.Contains(t, got.String(), "nokaslr")
+
+	delete(got, "psi")
+	delete(got, "systemd.unified_cgroup_hierarchy")
+	delete(got, "nokaslr")
+	assert.Equal(t, base, got, "nothing outside the supplied args may change")
+}
+
+func TestDefaultKernelArgs_ReservedKeyRejectsWholeOverlay(t *testing.T) {
+	t.Parallel()
+
+	want := defaultKernelArgs("/sbin/init", "10.0.0.2", vmm.ProcessOptions{}).String()
+	got := defaultKernelArgs("/sbin/init", "10.0.0.2", vmm.ProcessOptions{
+		CmdlineArgs: map[string]string{
+			"psi":                              "1",
+			"systemd.unified_cgroup_hierarchy": "1",
+			"init":                             "/evil",
+		},
+	})
+
+	assert.Equal(t, want, got.String(), "a rejected overlay must leave the default cmdline unchanged")
+	assert.NotContains(t, got.String(), "/evil")
+	assert.NotContains(t, got.String(), "psi=1")
+	assert.NotContains(t, got.String(), "systemd.unified_cgroup_hierarchy=1")
+}
+
+func TestDefaultKernelArgs_EmptyCmdlineArgsUnchanged(t *testing.T) {
+	t.Parallel()
+
+	want := defaultKernelArgs("/sbin/init", "10.0.0.2", vmm.ProcessOptions{}).String()
+	got := defaultKernelArgs("/sbin/init", "10.0.0.2", vmm.ProcessOptions{
+		CmdlineArgs: map[string]string{},
+	}).String()
+
+	assert.Equal(t, want, got)
+}
