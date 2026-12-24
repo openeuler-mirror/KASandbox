@@ -13,8 +13,9 @@ import (
 // The namespace is made by a child that is gone afterwards; it has to stay usable through the open file alone.
 func TestPinnedMountNSOutlivesItsChild(t *testing.T) {
 	t.Parallel()
-	if os.Geteuid() != 0 {
-		t.Skip("needs root")
+	// root in a container may still not be allowed to
+	if err := exec.Command("unshare", "-m", "true").Run(); err != nil {
+		t.Skip("cannot make a mount namespace: ", err)
 	}
 	ns, err := newPinnedMountNS(t.Context())
 	require.NoError(t, err)
