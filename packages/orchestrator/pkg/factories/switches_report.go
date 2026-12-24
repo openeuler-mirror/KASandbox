@@ -54,7 +54,6 @@ var switchSpecs = map[string]switchSpec{
 	"E2B_NBD_WRITE_BUF_POOL":   {kind: kindBool},
 	"E2B_NBD_FAIL_FAST":        {kind: kindBool},
 	// Guest memory and the memfd export
-	"E2B_UFFD_MINOR_MAX_STARTING":   {kind: kindInt},
 	"E2B_UFFD_PREFETCH_COPIERS":     {kind: kindInt},
 	"E2B_NUMA_SPREAD_WORKERS":       {kind: kindBool},
 	"E2B_MEMFD_COPY_PWRITE":         {kind: kindBool},
@@ -83,11 +82,12 @@ var switchSpecs = map[string]switchSpec{
 	"E2B_FF_RESUME_PREFETCH_SOURCE":        {kind: kindAny},
 }
 
-// removedSwitches are the switches whose behaviour is always on now, with their former names. A configuration written for
-// an older orchestrator may still set them.
+// removedSwitches are the switches a configuration written for an older orchestrator may still set, with their former
+// names; docs/SWITCHES.md tells what became of each.
 var removedSwitches = []string{
 	"E2B_VMM_PREPARE_VM", "E2B_FC_PREPARE_VM", "E2B_VMM_DIRECT_HELPER", "E2B_FC_DIRECT_HELPER",
 	"E2B_VMM_SLIM_MOUNT_NS", "E2B_FC_SLIM_MOUNT_NS", "E2B_FW_STICKY_CONN",
+	"E2B_UFFD_MINOR_MAX_STARTING",
 }
 
 // otherE2BVariables are the E2B_ variables that are no orchestrator switch: set by it for its helpers, or read by
@@ -178,7 +178,7 @@ func checkSwitches(environ []string) (set, problems, unknown, renamed []string) 
 		}
 		if slices.Contains(removedSwitches, k) {
 			if strings.TrimSpace(v) != "" {
-				renamed = append(renamed, fmt.Sprintf("%s=%s is ignored: what it turned on is always on now; remove it", k, v))
+				renamed = append(renamed, fmt.Sprintf("%s=%s is ignored: the switch was removed, see docs/SWITCHES.md", k, v))
 			}
 
 			continue

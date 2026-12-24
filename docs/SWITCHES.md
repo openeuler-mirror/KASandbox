@@ -33,6 +33,11 @@ Unless a row says otherwise:
   (`E2B_FC_DIRECT_HELPER`), `E2B_VMM_SLIM_MOUNT_NS` (`E2B_FC_SLIM_MOUNT_NS`)
   and `E2B_FW_STICKY_CONN` were removed: what they turned on is always on.
   Setting one has no effect, and the same warning asks to remove it.
+- `E2B_UFFD_MINOR_MAX_STARTING` and the flag `uffd-minor` were removed with the
+  minor-fault page install they tuned. The switch is reported in the same way; the
+  flag is ignored in `E2B_FF_OVERRIDES`, with a line in the log. It used to turn on
+  the memfd as well: set `use-memfd` for that. A Firecracker binary that registers
+  the memfd for minor faults (it has `uffd_minor` in it) gets private memory.
 - A number that does not parse, or is out of the range given, is read as the
   default.
 - The default is the behaviour of the packaged release. Every new switch is off
@@ -85,17 +90,16 @@ variable left out of `.env` empty.
 
 ## Guest memory and the memfd export
 
-The flags `use-memfd` and `uffd-minor` need the Firecracker binary
+The flag `use-memfd` needs the Firecracker binary
 `v1.14.4_optimized` and a kernel that carries the hugetlb fault mutex fix
 0217c7fb4de4. The 6.6.0-132.* kernels of openEuler 24.03 SP3 lack it; there they
 need the `klp_uffd_hash` live patch, enabled and past its transition, before the
-flags are turned on. The orchestrator does not check the kernel: without the
-fix, a `UFFDIO_COPY` or `UFFDIO_CONTINUE` and a page fault on the same huge page
+flag is turned on. The orchestrator does not check the kernel: without the
+fix, a `UFFDIO_COPY` and a page fault on the same huge page
 take different mutexes, which can hang vCPUs for good under load.
 
 | Variable | Default | Values | Effect | Needs |
 |---|---|---|---|---|
-| `E2B_UFFD_MINOR_MAX_STARTING` | 1 | integer; 0 or less is no limit; a value that is not a number is 1 | A resume fills its pages through minor faults only when at most N resumes, itself included, are in flight; the others copy them into the memfd with `UFFDIO_COPY`. | `uffd-minor` |
 | `E2B_UFFD_PREFETCH_COPIERS` | no bound | positive integer | At most N prefetch copy batches run at once across the process, each of at most 16 pages, so that some CPU slots stay free for demand-fault workers. A copy worker waits for a slot parked, before it pins its thread. Demand faults are not bounded. | |
 | `E2B_NUMA_SPREAD_WORKERS` | off | `true` | Gives each sandbox a home NUMA node when it first starts, the nodes taken in turn, and keeps it when the sandbox is resumed. The prefetch at every start and resume takes the pages it copies into guest memory from the home node. While copies for sandboxes at home on other nodes are in progress, the export of its memory at a checkpoint, the upload of its snapshot files to local storage and the prefetch at resume bind their thread to the CPUs of the home node for the copy. The export, upload and harvest a pause leaves running after it returns are never bound, and a copy with no other node busy stays where the scheduler put it. Without it the copies of many sandboxes gather on the node of the thread that woke them and go through one memory controller. | |
 | `E2B_MEMFD_COPY_PWRITE` | off | `true` | Two things. The memfd export writes the cache file with pwrite instead of through its mapping (`block/memfd.go`). And diff files written to the node-local cache are not fsynced (`build/local_diff.go`); these files are only read by the same process. | `use-memfd`, for the pwrite |
@@ -117,7 +121,7 @@ take different mutexes, which can hang vCPUs for good under load.
 ## Feature flags without LaunchDarkly
 
 `E2B_FF_OVERRIDES` sets feature flags by key, as a JSON object, for example
-`{"uffd-minor":true}`. It is applied last, after the per-flag `E2B_FF_*`
+`{"use-memfd":true}`. It is applied last, after the per-flag `E2B_FF_*`
 variables of the packaged release. An unknown key, or a value of the wrong type,
 stops the orchestrator at start. The overrides only apply when
 `LAUNCH_DARKLY_API_KEY` is not set; otherwise the orchestrator logs that it
@@ -127,7 +131,6 @@ Flags added or changed in this tree:
 
 | Flag | Default | Effect |
 |---|---|---|
-| `uffd-minor` | false | Backs huge page guest memory with a memfd, as `use-memfd` does, and has the uffd handler write each page into its own mapping of the memfd and map it with `UFFDIO_CONTINUE` instead of `UFFDIO_COPY`. Needs huge pages and the Firecracker of this tree, which registers such memory for minor faults when the kernel supports it; otherwise the handler copies as before. |
 | `memfd-export-skip-unchanged` | false | The memfd export leaves out the dirty blocks equal to the memory the sandbox was resumed from; with `memfd-background-copy` the comparison runs off the pause. Not applied when memfile dedup is on. |
 | `build-kernel-cmdline-args` | `E2B_BUILD_KERNEL_CMDLINE_ARGS`, else empty | Extra guest kernel command line parameters for the templates built from then on, such as `initcall_blacklist=wg_mod_init`. Without LaunchDarkly and without an `E2B_FF_OVERRIDES` entry, the template manager takes them from `E2B_BUILD_KERNEL_CMDLINE_ARGS` in its environment, read at start: set it in `.env` and restart the template manager. A parameter the orchestrator reserves (`init`, `console`, `root`, ...) makes it ignore the whole value. |
 
@@ -147,13 +150,13 @@ starts.
 
 ### Turning a feature off
 
-- A feature behind a flag (`uffd-minor`, `use-memfd`,
+- A feature behind a flag (`use-memfd`,
   `memfd-export-skip-unchanged`, `pause-resume-prefetch-harvest`,
   `in-place-checkpoint`, `defer-memory-export`, ...) is turned off, without
   LaunchDarkly, in `E2B_FF_OVERRIDES`, for example
-  `{"uffd-minor":false,"use-memfd":false}`, with a restart as for a switch.
+  `{"use-memfd":false}`, with a restart as for a switch.
   This is the first step when the guest memory paths misbehave: new resumes go
-  back to private memory and `UFFDIO_COPY`.
+  back to private memory.
 - An environment switch changes with a restart of the orchestrator. Drain the
   node first: the api places no new sandboxes on a draining node, and its
   Pauses wait for their uploads. Wait until the outstanding work the node reports is 0 (it
@@ -167,9 +170,9 @@ starts.
 
 | Metric | Tells |
 |---|---|
-| `orchestrator.fallback{path,reason}` | An optimization fell back to the slower path, for example `vmm.spawner`, `fc.start_chain`, `network.tap_hold`, `network.tap_keeper`, `uffd.minor`, `block.skip_unchanged`, `storage.fs_link`, `nbd.fail_fast`, `server.checkpoint_slot`. A path that keeps counting runs degraded. |
+| `orchestrator.fallback{path,reason}` | An optimization fell back to the slower path, for example `vmm.spawner`, `fc.start_chain`, `network.tap_hold`, `network.tap_keeper`, `block.skip_unchanged`, `storage.fs_link`, `nbd.fail_fast`, `server.checkpoint_slot`. A path that keeps counting runs degraded. |
 | `orchestrator.helper.alive{helper}` | The VMM spawners (with `of`, how many there should be) and the tap keeper that run. They are started again after a backoff. They write to the orchestrator's log (`component` `vmm-spawner`, `tap-keeper`, through `pkg/childlog`), not to its stdout and stderr, and the shutdown stops them, waiting up to 2 s before it kills them: none outlives the orchestrator on the task's log FIFO, which nomad's logmon would otherwise stop reading after a restart. |
-| `orchestrator.resume.memory_mode{mode,reason}` | Resumes on `memfd-minor`, `memfd-copy` or `private` memory, and why not on `memfd-minor`. |
+| `orchestrator.resume.memory_mode{mode,reason}` | Resumes on `memfd-copy` or `private` memory; reason `firecracker` when `use-memfd` is on but the VMM binary cannot take it. |
 | `orchestrator.background.inflight{kind}` | Background teardowns and deferred cleanups not ended. |
 | `orchestrator.memfd.export_failed` | Background memory exports that failed: the snapshot of that pause is lost. |
 

@@ -12,6 +12,7 @@ import (
 	"github.com/RoaringBitmap/roaring/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 )
 
 const skipTestBlock = 4096
@@ -103,8 +104,24 @@ func TestSkipUnchangedBlocks(t *testing.T) {
 	assert.Equal(t, []uint32{0, 1, 2, 3, 4}, dirty.ToArray(), "the input is not modified")
 }
 
+// truncatedSource maps two pages of a file and shrinks it to one, so reading the second page raises SIGBUS.
+func truncatedSource(t *testing.T) []byte {
+	t.Helper()
+	size := 2 * os.Getpagesize()
+	f, err := os.CreateTemp(t.TempDir(), "source")
+	require.NoError(t, err)
+	t.Cleanup(func() { f.Close() })
+	require.NoError(t, f.Truncate(int64(size)))
+	src, err := unix.Mmap(int(f.Fd()), 0, size, unix.PROT_READ, unix.MAP_SHARED)
+	require.NoError(t, err)
+	t.Cleanup(func() { unix.Munmap(src) })
+	require.NoError(t, f.Truncate(int64(os.Getpagesize())))
+
+	return src
+}
+
 func TestSkipUnchangedBlocksKeepsFaultingBlocks(t *testing.T) {
-	guest, _ := truncatedSource(t)
+	guest := truncatedSource(t)
 	pageSize := int64(os.Getpagesize())
 	base := make([]byte, len(guest))
 	kept := SkipUnchangedBlocks(t.Context(), sliceView(guest), baseView{data: base}, roaring.BitmapOf(0, 1), pageSize)

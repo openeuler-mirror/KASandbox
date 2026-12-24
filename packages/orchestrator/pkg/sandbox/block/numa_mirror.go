@@ -132,20 +132,6 @@ func (m *mirroredDevice) mirrorSlice(off, length int64) ([]byte, bool) {
 	return buf[off : off+length], true
 }
 
-func mirrorHolds(p []byte) bool {
-	mir := mirrorState.Load()
-	if mir == nil {
-		return false
-	}
-	for _, b := range mir.bufs {
-		if within(p, b) {
-			return true
-		}
-	}
-
-	return false
-}
-
 // WrapNodeMirror serves reads of d from node-local copies; wrap templates, not snapshots, which resume once each.
 func WrapNodeMirror(d ReadonlyDevice, buildID string) ReadonlyDevice {
 	if !mirrorEnabled || d == nil || buildID == "" {

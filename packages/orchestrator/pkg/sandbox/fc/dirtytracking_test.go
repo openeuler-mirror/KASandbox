@@ -210,6 +210,14 @@ func TestFirecrackerBinaryMarkers(t *testing.T) {
 	}
 }
 
+// The uffd handler closes on a minor fault, so a binary that registers the memfd for them must not get one.
+func TestMemfdIsNotAskedOfABinaryWithMinorFaults(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "firecracker")
+	require.NoError(t, os.WriteFile(path, []byte("use_memfd uffd_minor"), 0o755))
+	require.False(t, FCSupportsMemfd("v1.14.4", path))
+}
+
 func TestFirecrackerTakesTapFDSharesOneProbe(t *testing.T) {
 	t.Parallel()
 	path := filepath.Join(t.TempDir(), "firecracker")

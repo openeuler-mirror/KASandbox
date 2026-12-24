@@ -150,9 +150,7 @@ func TestMirrorSliceUsesAnotherNodesCopy(t *testing.T) {
 	require.Equal(t, []byte("4567"), got)
 }
 
-// Without MADV_POPULATE_READ the check lets the copy run unchecked, so there is nothing to test.
-func TestPageFillFromARetiredMirrorFails(t *testing.T) {
-	requirePopulate(t)
+func TestReadOfARetiredMirrorIsAnError(t *testing.T) {
 	page := os.Getpagesize()
 	buf, err := unix.Mmap(-1, 0, 2*page, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_PRIVATE|unix.MAP_ANONYMOUS)
 	require.NoError(t, err)
@@ -161,8 +159,6 @@ func TestPageFillFromARetiredMirrorFails(t *testing.T) {
 	(&deviceMirror{buildID: "old", size: int64(len(buf)), bufs: [][]byte{buf}}).retire()
 	// A view into the retired mirror, as a prefetch may still hold one.
 	view := buf[:page]
-	require.ErrorIs(t, populateSourceForRead(view), unix.EFAULT)
-	require.ErrorIs(t, PopulateCopy(anonPages(t, page), view), unix.EFAULT)
 	var got byte
 	err = RunFaultSafe(t.Context(), func() error {
 		got = view[0]
@@ -171,9 +167,6 @@ func TestPageFillFromARetiredMirrorFails(t *testing.T) {
 	})
 	var fault *MemoryFaultError
 	require.ErrorAs(t, err, &fault, "read %d", got)
-	never := anonPages(t, page)
-	require.NoError(t, unix.Mprotect(never, unix.PROT_NONE))
-	require.ErrorIs(t, populateSourceForRead(never), unix.EFAULT, "an inaccessible range never touched")
 }
 
 //nolint:paralleltest // replaces the process-wide mirror and its hooks

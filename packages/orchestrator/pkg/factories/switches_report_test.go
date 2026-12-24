@@ -60,9 +60,9 @@ func TestCheckSwitchesReportsRenamedAndRemoved(t *testing.T) {
 	assert.Empty(t, unknown)
 	assert.Equal(t, []string{
 		"E2B_FC_EXIT_NETPOLL is read as E2B_VMM_EXIT_NETPOLL; rename it",
-		"E2B_FC_SLIM_MOUNT_NS=1 is ignored: what it turned on is always on now; remove it",
+		"E2B_FC_SLIM_MOUNT_NS=1 is ignored: the switch was removed, see docs/SWITCHES.md",
 		"E2B_FC_SPAWNER is ignored: E2B_VMM_SPAWNER is set",
-		"E2B_VMM_PREPARE_VM=off is ignored: what it turned on is always on now; remove it",
+		"E2B_VMM_PREPARE_VM=off is ignored: the switch was removed, see docs/SWITCHES.md",
 	}, renamed)
 	assert.Contains(t, set, "E2B_VMM_SPAWNER=2")
 	assert.NotContains(t, strings.Join(set, " "), "SLIM_MOUNT_NS")

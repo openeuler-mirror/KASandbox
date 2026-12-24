@@ -222,9 +222,9 @@ func TestValidateFlagOverride(t *testing.T) {
 
 func TestParseOverrides(t *testing.T) {
 	t.Parallel()
-	want, err := ParseOverrides([]byte(`{"uffd-minor":false}`))
-	require.NoError(t, err)
-	require.Equal(t, ldvalue.Bool(false), want["uffd-minor"])
+	want, err := ParseOverrides([]byte(`{"use-memfd":false,"uffd-minor":true}`))
+	require.NoError(t, err, "a removed flag does not stop the orchestrator")
+	require.Equal(t, map[string]ldvalue.Value{"use-memfd": ldvalue.Bool(false)}, want)
 	empty, err := ParseOverrides([]byte(" \n"))
 	require.NoError(t, err)
 	require.Empty(t, empty)
