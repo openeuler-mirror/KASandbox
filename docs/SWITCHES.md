@@ -31,7 +31,7 @@ Unless a row says otherwise:
   `switches renamed or removed` asking to rename it.
 - `E2B_VMM_PREPARE_VM` (`E2B_FC_PREPARE_VM`), `E2B_VMM_DIRECT_HELPER`
   (`E2B_FC_DIRECT_HELPER`), `E2B_VMM_SLIM_MOUNT_NS` (`E2B_FC_SLIM_MOUNT_NS`),
-  `E2B_FW_STICKY_CONN` and `E2B_NBD_ASYNC_TEARDOWN`
+  `E2B_FW_STICKY_CONN`, `E2B_NBD_ASYNC_TEARDOWN` and `E2B_NBD_WRITE_BUF_POOL`
   were removed: what they turned on is always on.
   Setting one has no effect, and the same warning asks to remove it.
 - `E2B_UFFD_MINOR_MAX_STARTING` and the flag `uffd-minor` were removed with the
@@ -84,7 +84,6 @@ variable left out of `.env` empty.
 
 | Variable | Default | Values | Effect | Needs |
 |---|---|---|---|---|
-| `E2B_NBD_WRITE_BUF_POOL` | off | `true` | Reuses the payload buffers of NBD write requests (power-of-two classes from 4 KiB to 1 MiB, at most 64 MiB idle per class) and pre-faults the socket read buffer of each dispatcher, so the copy from the NBD socket no longer faults fresh heap pages inside the kernel, which takes the process-wide mmap_lock. Larger requests are allocated as before. | |
 | `E2B_NBD_FAIL_FAST` | off | `true` | Disconnects an NBD device as soon as every handler serving its connections has stopped on its own, for instance after the kernel gave a connection up on a "Double reply on req". With one connection per device no command can be answered any more and each one fails with EIO after the 90 s I/O timeout, which a sync of the device, such as the rootfs close of a removed sandbox, waits out while holding the device and its pool slot; the disconnect fails them at once with the same error. Does nothing once the mount has started its own teardown. | |
 | `E2B_NBD_QUIET_DISCONNECT` | off | `true` | When an NBD device is quiesced, stops its handlers with a read deadline instead of closing the server end of each socket pair, and closes that end only after the kernel has been asked to disconnect the device. Closed first, every device released logs two error lines ("Receive control failed (result -32)", "Send disconnect failed -32"); at the default console log level they are written to the console synchronously by the next thread that calls printk, and on Kunpeng 950 a batch of 100 pauses kept an nbd netlink call writing the serial console for about a second while it held genl_mutex. A disconnect still running after 2 s closes the kept ends, as without the switch. | |
 
