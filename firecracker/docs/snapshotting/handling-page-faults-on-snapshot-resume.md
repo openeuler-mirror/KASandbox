@@ -108,9 +108,7 @@ Firecracker and the page fault handler.
   by the page fault handler process, which listens for events on the userfault
   file descriptor that Firecracker previously sent. When a page fault event
   happens, the page fault handler issues `UFFDIO_COPY` to load the previously
-  mmaped file contents into the correspondent memory region. For memory
-  registered for minor faults, it can instead write the page through its own
-  mapping of the memfd and map it with `UFFDIO_CONTINUE` (see below).
+  mmaped file contents into the correspondent memory region.
 
 After Firecracker sends the payload (i.e. mem mappings and file descriptors), no
 other communication happens on the UDS socket (or otherwise) between Firecracker
@@ -126,8 +124,6 @@ one object per guest memory region:
 - `offset`: offset of the region in the guest memory file, and in the memfd.
 - `page_size`: page size of the region in bytes.
 - `page_size_kib`: the same value, also in bytes despite its name; deprecated.
-- `uffd_minor`: whether the region is also registered for minor faults. Older
-  Firecracker versions do not send it; treat a missing field as `false`.
 
 The file descriptors come as `SCM_RIGHTS` ancillary data of the same message. By
 default there is one, the userfaultfd. When the snapshot load request sets
@@ -135,19 +131,9 @@ default there is one, the userfaultfd. When the snapshot load request sets
 and there are two: the userfaultfd first, then the memfd. The handler owns the
 descriptors it receives; Firecracker keeps its own.
 
-Firecracker sets `uffd_minor` on every region when guest memory is a memfd on
-hugetlbfs and every region could be registered with both
-`UFFDIO_REGISTER_MODE_MISSING` and `UFFDIO_REGISTER_MODE_MINOR`. Otherwise all
-regions are registered for missing faults only and `uffd_minor` is `false`.
-
-With `uffd_minor` set, the handler can map the memfd itself, write a page into
-it and map the page into Firecracker with `UFFDIO_CONTINUE`, instead of copying
-it with `UFFDIO_COPY`. A fault on a page that is already in the memfd but not
-mapped in Firecracker is reported with `UFFD_PAGEFAULT_FLAG_MINOR` and must be
-resolved with `UFFDIO_CONTINUE`; `UFFDIO_COPY` fails on it with `EEXIST`.
-Without `uffd_minor`, writing guest memory through the memfd is unsafe: a page
+Writing guest memory through the memfd while the microVM runs is unsafe: a page
 that is in the memfd is mapped on the next access without a fault, even if the
-handler has not finished writing it.
+handler has not finished writing it. Fill pages with `UFFDIO_COPY`.
 
 The [example handlers](../../src/firecracker/examples/uffd/) receive only the
 userfaultfd and use `UFFDIO_COPY`.

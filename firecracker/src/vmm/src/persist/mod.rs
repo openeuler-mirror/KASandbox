@@ -15,7 +15,7 @@ use std::time::Instant;
 
 use semver::Version;
 use serde::{Deserialize, Serialize};
-use userfaultfd::{FeatureFlags, RegisterMode, Uffd, UffdBuilder};
+use userfaultfd::{FeatureFlags, Uffd, UffdBuilder};
 use vm_memory::GuestAddress;
 use vmm_sys_util::sock_ctrl_msg::ScmSocket;
 
@@ -115,10 +115,6 @@ pub struct GuestRegionUffdMapping {
     /// to be removed in 2.0.
     #[deprecated]
     pub page_size_kib: usize,
-    /// Whether the region is registered for minor faults as well, so the page fault handler may
-    /// write pages through its own mapping of the memfd and map them with UFFDIO_CONTINUE.
-    #[serde(default)]
-    pub uffd_minor: bool,
 }
 
 /// Errors related to saving and restoring Microvm state.
@@ -610,9 +606,6 @@ pub enum GuestMemoryFromUffdError {
     Send(#[from] vmm_sys_util::errno::Error),
 }
 
-/// `UFFDIO_REGISTER_MODE_MINOR`, which the userfaultfd crate only defines with its linux5_13 feature.
-const UFFDIO_REGISTER_MODE_MINOR: u64 = 1 << 2;
-
 fn guest_memory_from_uffd(
     mem_uds_path: &Path,
     mem_state: &GuestMemoryState,
@@ -620,7 +613,7 @@ fn guest_memory_from_uffd(
     huge_pages: HugePageConfig,
     use_memfd: bool,
 ) -> Result<(Vec<GuestRegionMmap>, Option<Uffd>), GuestMemoryFromUffdError> {
-    let (guest_memory, mut backend_mappings, file) =
+    let (guest_memory, backend_mappings, file) =
         create_guest_memory(mem_state, track_dirty_pages, huge_pages, use_memfd)?;
 
     let mut uffd_builder = UffdBuilder::new();
@@ -638,32 +631,9 @@ fn guest_memory_from_uffd(
         .create()
         .map_err(GuestMemoryFromUffdError::Create)?;
 
-    // Huge page memory backed by a memfd is also registered for minor faults, so that the page fault
-    // handler can write a page through its own mapping of the memfd and map it with UFFDIO_CONTINUE.
-    // Kernels without minor faults get the plain missing faults.
-    let minor_mode =
-        RegisterMode::MISSING | RegisterMode::from_bits_retain(UFFDIO_REGISTER_MODE_MINOR);
-    let minor = file.is_some()
-        && huge_pages.is_hugetlbfs()
-        && guest_memory.iter().all(|mem_region| {
-            uffd.register_with_mode(
-                mem_region.as_ptr().cast(),
-                mem_region.size() as _,
-                minor_mode,
-            )
-            .is_ok()
-        });
-
-    if minor {
-        info!("Guest memory registered for minor faults");
-        for mapping in backend_mappings.iter_mut() {
-            mapping.uffd_minor = true;
-        }
-    } else {
-        for mem_region in guest_memory.iter() {
-            uffd.register(mem_region.as_ptr().cast(), mem_region.size() as _)
-                .map_err(GuestMemoryFromUffdError::Register)?;
-        }
+    for mem_region in guest_memory.iter() {
+        uffd.register(mem_region.as_ptr().cast(), mem_region.size() as _)
+            .map_err(GuestMemoryFromUffdError::Register)?;
     }
 
     send_uffd_handshake(
@@ -710,7 +680,6 @@ fn create_guest_memory(
             offset,
             page_size: huge_pages.page_size(),
             page_size_kib: huge_pages.page_size(),
-            uffd_minor: false,
         });
         offset += mem_region.size() as u64;
     }
@@ -990,7 +959,6 @@ mod tests {
             offset: 0,
             page_size: HugePageConfig::None.page_size(),
             page_size_kib: HugePageConfig::None.page_size(),
-            uffd_minor: false,
         }];
 
         let uds_path = TempFile::new().unwrap();
@@ -1032,7 +1000,6 @@ mod tests {
                 offset: 0,
                 page_size: HugePageConfig::None.page_size(),
                 page_size_kib: HugePageConfig::None.page_size(),
-                uffd_minor: false,
             },
             GuestRegionUffdMapping {
                 base_host_virt_addr: 0x100000,
@@ -1040,7 +1007,6 @@ mod tests {
                 offset: 0,
                 page_size: HugePageConfig::Hugetlbfs2M.page_size(),
                 page_size_kib: HugePageConfig::Hugetlbfs2M.page_size(),
-                uffd_minor: false,
             },
         ];
 

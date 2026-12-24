@@ -783,7 +783,6 @@ impl Vmm {
                 offset,
                 page_size,
                 page_size_kib: page_size,
-                uffd_minor: false,
             });
 
             offset += usize_to_u64(size);
