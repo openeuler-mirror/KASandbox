@@ -761,3 +761,39 @@ func TestChunker_BufferWaitTimesOut(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, bytes.Equal(data[:testBlockSize], got))
 }
+
+// TestChunker_BuffersStayWithinSlots: fetches reuse the idle buffers, so no more buffers exist than slots were free.
+//
+//nolint:paralleltest // counts the package's pwrite buffers
+func TestChunker_BuffersStayWithinSlots(t *testing.T) {
+	const free = 2
+	for range pwriteBufCount - free {
+		pwriteSlots <- struct{}{}
+	}
+	defer func() {
+		for range pwriteBufCount - free {
+			<-pwriteSlots
+		}
+	}()
+	for len(pwriteBufs) > 0 {
+		<-pwriteBufs
+	}
+
+	data := makeTestData(testFileSize)
+	var eg errgroup.Group
+	for range 16 {
+		c := newTestChunker(t, int64(len(data)))
+		defer c.Close()
+		eg.Go(func() error {
+			_, err := c.Slice(t.Context(), 0, testBlockSize, &fakeSeekable{data: data}, nil)
+
+			return err
+		})
+	}
+	require.NoError(t, eg.Wait())
+
+	// A fetch gives its buffer back after it has released its waiters.
+	require.Eventually(t, func() bool { return len(pwriteSlots) == pwriteBufCount-free }, 5*time.Second, time.Millisecond)
+	require.Positive(t, len(pwriteBufs))
+	require.LessOrEqual(t, len(pwriteBufs), free)
+}
