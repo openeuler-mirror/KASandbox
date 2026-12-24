@@ -33,7 +33,7 @@ Unless a row says otherwise:
   (`E2B_FC_DIRECT_HELPER`), `E2B_VMM_SLIM_MOUNT_NS` (`E2B_FC_SLIM_MOUNT_NS`),
   `E2B_FW_STICKY_CONN`, `E2B_NBD_ASYNC_TEARDOWN`, `E2B_NBD_WRITE_BUF_POOL`,
   `E2B_NBD_FAIL_FAST`, `E2B_NBD_QUIET_DISCONNECT`, `E2B_VMM_EXIT_NETPOLL`
-  (`E2B_FC_EXIT_NETPOLL`) and `E2B_FC_SETPGID`
+  (`E2B_FC_EXIT_NETPOLL`), `E2B_FC_SETPGID` and `E2B_MEMFD_COPY_PWRITE`
   were removed: what they turned on is always on.
   Setting one has no effect, and the same warning asks to remove it.
 - `E2B_UFFD_MINOR_MAX_STARTING` and the flag `uffd-minor` were removed with the
@@ -94,7 +94,6 @@ take different mutexes, which can hang vCPUs for good under load.
 |---|---|---|---|---|
 | `E2B_UFFD_PREFETCH_COPIERS` | no bound | positive integer | At most N prefetch copy batches run at once across the process, each of at most 16 pages, so that some CPU slots stay free for demand-fault workers. A copy worker waits for a slot parked, before it pins its thread. Demand faults are not bounded. | |
 | `E2B_NUMA_SPREAD_WORKERS` | off | `true` | Gives each sandbox a home NUMA node when it first starts, the nodes taken in turn, and keeps it when the sandbox is resumed. The prefetch at every start and resume takes the pages it copies into guest memory from the home node. Reading a template from local storage takes the pages of its cache file from all nodes in turn, as every sandbox of the template reads them. While copies for sandboxes at home on other nodes are in progress, the export of its memory at a checkpoint, the upload of its snapshot files to local storage and the prefetch at resume bind their thread to the CPUs of the home node for the copy. The export, upload and harvest a pause leaves running after it returns are never bound, and a copy with no other node busy stays where the scheduler put it. Without it the copies of many sandboxes gather on the node of the thread that woke them and go through one memory controller. | |
-| `E2B_MEMFD_COPY_PWRITE` | off | `true` | Two things. The memfd export writes the cache file with pwrite instead of through its mapping (`block/memfd.go`). And diff files written to the node-local cache are not fsynced (`build/local_diff.go`); these files are only read by the same process. | `use-memfd`, for the pwrite |
 | `E2B_SKIP_UNCHANGED_MAX_BLOCKS` | off | positive integer | At most N blocks are compared at once across the background comparisons of unchanged blocks of all exports, and one export holds at most a quarter of them (2 to 4) at once; many pauses in flight no longer run several hundred comparison goroutines at once. An export that would wait more than 2 s for a slot, or would wait at all while less than a tenth of the huge page pool is free and unreserved, stops comparing and copies the blocks it has not compared: it holds the sandbox's guest memory in the pool until it ends. The synchronous comparison of an in-place snapshot is not bounded. | `memfd-export-skip-unchanged` |
 
 ## Pause, checkpoint and resume

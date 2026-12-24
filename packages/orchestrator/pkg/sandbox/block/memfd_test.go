@@ -640,49 +640,34 @@ func TestNewCacheFromMemfdKeepOpen(t *testing.T) {
 	require.Equal(t, expected, got2)
 }
 
-func setMemfdCopyPwrite(t *testing.T, pwrite bool) {
-	t.Helper()
-	saved := memfdCopyPwrite
-	t.Cleanup(func() { memfdCopyPwrite = saved })
-	memfdCopyPwrite = pwrite
-}
-
-//nolint:paralleltest // replaces the package's copy switch
-func TestMemfdExportEveryCopyMode(t *testing.T) {
+func TestMemfdExportSeveralSegments(t *testing.T) {
+	t.Parallel()
 	blockSize := int64(header.HugepageSize)
-	for name, pwrite := range map[string]bool{"mmap": false, "pwrite": true} {
-		t.Run(name, func(t *testing.T) {
-			setMemfdCopyPwrite(t, pwrite)
-			memfd, expected := newTestMemfd(t, blockSize*40)
-			dirty := roaring.New()
-			dirty.AddRange(1, 20) // more than one segment
-			dirty.Add(22)
-			dirty.AddRange(30, 33)
-			cache, err := NewCacheFromMemfdAsync(t.Context(), blockSize, t.TempDir()+"/cache", memfd, dirty)
-			require.NoError(t, err)
-			t.Cleanup(func() { _ = cache.Close() })
-			require.NoError(t, cache.Wait(t.Context()))
-			var off int64
-			for _, b := range dirty.ToArray() {
-				got := make([]byte, blockSize)
-				_, err := cache.ReadAt(got, off)
-				require.NoError(t, err)
-				require.Equal(t, expected[int64(b)*blockSize:int64(b+1)*blockSize], got, "block %d", b)
-				off += blockSize
-			}
-		})
+	memfd, expected := newTestMemfd(t, blockSize*40)
+	dirty := roaring.New()
+	dirty.AddRange(1, 20) // more than one segment
+	dirty.Add(22)
+	dirty.AddRange(30, 33)
+	cache, err := NewCacheFromMemfdAsync(t.Context(), blockSize, t.TempDir()+"/cache", memfd, dirty)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = cache.Close() })
+	require.NoError(t, cache.Wait(t.Context()))
+	var off int64
+	for _, b := range dirty.ToArray() {
+		got := make([]byte, blockSize)
+		_, err := cache.ReadAt(got, off)
+		require.NoError(t, err)
+		require.Equal(t, expected[int64(b)*blockSize:int64(b+1)*blockSize], got, "block %d", b)
+		off += blockSize
 	}
 }
 
-// The mapping copy is left out: on a full disk it takes SIGBUS instead of an error.
-//
-//nolint:paralleltest // replaces the package's copy switch
 func TestMemfdExportFullDisk(t *testing.T) {
+	t.Parallel()
 	if _, err := os.Stat("/dev/full"); err != nil {
 		t.Skipf("no /dev/full on this host: %v", err)
 	}
 	blockSize := int64(header.HugepageSize)
-	setMemfdCopyPwrite(t, true)
 	memfd, _ := newTestMemfd(t, blockSize*20)
 	t.Cleanup(func() { _ = memfd.Close() })
 	dirty := roaring.New()

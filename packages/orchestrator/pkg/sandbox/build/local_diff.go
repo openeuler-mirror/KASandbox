@@ -9,12 +9,7 @@ import (
 
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/block"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
-
-	"github.com/e2b-dev/infra/packages/shared/pkg/env"
 )
-
-// skipCacheFsync skips the fsync of cache diffs, on with E2B_MEMFD_COPY_PWRITE: the cache is emptied at every start.
-var skipCacheFsync = env.SwitchOn("E2B_MEMFD_COPY_PWRITE")
 
 type LocalDiffFile struct {
 	*os.File
@@ -61,7 +56,7 @@ func (f *LocalDiffFile) CloseToDiff(
 ) (d Diff, e error) {
 	defer f.File.Close()
 
-	// On any failure to produce a usable Diff (e.g. an fsync/stat error after the
+	// On any failure to produce a usable Diff (e.g. a stat error after the
 	// bytes were written), remove the partial cache file. Nothing registers it in
 	// the DiffStore, so otherwise it orphans in the cache dir until process restart
 	// — disk-pressure eviction can't reclaim a file it doesn't know about.
@@ -73,13 +68,7 @@ func (f *LocalDiffFile) CloseToDiff(
 		}
 	}()
 
-	if !skipCacheFsync {
-		err := f.File.Sync()
-		if err != nil {
-			return nil, fmt.Errorf("failed to sync file: %w", err)
-		}
-	}
-
+	// Not synced: the cache is emptied at every start, so only this process reads the file.
 	size, err := f.File.Stat()
 	if err != nil {
 		return nil, fmt.Errorf("failed to get file size: %w", err)

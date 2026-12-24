@@ -49,7 +49,6 @@ var switchSpecs = map[string]switchSpec{
 	// Guest memory and the memfd export
 	"E2B_UFFD_PREFETCH_COPIERS":     {kind: kindInt},
 	"E2B_NUMA_SPREAD_WORKERS":       {kind: kindBool},
-	"E2B_MEMFD_COPY_PWRITE":         {kind: kindBool},
 	"E2B_SKIP_UNCHANGED_MAX_BLOCKS": {kind: kindInt},
 	"E2B_CACHE_META_SKIP_FSYNC":     {kind: kindBool},
 	"E2B_FS_STORE_LINK":             {kind: kindBool},
@@ -87,6 +86,7 @@ var removedSwitches = []string{
 	"E2B_NBD_QUIET_DISCONNECT",
 	"E2B_VMM_EXIT_NETPOLL", "E2B_FC_EXIT_NETPOLL",
 	"E2B_FC_SETPGID",
+	"E2B_MEMFD_COPY_PWRITE",
 }
 
 // otherE2BVariables are the E2B_ variables that are no orchestrator switch: set by it for its helpers, or read by
