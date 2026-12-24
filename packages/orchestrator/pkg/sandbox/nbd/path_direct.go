@@ -710,7 +710,7 @@ func (d *DirectPathMount) quiesce(ctx context.Context) error {
 	// from reporting every socket as already closed, which the Open error path
 	// would otherwise trigger for every caller that also closes on failure.
 	telemetry.ReportEvent(ctx, "closing socket pairs server")
-	kept, closeErrs := stopServing(d.socksServer, quietDisconnect)
+	kept, closeErrs := stopServing(d.socksServer)
 	errs = append(errs, closeErrs...)
 	if kept != nil {
 		d.keptServer = kept
@@ -872,9 +872,6 @@ func closeSocketPairs(socksClient []*os.File, socksServer []io.Closer) error {
 	return errors.Join(errs...)
 }
 
-// quietDisconnect keeps the server ends open until the disconnect is requested, so the kernel logs no error for it.
-var quietDisconnect = env.SwitchOn("E2B_NBD_QUIET_DISCONNECT")
-
 // quietDisconnectGrace bounds a disconnect with kept server ends: unread requests may fill the socket, and the kernel
 // would then block sending NBD_CMD_DISC under genl_mutex. Closing the ends fails those sends at once.
 const quietDisconnectGrace = 2 * time.Second
@@ -883,19 +880,18 @@ type readDeadliner interface {
 	SetReadDeadline(t time.Time) error
 }
 
-// stopServing closes the server ends; with quiet, those taking a read deadline get one in the past and are kept.
-func stopServing(conns []io.Closer, quiet bool) (kept *keptEnds, errs []error) {
+// stopServing stops the handlers with a read deadline in the past and keeps the server ends open until the disconnect is
+// requested: closed first, each device logs two kernel errors, which a slow console writes out under genl_mutex. An end
+// that takes no deadline is closed.
+func stopServing(conns []io.Closer) (kept *keptEnds, errs []error) {
 	var keep []io.Closer
 	for _, c := range conns {
-		if quiet {
-			if rd, ok := c.(readDeadliner); ok && rd.SetReadDeadline(time.Unix(1, 0)) == nil {
-				keep = append(keep, c)
+		if rd, ok := c.(readDeadliner); ok && rd.SetReadDeadline(time.Unix(1, 0)) == nil {
+			keep = append(keep, c)
 
-				continue
-			}
-			// Closed now: the kernel logs the disconnect of this socket.
-			fallback.Note(nil, "nbd.quiet_disconnect", "deadline") //nolint:staticcheck // no ctx here
+			continue
 		}
+		fallback.Note(nil, "nbd.quiet_disconnect", "deadline") //nolint:staticcheck // no ctx here
 		if err := c.Close(); err != nil {
 			errs = append(errs, fmt.Errorf("error closing server pair: %w", err))
 		}

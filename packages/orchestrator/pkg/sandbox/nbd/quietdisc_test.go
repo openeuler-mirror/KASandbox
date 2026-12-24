@@ -73,7 +73,7 @@ func TestStopServingQuietKeepsTheKernelEndConnected(t *testing.T) {
 	kfd, conn := pair(t)
 	done := reader(conn)
 	plain := &plainCloser{} // takes no read deadline, so it is closed at once
-	kept, errs := stopServing([]io.Closer{conn, plain}, true)
+	kept, errs := stopServing([]io.Closer{conn, plain})
 	require.Empty(t, errs)
 	require.True(t, plain.closed)
 	require.NotNil(t, kept)
@@ -92,26 +92,13 @@ func TestStopServingQuietKeepsTheKernelEndConnected(t *testing.T) {
 	require.ErrorIs(t, err, unix.ECONNRESET)
 }
 
-func TestStopServingDefaultClosesTheServerEnd(t *testing.T) {
-	kfd, conn := pair(t)
-	done := reader(conn)
-	kept, errs := stopServing([]io.Closer{conn}, false)
-	require.Empty(t, errs)
-	require.Nil(t, kept)
-	err := waitRead(t, done)
-	require.True(t, errors.Is(err, net.ErrClosed), "read ended with %v", err)
-	requireEOF(t, kfd)
-	_, err = unix.SendmsgN(kfd, make([]byte, 28), nil, nil, unix.MSG_NOSIGNAL)
-	require.ErrorIs(t, err, unix.EPIPE)
-}
-
 func TestKeptEndsGuard(t *testing.T) {
 	require.Equal(t, 1, nbdGenlAttrIndex, "NBD_ATTR_INDEX of include/uapi/linux/nbd-netlink.h, sent by the disconnect")
 	stuckFD, stuck := pair(t)
 	okFD, ok := pair(t)
-	keptStuck, errs := stopServing([]io.Closer{stuck}, true)
+	keptStuck, errs := stopServing([]io.Closer{stuck})
 	require.Empty(t, errs)
-	keptOK, errs := stopServing([]io.Closer{ok}, true)
+	keptOK, errs := stopServing([]io.Closer{ok})
 	require.Empty(t, errs)
 	stop := keptStuck.guard(50 * time.Millisecond)
 	defer stop()

@@ -31,8 +31,8 @@ Unless a row says otherwise:
   `switches renamed or removed` asking to rename it.
 - `E2B_VMM_PREPARE_VM` (`E2B_FC_PREPARE_VM`), `E2B_VMM_DIRECT_HELPER`
   (`E2B_FC_DIRECT_HELPER`), `E2B_VMM_SLIM_MOUNT_NS` (`E2B_FC_SLIM_MOUNT_NS`),
-  `E2B_FW_STICKY_CONN`, `E2B_NBD_ASYNC_TEARDOWN`, `E2B_NBD_WRITE_BUF_POOL`
-  and `E2B_NBD_FAIL_FAST`
+  `E2B_FW_STICKY_CONN`, `E2B_NBD_ASYNC_TEARDOWN`, `E2B_NBD_WRITE_BUF_POOL`,
+  `E2B_NBD_FAIL_FAST` and `E2B_NBD_QUIET_DISCONNECT`
   were removed: what they turned on is always on.
   Setting one has no effect, and the same warning asks to remove it.
 - `E2B_UFFD_MINOR_MAX_STARTING` and the flag `uffd-minor` were removed with the
@@ -80,12 +80,6 @@ variable left out of `.env` empty.
 | `E2B_SLOT_DISABLE_IPV6` | off | `true` | Turns IPv6 off in each slot's network namespace and on the host end of its veth, so slot interfaces add no link-local addresses and neighbour entries; attaching a tap scans the host-wide neighbour table under rtnl. Without it, raise the IPv6 `gc_thresh1` to `gc_thresh3` together with the IPv4 ones. | |
 | `E2B_FW_KEEPER_CLOSE` | off | `true` | Lasting firewall sockets are passed to the tap keeper, which closes them 1 s later, so a Firecracker forked in the meantime never runs the release; creating and deleting the slot table take the same route. | `E2B_PAUSE_DEFER_FC_EXIT` |
 | `E2B_THROWAWAY_SLOT_RETURN_NOW` | off | `true` | The slot of a harvest throwaway returns to the pool as soon as its Firecracker has exited, instead of after `ReturnDelay`; a throwaway is not routed, so there is nothing to drain. | `pause-resume-prefetch-harvest` |
-
-## NBD rootfs
-
-| Variable | Default | Values | Effect | Needs |
-|---|---|---|---|---|
-| `E2B_NBD_QUIET_DISCONNECT` | off | `true` | When an NBD device is quiesced, stops its handlers with a read deadline instead of closing the server end of each socket pair, and closes that end only after the kernel has been asked to disconnect the device. Closed first, every device released logs two error lines ("Receive control failed (result -32)", "Send disconnect failed -32"); at the default console log level they are written to the console synchronously by the next thread that calls printk, and on Kunpeng 950 a batch of 100 pauses kept an nbd netlink call writing the serial console for about a second while it held genl_mutex. A disconnect still running after 2 s closes the kept ends, as without the switch. | |
 
 ## Guest memory and the memfd export
 
