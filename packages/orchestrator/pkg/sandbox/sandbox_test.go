@@ -34,7 +34,6 @@ func TestHarvestFaultOnlySkipsTheThrowawayOnly(t *testing.T) {
 	require.False(t, optionsOf(WithoutLiveRegistration()).copiesPrefetchLists())
 	require.True(t, optionsOf().copiesPrefetchLists())
 	require.True(t, optionsOf(WithDenyEgress()).copiesPrefetchLists())
-	require.True(t, optionsOf(WithNodeMirror(true)).copiesPrefetchLists())
 }
 
 // startExitErr is what a resume returns when its Firecracker panicked during start.

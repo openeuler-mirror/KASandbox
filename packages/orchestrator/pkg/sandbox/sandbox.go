@@ -1309,8 +1309,6 @@ type resumeOptions struct {
 	// pre-/init auth window after the upgrade re-exec. Unlike skipLiveRegistration
 	// the sandbox IS meant to go live — just later.
 	deferMarkRunning bool
-	// nodeMirror reads the template memory through the per-node mirror (E2B_SLOT_DISABLE_IPV6).
-	nodeMirror bool
 	// attempt counts the attempts of ResumeSandbox from 0 (see retryFCStart).
 	attempt int
 }
@@ -1333,14 +1331,6 @@ type resumeOptions struct {
 // init.calls counts throwaways, so the histogram must too.
 func (o *resumeOptions) describesCustomerStart() bool {
 	return !o.skipLiveRegistration
-}
-
-func (o *resumeOptions) mirror(memfile block.ReadonlyDevice, t template.Template) block.ReadonlyDevice {
-	if !o.nodeMirror {
-		return memfile
-	}
-
-	return block.WrapNodeMirror(memfile, t.Files().BuildID)
 }
 
 // E2B_HARVEST_FAULT_ONLY=1 resumes the harvest's throwaway without copying the init trace into its memory: a uffd
@@ -1384,12 +1374,6 @@ func WithoutLiveRegistration() ResumeOption {
 // soon-to-be-live sandbox, not a throwaway.
 func WithDeferredLiveRegistration() ResumeOption {
 	return func(o *resumeOptions) { o.deferMarkRunning = true }
-}
-
-// WithNodeMirror(true) reads the template memory through the per-node mirror when it is enabled. Only for creates from
-// a template: a snapshot is resumed once, and mirroring it would take the mirror from the template.
-func WithNodeMirror(on bool) ResumeOption {
-	return func(o *resumeOptions) { o.nodeMirror = on }
 }
 
 // ThrowawayResumeOptions are the resume options for a caller-reaped throwaway
@@ -1533,7 +1517,6 @@ func (f *Factory) resumeSandbox(
 		if err != nil {
 			return nil, fmt.Errorf("failed to get memfile: %w", err)
 		}
-		memfile = ropts.mirror(memfile, t)
 
 		zap.L().Sugar().Debugf("[ResumeSandbox] t.Memfile cost: %.3f ms, traceID=%s", time.Since(tMemfile).Seconds()*1000, traceID)
 		telemetry.ReportEvent(ctx, "got template memfile")
@@ -1581,7 +1564,6 @@ func (f *Factory) resumeSandbox(
 		if err != nil {
 			return
 		}
-		memfile = ropts.mirror(memfile, t)
 
 		meta, err := t.Metadata()
 		if err != nil {
@@ -3074,7 +3056,7 @@ func (s *Sandbox) processMemorySnapshot(ctx context.Context, buildID uuid.UUID, 
 	var skipBase block.ReadonlyDevice
 	if memfd != nil && (!keepMemfdOpen || inPlaceSkipUnchanged) && dedupBase == nil &&
 		s.featureFlags.BoolFlag(ctx, featureflags.MemfdExportSkipUnchangedFlag, sandboxLDContext(s.Runtime, s.Config)) {
-		skipBase = block.WrapNodeMirror(originalMemfile, s.Template.Files().BuildID)
+		skipBase = originalMemfile
 	}
 	bgCopy := s.featureFlags.BoolFlag(ctx, featureflags.MemfdBackgroundCopyFlag, sandboxLDContext(s.Runtime, s.Config))
 	if fcProc == nil {

@@ -209,20 +209,6 @@ func (p *placement) othersBusy(node int) bool {
 	return false
 }
 
-// Spreading returns the home node carried by ctx when Pin would bind a copy to it.
-func Spreading(ctx context.Context) (int, bool) {
-	node, ok := From(ctx)
-	if !ok {
-		return 0, false
-	}
-	p := get()
-	if p == nil || detached(ctx) || p.busy[node] == nil || !p.othersBusy(node) {
-		return 0, false
-	}
-
-	return node, true
-}
-
 // Pin counts a copy for the home node of ctx and, while other nodes have copies in progress, binds the thread to
 // that node's CPUs; the same goroutine must call unpin right after the copy, as the bound thread runs only it.
 func Pin(ctx context.Context) (unpin func()) {

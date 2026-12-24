@@ -347,7 +347,6 @@ func (s *Server) Create(ctx context.Context, req *orchestrator.SandboxCreateRequ
 			// Defer routing until after the resume-time envd upgrade's
 			// post-/init (see markSandboxLive below).
 			sandbox.WithDeferredLiveRegistration(),
-			sandbox.WithNodeMirror(!req.GetSandbox().GetSnapshot()),
 		)
 	}
 	if err != nil {

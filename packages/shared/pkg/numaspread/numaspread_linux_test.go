@@ -220,26 +220,6 @@ func TestPinLeavesThreadAlone(t *testing.T) {
 	})
 }
 
-func TestSpreadingOnlyWhileOtherNodesBusy(t *testing.T) {
-	p := &placement{nodes: []int{0, 1, 2}, cpus: map[int]*unix.CPUSet{}, busy: busyOf(0, 1, 2)}
-	usePlacement(t, p)
-	_, ok := Spreading(home(1))
-	assert.False(t, ok, "nothing busy")
-	p.busy[1].Add(1)
-	_, ok = Spreading(home(1))
-	assert.False(t, ok, "only its own node busy")
-	p.busy[2].Add(1)
-	node, ok := Spreading(home(1))
-	assert.True(t, ok)
-	assert.Equal(t, 1, node)
-	_, ok = Spreading(Detached(home(1)))
-	assert.False(t, ok, "detached")
-	_, ok = Spreading(t.Context())
-	assert.False(t, ok, "no home")
-	_, ok = Spreading(home(5))
-	assert.False(t, ok, "a node the placement does not know")
-}
-
 func TestPreferSetsHomeNodeAndRestores(t *testing.T) {
 	// With nothing busy Pin would bind nothing, but Prefer applies.
 	p := twoNodes(t)

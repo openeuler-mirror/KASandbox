@@ -13,8 +13,8 @@ environment.
 
 Where the code is: what this tree changes in a package of the packaged release
 is in the files it changes, and a new feature is in a file of its own in that
-package (such as `fc/spawner.go`, `block/numa_mirror.go` or
-`network/tap_keeper.go`). `packages/shared/pkg/numaspread` is a new package.
+package (such as `fc/spawner.go` or `network/tap_keeper.go`).
+`packages/shared/pkg/numaspread` is a new package.
 Firecracker is not changed in this tree: the prebuilt binary
 `firecracker/fc-versions/v1.14.4_optimized/arm64/firecracker` carries the Firecracker
 changes; a node selects it with `DEFAULT_FIRECRACKER_VERSION=v1.14.4_optimized` and
@@ -75,7 +75,7 @@ variable left out of `.env` empty.
 
 | Variable | Default | Values | Effect | Needs |
 |---|---|---|---|---|
-| `E2B_SLOT_DISABLE_IPV6` | off | `true` | Two things. It turns IPv6 off in each slot's network namespace and on the host end of its veth, so slot interfaces add no link-local addresses and neighbour entries; attaching a tap scans the host-wide neighbour table under rtnl. Without it, raise the IPv6 `gc_thresh1` to `gc_thresh3` together with the IPv4 ones. And it keeps one copy of the template's memory per NUMA node and fills pages from the copy on the caller's node (`block/numa_mirror.go`). One template is mirrored at a time, at the cost of a device-sized buffer per node (2 GiB per node for a 2 GiB template); every failure falls back to the template itself. A mirror is built only while MemAvailable is at least twice its size, and released, with a warning, once MemAvailable falls below its size, checked every 10 s; no mirror is then built for 10 minutes. | |
+| `E2B_SLOT_DISABLE_IPV6` | off | `true` | Turns IPv6 off in each slot's network namespace and on the host end of its veth, so slot interfaces add no link-local addresses and neighbour entries; attaching a tap scans the host-wide neighbour table under rtnl. Without it, raise the IPv6 `gc_thresh1` to `gc_thresh3` together with the IPv4 ones. | |
 | `E2B_FW_KEEPER_CLOSE` | off | `true` | Lasting firewall sockets are passed to the tap keeper, which closes them 1 s later, so a Firecracker forked in the meantime never runs the release; creating and deleting the slot table take the same route. | `E2B_PAUSE_DEFER_FC_EXIT` |
 | `E2B_THROWAWAY_SLOT_RETURN_NOW` | off | `true` | The slot of a harvest throwaway returns to the pool as soon as its Firecracker has exited, instead of after `ReturnDelay`; a throwaway is not routed, so there is nothing to drain. | `pause-resume-prefetch-harvest` |
 
@@ -178,8 +178,7 @@ starts.
 
 Log lines to know: `switch misconfigured` and `effective switches` at start;
 `vmm spawner gone, starting it again after a backoff`; `tap keeper exited` and
-`tap keeper did not answer, killing it`; `memory export to the local cache failed`; `numa template mirror
-released: the node is short of memory`.
+`tap keeper did not answer, killing it`; `memory export to the local cache failed`.
 
 ### After a crash or a kill
 

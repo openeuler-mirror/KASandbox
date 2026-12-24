@@ -225,11 +225,6 @@ func skipUnchangedBlocks(ctx context.Context, guest guestView, base baseReader, 
 }
 
 func blockUnchanged(ctx context.Context, guest guestView, base baseReader, buf []byte, off, blockSize int64) bool {
-	if v, ok := base.(mirrorViewer); ok {
-		if prev, ok := v.mirrorSlice(off, blockSize); ok {
-			return sameAsGuest(ctx, guest, off, prev)
-		}
-	}
 	for done := int64(0); done < blockSize; {
 		chunk := buf[:min(int64(len(buf)), blockSize-done)]
 		n, err := base.ReadAt(ctx, chunk, off+done)
