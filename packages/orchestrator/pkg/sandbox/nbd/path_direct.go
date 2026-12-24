@@ -1012,28 +1012,13 @@ func (d *DirectPathMount) disconnectDead(ctx context.Context, idx uint32) {
 		zap.Uint32("device_index", idx))
 }
 
-// asyncTeardown leaves the NBD disconnect and the device return of a rootfs close to the background.
-var asyncTeardown = env.SwitchOn("E2B_NBD_ASYNC_TEARDOWN")
-
 // skipFlushBuf leaves BLKFLSBUF out of the rootfs close; on with E2B_PAUSE_DEFER_FC_EXIT. Safe: nbd_config_put drops
 // the device cache when the last reference goes, and no new connection attaches to the device before, so nothing reads
 // the previous sandbox's pages.
-var skipFlushBuf = asyncTeardown && env.SwitchOn("E2B_PAUSE_DEFER_FC_EXIT")
+var skipFlushBuf = env.SwitchOn("E2B_PAUSE_DEFER_FC_EXIT")
 
 func SkipFlushBuf() bool {
 	return skipFlushBuf
-}
-
-func AsyncTeardown() bool {
-	return asyncTeardown
-}
-
-func disconnectNetlink(idx uint32) error {
-	if !asyncTeardown {
-		return nbdnl.Disconnect(idx)
-	}
-
-	return disconnectOwnConn(idx)
 }
 
 // nbd genetlink numbers of include/uapi/linux/nbd-netlink.h, as in nbdnl.
@@ -1046,7 +1031,8 @@ const (
 // nbdFamily caches the nbd family ID; 0, which generic netlink never assigns, means not looked up yet.
 var nbdFamily atomic.Uint32
 
-func disconnectOwnConn(idx uint32) error {
+// disconnectNetlink asks for the disconnect on a connection of its own: nbdnl serializes its calls on a shared one.
+func disconnectNetlink(idx uint32) error {
 	c, err := genetlink.Dial(nil)
 	if err != nil {
 		return err

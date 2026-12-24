@@ -16,7 +16,7 @@ func TestCheckSwitches(t *testing.T) {
 	set, problems, unknown, renamed := checkSwitches([]string{
 		"PATH=/usr/bin",
 		"E2B_PAUSE_DEFER_FC_EXIT=true",
-		"E2B_FW_KEEPER_CLOSE=1",
+		"E2B_FW_KEEPER_CLOSE=1", // true turns the one it needs on
 		"SOCKET_WAIT_TIMEOUT_SECONDS=30s",
 		"E2B_INHERIT_PREFETCH=checkpoints",
 		"E2B_PAUSE_DEFER_FC_EXITT=1",
@@ -32,8 +32,6 @@ func TestCheckSwitches(t *testing.T) {
 	assert.Equal(t, []string{"E2B_PAUSE_DEFER_FC_EXITT"}, unknown)
 	assert.ElementsMatch(t, []string{
 		`E2B_NBD_FAIL_FAST="ture" is neither true nor false, so it is off`,
-		// true turns it on, and E2B_FW_KEEPER_CLOSE then has the switch it needs.
-		"E2B_PAUSE_DEFER_FC_EXIT is on but has no effect without E2B_NBD_ASYNC_TEARDOWN",
 		`SOCKET_WAIT_TIMEOUT_SECONDS="30s" is not an integer: the switch keeps its default`,
 		`E2B_INHERIT_PREFETCH="checkpoints" is none of checkpoint, pause, all: the switch keeps its default`,
 	}, problems)

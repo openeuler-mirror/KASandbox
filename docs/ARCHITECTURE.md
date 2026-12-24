@@ -201,11 +201,10 @@ an absent field means unknown. The API caches this report and exposes it as opti
 `outstandingWork` in admin node list and detail responses, preserving explicit zero and omitting
 unknown counts. This observational count does not authorize node deletion. It also counts the
 teardown that keeps running after a sandbox's cleanup has returned (`pkg/bgwork`, reported as
-`orchestrator.background.inflight{kind}`): the NBD disconnect and device release with
-`E2B_NBD_ASYNC_TEARDOWN=1`, and with `E2B_PAUSE_DEFER_FC_EXIT=1` the wait for the Firecracker
-exit, the uffd stop and the release of the cgroup and the network slot. The shutdown drain does
-not wait for that teardown; a node stopped meanwhile leaves its NBD devices and network
-namespaces to the reclaim of its next start.
+`orchestrator.background.inflight{kind}`): the NBD disconnect and device release, and with
+`E2B_PAUSE_DEFER_FC_EXIT=1` the wait for the Firecracker exit, the uffd stop and the release of
+the cgroup and the network slot. The shutdown drain does not wait for that teardown; a node
+stopped meanwhile leaves its NBD devices and network namespaces to the reclaim of its next start.
 
 Key mechanisms (all under `pkg/sandbox/`):
 

@@ -49,7 +49,6 @@ var switchSpecs = map[string]switchSpec{
 	"E2B_FW_KEEPER_CLOSE":           {kind: kindBool, needs: []string{"E2B_PAUSE_DEFER_FC_EXIT"}},
 	"E2B_THROWAWAY_SLOT_RETURN_NOW": {kind: kindBool},
 	// NBD rootfs
-	"E2B_NBD_ASYNC_TEARDOWN":   {kind: kindBool},
 	"E2B_NBD_QUIET_DISCONNECT": {kind: kindBool},
 	"E2B_NBD_WRITE_BUF_POOL":   {kind: kindBool},
 	"E2B_NBD_FAIL_FAST":        {kind: kindBool},
@@ -61,7 +60,7 @@ var switchSpecs = map[string]switchSpec{
 	"E2B_CACHE_META_SKIP_FSYNC":     {kind: kindBool},
 	"E2B_FS_STORE_LINK":             {kind: kindBool},
 	// Pause, checkpoint and resume
-	"E2B_PAUSE_DEFER_FC_EXIT":        {kind: kindBool, needs: []string{"E2B_NBD_ASYNC_TEARDOWN"}},
+	"E2B_PAUSE_DEFER_FC_EXIT":        {kind: kindBool},
 	"E2B_INPLACE_CHECKPOINT":         {kind: kindBool},
 	"E2B_CHECKPOINT_EXPEDITE_EXPORT": {kind: kindBool, needs: []string{"E2B_SKIP_UNCHANGED_MAX_BLOCKS"}},
 	"E2B_INHERIT_PREFETCH":           {kind: kindEnum, values: []string{"checkpoint", "pause", "all"}},
@@ -88,6 +87,7 @@ var removedSwitches = []string{
 	"E2B_VMM_PREPARE_VM", "E2B_FC_PREPARE_VM", "E2B_VMM_DIRECT_HELPER", "E2B_FC_DIRECT_HELPER",
 	"E2B_VMM_SLIM_MOUNT_NS", "E2B_FC_SLIM_MOUNT_NS", "E2B_FW_STICKY_CONN",
 	"E2B_UFFD_MINOR_MAX_STARTING",
+	"E2B_NBD_ASYNC_TEARDOWN",
 }
 
 // otherE2BVariables are the E2B_ variables that are no orchestrator switch: set by it for its helpers, or read by
