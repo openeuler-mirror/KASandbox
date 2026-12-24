@@ -47,7 +47,6 @@ var switchSpecs = map[string]switchSpec{
 	// Network slots and firewall (the pool sizes are checked with the rest of the configuration)
 	"E2B_SLOT_DISABLE_IPV6":         {kind: kindBool},
 	"E2B_FW_KEEPER_CLOSE":           {kind: kindBool, needs: []string{"E2B_PAUSE_DEFER_FC_EXIT"}},
-	"E2B_FW_STICKY_CONN":            {kind: kindBool},
 	"E2B_THROWAWAY_SLOT_RETURN_NOW": {kind: kindBool},
 	// NBD rootfs
 	"E2B_NBD_ASYNC_TEARDOWN":   {kind: kindBool},
@@ -88,7 +87,7 @@ var switchSpecs = map[string]switchSpec{
 // an older orchestrator may still set them.
 var removedSwitches = []string{
 	"E2B_VMM_PREPARE_VM", "E2B_FC_PREPARE_VM", "E2B_VMM_DIRECT_HELPER", "E2B_FC_DIRECT_HELPER",
-	"E2B_VMM_SLIM_MOUNT_NS", "E2B_FC_SLIM_MOUNT_NS",
+	"E2B_VMM_SLIM_MOUNT_NS", "E2B_FC_SLIM_MOUNT_NS", "E2B_FW_STICKY_CONN",
 }
 
 // otherE2BVariables are the E2B_ variables that are no orchestrator switch: set by it for its helpers, or read by

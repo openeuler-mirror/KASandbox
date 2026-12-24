@@ -474,7 +474,7 @@ func (p *Pool) Get(ctx context.Context, network *orchestrator.SandboxNetworkConf
 	}
 
 	// ConfigureInternet marks custom rules before it commits them.
-	if stickyConnActive() && slot.Firewall != nil && !slot.firewallCustomRules.Load() {
+	if slot.Firewall != nil && !slot.firewallCustomRules.Load() {
 		slot.Firewall.releaseSticky()
 	}
 

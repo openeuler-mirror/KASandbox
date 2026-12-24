@@ -30,8 +30,8 @@ Unless a row says otherwise:
   while the new one is unset or empty, and the start check logs a warning
   `switches renamed or removed` asking to rename it.
 - `E2B_VMM_PREPARE_VM` (`E2B_FC_PREPARE_VM`), `E2B_VMM_DIRECT_HELPER`
-  (`E2B_FC_DIRECT_HELPER`) and `E2B_VMM_SLIM_MOUNT_NS`
-  (`E2B_FC_SLIM_MOUNT_NS`) were removed: what they turned on is always on.
+  (`E2B_FC_DIRECT_HELPER`), `E2B_VMM_SLIM_MOUNT_NS` (`E2B_FC_SLIM_MOUNT_NS`)
+  and `E2B_FW_STICKY_CONN` were removed: what they turned on is always on.
   Setting one has no effect, and the same warning asks to remove it.
 - A number that does not parse, or is out of the range given, is read as the
   default.
@@ -72,7 +72,6 @@ variable left out of `.env` empty.
 |---|---|---|---|---|
 | `E2B_SLOT_DISABLE_IPV6` | off | `true` | Two things. It turns IPv6 off in each slot's network namespace and on the host end of its veth, so slot interfaces add no link-local addresses and neighbour entries; attaching a tap scans the host-wide neighbour table under rtnl. Without it, raise the IPv6 `gc_thresh1` to `gc_thresh3` together with the IPv4 ones. And it keeps one copy of the template's memory per NUMA node and fills pages from the copy on the caller's node (`block/numa_mirror.go`). One template is mirrored at a time, at the cost of a device-sized buffer per node (2 GiB per node for a 2 GiB template); every failure falls back to the template itself. A mirror is built only while MemAvailable is at least twice its size, and released, with a warning, once MemAvailable falls below its size, checked every 10 s; no mirror is then built for 10 minutes. | |
 | `E2B_FW_KEEPER_CLOSE` | off | `true` | Lasting firewall sockets are passed to the tap keeper, which closes them 1 s later, so a Firecracker forked in the meantime never runs the release; creating and deleting the slot table take the same route. | `E2B_PAUSE_DEFER_FC_EXIT` |
-| `E2B_FW_STICKY_CONN` | off | `true` | Three things, all in `network/firewall.go`. Each slot firewall keeps one lasting socket, opened in the slot namespace by its first rule change, and commits every later rule change and the table delete through it. It is closed after the table delete, and when the pool hands the slot to a tenant without rules. A slot's next commit then no longer lands in the release of the previous operation's socket. Before its next commit, a slot firewall waits in user space until the release of the last socket it left to a background close or to the tap keeper has returned, instead of queueing in the kernel behind it with the global `nfnl_lock` held (the close gate). The wait ends with the operation's context, and after 10 s in any case, logged as a warning. And a deny-egress throwaway of the prefetch harvest empties the conntrack table of its slot namespace through the sticky socket instead of a netfilter socket of its own, whose release a Firecracker start forked meanwhile could otherwise run, waiting for an RCU grace period under the namespace's `commit_mutex`. When that request fails, the sticky socket is released and the flush goes through its own socket as before. | |
 | `E2B_THROWAWAY_SLOT_RETURN_NOW` | off | `true` | The slot of a harvest throwaway returns to the pool as soon as its Firecracker has exited, instead of after `ReturnDelay`; a throwaway is not routed, so there is nothing to drain. | `pause-resume-prefetch-harvest` |
 
 ## NBD rootfs

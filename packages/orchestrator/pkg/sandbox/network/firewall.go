@@ -36,14 +36,6 @@ var fwKeeperClose = env.SwitchOn("E2B_FW_KEEPER_CLOSE")
 
 func keeperCloseActive() bool { return fwKeeperClose && activeKeeper() != nil }
 
-// fwStickyConn (E2B_FW_STICKY_CONN) keeps one lasting socket per slot firewall, so a commit does not land in the
-// previous one's release. With it a deny-egress throwaway's conntrack table is flushed through that socket, not one of
-// its own, and a slot firewall waits, before its next commit, until the last socket it left behind is released (the
-// close gate).
-var fwStickyConn = env.SwitchOn("E2B_FW_STICKY_CONN")
-
-func stickyConnActive() bool { return fwStickyConn }
-
 // ipctnlMsgCtDelete is IPCTNL_MSG_CT_DELETE of linux/netfilter/nfnetlink_conntrack.h.
 const ipctnlMsgCtDelete = 2
 
@@ -73,13 +65,12 @@ func newLastingConn(why string) (*nftables.Conn, *netlink.Conn, error) {
 }
 
 // releaseLasting closes conn in the background, handing the keeper a duplicate of nl first under the keeper close.
-// With track and the close gate it returns a channel closed once the release is processed and after is closed.
+// With track it returns a channel closed once the release is processed and after is closed (the close gate).
 func releaseLasting(conn *nftables.Conn, nl *netlink.Conn, track bool, after <-chan struct{}) <-chan struct{} {
 	sockFD := -1
 	if nl != nil && keeperCloseActive() {
 		sockFD = dupSocketFD(nl)
 	}
-	gate := track && stickyConnActive()
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -87,7 +78,7 @@ func releaseLasting(conn *nftables.Conn, nl *netlink.Conn, track bool, after <-c
 		if sockFD >= 0 {
 			fds := []int{sockFD}
 			// The keeper closes the pipe write end after the socket; without a pipe the gate waits for the close below.
-			if gate {
+			if track {
 				if r, w, err := newCloseSignal(); err == nil {
 					signal, fds = r, append(fds, w)
 				}
@@ -99,11 +90,11 @@ func releaseLasting(conn *nftables.Conn, nl *netlink.Conn, track bool, after <-c
 		if signal != nil {
 			waitCloseSignal(signal)
 		}
-		if gate && after != nil {
+		if track && after != nil {
 			<-after
 		}
 	}()
-	if !gate {
+	if !track {
 		return nil
 	}
 
@@ -192,12 +183,10 @@ func (fw *Firewall) releaseSticky() {
 	fw.releaseStickyLocked(true)
 }
 
-// flushConntrack sends the request of netlink.ConntrackTableFlush over the sticky connection. False means the switch
-// is off, no sticky connection opens or the request failed, which releases the connection as a failed commit does.
+// flushConntrack sends the request of netlink.ConntrackTableFlush over the sticky connection, whose release then does
+// not follow the flush. False means no sticky connection opens or the request failed, which releases the connection as
+// a failed commit does.
 func (fw *Firewall) flushConntrack(ctx context.Context) bool {
-	if !stickyConnActive() {
-		return false
-	}
 	fw.mu.Lock()
 	defer fw.mu.Unlock()
 	if fw.useSticky() == nil || fw.stickyNL == nil {
@@ -224,16 +213,14 @@ func (fw *Firewall) flushConntrack(ctx context.Context) bool {
 
 // lastingConnForFlush swaps the sticky connection in for one operation and returns the swap back; fw.mu is held.
 func (fw *Firewall) lastingConnForFlush() func() {
-	if stickyConnActive() {
-		if sticky := fw.useSticky(); sticky != nil {
-			orig := fw.conn
-			fw.conn = sticky
-
-			return func() { fw.conn = orig }
-		}
+	sticky := fw.useSticky()
+	if sticky == nil {
+		return func() {}
 	}
+	orig := fw.conn
+	fw.conn = sticky
 
-	return func() {}
+	return func() { fw.conn = orig }
 }
 
 func dupSocketFD(c *netlink.Conn) int {
@@ -257,7 +244,8 @@ type Firewall struct {
 	conn  *nftables.Conn
 	table *nftables.Table
 
-	// sticky, if not nil, is a lasting connection of the slot namespace that each operation swaps in for conn.
+	// sticky, if not nil, is a lasting connection of the slot namespace that each operation swaps in for conn, so that
+	// a commit does not land in the release of the previous one's socket.
 	sticky   *nftables.Conn
 	stickyNL *netlink.Conn
 	// pendingClose is closed once the kernel has released the last socket the firewall left; nil if there is none.
