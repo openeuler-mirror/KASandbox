@@ -229,3 +229,9 @@ func TestParseOverrides(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, empty)
 }
+
+func TestEnvdInitTimeoutFallbackLessThanTotal(t *testing.T) {
+	t.Parallel()
+
+	assert.Less(t, EnvdInitTimeoutMilliseconds.Fallback(), EnvdTimeoutMilliseconds.Fallback())
+}
