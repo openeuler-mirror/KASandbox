@@ -94,6 +94,8 @@ pub mod mmds;
 pub mod pci;
 /// Save/restore utilities.
 pub mod persist;
+/// In-place snapshot rollback.
+pub mod rollback;
 /// Resource store for configured microVM resources.
 pub mod resources;
 /// microVM RPC API adapters.
@@ -204,6 +206,8 @@ pub const HTTP_MAX_PAYLOAD_SIZE: usize = 51200;
 /// have permissions to open the KVM fd).
 #[derive(Debug, thiserror::Error, displaydoc::Display)]
 pub enum VmmError {
+    /// The microVM is faulted from a failed in-place rollback; only queries and exit are allowed
+    VmFaulted,
     #[cfg(target_arch = "aarch64")]
     /// Invalid command line error.
     Cmdline,
@@ -329,7 +333,9 @@ impl Vmm {
 
     /// Gets Vmm instance info.
     pub fn instance_info(&self) -> InstanceInfo {
-        self.instance_info.clone()
+        let mut info = self.instance_info.clone();
+        info.dirty_tracking = Some(self.vm.dirty_tracking().as_str().to_string());
+        info
     }
 
     /// Provides the Vmm shutdown exit code if there is one.
@@ -385,6 +391,12 @@ impl Vmm {
 
     /// Sends a resume command to the vCPUs.
     pub fn resume_vm(&mut self) -> Result<(), VmmError> {
+        // A faulted VM is torn between two moments in time; letting it run
+        // would execute on corrupt state. The orchestrator replaces it.
+        if self.instance_info.state == VmState::Faulted {
+            return Err(VmmError::VmFaulted);
+        }
+
         self.device_manager.kick_virtio_devices();
 
         // Send the events.
@@ -409,6 +421,17 @@ impl Vmm {
 
     /// Sends a pause command to the vCPUs.
     pub fn pause_vm(&mut self) -> Result<(), VmmError> {
+        // Pausing a faulted VM would overwrite the Faulted marker and reopen
+        // the door to resuming corrupt state.
+        if self.instance_info.state == VmState::Faulted {
+            return Err(VmmError::VmFaulted);
+        }
+
+        // The one legal window to observe queue state; logging it here means
+        // pausing a wedged sandbox yields its live producer/consumer
+        // positions.
+        crate::rollback::log_queue_diagnostics(self);
+
         // Send the events.
         self.vcpus_handles
             .iter_mut()
@@ -500,6 +523,45 @@ impl Vmm {
             .collect::<Result<Vec<VcpuState>, MicrovmStateError>>()?;
 
         Ok(vcpu_states)
+    }
+
+    /// Writes a snapshot's vCPU states back onto the live vCPUs, in their
+    /// own threads, for in-place rollback. Mirrors the SaveState send/collect
+    /// pattern.
+    pub fn restore_vcpu_states_in_place(
+        &mut self,
+        states: Vec<VcpuState>,
+    ) -> Result<(), MicrovmStateError> {
+        if states.len() != self.vcpus_handles.len() {
+            return Err(MicrovmStateError::UnexpectedVcpuResponse);
+        }
+
+        for (handle, state) in self.vcpus_handles.iter_mut().zip(states.into_iter()) {
+            handle
+                .send_event(VcpuEvent::RestoreState(std::sync::Arc::new(state)))
+                .map_err(MicrovmStateError::SignalVcpu)?;
+        }
+
+        let vcpu_responses = self
+            .vcpus_handles
+            .iter()
+            // The boot timer device requires a response from the vcpu
+            .map(|handle| handle.response_receiver().recv_timeout(RECV_TIMEOUT_SEC))
+            .collect::<Result<Vec<VcpuResponse>, RecvTimeoutError>>()
+            .map_err(|_| MicrovmStateError::UnexpectedVcpuResponse)?;
+
+        for response in vcpu_responses {
+            match response {
+                VcpuResponse::RestoredState => (),
+                VcpuResponse::Error(err) => return Err(MicrovmStateError::SaveVcpuState(err)),
+                VcpuResponse::NotAllowed(reason) => {
+                    return Err(MicrovmStateError::NotAllowed(reason));
+                }
+                _ => return Err(MicrovmStateError::UnexpectedVcpuResponse),
+            }
+        }
+
+        Ok(())
     }
 
     /// Dumps CPU configuration.
@@ -721,6 +783,7 @@ impl Vmm {
                 offset,
                 page_size,
                 page_size_kib: page_size,
+                uffd_minor: false,
             });
 
             offset += usize_to_u64(size);
@@ -800,8 +863,7 @@ impl Vmm {
             // Use mincore_bitmap to get resident pages at guest page size granularity
             let resident_bitmap = vstate::vm::mincore_bitmap(base_addr as *mut u8, len, page_size)?;
 
-            // TODO: if we don't support UFFD/async WP, we can completely skip this bit, as the
-            // UFFD handler already tracks dirty pages through the WriteProtected events. For the
+            // TODO: if we don't support UFFD/async WP, we can completely skip this bit. For the
             // time being, we always do.
             //
             // Build dirty bitmap: check pagemap only for pages that mincore reports resident.
@@ -842,7 +904,7 @@ impl Vmm {
 /// |    Aff3    |    Aff2    |    Aff1    |    Aff0    |
 /// As specified in the linux kernel: Documentation/virt/kvm/devices/arm-vgic-v3.rst
 #[cfg(target_arch = "aarch64")]
-fn construct_kvm_mpidrs(vcpu_states: &[VcpuState]) -> Vec<u64> {
+pub(crate) fn construct_kvm_mpidrs(vcpu_states: &[VcpuState]) -> Vec<u64> {
     vcpu_states
         .iter()
         .map(|state| {

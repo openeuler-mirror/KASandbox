@@ -107,6 +107,24 @@ impl VmGenId {
 
         Ok(())
     }
+
+    /// Generates a fresh generation ID, writes it into guest memory and
+    /// notifies the guest. For in-place rollback: the guest's memory was just
+    /// rewound to a moment it already lived through once, and the generation
+    /// bump is how it learns that the world diverged (so it reseeds RNGs,
+    /// invalidates UUID caches, and so on).
+    pub fn refresh_generation(&mut self, mem: &GuestMemoryMmap) -> Result<(), String> {
+        let gen_id = Self::make_genid();
+        mem.write_slice(&gen_id.to_le_bytes(), self.guest_address)
+            .map_err(|err| {
+                error!("vmgenid: could not write generation ID to guest: {err}");
+                format!("write generation ID: {err}")
+            })?;
+        self.gen_id = gen_id;
+        self.notify_guest()
+            .map_err(|err| format!("notify guest: {err}"))?;
+        Ok(())
+    }
 }
 
 /// Logic to save/restore the state of a VMGenID device

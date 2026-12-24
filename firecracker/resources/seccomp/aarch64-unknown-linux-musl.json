@@ -29,6 +29,10 @@
                 "syscall": "write"
             },
             {
+                "syscall": "sendto",
+                "comment": "Rust std uses it to write to unix socket"
+            },
+            {
                 "syscall": "mincore"
             },
             {
@@ -273,6 +277,19 @@
             },
             {
                 "syscall": "mmap",
+                "comment": "musl pthread_create maps the per-thread metadata block with MAP_STACK",
+                "args": [
+                    {
+                        "index": 3,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 131106,
+                        "comment": "libc::MAP_ANONYMOUS | libc::MAP_PRIVATE | libc::MAP_STACK"
+                    }
+                ]
+            },
+            {
+                "syscall": "mmap",
                 "comment": "Used by io_uring for mapping the queues",
                 "args": [
                     {
@@ -482,6 +499,35 @@
                 "comment": "Used by memory hotplug to protect access to underlying host memory"
             },
             {
+                "syscall": "clone",
+                "comment": "Rollback runs TLB invalidation (mprotect pass) on a helper thread to overlap it with the vcpu/gic/device restores"
+            },
+            {
+                "syscall": "gettid",
+                "comment": "Called by Rust std (rustc >= 1.93, aarch64-musl) thread setup inside threads spawned from the filtered vmm thread (rollback helper)"
+            },
+            {
+                "syscall": "prctl",
+                "comment": "Sets the rollback helper thread name via PR_SET_NAME",
+                "args": [
+                    {
+                        "index": 0,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 15,
+                        "comment": "libc::PR_SET_NAME"
+                    }
+                ]
+            },
+            {
+                "syscall": "rseq",
+                "comment": "Registered by musl pthread_create for the rollback helper thread"
+            },
+            {
+                "syscall": "set_robust_list",
+                "comment": "Set by musl pthread_create for the rollback helper thread"
+            },
+            {
                 "syscall": "pread64",
                 "comment": "Used when reading pagemap to get dirty memory"
             }
@@ -511,6 +557,10 @@
             },
             {
                 "syscall": "write"
+            },
+            {
+                "syscall": "sendto",
+                "comment": "Rust std uses it to write to unix socket"
             },
             {
                 "syscall": "close"
@@ -1098,6 +1148,58 @@
                         "op": "eq",
                         "val": 1075883638,
                         "comment": "KVM_IRQFD"
+                    }
+                ]
+            },
+            {
+                "syscall": "ioctl",
+                "comment": "In-place snapshot rollback writes registers back on the running vcpu fd",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 1074835116,
+                        "comment": "KVM_SET_ONE_REG"
+                    }
+                ]
+            },
+            {
+                "syscall": "ioctl",
+                "comment": "In-place snapshot rollback restores the vcpu's mp state",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 1074048665,
+                        "comment": "KVM_SET_MP_STATE"
+                    }
+                ]
+            },
+            {
+                "syscall": "ioctl",
+                "comment": "Rollback route A re-inits the vcpu (a KVM-defined reset) before writing registers",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 1075883694,
+                        "comment": "KVM_ARM_VCPU_INIT"
+                    }
+                ]
+            },
+            {
+                "syscall": "ioctl",
+                "comment": "Rollback route A re-finalizes SVE state after re-init",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 1074048706,
+                        "comment": "KVM_ARM_VCPU_FINALIZE"
                     }
                 ]
             }

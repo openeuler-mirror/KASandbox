@@ -236,6 +236,7 @@ fn verify_create_snapshot(
         snapshot_type,
         snapshot_path: snapshot_file.as_path().to_path_buf(),
         mem_file_path: Some(memory_file.as_path().to_path_buf()),
+        dirty_bitmap_path: None,
     };
 
     controller
@@ -299,7 +300,6 @@ fn verify_load_snapshot(snapshot_file: TempFile, memory_file: TempFile) {
                 backend_path: memory_file.as_path().to_path_buf(),
                 backend_type: MemBackendType::File,
                 use_memfd: false,
-                use_sync_wp: false,
             },
             track_dirty_pages: false,
             resume_vm: true,
@@ -388,7 +388,6 @@ fn verify_load_snap_disallowed_after_boot_resources(res: VmmAction, res_name: &s
             backend_path: memory_file.as_path().to_path_buf(),
             backend_type: MemBackendType::File,
             use_memfd: false,
-            use_sync_wp: false,
         },
         track_dirty_pages: false,
         resume_vm: false,

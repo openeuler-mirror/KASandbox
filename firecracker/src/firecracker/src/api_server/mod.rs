@@ -276,6 +276,7 @@ mod tests {
                 snapshot_type: SnapshotType::Diff,
                 snapshot_path: PathBuf::new(),
                 mem_file_path: Some(PathBuf::new()),
+                dirty_bitmap_path: None,
             })),
             start_time_us,
         );
@@ -289,6 +290,7 @@ mod tests {
                 snapshot_type: SnapshotType::Diff,
                 snapshot_path: PathBuf::new(),
                 mem_file_path: Some(PathBuf::new()),
+                dirty_bitmap_path: None,
             })),
             start_time_us,
         );

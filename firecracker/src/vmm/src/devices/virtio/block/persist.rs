@@ -24,6 +24,18 @@ impl BlockState {
             BlockState::VhostUser(vhost_user_block_state) => false,
         }
     }
+
+    /// The generic virtio half of this state, used by in-place rollback.
+    /// vhost-user block is not supported there — its state lives in the
+    /// backend process, which an in-place write cannot reach.
+    pub(crate) fn virtio_state(
+        &self,
+    ) -> Option<&crate::devices::virtio::persist::VirtioDeviceState> {
+        match self {
+            BlockState::Virtio(state) => Some(state.virtio_state()),
+            BlockState::VhostUser(_) => None,
+        }
+    }
 }
 
 /// Auxiliary structure for creating a device when resuming from a snapshot.

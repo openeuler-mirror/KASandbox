@@ -20,3 +20,17 @@ where
         None => Ok(ParsedRequest::new_sync(VmmAction::GetMemory)),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api_server::parsed_request::RequestAction;
+
+    #[test]
+    fn test_parse_get_memory_dirty() {
+        let (RequestAction::Sync(action), _) = parse_get_memory(["dirty"].into_iter())
+            .unwrap()
+            .into_parts();
+        assert_eq!(*action, VmmAction::GetMemoryDirty);
+    }
+}

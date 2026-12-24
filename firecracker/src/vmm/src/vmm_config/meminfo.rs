@@ -23,10 +23,11 @@ pub struct MemoryResponse {
     pub empty: Vec<u64>,
 }
 
-/// Information about dirty guest memory pages
+/// Pages to export relative to the original direct-mem template.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct MemoryDirty {
-    /// Bitmap for dirty pages. The bitmap is encoded as a vector of u64 values.
-    /// Each bit represents whether a page has been written since the last snapshot.
+    /// One bit per configured guest (huge)page, in memory-mapping order.
+    /// Queries do not clear this cumulative bitmap. Without dirty tracking,
+    /// all plugged pages are included to avoid losing guest writes.
     pub bitmap: Vec<u64>,
 }

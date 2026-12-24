@@ -5,7 +5,7 @@
 
 use std::fmt::Debug;
 use std::fs::{File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, BufWriter, Write};
 use std::mem::forget;
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
@@ -115,6 +115,10 @@ pub struct GuestRegionUffdMapping {
     /// to be removed in 2.0.
     #[deprecated]
     pub page_size_kib: usize,
+    /// Whether the region is registered for minor faults as well, so the page fault handler may
+    /// write pages through its own mapping of the memfd and map them with UFFDIO_CONTINUE.
+    #[serde(default)]
+    pub uffd_minor: bool,
 }
 
 /// Errors related to saving and restoring Microvm state.
@@ -150,6 +154,8 @@ pub enum CreateSnapshotError {
     SerializeMicrovmState(#[from] crate::snapshot::SnapshotError),
     /// Cannot perform {0} on the snapshot backing file: {1}
     SnapshotBackingFile(&'static str, io::Error),
+    /// dirty_bitmap_path requires mem_file_path
+    DirtyBitmapWithoutMemFile,
 }
 
 /// Snapshot version
@@ -167,9 +173,19 @@ pub fn create_snapshot(
 
     snapshot_state_to_file(&microvm_state, &params.snapshot_path)?;
 
+    // The bitmap sidecar records which pages the memory dump wrote; without a
+    // memory dump there is nothing coherent for it to describe.
+    if params.dirty_bitmap_path.is_some() && params.mem_file_path.is_none() {
+        return Err(CreateSnapshotError::DirtyBitmapWithoutMemFile);
+    }
+
     if let Some(mem_file_path) = params.mem_file_path.as_ref() {
-        vmm.vm
-            .snapshot_memory_to_file(mem_file_path, params.snapshot_type, vmm.page_size)?;
+        vmm.vm.snapshot_memory_to_file(
+            mem_file_path,
+            params.snapshot_type,
+            vmm.page_size,
+            params.dirty_bitmap_path.as_deref(),
+        )?;
     }
 
     // We need to mark queues as dirty again for all activated devices. The reason we
@@ -194,13 +210,31 @@ fn snapshot_state_to_file(
         .map_err(|err| SnapshotBackingFile("open", err))?;
 
     let snapshot = Snapshot::new(microvm_state);
-    snapshot.save(&mut snapshot_file)?;
-    snapshot_file
+    // The serializer issues one write per field, several thousand per
+    // snapshot; buffer them so they reach the file in a few large writes.
+    let mut writer = BufWriter::with_capacity(SNAPSHOT_WRITE_BUFFER_SIZE, &mut snapshot_file);
+    snapshot.save(&mut writer)?;
+    writer
         .flush()
         .map_err(|err| SnapshotBackingFile("flush", err))?;
+    drop(writer);
+    if skip_state_file_sync() {
+        return Ok(());
+    }
     snapshot_file
         .sync_all()
         .map_err(|err| SnapshotBackingFile("sync_all", err))
+}
+
+/// Buffer size for writing the microVM state file.
+const SNAPSHOT_WRITE_BUFFER_SIZE: usize = 1 << 20;
+
+/// Whether FC_SNAPSHOT_SKIP_FSYNC is 1: the parent writes the microVM state
+/// file into a cache it never reads again after a host crash, so the fsync
+/// only waits for the journal commit, which at 100 concurrent snapshots also
+/// waits for the data the other snapshots are writing back.
+fn skip_state_file_sync() -> bool {
+    std::env::var("FC_SNAPSHOT_SKIP_FSYNC").is_ok_and(|value| value == "1")
 }
 
 /// Validates that snapshot CPU vendor matches the host CPU vendor.
@@ -349,6 +383,46 @@ pub enum RestoreFromSnapshotGuestMemoryError {
     Uffd(#[from] GuestMemoryFromUffdError),
 }
 
+/// Upper bound for FC_PREGROW_STACK_KB, well below the default 8 MiB main thread stack limit.
+const PREGROW_STACK_MAX_KIB: usize = 4096;
+/// Stack bytes each level of [`pregrow_stack`] touches.
+const PREGROW_STACK_FRAME: usize = 64 * 1024;
+/// Distance between two touches; the smallest page size Firecracker runs with.
+const PREGROW_STACK_STRIDE: usize = 4096;
+
+/// KiB of stack to grow before a snapshot load, from the value of FC_PREGROW_STACK_KB; none, 0 or
+/// a value that does not parse means none, and the value is capped at [`PREGROW_STACK_MAX_KIB`].
+fn pregrow_stack_kib(value: Option<&str>) -> usize {
+    value
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .map_or(0, |kib| kib.min(PREGROW_STACK_MAX_KIB))
+}
+
+/// Writes one byte per [`PREGROW_STACK_STRIDE`] into about `kib` KiB of the calling thread's stack
+/// below the current frame, from the top down, so that the stack mapping is grown now.
+///
+/// The main thread's stack grows on demand, and every growth takes the write side of the process
+/// mmap_lock. Restoring the devices of a snapshot grows it by a few hundred KiB, page by page,
+/// while the uffd handler is already installing guest pages with UFFDIO_COPY, which holds the read
+/// side for each copy: each growth waits for the copies in flight, and the copies queued behind
+/// the waiting writer wait for it. Growing the stack before guest memory is registered with the
+/// uffd takes the write lock while nothing else is using the mapping.
+#[inline(never)]
+fn pregrow_stack(kib: usize) {
+    let mut frame = [0u8; PREGROW_STACK_FRAME];
+    let mut offset = frame.len();
+    while offset > 0 {
+        offset = offset.saturating_sub(PREGROW_STACK_STRIDE);
+        // SAFETY: offset is below frame.len(), so the write stays inside the array.
+        unsafe { std::ptr::write_volatile(frame.as_mut_ptr().add(offset), 1) };
+    }
+    if kib > PREGROW_STACK_FRAME / 1024 {
+        pregrow_stack(kib - PREGROW_STACK_FRAME / 1024);
+    }
+    // Keeps the frame alive across the call above, so that the call is not turned into a jump.
+    std::hint::black_box(&frame);
+}
+
 /// Loads a Microvm snapshot producing a 'paused' Microvm.
 pub fn restore_from_snapshot(
     instance_info: &InstanceInfo,
@@ -357,6 +431,16 @@ pub fn restore_from_snapshot(
     params: &LoadSnapshotParams,
     vm_resources: &mut VmResources,
 ) -> Result<Arc<Mutex<Vmm>>, RestoreFromSnapshotError> {
+    let pregrow_kib = pregrow_stack_kib(std::env::var("FC_PREGROW_STACK_KB").ok().as_deref());
+    if pregrow_kib > 0 {
+        let start = Instant::now();
+        pregrow_stack(pregrow_kib);
+        info!(
+            "Grew the stack by {} KiB before the snapshot load in {} us",
+            pregrow_kib,
+            start.elapsed().as_micros()
+        );
+    }
     let mut microvm_state = snapshot_state_from_file(&params.snapshot_path)?;
     for entry in &params.network_overrides {
         microvm_state
@@ -428,7 +512,6 @@ pub fn restore_from_snapshot(
             track_dirty_pages,
             vm_resources.machine_config.huge_pages,
             params.mem_backend.use_memfd,
-            params.mem_backend.use_sync_wp,
         )
         .map_err(RestoreFromSnapshotGuestMemoryError::Uffd)?,
     };
@@ -456,7 +539,7 @@ pub enum SnapshotStateFromFileError {
     UnknownNetworkDevice,
 }
 
-fn snapshot_state_from_file(
+pub(crate) fn snapshot_state_from_file(
     snapshot_path: &Path,
 ) -> Result<MicrovmState, SnapshotStateFromFileError> {
     let start = Instant::now();
@@ -521,13 +604,14 @@ pub enum GuestMemoryFromUffdError {
     Create(userfaultfd::Error),
     /// Failed to register memory address range with the userfaultfd object: {0}
     Register(userfaultfd::Error),
-    /// Failed to enable write protection on memory address range with the userfaultfd object: {0}
-    WriteProtect(userfaultfd::Error),
     /// Failed to connect to UDS Unix stream: {0}
     Connect(#[from] std::io::Error),
     /// Failed to sends file descriptor: {0}
     Send(#[from] vmm_sys_util::errno::Error),
 }
+
+/// `UFFDIO_REGISTER_MODE_MINOR`, which the userfaultfd crate only defines with its linux5_13 feature.
+const UFFDIO_REGISTER_MODE_MINOR: u64 = 1 << 2;
 
 fn guest_memory_from_uffd(
     mem_uds_path: &Path,
@@ -535,9 +619,8 @@ fn guest_memory_from_uffd(
     track_dirty_pages: bool,
     huge_pages: HugePageConfig,
     use_memfd: bool,
-    use_sync_wp: bool,
 ) -> Result<(Vec<GuestRegionMmap>, Option<Uffd>), GuestMemoryFromUffdError> {
-    let (guest_memory, backend_mappings, file) =
+    let (guest_memory, mut backend_mappings, file) =
         create_guest_memory(mem_state, track_dirty_pages, huge_pages, use_memfd)?;
 
     let mut uffd_builder = UffdBuilder::new();
@@ -546,16 +629,7 @@ fn guest_memory_from_uffd(
     // because the only place the kernel checks this is in a hook from madvise, e.g. it doesn't
     // actively change the behavior of UFFD, only passively. Without balloon devices
     // we never call madvise anyway, so no need to put this into a conditional.
-    let mut features = FeatureFlags::EVENT_REMOVE | FeatureFlags::MISSING_HUGETLBFS;
-    // With `use_sync_wp`, guest memory delivers SYNCHRONOUS write-protect events
-    // to the UFFD handler (which must resolve them), instead of the kernel
-    // clearing the WP bit in place (WP_ASYNC). This lets the handler observe
-    // every first write to a protected page, e.g. to drive copy-on-write for a
-    // background memory snapshot.
-    if !use_sync_wp {
-        features |= FeatureFlags::WP_ASYNC;
-    }
-    uffd_builder.require_features(features);
+    uffd_builder.require_features(FeatureFlags::EVENT_REMOVE);
 
     let uffd = uffd_builder
         .close_on_exec(true)
@@ -564,22 +638,31 @@ fn guest_memory_from_uffd(
         .create()
         .map_err(GuestMemoryFromUffdError::Create)?;
 
-    for mem_region in guest_memory.iter() {
-        uffd.register_with_mode(
-            mem_region.as_ptr().cast(),
-            mem_region.size() as _,
-            RegisterMode::MISSING | RegisterMode::WRITE_PROTECT,
-        )
-        .map_err(GuestMemoryFromUffdError::Register)?;
+    // Huge page memory backed by a memfd is also registered for minor faults, so that the page fault
+    // handler can write a page through its own mapping of the memfd and map it with UFFDIO_CONTINUE.
+    // Kernels without minor faults get the plain missing faults.
+    let minor_mode =
+        RegisterMode::MISSING | RegisterMode::from_bits_retain(UFFDIO_REGISTER_MODE_MINOR);
+    let minor = file.is_some()
+        && huge_pages.is_hugetlbfs()
+        && guest_memory.iter().all(|mem_region| {
+            uffd.register_with_mode(
+                mem_region.as_ptr().cast(),
+                mem_region.size() as _,
+                minor_mode,
+            )
+            .is_ok()
+        });
 
-        // If memory is backed by huge pages, we can immediately write protect it.
-        // Otherwise (memory is backed by anonymous memory), write protecting here
-        // won't have any effect, as the write-protection bit for a bitwill be
-        // wiped when the first page fault occurs. These cases need to be handled
-        // directly from the UFFD handler.
-        if huge_pages.is_hugetlbfs() {
-            uffd.write_protect(mem_region.as_ptr().cast(), mem_region.size() as _)
-                .map_err(GuestMemoryFromUffdError::WriteProtect)?;
+    if minor {
+        info!("Guest memory registered for minor faults");
+        for mapping in backend_mappings.iter_mut() {
+            mapping.uffd_minor = true;
+        }
+    } else {
+        for mem_region in guest_memory.iter() {
+            uffd.register(mem_region.as_ptr().cast(), mem_region.size() as _)
+                .map_err(GuestMemoryFromUffdError::Register)?;
         }
     }
 
@@ -627,6 +710,7 @@ fn create_guest_memory(
             offset,
             page_size: huge_pages.page_size(),
             page_size_kib: huge_pages.page_size(),
+            uffd_minor: false,
         });
         offset += mem_region.size() as u64;
     }
@@ -773,6 +857,29 @@ mod tests {
     }
 
     #[test]
+    fn test_pregrow_stack_kib() {
+        assert_eq!(pregrow_stack_kib(None), 0);
+        assert_eq!(pregrow_stack_kib(Some("")), 0);
+        assert_eq!(pregrow_stack_kib(Some("abc")), 0);
+        assert_eq!(pregrow_stack_kib(Some("-1")), 0);
+        assert_eq!(pregrow_stack_kib(Some("0")), 0);
+        assert_eq!(pregrow_stack_kib(Some("512")), 512);
+        assert_eq!(pregrow_stack_kib(Some(" 256\n")), 256);
+        assert_eq!(pregrow_stack_kib(Some("100000")), PREGROW_STACK_MAX_KIB);
+    }
+
+    #[test]
+    fn test_pregrow_stack() {
+        // Runs on a test thread with a fixed-size stack (2 MiB by default), so this only checks
+        // that the recursion ends and stays within its frames; a size that is not a multiple of
+        // the frame rounds up to whole frames.
+        pregrow_stack(1);
+        pregrow_stack(64);
+        pregrow_stack(200);
+        pregrow_stack(512);
+    }
+
+    #[test]
     fn test_microvm_state_snapshot() {
         let vmm = default_vmm_with_devices();
         let states = vmm.device_manager.save();
@@ -883,6 +990,7 @@ mod tests {
             offset: 0,
             page_size: HugePageConfig::None.page_size(),
             page_size_kib: HugePageConfig::None.page_size(),
+            uffd_minor: false,
         }];
 
         let uds_path = TempFile::new().unwrap();
@@ -924,6 +1032,7 @@ mod tests {
                 offset: 0,
                 page_size: HugePageConfig::None.page_size(),
                 page_size_kib: HugePageConfig::None.page_size(),
+                uffd_minor: false,
             },
             GuestRegionUffdMapping {
                 base_host_virt_addr: 0x100000,
@@ -931,6 +1040,7 @@ mod tests {
                 offset: 0,
                 page_size: HugePageConfig::Hugetlbfs2M.page_size(),
                 page_size_kib: HugePageConfig::Hugetlbfs2M.page_size(),
+                uffd_minor: false,
             },
         ];
 

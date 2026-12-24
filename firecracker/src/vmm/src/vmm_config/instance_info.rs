@@ -14,6 +14,9 @@ pub enum VmState {
     Paused,
     /// Vm is running
     Running,
+    /// Vm is faulted (an in-place rollback failed past its commit point and
+    /// left guest state torn; resume and snapshot operations are refused)
+    Faulted,
 }
 
 impl Display for VmState {
@@ -22,6 +25,7 @@ impl Display for VmState {
             VmState::NotStarted => write!(f, "Not started"),
             VmState::Paused => write!(f, "Paused"),
             VmState::Running => write!(f, "Running"),
+            VmState::Faulted => write!(f, "Faulted"),
         }
     }
 }
@@ -46,4 +50,7 @@ pub struct InstanceInfo {
     pub vmm_version: String,
     /// The name of the application that runs the microVM.
     pub app_name: String,
+    /// The armed dirty-page tracking backend ("hdbss", "kvm-wp" or "off"),
+    /// present once the VM has been brought up.
+    pub dirty_tracking: Option<String>,
 }

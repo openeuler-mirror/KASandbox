@@ -175,8 +175,10 @@ impl<Data: Serialize> Snapshot<Data> {
 
 #[cfg(test)]
 mod tests {
+    use vmm_sys_util::tempfile::TempFile;
+
     use super::*;
-    use crate::persist::MicrovmState;
+    use crate::persist::{MicrovmState, SnapshotStateFromFileError, snapshot_state_from_file};
 
     #[test]
     fn test_snapshot_restore() {
@@ -260,53 +262,30 @@ mod tests {
 
     #[test]
     fn test_bad_version() {
-        let mut data = vec![0u8; 100];
+        // The version selects how the rest of the file is decoded, so it is
+        // checked where the microVM state is loaded, not in `Snapshot::load`.
+        let load = |version: Version| {
+            let mut snapshot = Snapshot::new(MicrovmState::default());
+            snapshot.header.version = version;
+            let file = TempFile::new().unwrap();
+            snapshot.save(&mut file.as_file()).unwrap();
+            snapshot_state_from_file(file.as_path())
+        };
+        let (major, minor) = (SNAPSHOT_VERSION.major, SNAPSHOT_VERSION.minor);
 
-        // Different major version: shouldn't work
-        let mut snapshot = Snapshot::new(());
-        snapshot.header.version.major = SNAPSHOT_VERSION.major + 1;
-        snapshot.save(&mut data.as_mut_slice()).unwrap();
-
-        assert!(matches!(
-            Snapshot::<()>::load_without_crc_check(data.as_slice()),
-            Err(SnapshotError::InvalidFormatVersion(v)) if v.major == SNAPSHOT_VERSION.major + 1
-        ));
-
-        //  minor > SNAPSHOT_VERSION.minor: shouldn't work
-        let mut snapshot = Snapshot::new(());
-        snapshot.header.version.minor = SNAPSHOT_VERSION.minor + 1;
-        snapshot.save(&mut data.as_mut_slice()).unwrap();
-        assert!(matches!(
-            Snapshot::<()>::load_without_crc_check(data.as_slice()),
-            Err(SnapshotError::InvalidFormatVersion(v)) if v.minor == SNAPSHOT_VERSION.minor + 1
-        ));
-
-        // But we can support minor versions smaller or equal to ours. We also support
-        // all patch versions within our supported major.minor version.
-        let snapshot = Snapshot::new(());
-        snapshot.save(&mut data.as_mut_slice()).unwrap();
-        Snapshot::<()>::load_without_crc_check(data.as_slice()).unwrap();
-
-        if SNAPSHOT_VERSION.minor != 0 {
-            let mut snapshot = Snapshot::new(());
-            snapshot.header.version.minor = SNAPSHOT_VERSION.minor - 1;
-            snapshot.save(&mut data.as_mut_slice()).unwrap();
-            Snapshot::<()>::load_without_crc_check(data.as_slice()).unwrap();
+        // Newer major or minor version: shouldn't work
+        for (major, minor) in [(major + 1, minor), (major, minor + 1)] {
+            assert!(matches!(
+                load(Version::new(major, minor, 0)),
+                Err(SnapshotStateFromFileError::Load(
+                    SnapshotError::InvalidFormatVersion(v)
+                )) if (v.major, v.minor) == (major, minor)
+            ));
         }
 
-        let mut snapshot = Snapshot::new(());
-        snapshot.header.version.patch = 0;
-        snapshot.save(&mut data.as_mut_slice()).unwrap();
-        Snapshot::<()>::load_without_crc_check(data.as_slice()).unwrap();
-
-        let mut snapshot = Snapshot::new(());
-        snapshot.header.version.patch = SNAPSHOT_VERSION.patch + 1;
-        snapshot.save(&mut data.as_mut_slice()).unwrap();
-        Snapshot::<()>::load_without_crc_check(data.as_slice()).unwrap();
-
-        let mut snapshot = Snapshot::new(());
-        snapshot.header.version.patch = 1024;
-        snapshot.save(&mut data.as_mut_slice()).unwrap();
-        Snapshot::<()>::load_without_crc_check(data.as_slice()).unwrap();
+        // We support all patch versions within our supported major.minor version.
+        for patch in [0, SNAPSHOT_VERSION.patch + 1, 1024] {
+            load(Version::new(major, minor, patch)).unwrap();
+        }
     }
 }

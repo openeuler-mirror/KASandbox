@@ -166,6 +166,24 @@ impl GICDevice {
             Self::V3(x) => x.restore_device(mpidrs, state),
         }
     }
+
+    /// Restores a snapshot's state onto this live GIC device, for in-place
+    /// rollback. All vCPUs must be paused. Reset the live ITS first so that
+    /// its enabled state and cached tables from the abandoned timeline do
+    /// not interfere with restoring the snapshot's registers and tables.
+    pub fn restore_device_in_place(
+        &self,
+        mpidrs: &[u64],
+        state: &GicState,
+    ) -> Result<(), GicError> {
+        if mpidrs.len() != state.gic_vcpu_states.len() {
+            return Err(GicError::InconsistentVcpuCount);
+        }
+        if let Some(its_fd) = self.its_fd() {
+            gicv3::regs::its_regs::its_reset(its_fd)?;
+        }
+        self.restore_device(mpidrs, state)
+    }
 }
 
 /// Create a GIC device.

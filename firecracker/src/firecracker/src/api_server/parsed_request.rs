@@ -194,6 +194,7 @@ impl ParsedRequest {
                     Self::success_response_with_data(hinting_status)
                 }
                 VmmData::InstanceInformation(info) => Self::success_response_with_data(info),
+                VmmData::Rollback(response) => Self::success_response_with_data(response),
                 VmmData::VmmVersion(version) => Self::success_response_with_data(
                     &serde_json::json!({ "firecracker_version": version.as_str() }),
                 ),
@@ -586,6 +587,9 @@ pub mod tests {
             let data = Ok(vmm_data);
             let mut buf = Cursor::new(vec![0]);
             let expected_response = match data.as_ref().unwrap() {
+                VmmData::Rollback(response) => {
+                    http_response(&serde_json::to_string(response).unwrap(), 200)
+                }
                 VmmData::BalloonConfig(cfg) => {
                     http_response(&serde_json::to_string(cfg).unwrap(), 200)
                 }
@@ -630,6 +634,12 @@ pub mod tests {
             assert_eq!(buf.into_inner(), expected_response.as_bytes());
         };
 
+        verify_ok_response_with(VmmData::Rollback(Default::default()));
+        verify_ok_response_with(VmmData::MemoryDirty(
+            vmm::vmm_config::meminfo::MemoryDirty {
+                bitmap: vec![1, u64::MAX],
+            },
+        ));
         verify_ok_response_with(VmmData::BalloonConfig(BalloonDeviceConfig::default()));
         verify_ok_response_with(VmmData::BalloonStats(BalloonStats {
             swap_in: Some(1),

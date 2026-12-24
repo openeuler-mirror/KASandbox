@@ -29,6 +29,10 @@
                 "syscall": "write"
             },
             {
+                "syscall": "sendto",
+                "comment": "Rust std uses it to write to unix socket"
+            },
+            {
                 "syscall": "mincore"
             },
             {
@@ -522,6 +526,10 @@
             },
             {
                 "syscall": "write"
+            },
+            {
+                "syscall": "sendto",
+                "comment": "Rust std uses it to write to unix socket"
             },
             {
                 "syscall": "close"

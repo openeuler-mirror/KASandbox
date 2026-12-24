@@ -201,6 +201,9 @@ pub fn build_microvm_for_boot(
         None
     };
 
+    vm.setup_dirty_tracking()
+        .map_err(StartMicrovmError::Vm)?;
+
     let mut device_manager = DeviceManager::new(
         event_manager,
         &vcpus_exit_evt,
@@ -476,6 +479,11 @@ pub fn build_microvm_from_snapshot(
         .map_err(StartMicrovmError::Vm)?;
 
     vm.restore_memory_regions(guest_memory, &microvm_state.vm_state.memory)
+        .map_err(StartMicrovmError::Vm)?;
+
+    // Arm dirty tracking as soon as guest memory is live — e2b sandboxes
+    // come up from snapshots and start dirtying pages immediately.
+    vm.setup_dirty_tracking()
         .map_err(StartMicrovmError::Vm)?;
 
     #[cfg(target_arch = "x86_64")]

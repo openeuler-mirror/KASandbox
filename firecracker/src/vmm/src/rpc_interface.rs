@@ -20,6 +20,7 @@ use crate::logger::{LoggerConfig, info, warn, *};
 use crate::mmds::data_store::{self, Mmds};
 use crate::persist::{CreateSnapshotError, RestoreFromSnapshotError, VmInfo};
 use crate::resources::VmmConfig;
+use crate::rollback::RollbackError;
 use crate::seccomp::BpfThreadMap;
 use crate::vmm_config::balloon::{
     BalloonConfigError, BalloonDeviceConfig, BalloonStats, BalloonUpdateConfig,
@@ -28,6 +29,7 @@ use crate::vmm_config::balloon::{
 use crate::vmm_config::boot_source::{BootSourceConfig, BootSourceConfigError};
 use crate::vmm_config::drive::{BlockDeviceConfig, BlockDeviceUpdateConfig, DriveError};
 use crate::vmm_config::entropy::{EntropyDeviceConfig, EntropyDeviceError};
+use crate::vmm_config::instance_info::VmState as InstanceState;
 use crate::vmm_config::instance_info::{InstanceInfo, VmState};
 use crate::vmm_config::machine_config::{MachineConfig, MachineConfigError, MachineConfigUpdate};
 use crate::vmm_config::meminfo::{MemoryDirty, MemoryMapingsResponse, MemoryResponse};
@@ -41,7 +43,10 @@ use crate::vmm_config::net::{
 };
 use crate::vmm_config::pmem::{PmemConfig, PmemConfigError};
 use crate::vmm_config::serial::SerialConfig;
-use crate::vmm_config::snapshot::{CreateSnapshotParams, LoadSnapshotParams, SnapshotType};
+use crate::vmm_config::snapshot::{
+    CreateSnapshotParams, LoadSnapshotParams, RollbackSnapshotParams, SaveDirtyBitmapParams,
+    SnapshotType,
+};
 use crate::vmm_config::vsock::{VsockConfigError, VsockDeviceConfig};
 use crate::vmm_config::{self, RateLimiterUpdate};
 
@@ -63,6 +68,16 @@ pub enum VmmAction {
     /// Create a snapshot using as input the `CreateSnapshotParams`. This action can only be called
     /// after the microVM has booted and only when the microVM is in `Paused` state.
     CreateSnapshot(CreateSnapshotParams),
+    /// Roll the running microVM back to a snapshot in place, using as input
+    /// the `RollbackSnapshotParams`. Runtime only, requires `Paused`.
+    RollbackSnapshot(RollbackSnapshotParams),
+    /// Write the live dirty bitmap to a file in the FCDB sidecar format.
+    /// Runtime only, requires `Paused`.
+    SaveDirtyBitmap(SaveDirtyBitmapParams),
+    /// Same as `SaveDirtyBitmap` but also valid while the microVM is
+    /// running, so the orchestrator can learn the live dirty set before it
+    /// pauses the guest.
+    PeekDirtyBitmap(SaveDirtyBitmapParams),
     /// Get the balloon device configuration.
     GetBalloonConfig,
     /// Get the ballon device latest statistics.
@@ -151,7 +166,7 @@ pub enum VmmAction {
     GetMemoryMappings,
     /// Get guest memory resident and empty pages information
     GetMemory,
-    /// Get guest memory dirty pages information
+    /// Get cumulative dirty pages for the original direct-mem snapshot path.
     GetMemoryDirty,
 }
 
@@ -166,6 +181,8 @@ pub enum VmmActionError {
     BootSource(#[from] BootSourceConfigError),
     /// Create snapshot error: {0}
     CreateSnapshot(#[from] CreateSnapshotError),
+    /// Rollback snapshot error: {0}
+    RollbackSnapshot(#[from] RollbackError),
     /// Configure CPU error: {0}
     ConfigureCpu(#[from] GuestConfigError),
     /// Drive config error: {0}
@@ -217,6 +234,8 @@ pub enum VmmActionError {
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, PartialEq, Eq)]
 pub enum VmmData {
+    /// The result of an in-place snapshot rollback.
+    Rollback(crate::vmm_config::snapshot::RollbackResponse),
     /// The balloon device configuration.
     BalloonConfig(BalloonDeviceConfig),
     /// The latest balloon device statistics.
@@ -241,7 +260,7 @@ pub enum VmmData {
     MemoryMappings(MemoryMapingsResponse),
     /// The guest memory resident and empty pages information
     Memory(MemoryResponse),
-    /// The guest memory dirty pages information
+    /// The original direct-mem snapshot's cumulative dirty pages.
     MemoryDirty(MemoryDirty),
 }
 
@@ -498,6 +517,9 @@ impl<'a> PrebootApiController<'a> {
             SetMemoryHotplugDevice(config) => self.set_memory_hotplug_device(config),
             // Operations not allowed pre-boot.
             CreateSnapshot(_)
+            | RollbackSnapshot(_)
+            | SaveDirtyBitmap(_)
+            | PeekDirtyBitmap(_)
             | FlushMetrics
             | Pause
             | Resume
@@ -700,12 +722,20 @@ impl MmdsRequestHandler for RuntimeApiController {
 }
 
 impl RuntimeApiController {
+    /// Whether device events may run after processing a runtime API request.
+    pub fn is_vm_running(&self) -> bool {
+        self.vmm.lock().expect("Poisoned lock").instance_info.state == InstanceState::Running
+    }
+
     /// Handles the incoming runtime `VmmAction` request and provides a response for it.
     pub fn handle_request(&mut self, request: VmmAction) -> Result<VmmData, VmmActionError> {
         use self::VmmAction::*;
         match request {
             // Supported operations allowed post-boot.
             CreateSnapshot(snapshot_create_cfg) => self.create_snapshot(&snapshot_create_cfg),
+            RollbackSnapshot(rollback_cfg) => self.rollback_snapshot(&rollback_cfg),
+            SaveDirtyBitmap(cfg) => self.save_dirty_bitmap(&cfg),
+            PeekDirtyBitmap(cfg) => self.peek_dirty_bitmap(&cfg),
             FlushMetrics => self.flush_metrics(),
             GetBalloonConfig => self
                 .vmm
@@ -817,6 +847,72 @@ impl RuntimeApiController {
         Self { vmm, vm_resources }
     }
 
+    /// Writes the live dirty bitmap to a file in the FCDB sidecar format.
+    fn save_dirty_bitmap(
+        &mut self,
+        params: &SaveDirtyBitmapParams,
+    ) -> Result<VmmData, VmmActionError> {
+        let mut locked_vmm = self.vmm.lock().unwrap();
+        let track_dirty_pages = self.vm_resources.machine_config.track_dirty_pages;
+
+        crate::rollback::save_dirty_bitmap(&mut locked_vmm, &params.path, track_dirty_pages, false)
+            .map(|()| VmmData::Empty)
+            .map_err(VmmActionError::RollbackSnapshot)
+    }
+
+    /// Same as save_dirty_bitmap but valid while the microVM is running.
+    fn peek_dirty_bitmap(
+        &mut self,
+        params: &SaveDirtyBitmapParams,
+    ) -> Result<VmmData, VmmActionError> {
+        let mut locked_vmm = self.vmm.lock().unwrap();
+        let track_dirty_pages = self.vm_resources.machine_config.track_dirty_pages;
+
+        crate::rollback::save_dirty_bitmap(&mut locked_vmm, &params.path, track_dirty_pages, true)
+            .map(|()| VmmData::Empty)
+            .map_err(VmmActionError::RollbackSnapshot)
+    }
+
+    fn rollback_snapshot(
+        &mut self,
+        params: &RollbackSnapshotParams,
+    ) -> Result<VmmData, VmmActionError> {
+        let rollback_start_us = get_time_us(ClockType::Monotonic);
+        let mut locked_vmm = self.vmm.lock().unwrap();
+        let track_dirty_pages = self.vm_resources.machine_config.track_dirty_pages;
+
+        match crate::rollback::rollback_snapshot(&mut locked_vmm, params, track_dirty_pages) {
+            Ok(response) => {
+                if params.resume_vm {
+                    locked_vmm
+                        .resume_vm()
+                        .map_err(VmmActionError::InternalVmm)?;
+                }
+
+                let elapsed_time_us = update_metric_with_elapsed_time(
+                    &METRICS.latencies_us.vmm_pause_vm,
+                    rollback_start_us,
+                );
+                info!(
+                    "'rollback snapshot' VMM action took {} us.",
+                    elapsed_time_us
+                );
+
+                Ok(VmmData::Rollback(response))
+            }
+            Err(err) => {
+                if err.faults_vm() {
+                    // Guest state is torn between two moments in time. Brand
+                    // the VM so resume/pause/snapshot are refused; the
+                    // orchestrator's fallback replaces the process.
+                    locked_vmm.instance_info.state = InstanceState::Faulted;
+                }
+
+                Err(VmmActionError::RollbackSnapshot(err))
+            }
+        }
+    }
+
     /// Pauses the microVM by pausing the vCPUs.
     pub fn pause(&mut self) -> Result<VmmData, VmmActionError> {
         let pause_start_us = get_time_us(ClockType::Monotonic);
@@ -877,6 +973,15 @@ impl RuntimeApiController {
         }
 
         let mut locked_vmm = self.vmm.lock().unwrap();
+
+        // A faulted VM's memory is torn between two moments in time; a
+        // snapshot of it would immortalize the corruption.
+        if locked_vmm.instance_info.state == InstanceState::Faulted {
+            return Err(VmmActionError::NotSupported(
+                "the microVM is faulted".to_string(),
+            ));
+        }
+
         let vm_info = VmInfo::from(&self.vm_resources);
         let create_start_us = get_time_us(ClockType::Monotonic);
 
@@ -991,22 +1096,14 @@ impl RuntimeApiController {
         Ok(VmmData::Memory(MemoryResponse { resident, empty }))
     }
 
-    /// Get dirty pages information for guest memory
     fn get_dirty_memory_info(&self) -> Result<VmmData, VmmActionError> {
-        let start_us = get_time_us(ClockType::Monotonic);
         let vmm = self.vmm.lock().expect("Poisoned lock");
-
-        // Check if VM is paused
         if vmm.instance_info.state != VmState::Paused {
             return Err(VmmActionError::OperationNotSupportedWhileRunning);
         }
 
         let page_size = self.vm_resources.machine_config.huge_pages.page_size();
-        let bitmap = vmm.get_dirty_memory(page_size)?;
-
-        let elapsed_time_us = get_time_us(ClockType::Monotonic) - start_us;
-        info!("'get dirty memory' VMM action took {elapsed_time_us} us.");
-
+        let bitmap = vmm.vm.get_dirty_memory(page_size).map_err(VmmError::from)?;
         Ok(VmmData::MemoryDirty(MemoryDirty { bitmap }))
     }
 }
@@ -1288,6 +1385,7 @@ mod tests {
         check_unsupported(preboot_request(VmmAction::Pause));
         check_unsupported(preboot_request(VmmAction::Resume));
         check_unsupported(preboot_request(VmmAction::GetBalloonStats));
+        check_unsupported(preboot_request(VmmAction::GetMemoryDirty));
         check_unsupported(preboot_request(VmmAction::UpdateBalloon(
             BalloonUpdateConfig { amount_mib: 0 },
         )));
@@ -1316,6 +1414,7 @@ mod tests {
                 snapshot_type: SnapshotType::Full,
                 snapshot_path: PathBuf::new(),
                 mem_file_path: Some(PathBuf::new()),
+                dirty_bitmap_path: None,
             },
         )));
         #[cfg(target_arch = "x86_64")]
@@ -1438,7 +1537,6 @@ mod tests {
                     backend_type: MemBackendType::File,
                     backend_path: PathBuf::new(),
                     use_memfd: false,
-                    use_sync_wp: false,
                 },
                 track_dirty_pages: false,
                 resume_vm: false,

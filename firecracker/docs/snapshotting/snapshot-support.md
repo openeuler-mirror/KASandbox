@@ -19,6 +19,7 @@
     - [Creating diff snapshots](#creating-diff-snapshots)
   - [Resuming the microVM](#resuming-the-microvm)
   - [Loading snapshots](#loading-snapshots)
+    - [Environment variables](#environment-variables)
 - [Provisioning host disk space for snapshots](#provisioning-host-disk-space-for-snapshots)
 - [Ensure continued network connectivity for clones](#ensure-continued-network-connectivity-for-clones)
 - [Snapshot security and uniqueness](#snapshot-security-and-uniqueness)
@@ -497,6 +498,38 @@ set the `clock_realtime: true` in the `LoadSnapshot` request to advance the
 clock on the guest at restore time (host Linux >= 5.16 is required to support
 this feature). Note that this may cause issues within the guest as the clock
 will appear to suddenly jump.
+
+#### Environment variables
+
+These environment variables are meant for a parent process that starts
+Firecracker to load or create a snapshot. Without them Firecracker behaves as
+usual.
+
+- `FC_TAP_FD` and `FC_TAP_OFFLOAD`: a TAP queue the parent has opened for the
+  microVM, as the decimal number of the inherited file descriptor, and the
+  offload flags (`TUNSETOFFLOAD`) already set on it, as a decimal number. The
+  parent opens the queue in the microVM's network namespace with `IFF_TAP`,
+  `IFF_NO_PI` and `IFF_VNET_HDR` and sets its vnet header size to that of a
+  `virtio_net_hdr_v1` (12 bytes). The first network interface Firecracker sets
+  up takes this descriptor instead of opening its TAP by name with `TUNSETIFF`,
+  and skips `TUNSETVNETHDRSZ`, and `TUNSETOFFLOAD` when the flags it needs equal
+  `FC_TAP_OFFLOAD`; these ioctls take the host-wide rtnl lock. Other interfaces
+  open their TAP by name. If `FC_TAP_FD` is set but either value does not parse,
+  Firecracker logs a warning and opens the TAP by name.
+- `FC_SNAPSHOT_SKIP_FSYNC`: when `1`, `CreateSnapshot` writes the microVM state
+  file without the `fsync` at the end. Set it only when the parent writes the
+  state file into a cache it never reads again after a host crash and keeps
+  any durable copy as a file of its own. Under concurrent snapshots the `fsync`
+  waits for the filesystem journal commit, and with it for the data the other
+  snapshots are writing back. Any value other than `1` has no effect.
+- `FC_PREGROW_STACK_KB`: a number of KiB, at most 4096. Before it maps guest
+  memory for a snapshot load, Firecracker touches that much of its main
+  thread's stack below the current frame, so the stack mapping grows then.
+  Restoring the devices grows the stack by a few hundred KiB, and each growth
+  takes the write side of the process `mmap_lock`; with a userfaultfd memory
+  backend that write lock queues behind the parent's `UFFDIO_COPY` calls, which
+  hold the read side, and the copies that come after it queue behind it. Unset,
+  `0` or a value that does not parse has no effect.
 
 ## Provisioning host disk space for snapshots
 

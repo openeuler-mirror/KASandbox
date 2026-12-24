@@ -119,6 +119,35 @@ impl ArchVm {
         Ok(())
     }
 
+    /// Restores a snapshot's VM-level state onto this live VM, for in-place
+    /// rollback. Same ioctl sequence as the ordinary restore; unlike a
+    /// process-replacing restore the memory regions are already in place, so
+    /// only the emulated device register files are rewritten. clock_realtime
+    /// is not meaningful here: the guest clock is part of the state being
+    /// rewound, not tied to host wall-clock time. The resource allocator is
+    /// kept as-is: the devices it handed out addresses to are still alive.
+    /// Takes `&self` because the VM is shared through an `Arc` during
+    /// rollback, and every restore step is a plain KVM ioctl on the fd.
+    pub fn restore_state_in_place(&self, state: &VmState) -> Result<(), ArchVmError> {
+        self.fd()
+            .set_pit2(&state.pitstate)
+            .map_err(ArchVmError::SetPit2)?;
+        let mut clock = state.clock;
+        // The guest clock is part of the rewound state, never host wall-clock.
+        clock.flags = 0;
+        self.fd().set_clock(&clock).map_err(ArchVmError::SetClock)?;
+        self.fd()
+            .set_irqchip(&state.pic_master)
+            .map_err(ArchVmError::SetIrqChipPicMaster)?;
+        self.fd()
+            .set_irqchip(&state.pic_slave)
+            .map_err(ArchVmError::SetIrqChipPicSlave)?;
+        self.fd()
+            .set_irqchip(&state.ioapic)
+            .map_err(ArchVmError::SetIrqChipIoAPIC)?;
+        Ok(())
+    }
+
     /// Restores the KVM VM state.
     ///
     /// # Errors

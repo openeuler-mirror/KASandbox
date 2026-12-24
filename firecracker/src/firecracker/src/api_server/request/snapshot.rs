@@ -6,7 +6,7 @@ use vmm::logger::{IncMetric, METRICS};
 use vmm::rpc_interface::VmmAction;
 use vmm::vmm_config::snapshot::{
     CreateSnapshotParams, LoadSnapshotConfig, LoadSnapshotParams, MemBackendConfig, MemBackendType,
-    Vm, VmState,
+    RollbackSnapshotParams, SaveDirtyBitmapParams, Vm, VmState,
 };
 
 use super::super::parsed_request::{ParsedRequest, RequestError};
@@ -31,6 +31,9 @@ pub(crate) fn parse_put_snapshot(
         Some(request_type) => match request_type {
             "create" => parse_put_snapshot_create(body),
             "load" => parse_put_snapshot_load(body),
+            "rollback" => parse_put_snapshot_rollback(body),
+            "save-dirty-bitmap" => parse_put_snapshot_save_dirty_bitmap(body),
+            "peek-dirty-bitmap" => parse_put_snapshot_peek_dirty_bitmap(body),
             _ => Err(RequestError::InvalidPathMethod(
                 format!("/snapshot/{}", request_type),
                 Method::Put,
@@ -57,6 +60,29 @@ fn parse_put_snapshot_create(body: &Body) -> Result<ParsedRequest, RequestError>
     Ok(ParsedRequest::new_sync(VmmAction::CreateSnapshot(
         snapshot_config,
     )))
+}
+
+fn parse_put_snapshot_rollback(body: &Body) -> Result<ParsedRequest, RequestError> {
+    let rollback_config = serde_json::from_slice::<RollbackSnapshotParams>(body.raw())?;
+
+    Ok(ParsedRequest::new_sync(VmmAction::RollbackSnapshot(
+        rollback_config,
+    )))
+}
+
+fn parse_put_snapshot_save_dirty_bitmap(body: &Body) -> Result<ParsedRequest, RequestError> {
+    let config = serde_json::from_slice::<SaveDirtyBitmapParams>(body.raw())?;
+
+    Ok(ParsedRequest::new_sync(VmmAction::SaveDirtyBitmap(config)))
+}
+
+// Same body as save-dirty-bitmap (a {"path": ...} FCDB target); the peek
+// variant is valid while the microVM is running, so the orchestrator can
+// learn the live dirty set before it pauses the guest.
+fn parse_put_snapshot_peek_dirty_bitmap(body: &Body) -> Result<ParsedRequest, RequestError> {
+    let config = serde_json::from_slice::<SaveDirtyBitmapParams>(body.raw())?;
+
+    Ok(ParsedRequest::new_sync(VmmAction::PeekDirtyBitmap(config)))
 }
 
 fn parse_put_snapshot_load(body: &Body) -> Result<ParsedRequest, RequestError> {
@@ -97,11 +123,6 @@ fn parse_put_snapshot_load(body: &Body) -> Result<ParsedRequest, RequestError> {
                     "use_memfd is only valid when backend_type is Uffd",
                 )));
             }
-            if backend_cfg.use_sync_wp && backend_cfg.backend_type != MemBackendType::Uffd {
-                return Err(RequestError::SerdeJson(serde_json::Error::custom(
-                    "use_sync_wp is only valid when backend_type is Uffd",
-                )));
-            }
             backend_cfg
         }
         None => {
@@ -111,7 +132,6 @@ fn parse_put_snapshot_load(body: &Body) -> Result<ParsedRequest, RequestError> {
                 backend_path: snapshot_config.mem_file_path.unwrap(),
                 backend_type: MemBackendType::File,
                 use_memfd: false,
-                use_sync_wp: false,
             }
         }
     };
@@ -162,6 +182,7 @@ mod tests {
             snapshot_type: SnapshotType::Diff,
             snapshot_path: PathBuf::from("foo"),
             mem_file_path: Some(PathBuf::from("bar")),
+            dirty_bitmap_path: None,
         };
         assert_eq!(
             vmm_action_from_request(parse_put_snapshot(&Body::new(body), Some("create")).unwrap()),
@@ -176,6 +197,7 @@ mod tests {
             snapshot_type: SnapshotType::Full,
             snapshot_path: PathBuf::from("foo"),
             mem_file_path: Some(PathBuf::from("bar")),
+            dirty_bitmap_path: None,
         };
         assert_eq!(
             vmm_action_from_request(parse_put_snapshot(&Body::new(body), Some("create")).unwrap()),
@@ -201,7 +223,6 @@ mod tests {
                 backend_path: PathBuf::from("bar"),
                 backend_type: MemBackendType::File,
                 use_memfd: false,
-                use_sync_wp: false,
             },
             track_dirty_pages: false,
             resume_vm: false,
@@ -236,7 +257,6 @@ mod tests {
                 backend_path: PathBuf::from("bar"),
                 backend_type: MemBackendType::File,
                 use_memfd: false,
-                use_sync_wp: false,
             },
             track_dirty_pages: true,
             resume_vm: false,
@@ -271,7 +291,6 @@ mod tests {
                 backend_path: PathBuf::from("bar"),
                 backend_type: MemBackendType::Uffd,
                 use_memfd: false,
-                use_sync_wp: false,
             },
             track_dirty_pages: false,
             resume_vm: true,
@@ -312,7 +331,6 @@ mod tests {
                 backend_path: PathBuf::from("bar"),
                 backend_type: MemBackendType::Uffd,
                 use_memfd: false,
-                use_sync_wp: false,
             },
             track_dirty_pages: false,
             resume_vm: true,
@@ -347,7 +365,6 @@ mod tests {
                 backend_path: PathBuf::from("bar"),
                 backend_type: MemBackendType::File,
                 use_memfd: false,
-                use_sync_wp: false,
             },
             track_dirty_pages: false,
             resume_vm: true,
@@ -453,7 +470,6 @@ mod tests {
                 backend_path: PathBuf::from("bar"),
                 backend_type: MemBackendType::Uffd,
                 use_memfd: true,
-                use_sync_wp: false,
             },
             track_dirty_pages: false,
             resume_vm: false,

@@ -70,6 +70,17 @@ pub fn its_save_tables(its_fd: &DeviceFd) -> Result<(), GicError> {
     )
 }
 
+/// Reset the abandoned timeline's ITS registers and cached table state.
+/// All vCPUs must be stopped before issuing this control operation.
+pub fn its_reset(its_fd: &DeviceFd) -> Result<(), GicError> {
+    set_device_attribute(
+        its_fd,
+        KVM_DEV_ARM_VGIC_GRP_CTRL,
+        kvm_bindings::KVM_DEV_ARM_ITS_CTRL_RESET,
+        0,
+    )
+}
+
 pub fn its_restore_tables(its_fd: &DeviceFd) -> Result<(), GicError> {
     set_device_attribute(
         its_fd,
@@ -131,5 +142,52 @@ impl ItsRegisterState {
         // We need to restore saved ITS tables before restoring GITS_CTLR
         its_restore_tables(its_fd)?;
         its_set_register(its_fd, GITS_CTLR, self.ctlr)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use kvm_ioctls::Kvm;
+
+    use super::*;
+    use crate::arch::aarch64::gic::{GICVersion, create_gic};
+
+    #[test]
+    fn test_restore_enabled_its_in_place() {
+        let kvm = Kvm::new().unwrap();
+        let vm = kvm.create_vm().unwrap();
+        let _vcpu = vm.create_vcpu(0).unwrap();
+        let gic = create_gic(&vm, 1, Some(GICVersion::GICV3)).unwrap();
+        let its_fd = gic.its_fd().unwrap();
+        let mpidrs = [1];
+        let baseline = gic.save_device(&mpidrs).unwrap();
+
+        let enable = || {
+            // A command queue and both tables must be valid before KVM lets
+            // the ITS be enabled. No commands are queued in this fixture.
+            for offset in [GITS_CBASER, GITS_BASER, GITS_BASER + 8] {
+                let value = its_read_register(its_fd, offset).unwrap();
+                its_set_register(its_fd, offset, value | (1u64 << 63)).unwrap();
+            }
+            its_set_register(its_fd, GITS_CTLR, 1).unwrap();
+            assert_eq!(its_read_register(its_fd, GITS_CTLR).unwrap() & 1, 1);
+        };
+
+        // A live ITS must be reset before restoring CREADR and its tables.
+        // Repeating the rewind also checks that reset remains reusable.
+        for _ in 0..3 {
+            enable();
+            gic.restore_device_in_place(&mpidrs, &baseline).unwrap();
+            assert_eq!(its_read_register(its_fd, GITS_CTLR).unwrap() & 1, 0);
+            assert_eq!(its_read_register(its_fd, GITS_CBASER).unwrap() >> 63, 0);
+        }
+
+        // Snapshots predating ITS serialization must leave it reset too.
+        let mut legacy = baseline.clone();
+        legacy.its_state = None;
+        enable();
+        gic.restore_device_in_place(&mpidrs, &legacy).unwrap();
+        assert_eq!(its_read_register(its_fd, GITS_CTLR).unwrap() & 1, 0);
+        assert_eq!(its_read_register(its_fd, GITS_CBASER).unwrap() >> 63, 0);
     }
 }

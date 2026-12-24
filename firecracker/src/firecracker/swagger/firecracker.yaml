@@ -786,6 +786,61 @@ paths:
           schema:
             $ref: "#/definitions/Error"
 
+  /snapshot/rollback:
+    put:
+      summary: Rolls the microVM back to a snapshot in place. Post-boot only.
+      description:
+        Rewinds the paused microVM to a previously created snapshot without
+        replacing the Firecracker process. Guest memory pages in the revert
+        set are re-read from the memory file; vCPU, interrupt controller and
+        device state are written back onto the live objects. On success the
+        microVM stays paused unless resume_vm is set. A failure past the
+        commit point leaves the microVM in the Faulted state, where only
+        queries and exit are allowed.
+      operationId: rollbackSnapshot
+      parameters:
+        - name: body
+          in: body
+          description: The configuration used for rolling back to a snapshot.
+          required: true
+          schema:
+            $ref: "#/definitions/SnapshotRollbackParams"
+      responses:
+        200:
+          description: Rollback succeeded
+          schema:
+            $ref: "#/definitions/SnapshotRollbackResponse"
+        400:
+          description: Rollback cannot be performed due to bad input
+          schema:
+            $ref: "#/definitions/Error"
+        default:
+          description: Internal server error
+          schema:
+            $ref: "#/definitions/Error"
+
+  /snapshot/save-dirty-bitmap:
+    put:
+      summary: Saves the live dirty bitmap without clearing the current epoch.
+      operationId: saveDirtyBitmap
+      parameters:
+        - name: body
+          in: body
+          required: true
+          schema:
+            type: object
+            required: [path]
+            properties:
+              path:
+                type: string
+      responses:
+        204:
+          description: Bitmap saved. Requires a paused microVM.
+        400:
+          description: Bitmap cannot be saved.
+          schema:
+            $ref: "#/definitions/Error"
+
   /memory/mappings:
     get:
       summary: Gets the memory mappings with skippable pages bitmap.
@@ -817,8 +872,8 @@ paths:
 
   /memory/dirty:
     get:
-      summary: Gets the dirty guest memory
-      description: This returns the resident memory that has been written since last snapshot.
+      summary: Gets cumulative dirty pages for direct-mem snapshot export.
+      description: Requires a paused VM. Bits use the configured guest page size (including 2 MiB hugepages) and the packed order of /memory/mappings. Queries and checkpoint epoch resets do not clear this bitmap. Without dirty tracking, all plugged pages are returned as a conservative full-export fallback.
       operationId: getDirtyMemory
       responses:
         200:
@@ -826,7 +881,7 @@ paths:
           schema:
             $ref: "#/definitions/DirtyMemory"
         default:
-          description: Internal server error
+          description: The VM is not paused or the bitmap could not be read.
           schema:
             $ref: "#/definitions/Error"
 
@@ -1549,14 +1604,6 @@ definitions:
           sent to the UFFD handler over the UFFD socket alongside the UFFD itself.
           Only valid when 'backend_type' is 'Uffd'.
         default: false
-      use_sync_wp:
-        type: boolean
-        description:
-          When true, guest memory delivers synchronous userfault write-protect
-          events to the UFFD handler instead of the kernel resolving them in place
-          (UFFD_FEATURE_WP_ASYNC is not requested). The handler must resolve WP
-          events. Only valid when 'backend_type' is 'Uffd'.
-        default: false
 
   Metrics:
     type: object
@@ -1691,6 +1738,9 @@ definitions:
       snapshot_path:
         type: string
         description: Path to the file that will contain the microVM state.
+      dirty_bitmap_path:
+        type: string
+        description: Path to the FCDB sidecar bitmap. Requires mem_file_path.
       snapshot_type:
         type: string
         enum:
@@ -1699,6 +1749,48 @@ definitions:
         description:
           Type of snapshot to create. It is optional and by default, a full
           snapshot is created.
+
+  SnapshotRollbackParams:
+    type: object
+    required:
+      - snapshot_path
+      - mem_file_path
+    properties:
+      snapshot_path:
+        type: string
+        description: Path to the microVM state file to roll back to.
+      mem_file_path:
+        type: string
+        description: Path to the full memory view of that snapshot.
+      revert_bitmap_path:
+        type: string
+        description:
+          Optional bitmap of pages to revert, in the dirty_bitmap_path
+          sidecar format. The live dirty bitmap is always unioned in.
+      resume_vm:
+        type: boolean
+        description: When true the microVM resumes after a successful rollback.
+      vcpu_route:
+        type: string
+        enum:
+          - reinit
+          - registers
+        description:
+          How vCPU state is written back. reinit re-initializes each vCPU
+          first (a KVM-defined reset); registers writes registers only.
+
+  SnapshotRollbackResponse:
+    type: object
+    properties:
+      restored_pages:
+        type: integer
+        description: Number of pages written back from the memory file.
+      restored_bytes:
+        type: integer
+        description: Number of bytes written back from the memory file.
+      timings_us:
+        type: object
+        description: Phase timings in microseconds.
 
   NetworkOverride:
     type: object

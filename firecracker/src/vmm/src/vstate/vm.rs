@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::Write;
+use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -26,15 +27,15 @@ use vmm_sys_util::eventfd::EventFd;
 
 pub use crate::arch::{ArchVm as Vm, ArchVmError, VmState};
 use crate::arch::{GSI_MSI_END, host_page_size};
-use crate::logger::info;
+use crate::logger::{error, info};
 use crate::pci::{DeviceRelocation, DeviceRelocationError, PciDevice};
 use crate::persist::CreateSnapshotError;
 use crate::vmm_config::snapshot::SnapshotType;
 use crate::vstate::bus::Bus;
 use crate::vstate::interrupts::{InterruptError, MsixVector, MsixVectorConfig, MsixVectorGroup};
 use crate::vstate::memory::{
-    GuestMemory, GuestMemoryExtension, GuestMemoryMmap, GuestMemoryRegion, GuestMemoryState,
-    GuestRegionMmap, GuestRegionMmapExt, MemoryError,
+    Bitmap, GuestMemory, GuestMemoryExtension, GuestMemoryMmap, GuestMemoryRegion,
+    GuestMemorySlot, GuestMemoryState, GuestRegionMmap, GuestRegionMmapExt, MemoryError,
 };
 use crate::vstate::resources::ResourceAllocator;
 use crate::vstate::vcpu::VcpuError;
@@ -55,6 +56,11 @@ pub struct VmCommon {
     max_memslots: u32,
     /// The guest memory of this Vm.
     pub guest_memory: GuestMemoryMmap,
+    /// Active dirty tracking backend; runtime-only, never serialized.
+    pub dirty_tracking: DirtyTrackingBackend,
+    /// Dirty pages since boot/load for the original direct-mem exporter.
+    /// Independent of checkpoint epochs; runtime-only, never serialized.
+    direct_mem_dirty: Mutex<DirtyBitmap>,
     next_kvm_slot: AtomicU32,
     /// Interrupts used by Vm's devices
     pub interrupts: Mutex<HashMap<u32, RoutingEntry>>,
@@ -64,11 +70,44 @@ pub struct VmCommon {
     pub mmio_bus: Arc<Bus>,
 }
 
+/// How dirty pages are being tracked for a Vm. Reported through the instance
+/// info so the orchestrator can gate rollback-capable sandboxes on hardware
+/// tracking instead of discovering a silent downgrade in a latency graph.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum DirtyTrackingBackend {
+    /// Dirty page tracking is not armed.
+    #[default]
+    Off,
+    /// KVM write-protection tracking: every clean page's first write takes a
+    /// VM exit.
+    KvmWriteProtect,
+    /// ARM HDBSS hardware dirty state tracking: the CPU records dirty pages
+    /// on its own, no write-protection exits.
+    Hdbss,
+}
+
+impl DirtyTrackingBackend {
+    /// Stable string form, used in the instance info response.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DirtyTrackingBackend::Off => "off",
+            DirtyTrackingBackend::KvmWriteProtect => "kvm-wp",
+            DirtyTrackingBackend::Hdbss => "hdbss",
+        }
+    }
+}
+
 /// Errors associated with the wrappers over KVM ioctls.
 /// Needs `rustfmt::skip` to make multiline comments work
 #[rustfmt::skip]
 #[derive(Debug, thiserror::Error, displaydoc::Display)]
 pub enum VmError {
+    /// Required HDBSS backend could not be enabled: {0}
+    HdbssRequired(vmm_sys_util::errno::Error),
+    /// FC_HDBSS_DISABLE and FC_HDBSS_REQUIRED are both set; unset one
+    HdbssConflict,
+    /// Invalid FC_DIRTY_TRACKING configuration: {0}
+    DirtyTrackingConfig(String),
     /// Cannot set the memory regions: {0}
     SetUserMemoryRegion(kvm_ioctls::Error),
     /// Failed to create VM: {0}
@@ -85,6 +124,8 @@ pub enum VmError {
     NotEnoughMemorySlots(u32),
     /// Failed to add a memory region: {0}
     InsertRegion(#[from] vm_memory::GuestRegionCollectionError),
+    /// Error looking for data in the guest memory memfd: {0}
+    SeekMemfd(vmm_sys_util::errno::Error),
     /// Error calling mincore: {0}
     Mincore(vmm_sys_util::errno::Error),
     /// ResourceAllocator error: {0}
@@ -93,8 +134,175 @@ pub enum VmError {
     MemoryError(#[from] MemoryError),
 }
 
+/// The backend the unified dirty-tracking switch asks for.
+#[cfg(target_arch = "aarch64")]
+enum DirtyTrackingChoice {
+    Auto,
+    Hardware,
+    Software,
+    Off,
+}
+
+/// Reads the single dirty-tracking switch that the orchestrator and
+/// Firecracker honor alike. `None`: unset — or an unrecognized value,
+/// which is ignored as if unset and logged, the tolerance the legacy
+/// pair has always spelled; a typo must not cost the node its sandboxes.
+/// Trimmed and lowercased exactly the way the orchestrator parses it, so
+/// one .env line cannot mean different things to the two readers.
+#[cfg(target_arch = "aarch64")]
+fn dirty_tracking_choice() -> Option<DirtyTrackingChoice> {
+    let raw = match std::env::var("FC_DIRTY_TRACKING") {
+        Ok(raw) => raw,
+        Err(_) => return None,
+    };
+
+    match raw.trim().to_lowercase().as_str() {
+        "auto" => Some(DirtyTrackingChoice::Auto),
+        "hardware" => Some(DirtyTrackingChoice::Hardware),
+        "software" => Some(DirtyTrackingChoice::Software),
+        "off" => Some(DirtyTrackingChoice::Off),
+        _ => {
+            error!(
+                "FC_DIRTY_TRACKING={raw:?} is not one of auto, hardware, software, off; \
+                 ignored as if unset, the legacy FC_HDBSS_* switches decide"
+            );
+            None
+        }
+    }
+}
+
 /// Contains Vm functions that are usable across CPU architectures
 impl Vm {
+    /// Returns how dirty pages are being tracked for this Vm.
+    pub fn dirty_tracking(&self) -> DirtyTrackingBackend {
+        self.common.dirty_tracking
+    }
+
+    /// Decides and arms the dirty-tracking backend, after guest memory has
+    /// been registered. Must be called on every path that brings a Vm up —
+    /// boot and snapshot load alike, since e2b sandboxes only ever come up
+    /// through the latter.
+    ///
+    /// On aarch64 hosts with HDBSS support the hardware does the tracking;
+    /// where it cannot be enabled the Vm silently falls back to KVM's
+    /// write-protection tracking unless the choice demands otherwise.
+    ///
+    /// `FC_DIRTY_TRACKING` is the single switch the orchestrator and this
+    /// process read alike: `software` skips the hardware attempt outright,
+    /// `hardware` requires it, `auto` tries it and falls back — set, it
+    /// overrides the legacy `FC_HDBSS_DISABLE`/`FC_HDBSS_REQUIRED` pair,
+    /// which keeps its old meaning (mutual-exclusion error included) when
+    /// it is absent. `off` never reaches here armed, because the
+    /// orchestrator that read it does not arm tracking; arriving anyway
+    /// means the two sides read different configurations, which fails the
+    /// VM instead of guessing. An unrecognized value instead reads as
+    /// unset, with the misspelling logged — the tolerance the legacy pair
+    /// has always spelled.
+    ///
+    /// The distinction is invisible in results — both feed the same
+    /// `KVM_GET_DIRTY_LOG` bitmap — and only shows as per-page write exits,
+    /// which is exactly why a rollback deployment wants to fail fast instead.
+    pub fn setup_dirty_tracking(&mut self) -> Result<(), VmError> {
+        let armed = self
+            .guest_memory()
+            .iter()
+            .any(|region| region.bitmap().is_some());
+
+        if !armed {
+            self.common.dirty_tracking = DirtyTrackingBackend::Off;
+
+            return Ok(());
+        }
+
+        #[cfg(target_arch = "aarch64")]
+        {
+            // An unrecognized value already read as unset and logged its
+            // misspelling; the legacy pair decides under it.
+            let choice = dirty_tracking_choice();
+
+            let (required, disabled, why) = match choice {
+                // software: skip the hardware attempt even where HDBSS
+                // works — the setting for a host without it that wants
+                // incremental checkpoints anyway.
+                Some(DirtyTrackingChoice::Software) => (false, true, "FC_DIRTY_TRACKING=software"),
+                // hardware: the hardware backend or a hard error, never a
+                // silent write-protect downgrade.
+                Some(DirtyTrackingChoice::Hardware) => (true, false, "FC_DIRTY_TRACKING=hardware"),
+                // auto: try the hardware, fall back if the host has none.
+                Some(DirtyTrackingChoice::Auto) => (false, false, ""),
+                // The orchestrator honors `off` by not arming tracking, so
+                // an armed bitmap here means the two sides read different
+                // configurations. Fail rather than serve incremental
+                // snapshots from a config nobody can name.
+                Some(DirtyTrackingChoice::Off) => {
+                    return Err(VmError::DirtyTrackingConfig(String::from(
+                        "off, but tracking was armed — the orchestrator and \
+                         Firecracker read different configurations",
+                    )));
+                }
+                None => {
+                    // The legacy pair. FC_HDBSS_DISABLE forces the
+                    // write-protect backend even where HDBSS works — A/B-ing
+                    // its cost, or dodging a misbehaving implementation.
+                    // Parsed like FC_HDBSS_REQUIRED ("true"/"1"); both set
+                    // demand opposite things, which is an error, not a guess.
+                    let disabled = std::env::var("FC_HDBSS_DISABLE")
+                        .map(|v| v == "true" || v == "1")
+                        .unwrap_or(false);
+                    let required = std::env::var("FC_HDBSS_REQUIRED")
+                        .map(|v| v == "true" || v == "1")
+                        .unwrap_or(false);
+
+                    (required, disabled, "FC_HDBSS_DISABLE")
+                }
+            };
+
+            if disabled {
+                if required {
+                    return Err(VmError::HdbssConflict);
+                }
+
+                info!("HDBSS disabled by {why}, using KVM write-protect dirty tracking");
+                self.common.dirty_tracking = DirtyTrackingBackend::KvmWriteProtect;
+
+                return Ok(());
+            }
+
+            // Buffer order: 1 => two pages (8 KiB) per vCPU, the kernel
+            // default. Sized up via env for write-heavy workloads where the
+            // buffer overflow path would eat the gain.
+            let order = std::env::var("FC_HDBSS_ORDER")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(1);
+
+            match self.enable_hdbss(order) {
+                Ok(()) => {
+                    info!("HDBSS enabled (buffer order {order})");
+                    self.common.dirty_tracking = DirtyTrackingBackend::Hdbss;
+                }
+                Err(err) if required => {
+                    return Err(VmError::HdbssRequired(err));
+                }
+                Err(err) => {
+                    info!(
+                        "HDBSS unavailable, falling back to KVM write-protect dirty tracking: \
+                         {err} (errno {})",
+                        err.errno()
+                    );
+                    self.common.dirty_tracking = DirtyTrackingBackend::KvmWriteProtect;
+                }
+            }
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        {
+            self.common.dirty_tracking = DirtyTrackingBackend::KvmWriteProtect;
+        }
+
+        Ok(())
+    }
+
     /// Create a KVM VM
     pub fn create_common(kvm: &crate::vstate::kvm::Kvm) -> Result<VmCommon, VmError> {
         // It is known that KVM_CREATE_VM occasionally fails with EINTR on heavily loaded machines
@@ -134,6 +342,8 @@ impl Vm {
         };
 
         Ok(VmCommon {
+            dirty_tracking: DirtyTrackingBackend::default(),
+            direct_mem_dirty: Mutex::new(HashMap::new()),
             fd,
             max_memslots: kvm.max_nr_memslots(),
             guest_memory: GuestMemoryMmap::default(),
@@ -311,10 +521,26 @@ impl Vm {
             .flat_map(|region| region.plugged_slots())
             .map(|mem_slot| {
                 let bitmap = match mem_slot.slice.bitmap() {
-                    Some(_) => self
-                        .fd()
-                        .get_dirty_log(mem_slot.slot, mem_slot.slice.len())
-                        .map_err(VmError::GetDirtyLog)?,
+                    Some(_) => {
+                        let words = self
+                            .fd()
+                            .get_dirty_log(mem_slot.slot, mem_slot.slice.len())
+                            .map_err(VmError::GetDirtyLog)?;
+                        // Preserve each destructive read immediately, even if
+                        // a subsequent slot's ioctl fails.
+                        use crate::vstate::memory::Bitmap;
+                        for (i, word) in words.iter().enumerate() {
+                            for bit in 0..64 {
+                                if word & (1u64 << bit) != 0 {
+                                    mem_slot.slice.bitmap().mark_dirty(
+                                        (i * 64 + bit) * crate::arch::host_page_size(),
+                                        1,
+                                    );
+                                }
+                            }
+                        }
+                        words
+                    }
                     None => mincore_bitmap(
                         mem_slot.slice.ptr_guard_mut().as_ptr(),
                         mem_slot.slice.len(),
@@ -324,6 +550,134 @@ impl Vm {
                 Ok((mem_slot.slot, bitmap))
             })
             .collect()
+    }
+
+    /// Preserve guest and device writes before clearing a checkpoint epoch.
+    fn retain_direct_mem_dirty(&self) {
+        let mut history = self.common.direct_mem_dirty.lock().expect("Poisoned lock");
+        for slot in self.guest_memory().iter().flat_map(|r| r.plugged_slots()) {
+            if slot.slice.bitmap().is_none() {
+                continue;
+            }
+            let pages = slot.slice.len() / host_page_size();
+            let words = history
+                .entry(slot.slot)
+                .or_insert_with(|| vec![0; pages.div_ceil(64)]);
+            for page in 0..pages {
+                if slot.slice.bitmap().dirty_at(page * host_page_size()) {
+                    words[page / 64] |= 1u64 << (page % 64);
+                }
+            }
+        }
+    }
+
+    /// Begin a new checkpoint epoch without losing changes to the original
+    /// direct-mem template. Call only after all destructive KVM reads have
+    /// been preserved in the userspace bitmap.
+    pub(crate) fn reset_dirty_epoch(&self) {
+        self.retain_direct_mem_dirty();
+        self.guest_memory().reset_dirty();
+    }
+
+    /// Which guest pages of a memfd-backed slot were ever installed, `None` for other memory.
+    ///
+    /// The page fault handler reads a memfd directly, which does not fault: a page that was
+    /// never installed reads as zeros there. It still matches the loaded snapshot, whether or
+    /// not it counts as dirty: network receive buffers are marked before anything is written.
+    fn installed_pages(
+        &self,
+        slot: &GuestMemorySlot<'_>,
+        page_size: usize,
+    ) -> Result<Option<Vec<u64>>, VmError> {
+        let Some(region) = self.guest_memory().find_region(slot.guest_addr) else {
+            return Ok(None);
+        };
+        let Some(file) = region.file_offset() else {
+            return Ok(None);
+        };
+        if region.flags() & libc::MAP_SHARED == 0 {
+            return Ok(None);
+        }
+        let len = slot.slice.len();
+        // Huge pages are not swapped out, and hugetlbfs does not implement SEEK_DATA.
+        if page_size != host_page_size() {
+            return mincore_bitmap(slot.slice.ptr_guard_mut().as_ptr(), len, page_size).map(Some);
+        }
+        // Unlike mincore, SEEK_DATA also finds the pages that were swapped out.
+        let base = file.start() + (slot.guest_addr.0 - region.start_addr().0);
+        let end = base + len as u64;
+        let seek = |offset: u64, whence| {
+            // SAFETY: lseek has no memory safety requirements, and nothing uses the position.
+            let r = unsafe { libc::lseek(file.file().as_raw_fd(), offset as i64, whence) };
+            match errno::Error::last() {
+                _ if r >= 0 => Ok((r as u64).min(end)),
+                // There is no data up to the end of the file.
+                err if err.errno() == libc::ENXIO => Ok(end),
+                err => Err(VmError::SeekMemfd(err)),
+            }
+        };
+        let mut bitmap = vec![0u64; (len / page_size).div_ceil(64)];
+        let mut data = seek(base, libc::SEEK_DATA)?;
+        while data < end {
+            let hole = seek(data, libc::SEEK_HOLE)?;
+            for page in (data - base) as usize / page_size..(hole - base) as usize / page_size {
+                bitmap[page / 64] |= 1u64 << (page % 64);
+            }
+            data = seek(hole, libc::SEEK_DATA)?;
+        }
+        Ok(Some(bitmap))
+    }
+
+    /// Cumulative direct-mem export bitmap, at the configured guest page size.
+    /// Reading KVM's log also preserves it in the checkpoint ledger; neither
+    /// repeated queries nor checkpoint resets consume this bitmap.
+    pub fn get_dirty_memory(&self, page_size: usize) -> Result<Vec<u64>, VmError> {
+        let host_page = host_page_size();
+        if page_size == 0 || !page_size.is_multiple_of(host_page) {
+            return Err(MemoryError::Unaligned.into());
+        }
+        let slots: Vec<_> = self
+            .guest_memory()
+            .iter()
+            .flat_map(|r| r.plugged_slots())
+            .collect();
+        if slots
+            .iter()
+            .any(|s| !s.slice.len().is_multiple_of(page_size))
+        {
+            return Err(MemoryError::Unaligned.into());
+        }
+        if self.dirty_tracking() != DirtyTrackingBackend::Off {
+            self.get_dirty_bitmap(host_page)?;
+        }
+        self.retain_direct_mem_dirty();
+        let history = self.common.direct_mem_dirty.lock().expect("Poisoned lock");
+        let pages: usize = slots.iter().map(|s| s.slice.len() / page_size).sum();
+        let mut bitmap = vec![0u64; pages.div_ceil(64)];
+        let mut offset = 0;
+        for slot in slots {
+            let words = history.get(&slot.slot);
+            let installed = self.installed_pages(&slot, page_size)?;
+            for page in 0..slot.slice.len() / host_page {
+                let guest_page = page / (page_size / host_page);
+                if installed
+                    .as_ref()
+                    .is_some_and(|p| p[guest_page / 64] & (1u64 << (guest_page % 64)) == 0)
+                {
+                    continue;
+                }
+                // With no tracking, export every page instead of silently
+                // omitting guest writes or relying on pagemap WP_ASYNC.
+                if slot.slice.bitmap().is_none()
+                    || words.is_some_and(|w| w[page / 64] & (1u64 << (page % 64)) != 0)
+                {
+                    let flat = offset + guest_page;
+                    bitmap[flat / 64] |= 1u64 << (flat % 64);
+                }
+            }
+            offset += slot.slice.len() / page_size;
+        }
+        Ok(bitmap)
     }
 
     /// Takes a snapshot of the virtual machine running inside the given [`Vmm`] and saves it to
@@ -336,7 +690,8 @@ impl Vm {
         &self,
         mem_file_path: &Path,
         snapshot_type: SnapshotType,
-        page_size: usize,
+        _page_size: usize,
+        dirty_bitmap_path: Option<&Path>,
     ) -> Result<(), CreateSnapshotError> {
         use self::CreateSnapshotError::*;
 
@@ -377,22 +732,53 @@ impl Vm {
         file.set_len(expected_size)
             .map_err(|e| MemoryBackingFile("set_length", e))?;
 
-        match snapshot_type {
+        // KVM dirty logs and FCDB sidecars use host pages, including when
+        // guest memory is backed by huge pages.
+        let page_size = crate::arch::host_page_size();
+        let total_pages = expected_size as usize / page_size;
+        let written_bitmap = match snapshot_type {
             SnapshotType::Diff => {
                 let dirty_bitmap = self.get_dirty_bitmap(page_size)?;
-                self.guest_memory().dump_dirty(&mut file, &dirty_bitmap)?;
+                self.guest_memory().dump_dirty(&mut file, &dirty_bitmap)?
             }
             SnapshotType::Full => {
+                // Capture KVM writes into the ledger before doing file I/O.
+                if self.dirty_tracking() != DirtyTrackingBackend::Off {
+                    let bitmap = self.get_dirty_bitmap(page_size)?;
+                    self.guest_memory().store_dirty_bitmap(&bitmap, page_size);
+                }
                 self.guest_memory().dump(&mut file)?;
-                self.reset_dirty_bitmap();
-                self.guest_memory().reset_dirty();
+                let mut words = vec![u64::MAX; total_pages.div_ceil(64)];
+                if total_pages % 64 != 0 {
+                    *words.last_mut().unwrap() = (1u64 << (total_pages % 64)) - 1;
+                }
+                words
             }
         };
-
-        file.flush()
-            .map_err(|err| MemoryBackingFile("flush", err))?;
+        if let Some(path) = dirty_bitmap_path {
+            let bytes = crate::vstate::memory::serialize_dirty_bitmap(
+                &written_bitmap,
+                page_size,
+                total_pages,
+            );
+            let mut sidecar = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(path)
+                .map_err(|e| MemoryBackingFile("open_bitmap", e))?;
+            sidecar
+                .write_all(&bytes)
+                .map_err(|e| MemoryBackingFile("write_bitmap", e))?;
+            sidecar
+                .sync_all()
+                .map_err(|e| MemoryBackingFile("sync_bitmap", e))?;
+        }
+        file.flush().map_err(|e| MemoryBackingFile("flush", e))?;
         file.sync_all()
-            .map_err(|err| MemoryBackingFile("sync_all", err))
+            .map_err(|e| MemoryBackingFile("sync_all", e))?;
+        self.reset_dirty_epoch();
+        Ok(())
     }
 
     /// Register a device IRQ
@@ -587,6 +973,174 @@ pub(crate) mod tests {
         let gm = single_region_mem_raw(mem_size);
         vm.register_dram_memory_regions(gm).unwrap();
         (kvm, vm)
+    }
+
+    #[test]
+    fn test_direct_mem_dirty_survives_checkpoint_epochs() {
+        use crate::vmm_config::machine_config::HugePageConfig;
+        use crate::vstate::memory::{Bytes, anonymous};
+        use vmm_sys_util::tempfile::TempFile;
+
+        let (_, mut vm) = setup_vm();
+        let huge_page = 2 * 1024 * 1024;
+        let host_page = host_page_size();
+        vm.register_dram_memory_regions(
+            anonymous(
+                [
+                    (GuestAddress(0), huge_page),
+                    (GuestAddress(0x400000), huge_page),
+                ]
+                .into_iter(),
+                true,
+                HugePageConfig::None,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        vm.setup_dirty_tracking().unwrap();
+        let mem = vm.guest_memory();
+        // Only the last host page of the first hugepage is dirty. Sampling
+        // the first host page would lose this write.
+        mem.write(&[42], GuestAddress((huge_page - host_page) as u64))
+            .unwrap();
+        assert_eq!(vm.get_dirty_memory(huge_page).unwrap(), vec![1]);
+        assert_eq!(vm.get_dirty_memory(huge_page).unwrap(), vec![1]);
+
+        let file = TempFile::new().unwrap();
+        let sidecar = TempFile::new().unwrap();
+        vm.snapshot_memory_to_file(
+            file.as_path(),
+            SnapshotType::Diff,
+            host_page,
+            Some(sidecar.as_path()),
+        )
+        .unwrap();
+        let (_, _, written) = crate::vstate::memory::deserialize_dirty_bitmap(
+            &std::fs::read(sidecar.as_path()).unwrap(),
+        )
+        .unwrap();
+        let last = huge_page / host_page - 1;
+        // GET must not consume the checkpoint's epoch.
+        assert_eq!(written[last / 64], 1u64 << (last % 64));
+        assert!(
+            !mem.iter()
+                .next()
+                .unwrap()
+                .bitmap()
+                .dirty_at(huge_page - host_page)
+        );
+        assert_eq!(vm.get_dirty_memory(huge_page).unwrap(), vec![1]);
+
+        mem.write(&[43], GuestAddress(0x400000 + host_page as u64))
+            .unwrap();
+        // The second slot starts at bit 1, with no u64 padding or GPA gap.
+        assert_eq!(vm.get_dirty_memory(huge_page).unwrap(), vec![3]);
+        vm.snapshot_memory_to_file(file.as_path(), SnapshotType::Full, host_page, None)
+            .unwrap();
+        assert_eq!(vm.get_dirty_memory(huge_page).unwrap(), vec![3]);
+        let words = vm.get_dirty_memory(host_page).unwrap();
+        assert_eq!(words.iter().map(|w| w.count_ones()).sum::<u32>(), 2);
+        assert!(vm.get_dirty_memory(0).is_err());
+        assert!(vm.get_dirty_memory(host_page + 1).is_err());
+    }
+
+    #[test]
+    fn test_direct_mem_dirty_without_tracking() {
+        use crate::vmm_config::machine_config::HugePageConfig;
+        use crate::vstate::memory::anonymous;
+
+        let (_, mut vm) = setup_vm();
+        let page = host_page_size();
+        vm.register_dram_memory_regions(
+            anonymous(
+                [
+                    (GuestAddress(0), 63 * page),
+                    (GuestAddress(0x100000), 2 * page),
+                ]
+                .into_iter(),
+                false,
+                HugePageConfig::None,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        // No KVM dirty log is enabled. Include every page, pack across slot
+        // boundaries and keep unused tail bits zero.
+        assert_eq!(vm.get_dirty_memory(page).unwrap(), vec![u64::MAX, 1]);
+    }
+
+    #[test]
+    fn test_direct_mem_dirty_memfd() {
+        use crate::vmm_config::machine_config::HugePageConfig;
+        use crate::vstate::memory::{Bytes, GuestMemoryExtension, memfd_backed};
+
+        let page = host_page_size();
+        for track in [false, true] {
+            let (_, mut vm) = setup_vm();
+            let (regions, _memfd) = memfd_backed(
+                &[
+                    (GuestAddress(0), 63 * page),
+                    (GuestAddress(0x100000), 2 * page),
+                ],
+                track,
+                HugePageConfig::None,
+            )
+            .unwrap();
+            vm.register_dram_memory_regions(regions).unwrap();
+            // Holes of the memfd read as zeros and must not be exported, not even
+            // when a device has marked them ahead of a write.
+            let mem = vm.guest_memory();
+            mem.mark_dirty(GuestAddress(0), 63 * page);
+            assert_eq!(vm.get_dirty_memory(page).unwrap(), vec![0, 0]);
+            for addr in [page, 3 * page, 62 * page, 0x100000 + page] {
+                mem.write(&[42], GuestAddress(addr as u64)).unwrap();
+            }
+            let dirty = vm.get_dirty_memory(page).unwrap();
+            assert_eq!(dirty, vec![1 << 1 | 1 << 3 | 1 << 62, 1]);
+        }
+    }
+
+    #[test]
+    fn test_checkpoint_sidecar_failure_keeps_dirty_epoch() {
+        use crate::vmm_config::machine_config::HugePageConfig;
+        use crate::vstate::memory::{Bitmap, Bytes, GuestAddress, anonymous};
+        use vmm_sys_util::tempdir::TempDir;
+        use vmm_sys_util::tempfile::TempFile;
+        let (_, mut vm) = setup_vm();
+        vm.register_dram_memory_regions(
+            anonymous(
+                [(GuestAddress(0), 1024 * 1024)].into_iter(),
+                true,
+                HugePageConfig::None,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        vm.setup_dirty_tracking().unwrap();
+        let mem = vm.guest_memory();
+        mem.write(&[42], GuestAddress(4096)).unwrap();
+        let output = TempFile::new().unwrap();
+        let dir = TempDir::new().unwrap();
+        let bad = dir.as_path().join("missing/bitmap");
+        assert!(
+            vm.snapshot_memory_to_file(output.as_path(), SnapshotType::Diff, 4096, Some(&bad))
+                .is_err()
+        );
+        assert!(mem.iter().next().unwrap().bitmap().dirty_at(4096));
+        let bitmap = TempFile::new().unwrap();
+        vm.snapshot_memory_to_file(
+            output.as_path(),
+            SnapshotType::Diff,
+            4096,
+            Some(bitmap.as_path()),
+        )
+        .unwrap();
+        let (_, _, words) = crate::vstate::memory::deserialize_dirty_bitmap(
+            &std::fs::read(bitmap.as_path()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(words[0], 2);
+        assert!(!mem.iter().next().unwrap().bitmap().dirty_at(4096));
     }
 
     #[test]

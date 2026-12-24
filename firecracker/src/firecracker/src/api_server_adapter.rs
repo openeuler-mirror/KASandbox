@@ -99,18 +99,19 @@ impl MutEventSubscriber for ApiServerAdapter {
                     self.handle_request(*api_request);
 
                     // If the latest req is a pause request, temporarily switch to a mode where we
-                    // do blocking `recv`s on the `from_api` receiver in a loop, until we get
-                    // unpaused. The device emulation is implicitly paused since we do not
+                    // do blocking `recv`s on the `from_api` receiver in a loop until the
+                    // VM is running again. The device emulation is implicitly paused since we do not
                     // relinquish control to the event manager because we're not returning from
                     // `process`.
-                    if request_is_pause {
+                    if request_is_pause && !self.controller.is_vm_running() {
                         // This loop only attempts to process API requests, so things like the
                         // metric flush timerfd handling are frozen as well.
                         loop {
                             let req = self.from_api.recv().expect("Error receiving API request.");
-                            let req_is_resume = *req == VmmAction::Resume;
                             self.handle_request(*req);
-                            if req_is_resume {
+                            // Rollback may resume vCPUs without an explicit Resume request.
+                            // Return to the event manager so TAP/virtqueue events run too.
+                            if self.controller.is_vm_running() {
                                 break;
                             }
                         }

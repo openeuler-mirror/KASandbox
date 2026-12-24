@@ -282,11 +282,26 @@ impl KvmVcpu {
 
         // Assumes that steal time memory region was set up already
         if let Some(pvtime_ipa) = state.pvtime_ipa {
-            self.enable_pvtime(GuestAddress(pvtime_ipa))
-                .map_err(KvmVcpuError::RestoreState)?;
+            // On a live vCPU (in-place rollback) PVTIME was already
+            // registered with this exact IPA at boot; re-issuing
+            // KVM_ARM_VCPU_PVTIME_IPA fails with EEXIST. Only issue the
+            // ioctl when the target IPA is not the one already set.
+            let target_ipa = GuestAddress(pvtime_ipa);
+            if self.pvtime_ipa != Some(target_ipa) {
+                self.enable_pvtime(target_ipa)
+                    .map_err(KvmVcpuError::RestoreState)?;
+            }
         }
 
         Ok(())
+    }
+
+    /// Writes a snapshot's state back onto this vcpu's existing fd, for an
+    /// in-place rollback. KVM_ARM_VCPU_INIT on an already-run vcpu is the
+    /// architecture's defined reset, so the existing restore path is exactly
+    /// the right sequence against the existing fd.
+    pub fn restore_state_in_place(&mut self, state: &VcpuState) -> Result<(), KvmVcpuError> {
+        self.restore_state(state)
     }
 
     /// Dumps CPU configuration.
