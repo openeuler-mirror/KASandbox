@@ -14,7 +14,6 @@ import (
 )
 
 func TestWaitInotify(t *testing.T) {
-	t.Setenv("E2B_VMM_DIRECT_HELPER", "1")
 	path := filepath.Join(t.TempDir(), "fc.sock")
 	go func() {
 		time.Sleep(30 * time.Millisecond)
@@ -50,7 +49,6 @@ func inotifyInstances(t *testing.T) int {
 
 // Waits running at the same time, in several directories, take one instance of the per-user limit between them.
 func TestWaitsShareOneInotifyInstance(t *testing.T) {
-	t.Setenv("E2B_VMM_DIRECT_HELPER", "1")
 	const waits = 300
 	dirs := []string{t.TempDir(), t.TempDir()}
 	errs := make(chan error, waits)
@@ -80,7 +78,6 @@ func TestWaitsShareOneInotifyInstance(t *testing.T) {
 
 // The directory's watch goes with the directory; a file in a new one of the same name is found all the same.
 func TestWaitFindsAFileInAReplacedDirectory(t *testing.T) {
-	t.Setenv("E2B_VMM_DIRECT_HELPER", "1")
 	dir := filepath.Join(t.TempDir(), "d")
 	require.NoError(t, os.Mkdir(dir, 0o700))
 	path := filepath.Join(dir, "fc.sock")
@@ -120,10 +117,11 @@ func TestWatcherReportsAFailedRead(t *testing.T) {
 }
 
 func TestWaitStopsWhenCancelled(t *testing.T) {
-	for _, on := range []string{"", "1"} {
-		t.Run("E2B_VMM_DIRECT_HELPER="+on, func(t *testing.T) {
-			t.Setenv("E2B_VMM_DIRECT_HELPER", on)
-			path := filepath.Join(t.TempDir(), "fc.sock")
+	t.Parallel()
+	for name, dir := range map[string]string{"inotify": t.TempDir(), "polling": filepath.Join(t.TempDir(), "missing")} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			path := filepath.Join(dir, "fc.sock")
 			ctx, cancel := context.WithCancelCause(context.Background())
 			exited := errors.New("fc process exited")
 			go func() {

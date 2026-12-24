@@ -40,7 +40,6 @@ var switchSpecs = map[string]switchSpec{
 	"E2B_SNAPSHOT_SLOT_SCOPE_VM":      {kind: kindBool},
 	// Start chain
 	"E2B_VMM_NETNS_EXEC_HELPER":   {kind: kindAny},
-	"E2B_VMM_DIRECT_HELPER":       {kind: kindBool},
 	"E2B_VMM_SLIM_MOUNT_NS":       {kind: kindBool},
 	"E2B_VMM_SPAWNER":             {kind: kindInt},
 	"E2B_FC_SETPGID":              {kind: kindBool},
@@ -89,7 +88,7 @@ var switchSpecs = map[string]switchSpec{
 // removedSwitches are the switches whose behaviour is always on now, with their former names. A configuration written for
 // an older orchestrator may still set them.
 var removedSwitches = []string{
-	"E2B_VMM_PREPARE_VM", "E2B_FC_PREPARE_VM",
+	"E2B_VMM_PREPARE_VM", "E2B_FC_PREPARE_VM", "E2B_VMM_DIRECT_HELPER", "E2B_FC_DIRECT_HELPER",
 }
 
 // otherE2BVariables are the E2B_ variables that are no orchestrator switch: set by it for its helpers, or read by

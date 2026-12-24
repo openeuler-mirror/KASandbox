@@ -20,7 +20,6 @@ func TestCheckSwitches(t *testing.T) {
 		"E2B_VMM_SLIM_MOUNT_NS=1",
 		"SOCKET_WAIT_TIMEOUT_SECONDS=30s",
 		"E2B_INHERIT_PREFETCH=checkpoints",
-		"E2B_VMM_DIRECT_HELPER=yes",
 		"E2B_PAUSE_DEFER_FC_EXITT=1",
 		"E2B_API_KEY=secret",   // not a switch, not reported
 		"E2B_FW_STICKY_CONN=0", // off, needs nothing
@@ -53,25 +52,25 @@ func TestCheckSwitches(t *testing.T) {
 func TestCheckSwitchesReportsRenamedAndRemoved(t *testing.T) {
 	t.Parallel()
 	set, problems, unknown, renamed := checkSwitches([]string{
-		"E2B_FC_SPAWNER=4",       // read as E2B_VMM_SPAWNER
+		"E2B_FC_SPAWNER=4", // ignored: the new name is set
+		"E2B_VMM_SPAWNER=2",
 		"E2B_FC_SLIM_MOUNT_NS=1", // read as E2B_VMM_SLIM_MOUNT_NS, which E2B_FW_STICKY_CONN needs
 		"E2B_FW_STICKY_CONN=true",
 		"E2B_FC_EXIT_NETPOLL=ture", // read, and its value checked, as E2B_VMM_EXIT_NETPOLL
-		"E2B_FC_DIRECT_HELPER=1",   // ignored: the new name is set
-		"E2B_VMM_DIRECT_HELPER=false",
+		"E2B_VMM_DIRECT_HELPER=1",
 		"E2B_FC_PREPARE_VM=", // empty: nothing to report
 		"E2B_VMM_PREPARE_VM=off",
 	})
 	assert.Empty(t, unknown)
 	assert.Equal(t, []string{
-		"E2B_FC_DIRECT_HELPER is ignored: E2B_VMM_DIRECT_HELPER is set",
 		"E2B_FC_EXIT_NETPOLL is read as E2B_VMM_EXIT_NETPOLL; rename it",
 		"E2B_FC_SLIM_MOUNT_NS is read as E2B_VMM_SLIM_MOUNT_NS; rename it",
-		"E2B_FC_SPAWNER is read as E2B_VMM_SPAWNER; rename it",
+		"E2B_FC_SPAWNER is ignored: E2B_VMM_SPAWNER is set",
+		"E2B_VMM_DIRECT_HELPER=1 is ignored: what it turned on is always on now; remove it",
 		"E2B_VMM_PREPARE_VM=off is ignored: what it turned on is always on now; remove it",
 	}, renamed)
-	assert.Contains(t, set, "E2B_VMM_SPAWNER=4")
-	assert.Contains(t, set, "E2B_VMM_DIRECT_HELPER=false")
+	assert.Contains(t, set, "E2B_VMM_SPAWNER=2")
+	assert.NotContains(t, strings.Join(set, " "), "E2B_VMM_DIRECT_HELPER")
 	assert.Equal(t, []string{`E2B_VMM_EXIT_NETPOLL="ture" is neither true nor false, so it is off`}, problems)
 }
 
@@ -82,7 +81,7 @@ func TestSwitchOnTakesTrueAndOne(t *testing.T) {
 		"false": false, "0": false, "": false, "off": false, "ture": false, "2": false,
 	} {
 		assert.Equal(t, on, switchOn("E2B_FC_SETPGID", value), "E2B_FC_SETPGID=%q", value)
-		assert.Equal(t, on, switchOn("E2B_VMM_DIRECT_HELPER", value), "E2B_VMM_DIRECT_HELPER=%q", value)
+		assert.Equal(t, on, switchOn("E2B_NBD_FAIL_FAST", value), "E2B_NBD_FAIL_FAST=%q", value)
 	}
 }
 
@@ -99,7 +98,7 @@ func TestSwitchTableMatchesTheDocs(t *testing.T) {
 	}
 	require.NotEmpty(t, documented)
 	for _, name := range removedSwitches {
-		assert.Contains(t, doc, "`"+name+"`", "removed without a word in SWITCHES.md")
+		assert.True(t, strings.Contains(doc, "`"+name+"`"), "%s was removed without a word in SWITCHES.md", name)
 		assert.NotContains(t, switchSpecs, name)
 	}
 	for name := range switchSpecs {

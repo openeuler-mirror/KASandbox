@@ -75,12 +75,8 @@ func Wait(ctx context.Context, socketPath string) error {
 	}
 }
 
-// waitInotify waits with inotify under E2B_VMM_DIRECT_HELPER; done is false when inotify cannot be
-// used, and Wait then polls.
+// waitInotify waits with inotify; done is false when it cannot be used, and Wait then polls.
 func waitInotify(ctx context.Context, socketPath string) (bool, error) {
-	if !env.SwitchOn("E2B_VMM_DIRECT_HELPER") {
-		return false, nil
-	}
 	err := created.wait(ctx, socketPath)
 	if errors.Is(err, errNoNotify) {
 		fallback.Note(ctx, "socket.inotify", "unavailable")

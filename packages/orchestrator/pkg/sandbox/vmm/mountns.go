@@ -35,10 +35,11 @@ import (
 //     holder child unshares with private propagation and first unmounts
 //     /run/netns in its own view (so it references no netns). Its mount table
 //     is frozen from then on and does not grow with the host.
-//  2. A sandbox starts with `nsenter -m <holder ns> unshare -m -- bash -c
-//     <script>`: it enters the holder's namespace and unshares the sandbox's
-//     private mount namespace from there, copying the small frozen table
-//     instead of thousands of host entries, at a constant cost.
+//  2. A sandbox starts with `vmm-netns-exec --prepare-vm -mntns <holder ns>`:
+//     it enters the holder's namespace and unshares the sandbox's private mount
+//     namespace from there, copying the small frozen table instead of thousands
+//     of host entries, at a constant cost. A helper that cannot is started by
+//     `nsenter -m <holder ns> unshare -m --`, or bash with the script is.
 //  3. The orchestrator opens the target netns in the host view and passes it
 //     through ExtraFiles (fd 3 in the child; E2B_VMM_NETNS_FD tells
 //     vmm-netns-exec in the script to setns by fd), so the start does not rely
@@ -67,9 +68,6 @@ const mountPrivateEnv = "E2B_VMM_MOUNT_PRIVATE"
 // has the slot firewall open its socket per operation (network/firewall.go).
 var slimMountNS = env.SwitchOn("E2B_VMM_SLIM_MOUNT_NS")
 
-// directHelper (E2B_VMM_DIRECT_HELPER) starts the --prepare-vm helper directly, which enters the pinned namespace (-mntns).
-var directHelper = env.SwitchOn("E2B_VMM_DIRECT_HELPER")
-
 var pinnedMountNS struct {
 	once        sync.Once
 	path        string
@@ -77,7 +75,7 @@ var pinnedMountNS struct {
 	cmd         *exec.Cmd
 	keepOpen    *os.File // write end of the pipe, open as long as the orchestrator runs
 	prepareVMOK bool     // result of the helper --prepare-vm probe
-	directOK    bool     // directHelper is on and the helper -mntns probe passed
+	directOK    bool     // result of the helper -mntns probe
 	warnOnce    sync.Once
 	// holderGone is set as soon as the holder has exited and been reaped.
 	// From then on its pid may belong to an unrelated process, so
@@ -349,7 +347,7 @@ func noteStartChain(ctx context.Context, prefix, reason string) {
 	fallback.Note(ctx, startChainMetricPrefix(prefix)+".start_chain", reason)
 }
 
-// noteStartChainSteps counts a pinned start that keeps a step the switches leave out, the helper having failed its probe.
+// noteStartChainSteps counts a pinned start that keeps a step the helper would leave out, having failed its probe.
 func noteStartChainSteps(ctx context.Context, prefix string, prepArgv []string) {
 	if len(prepArgv) == 0 {
 		return
@@ -360,7 +358,7 @@ func noteStartChainSteps(ctx context.Context, prefix string, prepArgv []string) 
 
 		return
 	}
-	if directHelper && !pinnedMountNS.directOK {
+	if !pinnedMountNS.directOK {
 		fallback.Note(ctx, p+".direct_helper", "unsupported")
 	}
 }
@@ -508,8 +506,8 @@ func setupPinnedMountNS(ctx context.Context, helper string) (string, error) {
 		zap.L().Info("helper --prepare-vm probe passed, bash start script chain merged into helper", zap.String("helper", helper))
 	}
 
-	// Probe 4: can the helper enter the pinned mount namespace itself (-mntns, E2B_VMM_DIRECT_HELPER)
-	if pinnedMountNS.prepareVMOK && directHelper {
+	// Probe 4: can the helper enter the pinned mount namespace itself (-mntns)
+	if pinnedMountNS.prepareVMOK {
 		directProbe := exec.CommandContext(ctx, helper, "--prepare-vm", "-mntns", nsPath, "--probe")
 		if out, err := directProbe.CombinedOutput(); err != nil {
 			zap.L().Warn("helper cannot enter the pinned mount namespace itself, keeping nsenter and unshare", zap.String("helper", helper), zap.Error(err), zap.String("output", strings.TrimSpace(string(out))))
