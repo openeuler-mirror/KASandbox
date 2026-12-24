@@ -449,7 +449,7 @@ func (p *Process) startProcess(
 		defer stderrWriter.Close()
 		defer stdoutWriter.Close()
 
-		vmm.AwaitExitIfNetpoll(p.osProcess().Pid)
+		vmm.AwaitExit(p.osProcess().Pid)
 		waitErr := p.waitCmd()
 		p.qmpClient.close()
 		if waitErr != nil {

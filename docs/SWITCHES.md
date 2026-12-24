@@ -25,14 +25,15 @@ Unless a row says otherwise:
 - An on/off switch is on when set to `true` and off when set to `false`. `1`/`0`,
   `yes`/`no` and `on`/`off` are taken too, in any case and with surrounding
   spaces ignored. Any other value leaves it off; so does none, or an empty one.
-- `E2B_VMM_SPAWNER` and `E2B_VMM_EXIT_NETPOLL` were named `E2B_FC_...` before
+- `E2B_VMM_SPAWNER` was named `E2B_FC_SPAWNER` before
   the start chain was shared with StratoVirt. The former name is still read
   while the new one is unset or empty, and the start check logs a warning
   `switches renamed or removed` asking to rename it.
 - `E2B_VMM_PREPARE_VM` (`E2B_FC_PREPARE_VM`), `E2B_VMM_DIRECT_HELPER`
   (`E2B_FC_DIRECT_HELPER`), `E2B_VMM_SLIM_MOUNT_NS` (`E2B_FC_SLIM_MOUNT_NS`),
   `E2B_FW_STICKY_CONN`, `E2B_NBD_ASYNC_TEARDOWN`, `E2B_NBD_WRITE_BUF_POOL`,
-  `E2B_NBD_FAIL_FAST` and `E2B_NBD_QUIET_DISCONNECT`
+  `E2B_NBD_FAIL_FAST`, `E2B_NBD_QUIET_DISCONNECT`
+  and `E2B_VMM_EXIT_NETPOLL` (`E2B_FC_EXIT_NETPOLL`)
   were removed: what they turned on is always on.
   Setting one has no effect, and the same warning asks to remove it.
 - `E2B_UFFD_MINOR_MAX_STARTING` and the flag `uffd-minor` were removed with the
@@ -68,7 +69,6 @@ variable left out of `.env` empty.
 | Variable | Default | Values | Effect | Needs |
 |---|---|---|---|---|
 | `E2B_VMM_NETNS_EXEC_HELPER` (packaged) | `/opt/e2b-infra/bin/vmm-netns-exec` | path | The `vmm-netns-exec` binary. Each feature of the helper is probed at start; when a probe fails, the start chain keeps the older steps for that feature: `nsenter` and `unshare` in front of a helper that cannot enter the pinned mount namespace itself, the bash script for one that cannot make the mounts, down to `ip netns exec` when the helper is missing. `disabled` turns the helper off, and with it all of the shortened start chain. Use the helper built from the same tree as the orchestrator. | |
-| `E2B_VMM_EXIT_NETPOLL` | off | `true` | The goroutine that waits for the VMM to exit parks on a non-blocking pidfd in the Go runtime's network poller and reaps the process only after it has exited, instead of sitting in a blocking `waitid` for the whole life of the VM. A goroutine in a blocking system call keeps its P until sysmon takes it back, which waits up to 10 ms while another P is idle or a thread spins; at 100 concurrent resumes these waits held about a third of the Ps at the start of a batch. When the pidfd cannot be opened non-blocking or polled, the wait blocks as without the switch. | |
 | `SOCKET_WAIT_TIMEOUT_SECONDS` (packaged) | 300 | positive integer | Upper bound of each socket wait, independent of the caller's deadline; an explicit cancellation still ends the wait. A value that does not parse, or is 0 or less, is read as 300 and logged once as a warning. | |
 | `E2B_VMM_SPAWNER` | off | 1 to 16 | Starts VMM processes from N small spawner processes, the orchestrator binary run again with only its control socket, which take the starts in turn instead of the orchestrator forking itself. A spawner forks with `CLONE_PARENT`, so the VMM is still a child of the orchestrator; fewer forks share one descriptor table. A start that cannot reach a spawner falls back to the plain start. | |
 | `E2B_FC_SETPGID` | off | `true` | Firecracker is started in a process group of its own instead of a session of its own, unless the orchestrator has a controlling terminal, or `kernel.sched_autogroup_enabled` is 1 and the orchestrator is in the root cpu cgroup (there the kernel schedules each session as a group, so every VM keeps its own session and its own share of the CPU). `setsid()` also builds a scheduler autogroup, whatever `kernel.sched_autogroup_enabled` says, by walking the runqueue of every possible CPU: 0.6 to 1 ms per start with 384 CPUs, on the path of every create and resume. Without a terminal the session adds nothing: Firecracker still leads a group whose id is its pid, which the startup reclaim kills by group, and signals to the orchestrator's group do not reach it. | |

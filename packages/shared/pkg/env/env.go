@@ -68,8 +68,7 @@ func SwitchValueOn(value string) bool {
 // LegacySwitchNames maps the switches renamed when the start chain was shared with StratoVirt to their former
 // E2B_FC_ names, which existing configurations still set.
 var LegacySwitchNames = map[string]string{
-	"E2B_VMM_SPAWNER":       "E2B_FC_SPAWNER",
-	"E2B_VMM_EXIT_NETPOLL":  "E2B_FC_EXIT_NETPOLL",
+	"E2B_VMM_SPAWNER": "E2B_FC_SPAWNER",
 }
 
 // SwitchValue returns the value of the switch key, or, when key is unset or empty, the value of its former name.

@@ -385,7 +385,7 @@ func (p *Process) configure(
 		defer stderrWriter.Close()
 		defer stdoutWriter.Close()
 
-		vmm.AwaitExitIfNetpoll(p.osProcess().Pid)
+		vmm.AwaitExit(p.osProcess().Pid)
 		waitErr := p.waitCmd()
 		if waitErr != nil {
 			var exitErr *exec.ExitError

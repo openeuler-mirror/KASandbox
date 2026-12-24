@@ -12,7 +12,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func TestAwaitExitNetpollLeavesTheExitToTheWait(t *testing.T) {
+func TestAwaitExitLeavesTheExitToTheWait(t *testing.T) {
 	t.Parallel()
 
 	cmd := exec.Command("sh", "-c", "sleep 0.2; exit 3")
@@ -24,7 +24,7 @@ func TestAwaitExitNetpollLeavesTheExitToTheWait(t *testing.T) {
 	start := time.Now()
 	done := make(chan struct{})
 	go func() {
-		awaitExitNetpoll(cmd.Process.Pid)
+		AwaitExit(cmd.Process.Pid)
 		close(done)
 	}()
 	select {
@@ -39,5 +39,5 @@ func TestAwaitExitNetpollLeavesTheExitToTheWait(t *testing.T) {
 	require.ErrorAs(t, cmd.Wait(), &exitErr)
 	assert.Equal(t, 3, exitErr.ExitCode())
 	// Without a process to open it returns at once and leaves the exit to the blocking wait.
-	awaitExitNetpoll(1 << 30)
+	AwaitExit(1 << 30)
 }

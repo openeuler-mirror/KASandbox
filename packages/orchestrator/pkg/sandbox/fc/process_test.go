@@ -19,7 +19,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/cgroup"
-	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/vmm"
 	sbxlogger "github.com/e2b-dev/infra/packages/shared/pkg/logger/sandbox"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
 	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
@@ -212,8 +211,7 @@ func TestEndResumeLeavesTheGateUnlessTheStartIsRetried(t *testing.T) {
 	}
 }
 
-func TestConfigureExitNetpoll(t *testing.T) {
-	t.Cleanup(vmm.SetExitNetpollForTest(true))
+func TestConfigureExit(t *testing.T) {
 	p := newStartTestProcess(t, "exit 7")
 	require.Error(t, configureWithin(t, t.Context(), p))
 	select {

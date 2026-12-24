@@ -50,21 +50,23 @@ func TestCheckSwitchesReportsRenamedAndRemoved(t *testing.T) {
 	set, problems, unknown, renamed := checkSwitches([]string{
 		"E2B_FC_SPAWNER=4", // ignored: the new name is set
 		"E2B_VMM_SPAWNER=2",
-		"E2B_FC_EXIT_NETPOLL=ture", // read, and its value checked, as E2B_VMM_EXIT_NETPOLL
 		"E2B_FC_SLIM_MOUNT_NS=1",
 		"E2B_FC_PREPARE_VM=", // empty: nothing to report
 		"E2B_VMM_PREPARE_VM=off",
 	})
 	assert.Empty(t, unknown)
 	assert.Equal(t, []string{
-		"E2B_FC_EXIT_NETPOLL is read as E2B_VMM_EXIT_NETPOLL; rename it",
 		"E2B_FC_SLIM_MOUNT_NS=1 is ignored: the switch was removed, see docs/SWITCHES.md",
 		"E2B_FC_SPAWNER is ignored: E2B_VMM_SPAWNER is set",
 		"E2B_VMM_PREPARE_VM=off is ignored: the switch was removed, see docs/SWITCHES.md",
 	}, renamed)
 	assert.Contains(t, set, "E2B_VMM_SPAWNER=2")
 	assert.NotContains(t, strings.Join(set, " "), "SLIM_MOUNT_NS")
-	assert.Equal(t, []string{`E2B_VMM_EXIT_NETPOLL="ture" is neither true nor false, so it is off`}, problems)
+	assert.Empty(t, problems)
+	// Alone, the former name is read, and its value checked, as the switch.
+	_, problems, _, renamed = checkSwitches([]string{"E2B_FC_SPAWNER=many"})
+	assert.Equal(t, []string{"E2B_FC_SPAWNER is read as E2B_VMM_SPAWNER; rename it"}, renamed)
+	assert.Equal(t, []string{`E2B_VMM_SPAWNER="many" is not an integer: the switch keeps its default`}, problems)
 }
 
 func TestSwitchOnTakesTrueAndOne(t *testing.T) {
