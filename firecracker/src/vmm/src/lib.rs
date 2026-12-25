@@ -90,6 +90,8 @@ pub mod gdb;
 pub mod logger;
 /// microVM Metadata Service MMDS
 pub mod mmds;
+/// PCI specific emulation code.
+pub mod pci;
 /// Save/restore utilities.
 pub mod persist;
 /// In-place snapshot rollback.
@@ -123,11 +125,10 @@ use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Barrier, Mutex};
 use std::time::Duration;
 
-use device_manager::acpi::ACPIDeviceManager;
-use device_manager::resources::ResourceAllocator;
-use devices::acpi::vmgenid::VmGenIdError;
+use device_manager::DeviceManager;
 use event_manager::{EventManager as BaseEventManager, EventOps, Events, MutEventSubscriber};
 use seccomp::BpfProgram;
+use snapshot::Persist;
 use userfaultfd::Uffd;
 use vmm_sys_util::epoll::EventSet;
 use vmm_sys_util::eventfd::EventFd;
@@ -135,27 +136,25 @@ use vmm_sys_util::terminal::Terminal;
 use vstate::kvm::Kvm;
 use vstate::vcpu::{self, StartThreadedError, VcpuSendEventError};
 
-use crate::arch::DeviceType;
 use crate::cpu_config::templates::CpuConfiguration;
-#[cfg(target_arch = "x86_64")]
-use crate::device_manager::legacy::PortIODeviceManager;
-use crate::device_manager::mmio::MMIODeviceManager;
-use crate::devices::legacy::{IER_RDA_BIT, IER_RDA_OFFSET};
+use crate::devices::virtio::balloon::device::{HintingStatus, StartHintingCmd};
 use crate::devices::virtio::balloon::{
     BALLOON_DEV_ID, Balloon, BalloonConfig, BalloonError, BalloonStats,
 };
+use crate::devices::virtio::block::BlockError;
 use crate::devices::virtio::block::device::Block;
+use crate::devices::virtio::mem::{VIRTIO_MEM_DEV_ID, VirtioMem, VirtioMemError, VirtioMemStatus};
 use crate::devices::virtio::net::Net;
-use crate::devices::virtio::{TYPE_BALLOON, TYPE_BLOCK, TYPE_NET};
 use crate::logger::{METRICS, MetricsError, error, info, warn};
-use crate::persist::{MicrovmState, MicrovmStateError, VmInfo};
+use crate::persist::{GuestRegionUffdMapping, MicrovmState, MicrovmStateError, VmInfo};
 use crate::rate_limiter::BucketUpdate;
-use crate::snapshot::Persist;
+use crate::utils::usize_to_u64;
 use crate::vmm_config::instance_info::{InstanceInfo, VmState};
 use crate::vstate::memory::{GuestMemory, GuestMemoryMmap, GuestMemoryRegion};
 use crate::vstate::vcpu::VcpuState;
 pub use crate::vstate::vcpu::{Vcpu, VcpuConfig, VcpuEvent, VcpuHandle, VcpuResponse};
 pub use crate::vstate::vm::Vm;
+use crate::vstate::vm::mincore_bitmap;
 
 /// Shorthand type for the EventManager flavour used by Firecracker.
 pub type EventManager = BaseEventManager<Arc<Mutex<dyn MutEventSubscriber>>>;
@@ -209,17 +208,15 @@ pub const HTTP_MAX_PAYLOAD_SIZE: usize = 51200;
 pub enum VmmError {
     /// The microVM is faulted from a failed in-place rollback; only queries and exit are allowed
     VmFaulted,
-    /// Failed to allocate guest resource: {0}
-    AllocateResources(#[from] vm_allocator::Error),
     #[cfg(target_arch = "aarch64")]
     /// Invalid command line error.
     Cmdline,
     /// Device manager error: {0}
-    DeviceManager(device_manager::mmio::MmioError),
+    DeviceManager(#[from] device_manager::DeviceManagerCreateError),
+    /// MMIO Device manager error: {0}
+    MmioDeviceManager(device_manager::mmio::MmioError),
     /// Error getting the KVM dirty bitmap. {0}
     DirtyBitmap(kvm_ioctls::Error),
-    /// Event fd error: {0}
-    EventFd(io::Error),
     /// I8042 error: {0}
     I8042Error(devices::legacy::I8042DeviceError),
     #[cfg(target_arch = "x86_64")]
@@ -253,18 +250,20 @@ pub enum VmmError {
     VcpuMessage,
     /// Cannot spawn Vcpu thread: {0}
     VcpuSpawn(io::Error),
-    /// Pagemap error: {0}
-    Pagemap(#[from] utils::pagemap::PagemapError),
     /// Vm error: {0}
     Vm(#[from] vstate::vm::VmError),
     /// Kvm error: {0}
     Kvm(#[from] vstate::kvm::KvmError),
-    /// Error thrown by observer object on Vmm initialization: {0}
-    VmmObserverInit(vmm_sys_util::errno::Error),
-    /// Error thrown by observer object on Vmm teardown: {0}
-    VmmObserverTeardown(vmm_sys_util::errno::Error),
-    /// VMGenID error: {0}
-    VMGenID(#[from] VmGenIdError),
+    /// Failed perform action on device: {0}
+    FindDeviceError(#[from] device_manager::FindDeviceError),
+    /// Block: {0}
+    Block(#[from] BlockError),
+    /// Balloon: {0}
+    Balloon(#[from] BalloonError),
+    /// Pagemap error: {0}
+    Pagemap(#[from] utils::pagemap::PagemapError),
+    /// Failed to create memory hotplug device: {0}
+    VirtioMem(#[from] VirtioMemError),
 }
 
 /// Shorthand type for KVM dirty page bitmap.
@@ -305,7 +304,6 @@ pub enum DumpCpuConfigError {
 /// Contains the state and associated methods required for the Firecracker VMM.
 #[derive(Debug)]
 pub struct Vmm {
-    events_observer: Option<std::io::Stdin>,
     /// The [`InstanceInfo`] state of this [`Vmm`].
     pub instance_info: InstanceInfo,
     shutdown_exit_code: Option<FcExitCode>,
@@ -313,20 +311,18 @@ pub struct Vmm {
     // Guest VM core resources.
     kvm: Kvm,
     /// VM object
-    pub vm: Vm,
+    pub vm: Arc<Vm>,
     // Save UFFD in order to keep it open in the Firecracker process, as well.
+    #[allow(unused)]
     uffd: Option<Uffd>,
-    vcpus_handles: Vec<VcpuHandle>,
+    /// Handles to the vcpu threads with vcpu_fds inside them.
+    pub vcpus_handles: Vec<VcpuHandle>,
     // Used by Vcpus and devices to initiate teardown; Vmm should never write here.
     vcpus_exit_evt: EventFd,
-
-    // Allocator for guest resources
-    resource_allocator: ResourceAllocator,
-    // Guest VM devices.
-    mmio_device_manager: MMIODeviceManager,
-    #[cfg(target_arch = "x86_64")]
-    pio_device_manager: PortIODeviceManager,
-    acpi_device_manager: ACPIDeviceManager,
+    // Device manager
+    device_manager: DeviceManager,
+    /// Page size used for backing guest memory
+    pub page_size: usize,
 }
 
 impl Vmm {
@@ -347,15 +343,6 @@ impl Vmm {
         self.shutdown_exit_code
     }
 
-    /// Gets the specified bus device.
-    pub fn get_bus_device(
-        &self,
-        device_type: DeviceType,
-        device_id: &str,
-    ) -> Option<&Mutex<devices::bus::BusDevice>> {
-        self.mmio_device_manager.get_device(device_type, device_id)
-    }
-
     /// Starts the microVM vcpus.
     ///
     /// # Errors
@@ -371,30 +358,29 @@ impl Vmm {
         let vcpu_count = vcpus.len();
         let barrier = Arc::new(Barrier::new(vcpu_count + 1));
 
-        if let Some(stdin) = self.events_observer.as_mut() {
-            // Set raw mode for stdin.
-            stdin.lock().set_raw_mode().inspect_err(|&err| {
-                warn!("Cannot set raw mode for the terminal. {:?}", err);
-            })?;
+        let stdin = std::io::stdin().lock();
+        // Set raw mode for stdin.
+        stdin.set_raw_mode().inspect_err(|&err| {
+            warn!("Cannot set raw mode for the terminal. {:?}", err);
+        })?;
 
-            // Set non blocking stdin.
-            stdin.lock().set_non_block(true).inspect_err(|&err| {
-                warn!("Cannot set non block for the terminal. {:?}", err);
-            })?;
-        }
-
-        Vcpu::register_kick_signal_handler();
+        // Set non blocking stdin.
+        stdin.set_non_block(true).inspect_err(|&err| {
+            warn!("Cannot set non block for the terminal. {:?}", err);
+        })?;
 
         self.vcpus_handles.reserve(vcpu_count);
 
         for mut vcpu in vcpus.drain(..) {
-            vcpu.set_mmio_bus(self.mmio_device_manager.bus.clone());
+            vcpu.set_mmio_bus(self.vm.common.mmio_bus.clone());
             #[cfg(target_arch = "x86_64")]
-            vcpu.kvm_vcpu
-                .set_pio_bus(self.pio_device_manager.io_bus.clone());
+            vcpu.kvm_vcpu.set_pio_bus(self.vm.pio_bus.clone());
 
-            self.vcpus_handles
-                .push(vcpu.start_threaded(vcpu_seccomp_filter.clone(), barrier.clone())?);
+            self.vcpus_handles.push(vcpu.start_threaded(
+                &self.vm,
+                vcpu_seccomp_filter.clone(),
+                barrier.clone(),
+            )?);
         }
         self.instance_info.state = VmState::Paused;
         // Wait for vCPUs to initialize their TLS before moving forward.
@@ -411,11 +397,11 @@ impl Vmm {
             return Err(VmmError::VmFaulted);
         }
 
-        self.mmio_device_manager.kick_devices();
+        self.device_manager.kick_virtio_devices();
 
         // Send the events.
         self.vcpus_handles
-            .iter()
+            .iter_mut()
             .try_for_each(|handle| handle.send_event(VcpuEvent::Resume))
             .map_err(|_| VmmError::VcpuMessage)?;
 
@@ -448,7 +434,7 @@ impl Vmm {
 
         // Send the events.
         self.vcpus_handles
-            .iter()
+            .iter_mut()
             .try_for_each(|handle| handle.send_event(VcpuEvent::Pause))
             .map_err(|_| VmmError::VcpuMessage)?;
 
@@ -466,62 +452,77 @@ impl Vmm {
         Ok(())
     }
 
-    /// Sets RDA bit in serial console
-    pub fn emulate_serial_init(&self) -> Result<(), EmulateSerialInitError> {
-        // When restoring from a previously saved state, there is no serial
-        // driver initialization, therefore the RDA (Received Data Available)
-        // interrupt is not enabled. Because of that, the driver won't get
-        // notified of any bytes that we send to the guest. The clean solution
-        // would be to save the whole serial device state when we do the vm
-        // serialization. For now we set that bit manually
-
-        #[cfg(target_arch = "aarch64")]
-        {
-            let serial_bus_device = self.get_bus_device(DeviceType::Serial, "Serial");
-            if serial_bus_device.is_none() {
-                return Ok(());
-            }
-            let mut serial_device_locked =
-                serial_bus_device.unwrap().lock().expect("Poisoned lock");
-            let serial = serial_device_locked
-                .serial_mut()
-                .expect("Unexpected BusDeviceType");
-
-            serial
-                .serial
-                .write(IER_RDA_OFFSET, IER_RDA_BIT)
-                .map_err(|_| EmulateSerialInitError(std::io::Error::last_os_error()))?;
-            Ok(())
-        }
-
-        #[cfg(target_arch = "x86_64")]
-        {
-            let mut guard = self
-                .pio_device_manager
-                .stdio_serial
-                .lock()
-                .expect("Poisoned lock");
-            let serial = guard.serial_mut().unwrap();
-
-            serial
-                .serial
-                .write(IER_RDA_OFFSET, IER_RDA_BIT)
-                .map_err(|_| EmulateSerialInitError(std::io::Error::last_os_error()))?;
-            Ok(())
-        }
-    }
-
     /// Injects CTRL+ALT+DEL keystroke combo in the i8042 device.
     #[cfg(target_arch = "x86_64")]
     pub fn send_ctrl_alt_del(&mut self) -> Result<(), VmmError> {
-        self.pio_device_manager
+        self.device_manager
+            .legacy_devices
             .i8042
             .lock()
             .expect("i8042 lock was poisoned")
-            .i8042_device_mut()
-            .unwrap()
             .trigger_ctrl_alt_del()
             .map_err(VmmError::I8042Error)
+    }
+
+    /// Saves the state of a paused Microvm.
+    pub fn save_state(&mut self, vm_info: &VmInfo) -> Result<MicrovmState, MicrovmStateError> {
+        use self::MicrovmStateError::SaveVmState;
+        // We need to save device state before saving KVM state.
+        // Some devices, (at the time of writing this comment block device with async engine)
+        // might modify the VirtIO transport and send an interrupt to the guest. If we save KVM
+        // state before we save device state, that interrupt will never be delivered to the guest
+        // upon resuming from the snapshot.
+        let device_states = self.device_manager.save();
+        let vcpu_states = self.save_vcpu_states()?;
+        let kvm_state = self.kvm.save_state();
+        let vm_state = {
+            #[cfg(target_arch = "x86_64")]
+            {
+                self.vm.save_state().map_err(SaveVmState)?
+            }
+            #[cfg(target_arch = "aarch64")]
+            {
+                let mpidrs = construct_kvm_mpidrs(&vcpu_states);
+
+                self.vm.save_state(&mpidrs).map_err(SaveVmState)?
+            }
+        };
+
+        Ok(MicrovmState {
+            vm_info: vm_info.clone(),
+            kvm_state,
+            vm_state,
+            vcpu_states,
+            device_states,
+        })
+    }
+
+    fn save_vcpu_states(&mut self) -> Result<Vec<VcpuState>, MicrovmStateError> {
+        for handle in self.vcpus_handles.iter_mut() {
+            handle
+                .send_event(VcpuEvent::SaveState)
+                .map_err(MicrovmStateError::SignalVcpu)?;
+        }
+
+        let vcpu_responses = self
+            .vcpus_handles
+            .iter()
+            // `Iterator::collect` can transform a `Vec<Result>` into a `Result<Vec>`.
+            .map(|handle| handle.response_receiver().recv_timeout(RECV_TIMEOUT_SEC))
+            .collect::<Result<Vec<VcpuResponse>, RecvTimeoutError>>()
+            .map_err(|_| MicrovmStateError::UnexpectedVcpuResponse)?;
+
+        let vcpu_states = vcpu_responses
+            .into_iter()
+            .map(|response| match response {
+                VcpuResponse::SavedState(state) => Ok(*state),
+                VcpuResponse::Error(err) => Err(MicrovmStateError::SaveVcpuState(err)),
+                VcpuResponse::NotAllowed(reason) => Err(MicrovmStateError::NotAllowed(reason)),
+                _ => Err(MicrovmStateError::UnexpectedVcpuResponse),
+            })
+            .collect::<Result<Vec<VcpuState>, MicrovmStateError>>()?;
+
+        Ok(vcpu_states)
     }
 
     /// Writes a snapshot's vCPU states back onto the live vCPUs, in their
@@ -535,7 +536,7 @@ impl Vmm {
             return Err(MicrovmStateError::UnexpectedVcpuResponse);
         }
 
-        for (handle, state) in self.vcpus_handles.iter().zip(states.into_iter()) {
+        for (handle, state) in self.vcpus_handles.iter_mut().zip(states.into_iter()) {
             handle
                 .send_event(VcpuEvent::RestoreState(std::sync::Arc::new(state)))
                 .map_err(MicrovmStateError::SignalVcpu)?;
@@ -563,68 +564,9 @@ impl Vmm {
         Ok(())
     }
 
-    /// Saves the state of a paused Microvm.
-    pub fn save_state(&mut self, vm_info: &VmInfo) -> Result<MicrovmState, MicrovmStateError> {
-        use self::MicrovmStateError::SaveVmState;
-        let vcpu_states = self.save_vcpu_states()?;
-        let kvm_state = self.kvm.save_state();
-        let vm_state = {
-            #[cfg(target_arch = "x86_64")]
-            {
-                self.vm.save_state().map_err(SaveVmState)?
-            }
-            #[cfg(target_arch = "aarch64")]
-            {
-                let mpidrs = construct_kvm_mpidrs(&vcpu_states);
-
-                self.vm.save_state(&mpidrs).map_err(SaveVmState)?
-            }
-        };
-        let device_states = self.mmio_device_manager.save();
-
-        let acpi_dev_state = self.acpi_device_manager.save();
-
-        Ok(MicrovmState {
-            vm_info: vm_info.clone(),
-            kvm_state,
-            vm_state,
-            vcpu_states,
-            device_states,
-            acpi_dev_state,
-        })
-    }
-
-    fn save_vcpu_states(&mut self) -> Result<Vec<VcpuState>, MicrovmStateError> {
-        for handle in self.vcpus_handles.iter() {
-            handle
-                .send_event(VcpuEvent::SaveState)
-                .map_err(MicrovmStateError::SignalVcpu)?;
-        }
-
-        let vcpu_responses = self
-            .vcpus_handles
-            .iter()
-            // `Iterator::collect` can transform a `Vec<Result>` into a `Result<Vec>`.
-            .map(|handle| handle.response_receiver().recv_timeout(RECV_TIMEOUT_SEC))
-            .collect::<Result<Vec<VcpuResponse>, RecvTimeoutError>>()
-            .map_err(|_| MicrovmStateError::UnexpectedVcpuResponse)?;
-
-        let vcpu_states = vcpu_responses
-            .into_iter()
-            .map(|response| match response {
-                VcpuResponse::SavedState(state) => Ok(*state),
-                VcpuResponse::Error(err) => Err(MicrovmStateError::SaveVcpuState(err)),
-                VcpuResponse::NotAllowed(reason) => Err(MicrovmStateError::NotAllowed(reason)),
-                _ => Err(MicrovmStateError::UnexpectedVcpuResponse),
-            })
-            .collect::<Result<Vec<VcpuState>, MicrovmStateError>>()?;
-
-        Ok(vcpu_states)
-    }
-
     /// Dumps CPU configuration.
     pub fn dump_cpu_config(&mut self) -> Result<Vec<CpuConfiguration>, DumpCpuConfigError> {
-        for handle in self.vcpus_handles.iter() {
+        for handle in self.vcpus_handles.iter_mut() {
             handle
                 .send_event(VcpuEvent::DumpCpuConfig)
                 .map_err(DumpCpuConfigError::SendEvent)?;
@@ -657,13 +599,11 @@ impl Vmm {
         drive_id: &str,
         path_on_host: String,
     ) -> Result<(), VmmError> {
-        self.mmio_device_manager
-            .with_virtio_device_with_id(TYPE_BLOCK, drive_id, |block: &mut Block| {
-                block
-                    .update_disk_image(path_on_host)
-                    .map_err(|err| err.to_string())
-            })
-            .map_err(VmmError::DeviceManager)
+        self.device_manager
+            .with_virtio_device(drive_id, |block: &mut Block| {
+                block.update_disk_image(path_on_host)
+            })??;
+        Ok(())
     }
 
     /// Updates the rate limiter parameters for block device with `drive_id` id.
@@ -673,22 +613,18 @@ impl Vmm {
         rl_bytes: BucketUpdate,
         rl_ops: BucketUpdate,
     ) -> Result<(), VmmError> {
-        self.mmio_device_manager
-            .with_virtio_device_with_id(TYPE_BLOCK, drive_id, |block: &mut Block| {
-                block
-                    .update_rate_limiter(rl_bytes, rl_ops)
-                    .map_err(|err| err.to_string())
-            })
-            .map_err(VmmError::DeviceManager)
+        self.device_manager
+            .with_virtio_device(drive_id, |block: &mut Block| {
+                block.update_rate_limiter(rl_bytes, rl_ops)
+            })??;
+        Ok(())
     }
 
     /// Updates the rate limiter parameters for block device with `drive_id` id.
     pub fn update_vhost_user_block_config(&mut self, drive_id: &str) -> Result<(), VmmError> {
-        self.mmio_device_manager
-            .with_virtio_device_with_id(TYPE_BLOCK, drive_id, |block: &mut Block| {
-                block.update_config().map_err(|err| err.to_string())
-            })
-            .map_err(VmmError::DeviceManager)
+        self.device_manager
+            .with_virtio_device(drive_id, |block: &mut Block| block.update_config())??;
+        Ok(())
     }
 
     /// Updates the rate limiter parameters for net device with `net_id` id.
@@ -700,164 +636,87 @@ impl Vmm {
         tx_bytes: BucketUpdate,
         tx_ops: BucketUpdate,
     ) -> Result<(), VmmError> {
-        self.mmio_device_manager
-            .with_virtio_device_with_id(TYPE_NET, net_id, |net: &mut Net| {
-                net.patch_rate_limiters(rx_bytes, rx_ops, tx_bytes, tx_ops);
-                Ok(())
-            })
-            .map_err(VmmError::DeviceManager)
+        self.device_manager
+            .with_virtio_device(net_id, |net: &mut Net| {
+                net.patch_rate_limiters(rx_bytes, rx_ops, tx_bytes, tx_ops)
+            })?;
+        Ok(())
     }
 
     /// Returns a reference to the balloon device if present.
-    pub fn balloon_config(&self) -> Result<BalloonConfig, BalloonError> {
-        if let Some(busdev) = self.get_bus_device(DeviceType::Virtio(TYPE_BALLOON), BALLOON_DEV_ID)
-        {
-            let virtio_device = busdev
-                .lock()
-                .expect("Poisoned lock")
-                .mmio_transport_ref()
-                .expect("Unexpected device type")
-                .device();
-
-            let config = virtio_device
-                .lock()
-                .expect("Poisoned lock")
-                .as_mut_any()
-                .downcast_mut::<Balloon>()
-                .unwrap()
-                .config();
-
-            Ok(config)
-        } else {
-            Err(BalloonError::DeviceNotFound)
-        }
+    pub fn balloon_config(&self) -> Result<BalloonConfig, VmmError> {
+        let config = self
+            .device_manager
+            .with_virtio_device(BALLOON_DEV_ID, |dev: &mut Balloon| dev.config())?;
+        Ok(config)
     }
 
     /// Returns the latest balloon statistics if they are enabled.
-    pub fn latest_balloon_stats(&self) -> Result<BalloonStats, BalloonError> {
-        if let Some(busdev) = self.get_bus_device(DeviceType::Virtio(TYPE_BALLOON), BALLOON_DEV_ID)
-        {
-            let virtio_device = busdev
-                .lock()
-                .expect("Poisoned lock")
-                .mmio_transport_ref()
-                .expect("Unexpected device type")
-                .device();
-
-            let latest_stats = virtio_device
-                .lock()
-                .expect("Poisoned lock")
-                .as_mut_any()
-                .downcast_mut::<Balloon>()
-                .unwrap()
-                .latest_stats()
-                .ok_or(BalloonError::StatisticsDisabled)
-                .cloned()?;
-
-            Ok(latest_stats)
-        } else {
-            Err(BalloonError::DeviceNotFound)
-        }
+    pub fn latest_balloon_stats(&self) -> Result<BalloonStats, VmmError> {
+        let stats = self
+            .device_manager
+            .with_virtio_device(BALLOON_DEV_ID, |dev: &mut Balloon| dev.latest_stats())??;
+        Ok(stats)
     }
 
     /// Updates configuration for the balloon device target size.
-    pub fn update_balloon_config(&mut self, amount_mib: u32) -> Result<(), BalloonError> {
-        // The balloon cannot have a target size greater than the size of
-        // the guest memory.
-        if u64::from(amount_mib) > mem_size_mib(self.vm.guest_memory()) {
-            return Err(BalloonError::TooManyPagesRequested);
-        }
-
-        if let Some(busdev) = self.get_bus_device(DeviceType::Virtio(TYPE_BALLOON), BALLOON_DEV_ID)
-        {
-            {
-                let virtio_device = busdev
-                    .lock()
-                    .expect("Poisoned lock")
-                    .mmio_transport_ref()
-                    .expect("Unexpected device type")
-                    .device();
-
-                virtio_device
-                    .lock()
-                    .expect("Poisoned lock")
-                    .as_mut_any()
-                    .downcast_mut::<Balloon>()
-                    .unwrap()
-                    .update_size(amount_mib)?;
-
-                Ok(())
-            }
-        } else {
-            Err(BalloonError::DeviceNotFound)
-        }
+    pub fn update_balloon_config(&mut self, amount_mib: u32) -> Result<(), VmmError> {
+        self.device_manager
+            .with_virtio_device(BALLOON_DEV_ID, |dev: &mut Balloon| {
+                dev.update_size(amount_mib)
+            })??;
+        Ok(())
     }
 
     /// Updates configuration for the balloon device as described in `balloon_stats_update`.
     pub fn update_balloon_stats_config(
         &mut self,
         stats_polling_interval_s: u16,
-    ) -> Result<(), BalloonError> {
-        if let Some(busdev) = self.get_bus_device(DeviceType::Virtio(TYPE_BALLOON), BALLOON_DEV_ID)
-        {
-            {
-                let virtio_device = busdev
-                    .lock()
-                    .expect("Poisoned lock")
-                    .mmio_transport_ref()
-                    .expect("Unexpected device type")
-                    .device();
-
-                virtio_device
-                    .lock()
-                    .expect("Poisoned lock")
-                    .as_mut_any()
-                    .downcast_mut::<Balloon>()
-                    .unwrap()
-                    .update_stats_polling_interval(stats_polling_interval_s)?;
-            }
-            Ok(())
-        } else {
-            Err(BalloonError::DeviceNotFound)
-        }
+    ) -> Result<(), VmmError> {
+        self.device_manager
+            .with_virtio_device(BALLOON_DEV_ID, |dev: &mut Balloon| {
+                dev.update_stats_polling_interval(stats_polling_interval_s)
+            })??;
+        Ok(())
     }
 
-    /// Get dirty pages bitmap for guest memory.
-    ///
-    /// Returns a bitmap (Vec<u64>) where each bit corresponds to a guest page of `page_size`.
-    /// A set bit indicates the page is present in RAM and has been written to (not write-protected).
-    /// Pages are ordered in the same order as reported by `/memory/mappings`.
-    pub fn get_dirty_memory(&self, page_size: usize) -> Result<Vec<u64>, VmmError> {
-        let pagemap = utils::pagemap::PagemapReader::new(page_size)?;
-        let mut dirty_bitmap = vec![];
+    /// Returns the current state of the memory hotplug device.
+    pub fn memory_hotplug_status(&self) -> Result<VirtioMemStatus, VmmError> {
+        self.device_manager
+            .with_virtio_device(VIRTIO_MEM_DEV_ID, |dev: &mut VirtioMem| dev.status())
+            .map_err(VmmError::FindDeviceError)
+    }
 
-        for region in self.vm.guest_memory().iter() {
-            let base_addr = region.as_ptr() as usize;
-            let len = region.size() as usize;
-            let nr_pages = len / page_size;
+    /// Returns the current state of the memory hotplug device.
+    pub fn update_memory_hotplug_size(&self, requested_size_mib: usize) -> Result<(), VmmError> {
+        self.device_manager
+            .with_virtio_device(VIRTIO_MEM_DEV_ID, |dev: &mut VirtioMem| {
+                dev.update_requested_size(requested_size_mib)
+            })
+            .map_err(VmmError::FindDeviceError)??;
+        Ok(())
+    }
 
-            // Use mincore to get resident pages bitmap at guest page size granularity
-            let resident_bitmap =
-                vstate::vm::mincore_bitmap(base_addr as *mut u8, len, page_size)?;
+    /// Starts the balloon free page hinting run
+    pub fn start_balloon_hinting(&mut self, cmd: StartHintingCmd) -> Result<(), VmmError> {
+        self.device_manager
+            .with_virtio_device(BALLOON_DEV_ID, |dev: &mut Balloon| dev.start_hinting(cmd))??;
+        Ok(())
+    }
 
-            // Build dirty bitmap: check pagemap only for pages that mincore reports resident.
-            // This reduces the number of /proc/self/pagemap reads.
-            let mut slot_bitmap = vec![0u64; nr_pages.div_ceil(64)];
-            for page_idx in 0..nr_pages {
-                let is_resident =
-                    (resident_bitmap[page_idx / 64] & (1u64 << (page_idx % 64))) != 0;
-                if is_resident {
-                    let virt_addr = base_addr + (page_idx * page_size);
-                    if pagemap.is_page_dirty(virt_addr)? {
-                        slot_bitmap[page_idx / 64] |= 1u64 << (page_idx % 64);
-                    }
-                }
-            }
+    /// Retrieves the status of the balloon hinting run
+    pub fn get_balloon_hinting_status(&mut self) -> Result<HintingStatus, VmmError> {
+        let status = self
+            .device_manager
+            .with_virtio_device(BALLOON_DEV_ID, |dev: &mut Balloon| dev.get_hinting_status())??;
+        Ok(status)
+    }
 
-            dirty_bitmap.extend_from_slice(&slot_bitmap);
-        }
-
-        Ok(dirty_bitmap)
+    /// Stops the balloon free page hinting run
+    pub fn stop_balloon_hinting(&mut self) -> Result<(), VmmError> {
+        self.device_manager
+            .with_virtio_device(BALLOON_DEV_ID, |dev: &mut Balloon| dev.stop_hinting())??;
+        Ok(())
     }
 
     /// Signals Vmm to stop and exit.
@@ -884,7 +743,7 @@ impl Vmm {
         // We send a "Finish" event.  If a VCPU has already exited, this is the only
         // message it will accept... but running and paused will take it as well.
         // It breaks out of the state machine loop so that the thread can be joined.
-        for (idx, handle) in self.vcpus_handles.iter().enumerate() {
+        for (idx, handle) in self.vcpus_handles.iter_mut().enumerate() {
             if let Err(err) = handle.send_event(VcpuEvent::Finish) {
                 error!("Failed to send VcpuEvent::Finish to vCPU {}: {}", idx, err);
             }
@@ -904,6 +763,129 @@ impl Vmm {
     pub fn vm(&self) -> &Vm {
         &self.vm
     }
+
+    /// Get the list of mappings for guest memory
+    pub fn guest_memory_mappings(&self, page_size: usize) -> Vec<GuestRegionUffdMapping> {
+        let mut mappings = vec![];
+        let mut offset = 0;
+
+        for region in self
+            .vm
+            .guest_memory()
+            .iter()
+            .flat_map(|region| region.plugged_slots())
+        {
+            let size = region.slice.len();
+            #[allow(deprecated)]
+            mappings.push(GuestRegionUffdMapping {
+                base_host_virt_addr: region.slice.ptr_guard_mut().as_ptr() as u64,
+                size,
+                offset,
+                page_size,
+                page_size_kib: page_size,
+            });
+
+            offset += usize_to_u64(size);
+        }
+
+        mappings
+    }
+
+    /// Get info regarding resident and empty pages for guest memory
+    pub fn guest_memory_info(&self, page_size: usize) -> Result<(Vec<u64>, Vec<u64>), VmmError> {
+        let mut resident = vec![];
+        let mut empty = vec![];
+        let zero_page = vec![0u8; page_size];
+
+        for mem_slot in self
+            .vm
+            .guest_memory()
+            .iter()
+            .flat_map(|region| region.plugged_slots())
+        {
+            debug_assert!(mem_slot.slice.len().is_multiple_of(page_size));
+            debug_assert!(
+                (mem_slot.slice.ptr_guard_mut().as_ptr() as usize).is_multiple_of(page_size)
+            );
+
+            let len = mem_slot.slice.len();
+            let nr_pages = len / page_size;
+            let addr = mem_slot.slice.ptr_guard_mut().as_ptr();
+            let mut curr_empty = vec![0u64; nr_pages.div_ceil(64)];
+            let curr_resident = mincore_bitmap(addr, mem_slot.slice.len(), page_size)?;
+
+            for page_idx in 0..nr_pages {
+                if (curr_resident[page_idx / 64] & (1u64 << (page_idx % 64))) == 0 {
+                    continue;
+                }
+
+                // SAFETY: `addr` points to a memory region that is `nr_pages * page_size` long.
+                let curr_addr = unsafe { addr.add(page_idx * page_size) };
+
+                // SAFETY: both addresses are valid and they point to a memory region
+                // that is (at least) `page_size` long
+                let ret = unsafe {
+                    libc::memcmp(
+                        curr_addr.cast::<libc::c_void>(),
+                        zero_page.as_ptr().cast::<libc::c_void>(),
+                        page_size,
+                    )
+                };
+
+                if ret == 0 {
+                    curr_empty[page_idx / 64] |= 1u64 << (page_idx % 64);
+                }
+            }
+
+            resident.extend_from_slice(&curr_resident);
+            empty.extend_from_slice(&curr_empty);
+        }
+
+        Ok((resident, empty))
+    }
+
+    /// Get dirty pages bitmap for guest memory
+    pub fn get_dirty_memory(&self, page_size: usize) -> Result<Vec<u64>, VmmError> {
+        let pagemap = utils::pagemap::PagemapReader::new(page_size)?;
+        let mut dirty_bitmap = vec![];
+
+        for mem_slot in self
+            .vm
+            .guest_memory()
+            .iter()
+            .flat_map(|region| region.plugged_slots())
+        {
+            let base_addr = mem_slot.slice.ptr_guard_mut().as_ptr() as usize;
+            let len = mem_slot.slice.len();
+            let nr_pages = len / page_size;
+
+            // Use mincore_bitmap to get resident pages at guest page size granularity
+            let resident_bitmap = vstate::vm::mincore_bitmap(base_addr as *mut u8, len, page_size)?;
+
+            // TODO: if we don't support UFFD/async WP, we can completely skip this bit. For the
+            // time being, we always do.
+            //
+            // Build dirty bitmap: check pagemap only for pages that mincore reports resident.
+            // This way we reduce the amount of times we read out of /proc/<pid>/pagemap.
+            let mut slot_bitmap = vec![0u64; nr_pages.div_ceil(64)];
+            for page_idx in 0..nr_pages {
+                // Check if page is resident in the bitmap.
+                // TODO: These operations (add to bitmap, check for presence, etc.) merit their own
+                // implementation, somewhere within a bitmap type).
+                let is_resident = (resident_bitmap[page_idx / 64] & (1u64 << (page_idx % 64))) != 0;
+                if is_resident {
+                    let virt_addr = base_addr + (page_idx * page_size);
+                    if pagemap.is_page_dirty(virt_addr)? {
+                        slot_bitmap[page_idx / 64] |= 1u64 << (page_idx % 64);
+                    }
+                }
+            }
+
+            dirty_bitmap.extend_from_slice(&slot_bitmap);
+        }
+
+        Ok(dirty_bitmap)
+    }
 }
 
 /// Process the content of the MPIDR_EL1 register in order to be able to pass it to KVM
@@ -921,7 +903,7 @@ impl Vmm {
 /// |    Aff3    |    Aff2    |    Aff1    |    Aff0    |
 /// As specified in the linux kernel: Documentation/virt/kvm/devices/arm-vgic-v3.rst
 #[cfg(target_arch = "aarch64")]
-fn construct_kvm_mpidrs(vcpu_states: &[VcpuState]) -> Vec<u64> {
+pub(crate) fn construct_kvm_mpidrs(vcpu_states: &[VcpuState]) -> Vec<u64> {
     vcpu_states
         .iter()
         .map(|state| {
@@ -954,13 +936,8 @@ impl Drop for Vmm {
         // has already been stopped by the event manager at this point.
         self.stop(self.shutdown_exit_code.unwrap_or(FcExitCode::Ok));
 
-        if let Some(observer) = self.events_observer.as_mut() {
-            let res = observer.lock().set_canon_mode().inspect_err(|&err| {
-                warn!("Cannot set canonical mode for the terminal. {:?}", err);
-            });
-            if let Err(err) = res {
-                warn!("{}", VmmError::VmmObserverTeardown(err));
-            }
+        if let Err(err) = std::io::stdin().lock().set_canon_mode() {
+            warn!("Cannot set canonical mode for the terminal. {:?}", err);
         }
 
         // Write the metrics before exiting.

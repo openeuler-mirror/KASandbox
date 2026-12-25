@@ -82,17 +82,20 @@ Firecracker and the page fault handler.
 
 ![](../images/uffd_flow2.png)
 
-- Firecracker anonymously mmaps memory based on the memory description found in
-  the microVM state file and registers the memory regions with the userfault
-  object in order for the userfaultfd to be aware of page fault events on these
-  addresses. Firecracker then connects to the socket previously opened by the
-  page fault process.
+- Firecracker mmaps memory based on the memory description found in the microVM
+  state file (anonymous memory, or a shared mapping of a memfd when the load
+  request sets `mem_backend.use_memfd`) and registers the memory regions with
+  the userfault object in order for the userfaultfd to be aware of page fault
+  events on these addresses. Firecracker then connects to the socket previously
+  opened by the page fault process.
 
 ![](../images/uffd_flow3.png)
 
-- Firecracker passes the userfault file descriptor and the guest memory layout
-  (e.g. dimensions of each memory region, and their [page size](../hugepages.md)
-  in KiB) to the page fault handler process through the socket.
+- Firecracker passes the userfault file descriptor (and the memfd, if guest
+  memory is backed by one) and the guest memory layout (e.g. dimensions of each
+  memory region, and their [page size](../hugepages.md)) to the page fault
+  handler process through the socket. See [the handshake](#handshake) for the
+  format.
 
 ![](../images/uffd_flow4.png)
 
@@ -107,9 +110,33 @@ Firecracker and the page fault handler.
   happens, the page fault handler issues `UFFDIO_COPY` to load the previously
   mmaped file contents into the correspondent memory region.
 
-After Firecracker sends the payload (i.e. mem mappings and file descriptor), no
+After Firecracker sends the payload (i.e. mem mappings and file descriptors), no
 other communication happens on the UDS socket (or otherwise) between Firecracker
 and the page fault handler process.
+
+### Handshake
+
+Firecracker sends a single message on the socket. Its body is a JSON array with
+one object per guest memory region:
+
+- `base_host_virt_addr`: start address of the region in Firecracker.
+- `size`: size of the region in bytes.
+- `offset`: offset of the region in the guest memory file, and in the memfd.
+- `page_size`: page size of the region in bytes.
+- `page_size_kib`: the same value, also in bytes despite its name; deprecated.
+
+The file descriptors come as `SCM_RIGHTS` ancillary data of the same message. By
+default there is one, the userfaultfd. When the snapshot load request sets
+`mem_backend.use_memfd` to `true`, guest memory is a shared mapping of a memfd
+and there are two: the userfaultfd first, then the memfd. The handler owns the
+descriptors it receives; Firecracker keeps its own.
+
+Writing guest memory through the memfd while the microVM runs is unsafe: a page
+that is in the memfd is mapped on the next access without a fault, even if the
+handler has not finished writing it. Fill pages with `UFFDIO_COPY`.
+
+The [example handlers](../../src/firecracker/examples/uffd/) receive only the
+userfaultfd and use `UFFDIO_COPY`.
 
 ### Userfaultfd interaction with balloon
 

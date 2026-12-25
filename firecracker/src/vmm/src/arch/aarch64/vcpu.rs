@@ -7,11 +7,12 @@
 
 use std::fmt::{Debug, Write};
 use std::mem::offset_of;
-use std::path::PathBuf;
+use std::sync::Arc;
 
 use kvm_bindings::*;
 use kvm_ioctls::{VcpuExit, VcpuFd, VmFd};
 use serde::{Deserialize, Serialize};
+use vm_memory::GuestAddress;
 
 use super::get_fdt_addr;
 use super::regs::*;
@@ -22,6 +23,7 @@ use crate::cpu_config::aarch64::custom_cpu_template::VcpuFeatures;
 use crate::cpu_config::templates::CpuConfiguration;
 use crate::logger::{IncMetric, METRICS, error};
 use crate::vcpu::{VcpuConfig, VcpuError};
+use crate::vstate::bus::Bus;
 use crate::vstate::memory::{Address, GuestMemoryMmap};
 use crate::vstate::vcpu::VcpuEmulation;
 use crate::vstate::vm::Vm;
@@ -31,8 +33,8 @@ use crate::vstate::vm::Vm;
 pub enum VcpuArchError {
     /// Failed to get register {0}: {1}
     GetOneReg(u64, kvm_ioctls::Error),
-    /// Failed to set register {0}: {1}
-    SetOneReg(u64, kvm_ioctls::Error),
+    /// Failed to set register {0:#x} to value {1}: {2}
+    SetOneReg(u64, String, kvm_ioctls::Error),
     /// Failed to retrieve list of registers: {0}
     GetRegList(kvm_ioctls::Error),
     /// Failed to get multiprocessor state: {0}
@@ -41,25 +43,18 @@ pub enum VcpuArchError {
     SetMp(kvm_ioctls::Error),
     /// Failed FamStructWrapper operation: {0}
     Fam(vmm_sys_util::fam::Error),
-    /// {0}
-    GetMidrEl1(String),
+    /// Failed to set/get device attributes for vCPU: {0}
+    DeviceAttribute(kvm_ioctls::Error),
 }
 
 /// Extract the Manufacturer ID from the host.
 /// The ID is found between bits 24-31 of MIDR_EL1 register.
-pub fn get_manufacturer_id_from_host() -> Result<u32, VcpuArchError> {
-    let midr_el1_path =
-        &PathBuf::from("/sys/devices/system/cpu/cpu0/regs/identification/midr_el1".to_string());
-
-    let midr_el1 = std::fs::read_to_string(midr_el1_path).map_err(|err| {
-        VcpuArchError::GetMidrEl1(format!("Failed to get MIDR_EL1 from host path: {err}"))
-    })?;
+pub fn get_manufacturer_id_from_host() -> Option<u32> {
+    let midr_el1_path = "/sys/devices/system/cpu/cpu0/regs/identification/midr_el1";
+    let midr_el1 = std::fs::read_to_string(midr_el1_path).ok()?;
     let midr_el1_trimmed = midr_el1.trim_end().trim_start_matches("0x");
-    let manufacturer_id = u32::from_str_radix(midr_el1_trimmed, 16).map_err(|err| {
-        VcpuArchError::GetMidrEl1(format!("Invalid MIDR_EL1 found on host: {err}",))
-    })?;
-
-    Ok(manufacturer_id >> 24)
+    let manufacturer_id = u32::from_str_radix(midr_el1_trimmed, 16).ok()?;
+    Some(manufacturer_id >> 24)
 }
 
 /// Saves states of registers into `state`.
@@ -118,13 +113,15 @@ pub struct KvmVcpu {
     /// Vcpu peripherals, such as buses
     pub peripherals: Peripherals,
     kvi: kvm_vcpu_init,
+    /// IPA of steal_time region
+    pub pvtime_ipa: Option<GuestAddress>,
 }
 
 /// Vcpu peripherals
 #[derive(Default, Debug)]
 pub struct Peripherals {
     /// mmio bus.
-    pub mmio_bus: Option<crate::devices::Bus>,
+    pub mmio_bus: Option<Arc<Bus>>,
 }
 
 impl KvmVcpu {
@@ -151,6 +148,7 @@ impl KvmVcpu {
             fd: kvm_vcpu,
             peripherals: Default::default(),
             kvi,
+            pvtime_ipa: None,
         })
     }
 
@@ -181,7 +179,11 @@ impl KvmVcpu {
     ) -> Result<(), KvmVcpuError> {
         for reg in vcpu_config.cpu_config.regs.iter() {
             self.fd.set_one_reg(reg.id, reg.as_slice()).map_err(|err| {
-                KvmVcpuError::ApplyCpuTemplate(VcpuArchError::SetOneReg(reg.id, err))
+                KvmVcpuError::ApplyCpuTemplate(VcpuArchError::SetOneReg(
+                    reg.id,
+                    reg.value_str(),
+                    err,
+                ))
             })?;
         }
 
@@ -242,6 +244,8 @@ impl KvmVcpu {
         // the boot state and turned secondary vcpus on.
         state.kvi.features[0] &= !(1 << KVM_ARM_VCPU_POWER_OFF);
 
+        state.pvtime_ipa = self.pvtime_ipa.map(|guest_addr| guest_addr.0);
+
         Ok(state)
     }
 
@@ -275,6 +279,20 @@ impl KvmVcpu {
         }
         self.set_mpstate(state.mp_state)
             .map_err(KvmVcpuError::RestoreState)?;
+
+        // Assumes that steal time memory region was set up already
+        if let Some(pvtime_ipa) = state.pvtime_ipa {
+            // On a live vCPU (in-place rollback) PVTIME was already
+            // registered with this exact IPA at boot; re-issuing
+            // KVM_ARM_VCPU_PVTIME_IPA fails with EEXIST. Only issue the
+            // ioctl when the target IPA is not the one already set.
+            let target_ipa = GuestAddress(pvtime_ipa);
+            if self.pvtime_ipa != Some(target_ipa) {
+                self.enable_pvtime(target_ipa)
+                    .map_err(KvmVcpuError::RestoreState)?;
+            }
+        }
+
         Ok(())
     }
 
@@ -333,7 +351,9 @@ impl KvmVcpu {
         let id = arm64_core_reg_id!(KVM_REG_SIZE_U64, pstate);
         self.fd
             .set_one_reg(id, &PSTATE_FAULT_BITS_64.to_le_bytes())
-            .map_err(|err| VcpuArchError::SetOneReg(id, err))?;
+            .map_err(|err| {
+                VcpuArchError::SetOneReg(id, format!("{PSTATE_FAULT_BITS_64:#x}"), err)
+            })?;
 
         // Other vCPUs are powered off initially awaiting PSCI wakeup.
         if self.index == 0 {
@@ -342,7 +362,7 @@ impl KvmVcpu {
             let id = arm64_core_reg_id!(KVM_REG_SIZE_U64, pc);
             self.fd
                 .set_one_reg(id, &boot_ip.to_le_bytes())
-                .map_err(|err| VcpuArchError::SetOneReg(id, err))?;
+                .map_err(|err| VcpuArchError::SetOneReg(id, format!("{boot_ip:#x}"), err))?;
 
             // Last mandatory thing to set -> the address pointing to the FDT (also called DTB).
             // "The device tree blob (dtb) must be placed on an 8-byte boundary and must
@@ -350,9 +370,10 @@ impl KvmVcpu {
             // We are choosing to place it the end of DRAM. See `get_fdt_addr`.
             let regs0 = offset_of!(user_pt_regs, regs) + kreg_off;
             let id = arm64_core_reg_id!(KVM_REG_SIZE_U64, regs0);
+            let fdt_addr = get_fdt_addr(mem);
             self.fd
-                .set_one_reg(id, &get_fdt_addr(mem).to_le_bytes())
-                .map_err(|err| VcpuArchError::SetOneReg(id, err))?;
+                .set_one_reg(id, &fdt_addr.to_le_bytes())
+                .map_err(|err| VcpuArchError::SetOneReg(id, format!("{fdt_addr:#x}"), err))?;
 
             // Reset the physical counter for the guest. This way we avoid guest reading
             // host physical counter.
@@ -368,7 +389,9 @@ impl KvmVcpu {
             if optional_capabilities.counter_offset {
                 self.fd
                     .set_one_reg(KVM_REG_ARM_PTIMER_CNT, &[0; 8])
-                    .map_err(|err| VcpuArchError::SetOneReg(id, err))?;
+                    .map_err(|err| {
+                        VcpuArchError::SetOneReg(id, format!("{KVM_REG_ARM_PTIMER_CNT:#x}"), err)
+                    })?;
             }
         }
         Ok(())
@@ -420,7 +443,7 @@ impl KvmVcpu {
     pub fn set_register(&self, reg: Aarch64RegisterRef) -> Result<(), VcpuArchError> {
         self.fd
             .set_one_reg(reg.id, reg.as_slice())
-            .map_err(|e| VcpuArchError::SetOneReg(reg.id, e))?;
+            .map_err(|e| VcpuArchError::SetOneReg(reg.id, reg.value_str(), e))?;
         Ok(())
     }
 
@@ -440,6 +463,38 @@ impl KvmVcpu {
     /// * `state` - Structure for returning the state of the system registers.
     pub fn set_mpstate(&self, state: kvm_mp_state) -> Result<(), VcpuArchError> {
         self.fd.set_mp_state(state).map_err(VcpuArchError::SetMp)
+    }
+
+    /// Check if pvtime (steal time on ARM) is supported for vcpu
+    pub fn supports_pvtime(&self) -> bool {
+        let pvtime_device_attr = kvm_bindings::kvm_device_attr {
+            group: kvm_bindings::KVM_ARM_VCPU_PVTIME_CTRL,
+            attr: kvm_bindings::KVM_ARM_VCPU_PVTIME_IPA as u64,
+            addr: 0,
+            flags: 0,
+        };
+
+        // Use kvm_has_device_attr to check if PVTime is supported
+        self.fd.has_device_attr(&pvtime_device_attr).is_ok()
+    }
+
+    /// Enables pvtime for vcpu
+    pub fn enable_pvtime(&mut self, ipa: GuestAddress) -> Result<(), VcpuArchError> {
+        self.pvtime_ipa = Some(ipa);
+
+        // Use KVM syscall (kvm_set_device_attr) to register the vCPU with the steal_time region
+        let vcpu_device_attr = kvm_bindings::kvm_device_attr {
+            group: KVM_ARM_VCPU_PVTIME_CTRL,
+            attr: KVM_ARM_VCPU_PVTIME_IPA as u64,
+            addr: &ipa.0 as *const u64 as u64, // userspace address of attr data
+            flags: 0,
+        };
+
+        self.fd
+            .set_device_attr(&vcpu_device_attr)
+            .map_err(VcpuArchError::DeviceAttribute)?;
+
+        Ok(())
     }
 }
 
@@ -469,6 +524,8 @@ pub struct VcpuState {
     pub mpidr: u64,
     /// kvi states for vcpu initialization.
     pub kvi: kvm_vcpu_init,
+    /// ipa for steal_time region
+    pub pvtime_ipa: Option<u64>,
 }
 
 impl Debug for VcpuState {
@@ -534,13 +591,16 @@ mod tests {
         unsafe { libc::close(vm.fd().as_raw_fd()) };
 
         let err = KvmVcpu::new(0, &vm);
+
+        // dropping vm would double close the gic fd, so leak it
+        // do the drop before assertion. Otherwise if assert fails,
+        // we get IO runtime error instead of assert error.
+        std::mem::forget(vm);
+
         assert_eq!(
             err.err().unwrap().to_string(),
             "Error creating vcpu: Bad file descriptor (os error 9)".to_string()
         );
-
-        // dropping vm would double close the gic fd, so leak it
-        std::mem::forget(vm);
     }
 
     #[test]
@@ -576,16 +636,20 @@ mod tests {
             &vcpu_config,
             &optional_capabilities,
         );
+
+        // dropping vcpu would double close the gic fd, so leak it
+        // do the drop before assertion. Otherwise if assert fails,
+        // we get IO runtime error instead of assert error.
+        std::mem::forget(vcpu);
+
         assert_eq!(
             err.unwrap_err(),
             KvmVcpuError::ConfigureRegisters(VcpuArchError::SetOneReg(
                 0x6030000000100042,
+                "0x3c5".to_string(),
                 kvm_ioctls::Error::new(9)
             ))
         );
-
-        // dropping vcpu would double close the gic fd, so leak it
-        std::mem::forget(vcpu);
     }
 
     #[test]
@@ -637,7 +701,7 @@ mod tests {
         let res = vcpu.restore_state(&faulty_vcpu_state);
         assert!(matches!(
             res.unwrap_err(),
-            KvmVcpuError::RestoreState(VcpuArchError::SetOneReg(0, _))
+            KvmVcpuError::RestoreState(VcpuArchError::SetOneReg(0, _, _))
         ));
 
         vcpu.init(&[]).unwrap();
@@ -707,7 +771,7 @@ mod tests {
         let res = vcpu.setup_boot_regs(0x0, &mem, &optional_capabilities);
         assert!(matches!(
             res.unwrap_err(),
-            VcpuArchError::SetOneReg(0x6030000000100042, _)
+            VcpuArchError::SetOneReg(0x6030000000100042, _, _)
         ));
 
         vcpu.init_vcpu().unwrap();
@@ -781,9 +845,12 @@ mod tests {
         assert!(matches!(res, Err(VcpuArchError::GetMp(_))), "{:?}", res);
 
         let res = vcpu.set_mpstate(kvm_mp_state::default());
-        assert!(matches!(res, Err(VcpuArchError::SetMp(_))), "{:?}", res);
 
         // dropping vcpu would double close the fd, so leak it
+        // do the drop before assertion. Otherwise if assert fails,
+        // we get IO runtime error instead of assert error.
         std::mem::forget(vcpu);
+
+        assert!(matches!(res, Err(VcpuArchError::SetMp(_))), "{:?}", res);
     }
 }

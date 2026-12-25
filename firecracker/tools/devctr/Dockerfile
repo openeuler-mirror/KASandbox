@@ -4,7 +4,7 @@ FROM public.ecr.aws/lts/ubuntu:24.04
 # The Rust toolchain layer will get updated most frequently, but we could keep the system
 # dependencies layer intact for much longer.
 
-ARG RUST_TOOLCHAIN="1.85.0"
+ARG RUST_TOOLCHAIN="1.89.0"
 ARG TMP_BUILD_DIR=/tmp/build
 ARG DEBIAN_FRONTEND=noninteractive
 ARG PIP_BREAK_SYSTEM_PACKAGES=1
@@ -17,6 +17,7 @@ ENV LC_ALL=C.UTF-8
 ENV QEMU_VER="8.1.1"
 ENV CROSVM_VER="9d542e6dafa3a85acd1fb6cd6f1adfa1331c4e96"
 ENV CROSVM_TOOLCHAIN_VER="1.68.2"
+ENV LIBSECCOMP_VER="v2.6.0"
 
 # Build and install Qemu vhost-user-blk backend
 #
@@ -71,7 +72,7 @@ RUN apt-get update \
         iptables \
         openssh-client \
         pkgconf \
-        python3 python3-dev python3-pip \
+        python3 python3-dev python3-pip python3-venv \
         screen tmux \
         tzdata \
         tini \
@@ -85,13 +86,16 @@ RUN apt-get update \
         libcap2 \
         # for debugging
         gdb strace trace-cmd \
-    && rm -rf /var/lib/apt/lists/* \
-    && pip3 install --upgrade poetry
+    && rm -rf /var/lib/apt/lists/*
+
+RUN curl -sSL https://install.python-poetry.org | python3 -
+ENV PATH="/root/.local/bin:$PATH"
 
 ARG VENV="/opt/venv"
-COPY tools/devctr /tmp/poetry
+COPY tools/devctr/poetry.lock /tmp/poetry/
+COPY tools/devctr/pyproject.toml /tmp/poetry/
 RUN cd /tmp/poetry \
-    && virtualenv $VENV \
+    && python3 -m venv $VENV \
     && . $VENV/bin/activate \
     && poetry install --only main --no-directory --no-interaction \
     && rm -rf ~/.local/share/virtualenv/ ~/.cache /tmp/poetry \
@@ -101,6 +105,12 @@ ENV PATH=$VENV/bin:$PATH
 
 # apt-get installs it globally, to manually copy it into the venv
 RUN cp /usr/lib/python3/dist-packages/seccomp.cpython-312-"$ARCH"-linux-gnu.so "$VENV"/lib/python3.12/site-packages/
+
+RUN git clone https://github.com/awslabs/git-secrets /tmp/git-secrets \
+    && cd /tmp/git-secrets \
+    && make install \
+    && cd - \
+    && rm -rf /tmp/git-secrets
 
 # Running the three as a single dockerfile command to avoid inflation of the image:
 # - Install the Rust toolchain.
@@ -115,7 +125,7 @@ RUN curl https://sh.rustup.rs -sSf | sh -s -- -y --profile minimal --default-too
     && rustup component add llvm-tools-preview clippy rustfmt \
     && cargo install --locked cargo-audit grcov cargo-sort cargo-afl \
     && cargo install --locked cargo-deny --version 0.17.0 \
-    && cargo install --locked kani-verifier && cargo kani setup \
+    && cargo install --locked kani-verifier --version 0.64.0 && cargo kani setup \
     \
     && NIGHTLY_TOOLCHAIN=$(rustup toolchain list | grep nightly | tr -d '\n') \
     && rustup component add rust-src --toolchain "$NIGHTLY_TOOLCHAIN" \
@@ -150,7 +160,7 @@ RUN cd /usr/include/$ARCH-linux-musl \
     && ln -s ../asm-generic asm-generic
 
 # Install static version of libseccomp
-# We need to compile from source because 
+# We need to compile from source because
 # libseccomp provided by the distribution is not
 # compiled with musl-gcc and we need this
 # for our musl builds.
@@ -161,7 +171,7 @@ RUN apt-get update \
         libtool gperf \
     && git clone https://github.com/seccomp/libseccomp /tmp/libseccomp \
     && cd /tmp/libseccomp \
-    && git checkout tags/v2.5.5 \
+    && git checkout tags/${LIBSECCOMP_VER} \
     && ./autogen.sh \
     && CC="musl-gcc -static" ./configure --enable-static=yes --enable-shared=false \
     && make install \
@@ -188,6 +198,22 @@ RUN cd /usr/local/bin \
       curl -O https://uploader.codecov.io/latest/aarch64/codecov; fi) \
     && chmod +x codecov \
     && cd -
+
+# Add cross-compile toolchain for devtool checkbuild command
+RUN case "${ARCH}" in \
+    "aarch64") \
+        apt install -y gcc-x86-64-linux-gnu libc6-dev-amd64-cross linux-libc-dev-amd64-cross && \
+        rustup target add x86_64-unknown-linux-gnu \
+        ;; \
+    "x86_64") \
+        apt install -y gcc-aarch64-linux-gnu libc6-dev-arm64-cross linux-libc-dev-arm64-cross && \
+        rustup target add aarch64-unknown-linux-gnu \
+        ;; \
+    *) \
+        echo "Unsupported arch ${ARCH}" && \
+        exit 1 \
+        ;; \
+    esac
 
 ADD tools/devctr/ctr_gitconfig /root/.gitconfig
 

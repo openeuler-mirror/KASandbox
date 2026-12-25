@@ -6,9 +6,12 @@
 use std::fmt::Debug;
 use std::marker::PhantomData;
 use std::mem;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::devices::virtio::queue::Queue;
+use crate::devices::virtio::transport::VirtioInterrupt;
+use crate::devices::virtio::transport::mmio::IrqTrigger;
 use crate::test_utils::single_region_mem;
 use crate::utils::{align_up, u64_to_usize};
 use crate::vstate::memory::{Address, Bytes, GuestAddress, GuestMemoryMmap};
@@ -18,7 +21,7 @@ macro_rules! check_metric_after_block {
     ($metric:expr, $delta:expr, $block:expr) => {{
         let before = $metric.count();
         let _ = $block;
-        assert_eq!($metric.count(), before + $delta, "unexpected metric value");
+        assert_eq!($metric.count() - before, $delta, "unexpected metric value");
     }};
 }
 
@@ -26,6 +29,11 @@ macro_rules! check_metric_after_block {
 /// guest physical address 0
 pub fn default_mem() -> GuestMemoryMmap {
     single_region_mem(0x10000)
+}
+
+/// Creates a default ['IrqTrigger'] interrupt for a VirtIO device.
+pub fn default_interrupt() -> Arc<dyn VirtioInterrupt> {
+    Arc::new(IrqTrigger::new())
 }
 
 #[derive(Debug)]
@@ -323,7 +331,7 @@ pub(crate) mod test {
     use crate::devices::virtio::device::VirtioDevice;
     use crate::devices::virtio::net::MAX_BUFFER_SIZE;
     use crate::devices::virtio::queue::{Queue, VIRTQ_DESC_F_NEXT};
-    use crate::devices::virtio::test_utils::{VirtQueue, VirtqDesc};
+    use crate::devices::virtio::test_utils::{VirtQueue, VirtqDesc, default_interrupt};
     use crate::test_utils::single_region_mem;
     use crate::vstate::memory::{Address, GuestAddress, GuestMemoryMmap};
 
@@ -337,7 +345,7 @@ pub(crate) mod test {
         /// Replace the queues used by the device
         fn set_queues(&mut self, queues: Vec<Queue>);
         /// Number of queues this device supports
-        fn num_queues() -> usize;
+        fn num_queues(&self) -> usize;
     }
 
     /// A helper type to allow testing VirtIO devices
@@ -393,7 +401,7 @@ pub(crate) mod test {
         pub fn new(mem: &'a GuestMemoryMmap, mut device: T) -> VirtioTestHelper<'a, T> {
             let mut event_manager = EventManager::new().unwrap();
 
-            let virtqueues = Self::create_virtqueues(mem, T::num_queues());
+            let virtqueues = Self::create_virtqueues(mem, device.num_queues());
             let queues = virtqueues.iter().map(|vq| vq.create_queue()).collect();
             device.set_queues(queues);
             let device = Arc::new(Mutex::new(device));
@@ -408,13 +416,18 @@ pub(crate) mod test {
         }
 
         /// Get a (locked) reference to the device
-        pub fn device(&mut self) -> MutexGuard<T> {
+        pub fn device(&mut self) -> MutexGuard<'_, T> {
             self.device.lock().unwrap()
         }
 
         /// Activate the device
         pub fn activate_device(&mut self, mem: &'a GuestMemoryMmap) {
-            self.device.lock().unwrap().activate(mem.clone()).unwrap();
+            let interrupt = default_interrupt();
+            self.device
+                .lock()
+                .unwrap()
+                .activate(mem.clone(), interrupt)
+                .unwrap();
             // Process the activate event
             let ev_count = self.event_manager.run_with_timeout(100).unwrap();
             assert_eq!(ev_count, 1);
@@ -427,6 +440,57 @@ pub(crate) mod test {
         /// used by the device
         pub fn data_address(&self) -> u64 {
             self.virtqueues.last().unwrap().end().raw_value()
+        }
+
+        /// Add a new Descriptor in one of the device's queues in the form of scatter gather
+        ///
+        /// This function adds in one of the queues of the device a DescriptorChain at some offset
+        /// in the "data range" of the guest memory. The number of descriptors to create is passed
+        /// as a list of descriptors (a tuple of (index, addr, length, flags)).
+        ///
+        /// The total size of the buffer is the sum of all lengths of this list of descriptors.
+        /// The fist descriptor will be stored at `self.data_address() + addr_offset`. Subsequent
+        /// descriptors will be placed at random addresses after that.
+        ///
+        /// # Arguments
+        ///
+        /// * `queue` - The index of the device queue to use
+        /// * `addr_offset` - Offset within the data region where to put the first descriptor
+        /// * `desc_list` - List of descriptors to create in the chain
+        pub fn add_scatter_gather(
+            &mut self,
+            queue: usize,
+            addr_offset: u64,
+            desc_list: &[(u16, u64, u32, u16)],
+        ) {
+            let device = self.device.lock().unwrap();
+
+            let event_fd = &device.queue_events()[queue];
+            let vq = &self.virtqueues[queue];
+
+            // Create the descriptor chain
+            let mut iter = desc_list.iter().peekable();
+            while let Some(&(index, addr, len, flags)) = iter.next() {
+                let desc = &vq.dtable[index as usize];
+                desc.set(addr, len, flags, 0);
+                if let Some(&&(next_index, _, _, _)) = iter.peek() {
+                    desc.flags.set(flags | VIRTQ_DESC_F_NEXT);
+                    desc.next.set(next_index);
+                }
+            }
+
+            // Mark the chain as available.
+            if let Some(&(index, _, _, _)) = desc_list.first() {
+                let ring_index = vq.avail.idx.get();
+                vq.avail.ring[ring_index as usize].set(index);
+                vq.avail.idx.set(ring_index + 1);
+            }
+            event_fd.write(1).unwrap();
+        }
+
+        /// Get the address of a descriptor
+        pub fn desc_address(&self, queue: usize, index: usize) -> GuestAddress {
+            GuestAddress(self.virtqueues[queue].dtable[index].addr.get())
         }
 
         /// Add a new Descriptor in one of the device's queues

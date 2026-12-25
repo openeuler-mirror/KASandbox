@@ -8,7 +8,7 @@ use kvm_ioctls::DeviceFd;
 
 use crate::arch::aarch64::gic::GicError;
 use crate::arch::aarch64::gic::regs::{GicRegState, MmioReg, SimpleReg, VgicRegEngine};
-use crate::arch::{IRQ_BASE, IRQ_MAX};
+use crate::arch::{GSI_LEGACY_NUM, SPI_START};
 
 // Distributor registers as detailed at page 456 from
 // https://static.docs.arm.com/ihi0069/c/IHI0069C_gic_architecture_specification.pdf.
@@ -64,9 +64,9 @@ impl MmioReg for SharedIrqReg {
         // read-as-zero/write-ignore (RAZ/WI) policy.
         // The first part of a shared-irq register, the one corresponding to the
         // SGI and PPI IRQs (0-32) is RAZ/WI, so we skip it.
-        let start = self.offset + u64::from(IRQ_BASE) * u64::from(self.bits_per_irq) / 8;
+        let start = self.offset + u64::from(SPI_START) * u64::from(self.bits_per_irq) / 8;
 
-        let size_in_bits = u64::from(self.bits_per_irq) * u64::from(IRQ_MAX - IRQ_BASE);
+        let size_in_bits = u64::from(self.bits_per_irq) * u64::from(GSI_LEGACY_NUM);
         let mut size_in_bytes = size_in_bits / 8;
         if size_in_bits % 8 > 0 {
             size_in_bytes += 1;
@@ -123,6 +123,13 @@ pub(crate) fn get_dist_regs(fd: &DeviceFd) -> Result<Vec<GicRegState<u32>>, GicE
 }
 
 pub(crate) fn set_dist_regs(fd: &DeviceFd, state: &[GicRegState<u32>]) -> Result<(), GicError> {
+    // ICACTIVER is write-one-to-clear. Replaying a saved zero cannot clear an
+    // IRQ left active by the abandoned timeline during in-place rollback.
+    // Reset all managed SPIs first; ISACTIVER below restores the target bits.
+    let clear = GicRegState {
+        chunks: vec![u32::MAX; GICD_ICACTIVER.iter::<u32>().count()],
+    };
+    DistRegEngine::set_reg_data(fd, &GICD_ICACTIVER, &clear, 0)?;
     DistRegEngine::set_regs_data(fd, Box::new(VGIC_DIST_REGS.iter()), state, 0)
 }
 
@@ -135,6 +142,49 @@ mod tests {
 
     use super::*;
     use crate::arch::aarch64::gic::{GICVersion, create_gic};
+
+    #[test]
+    fn test_restore_dist_active_state_in_place() {
+        let kvm = Kvm::new().unwrap();
+        let vm = kvm.create_vm().unwrap();
+        let _vcpu = vm.create_vcpu(0).unwrap();
+        let gic = create_gic(&vm, 1, Some(GICVersion::GICV3)).unwrap();
+        let fd = gic.device_fd();
+        let chunks = GICD_ISACTIVER.iter::<u32>().count();
+        let clear = GicRegState {
+            chunks: vec![u32::MAX; chunks],
+        };
+
+        // Include IRQ 34, all managed SPI words, and both directions of change.
+        for target in [0, 0x5555_aaaa, u32::MAX] {
+            let expected = GicRegState {
+                chunks: vec![target; chunks],
+            };
+            DistRegEngine::set_reg_data(fd, &GICD_ICACTIVER, &clear, 0).unwrap();
+            DistRegEngine::set_reg_data(fd, &GICD_ISACTIVER, &expected, 0).unwrap();
+            let snapshot = get_dist_regs(fd).unwrap();
+
+            for _ in 0..2 {
+                DistRegEngine::set_reg_data(fd, &GICD_ICACTIVER, &clear, 0).unwrap();
+                DistRegEngine::set_reg_data(
+                    fd,
+                    &GICD_ISACTIVER,
+                    &GicRegState {
+                        chunks: vec![!target; chunks],
+                    },
+                    0,
+                )
+                .unwrap();
+                set_dist_regs(fd, &snapshot).unwrap();
+                assert_eq!(
+                    DistRegEngine::get_reg_data(fd, &GICD_ISACTIVER, 0)
+                        .unwrap()
+                        .chunks,
+                    expected.chunks
+                );
+            }
+        }
+    }
 
     #[test]
     fn test_access_dist_regs() {

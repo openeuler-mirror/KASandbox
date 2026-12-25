@@ -1,10 +1,15 @@
 // Copyright 2022 Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-// Not everything is used by both binaries
-#![allow(dead_code)]
+#![allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::undocumented_unsafe_blocks,
+    // Not everything is used by both binaries
+    dead_code
+)]
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::fs::File;
 use std::os::unix::io::{AsRawFd, FromRawFd, IntoRawFd};
@@ -49,7 +54,6 @@ pub struct UffdHandler {
     pub page_size: usize,
     backing_buffer: *const u8,
     uffd: Uffd,
-    removed_pages: HashSet<u64>,
 }
 
 impl UffdHandler {
@@ -120,7 +124,6 @@ impl UffdHandler {
             page_size,
             backing_buffer,
             uffd,
-            removed_pages: HashSet::new(),
         }
     }
 
@@ -128,29 +131,27 @@ impl UffdHandler {
         self.uffd.read_event()
     }
 
-    pub fn mark_range_removed(&mut self, start: u64, end: u64) {
-        let pfn_start = start / self.page_size as u64;
-        let pfn_end = end / self.page_size as u64;
-
-        for pfn in pfn_start..pfn_end {
-            self.removed_pages.insert(pfn);
-        }
+    pub fn unregister_range(&mut self, start: *mut c_void, end: *mut c_void) {
+        assert!(
+            (start as usize).is_multiple_of(self.page_size)
+                && (end as usize).is_multiple_of(self.page_size)
+                && end > start
+        );
+        // SAFETY: start and end are valid and provided by UFFD
+        let len = unsafe { end.offset_from_unsigned(start) };
+        self.uffd
+            .unregister(start, len)
+            .expect("range should be valid");
     }
 
     pub fn serve_pf(&mut self, addr: *mut u8, len: usize) -> bool {
         // Find the start of the page that the current faulting address belongs to.
         let dst = (addr as usize & !(self.page_size - 1)) as *mut libc::c_void;
         let fault_page_addr = dst as u64;
-        let fault_pfn = fault_page_addr / self.page_size as u64;
 
-        if self.removed_pages.contains(&fault_pfn) {
-            self.zero_out(fault_page_addr);
-            return true;
-        } else {
-            for region in self.mem_regions.iter() {
-                if region.contains(fault_page_addr) {
-                    return self.populate_from_file(region, fault_page_addr, len);
-                }
+        for region in self.mem_regions.iter() {
+            if region.contains(fault_page_addr) {
+                return self.populate_from_file(region, fault_page_addr, len);
             }
         }
 
@@ -189,16 +190,6 @@ impl UffdHandler {
 
         true
     }
-
-    fn zero_out(&mut self, addr: u64) {
-        let ret = unsafe {
-            self.uffd
-                .zeropage(addr as *mut _, self.page_size, true)
-                .expect("Uffd zeropage failed")
-        };
-        // Make sure the UFFD zeroed out some bytes.
-        assert!(ret > 0);
-    }
 }
 
 #[derive(Debug)]
@@ -223,7 +214,7 @@ impl Runtime {
                 ptr::null_mut(),
                 backing_memory_size,
                 libc::PROT_READ,
-                libc::MAP_PRIVATE,
+                libc::MAP_PRIVATE | libc::MAP_POPULATE,
                 backing_file.as_raw_fd(),
                 0,
             )
@@ -293,12 +284,9 @@ impl Runtime {
             revents: 0,
         });
 
-        // We can skip polling on stream fd if
-        // the connection is closed.
-        let mut skip_stream: usize = 0;
         loop {
-            let pollfd_ptr = pollfds[skip_stream..].as_mut_ptr();
-            let pollfd_size = pollfds[skip_stream..].len() as u64;
+            let pollfd_ptr = pollfds.as_mut_ptr();
+            let pollfd_size = pollfds.len() as u64;
 
             // # Safety:
             // Pollfds vector is valid
@@ -308,7 +296,7 @@ impl Runtime {
                 panic!("Could not poll for events!")
             }
 
-            for i in skip_stream..pollfds.len() {
+            for i in 0..pollfds.len() {
                 if nready == 0 {
                     break;
                 }
@@ -327,17 +315,14 @@ impl Runtime {
                             revents: 0,
                         });
                         self.uffds.insert(handler.uffd.as_raw_fd(), handler);
-
-                        // If connection is closed, we can skip the socket from being polled.
-                        if pollfds[i].revents & (libc::POLLRDHUP | libc::POLLHUP) != 0 {
-                            skip_stream = 1;
-                        }
                     } else {
                         // Handle one of uffd page faults
                         pf_event_dispatch(self.uffds.get_mut(&pollfds[i].fd).unwrap());
                     }
                 }
             }
+            // If connection is closed, we can skip the socket from being polled.
+            pollfds.retain(|pollfd| pollfd.revents & (libc::POLLRDHUP | libc::POLLHUP) == 0);
         }
     }
 }

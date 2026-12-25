@@ -125,7 +125,6 @@ pub fn build_microvm_from_config(
         state: VmState::NotStarted,
         vmm_version: CPU_TEMPLATE_HELPER_VERSION.to_string(),
         app_name: "cpu-template-helper".to_string(),
-        memory_regions: None,
         dirty_tracking: None,
     };
     let mut vm_resources =

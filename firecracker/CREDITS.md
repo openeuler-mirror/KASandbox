@@ -38,7 +38,7 @@ Contributors to the Firecracker repository:
 - Alexandru-Cezar Sardan <alsardan@amazon.com>
 - Alin Dima <alindima@amazon.com>
 - Anatoli Babenia <anatoli@rainforce.org>
-- Andrea Manzini <ilmanzo@gmail.com>
+- Andrea Manzini <andrea.manzini@suse.com>
 - Andreea Florescu <fandree@amazon.com>
 - Andrei Casu-Pop <cpo@amazon.com>
 - Andrei Cipu <acipu@amazon.com>
@@ -97,16 +97,19 @@ Contributors to the Firecracker repository:
 - Derek Manwaring <derekmn@amazon.com>
 - Diana Popa <dpopa@amazon.com>
 - Dmitrii <dmitrii.ustiugov@epfl.ch>
+- DontPanicO <dontpanic.call0@gmail.com>
 - Echo-Head-Wall <101990236+Echo-Head-Wall@users.noreply.github.com>
 - Eddie Cazares <Ecazares15@utexas.edu>
 - Eduard Kyvenko <eduard.kyvenko@gmail.com>
 - Egor Lazarchuk <yegorlz@amazon.co.uk>
+- Emmanuel Ferdman <emmanuelferdman@gmail.com>
 - EvanJP <evanp1999@gmail.com>
 - Felipe R. Monteiro <felisous@amazon.com>
 - Filippo Sironi <sironi@amazon.de>
 - Fraser Pringle <fraser.pringle@gmail.com>
 - Gabe Jackson <gj@mail.co.de>
 - Gabriel Ionescu <gbi@amazon.com>
+- Gabriel Kopper <41166074+gckopper@users.noreply.github.com>
 - Garrett Squire <garrettsquire@gmail.com>
 - George Pisaltu <gpl@amazon.com>
 - George Siton <geosit@amazon.com>
@@ -124,8 +127,10 @@ Contributors to the Firecracker repository:
 - Hermes <hermes.espinola@gmail.com>
 - Himanshu Neema <himanshun.iitkgp@gmail.com>
 - HQ01 <qh384@nyu.edu>
+- huang-jl <1046678590@qq.com>
 - Iggy Jackson <iggy@theiggy.com>
 - ihciah <ihciah@gmail.com>
+- Ilias Stamatis <ilstam@amazon.com>
 - Ioana Chirca <chioana@amazon.com>
 - Ishwor Gurung <me@ishworgurung.com>
 - Iulian Barbu <iul@amazon.com>
@@ -192,6 +197,7 @@ Contributors to the Firecracker repository:
 - moricho <ikeda.morito@gmail.com>
 - Muki Kiboigo <muki@kiboigo.com>
 - Muskaan Singla <msinglaa@amazon.com>
+- mzh <1113584652@qq.com>
 - Narek Galstyan <narekg@berkeley.edu>
 - Nathan Hoang <nathanhoang5@gmail.com>
 - Nathan Sizemore <nathanrsizemore@gmail.com>
@@ -239,6 +245,7 @@ Contributors to the Firecracker repository:
 - Serban Iorga <seriorga@amazon.com>
 - shakram02 <ahmedhamdyau@gmail.com>
 - Shen Jiale <shenjiale@baidu.com>
+- Sheng-Wei (Way) Chen <waychensw@gmail.com>
 - Shion Yamashita <shioyama1118@gmail.com>
 - singwm <singwm@amazon.com>
 - sladynnunes <snunes@usc.edu>
@@ -283,3 +290,4 @@ Contributors to the Firecracker repository:
 - Zi Shen Lim <zlim.lnx@gmail.com>
 - Zicklag <zicklag@katharostech.com>
 - Дамјан Георгиевски <gdamjan@gmail.com>
+- 刘顺钰 <shunyu.liu@chaitin.com>

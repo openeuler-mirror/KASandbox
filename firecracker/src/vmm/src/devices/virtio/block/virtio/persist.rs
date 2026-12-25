@@ -3,21 +3,18 @@
 
 //! Defines the structures needed for saving/restoring block devices.
 
-use std::sync::Arc;
-use std::sync::atomic::AtomicU32;
-
 use device::ConfigSpace;
 use serde::{Deserialize, Serialize};
 use vmm_sys_util::eventfd::EventFd;
 
 use super::device::DiskProperties;
 use super::*;
-use crate::devices::virtio::TYPE_BLOCK;
 use crate::devices::virtio::block::persist::BlockConstructorArgs;
 use crate::devices::virtio::block::virtio::device::FileEngineType;
 use crate::devices::virtio::block::virtio::metrics::BlockMetricsPerDevice;
-use crate::devices::virtio::device::{DeviceState, IrqTrigger};
+use crate::devices::virtio::device::{ActiveState, DeviceState};
 use crate::devices::virtio::generated::virtio_blk::VIRTIO_BLK_F_RO;
+use crate::devices::virtio::generated::virtio_ids::VIRTIO_ID_BLOCK;
 use crate::devices::virtio::persist::VirtioDeviceState;
 use crate::rate_limiter::RateLimiter;
 use crate::rate_limiter::persist::RateLimiterState;
@@ -56,14 +53,14 @@ impl From<FileEngineTypeState> for FileEngineType {
 /// Holds info about the block device. Gets saved in snapshot.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VirtioBlockState {
-    id: String,
-    partuuid: Option<String>,
-    cache_type: CacheType,
-    root_device: bool,
-    disk_path: String,
-    virtio_state: VirtioDeviceState,
-    rate_limiter_state: RateLimiterState,
-    file_engine_type: FileEngineTypeState,
+    pub id: String,
+    pub partuuid: Option<String>,
+    pub cache_type: CacheType,
+    pub root_device: bool,
+    pub disk_path: String,
+    pub virtio_state: VirtioDeviceState,
+    pub rate_limiter_state: RateLimiterState,
+    pub file_engine_type: FileEngineTypeState,
 }
 
 impl VirtioBlockState {
@@ -112,26 +109,30 @@ impl Persist<'_> for VirtioBlock {
             .virtio_state
             .build_queues_checked(
                 &constructor_args.mem,
-                TYPE_BLOCK,
+                VIRTIO_ID_BLOCK,
                 BLOCK_NUM_QUEUES,
                 FIRECRACKER_MAX_QUEUE_SIZE,
             )
             .map_err(VirtioBlockError::Persist)?;
 
-        let mut irq_trigger = IrqTrigger::new().map_err(VirtioBlockError::IrqTrigger)?;
-        irq_trigger.irq_status = Arc::new(AtomicU32::new(state.virtio_state.interrupt_status));
-
         let avail_features = state.virtio_state.avail_features;
         let acked_features = state.virtio_state.acked_features;
 
-        let device_state = if state.virtio_state.activated {
-            DeviceState::Activated(constructor_args.mem)
-        } else {
-            DeviceState::Inactive
-        };
-
+        let discard_sectors = u32::try_from(disk_properties.nsectors).unwrap_or(u32::MAX);
         let config_space = ConfigSpace {
             capacity: disk_properties.nsectors.to_le(),
+            max_discard_sectors: if !is_read_only { discard_sectors } else { 0 },
+            max_discard_seg: if !is_read_only { 1 } else { 0 },
+            // discard_sector_alignment: the spec requires a non-zero power of
+            // two when DISCARD is advertised. We use 1 (one sector) — no
+            // alignment preference — because the host's fallocate(PUNCH_HOLE)
+            // accepts any byte offset/length and the kernel rounds internally
+            // to FS-block granularity.
+            discard_sector_alignment: if !is_read_only { 1 } else { 0 },
+            max_write_zeroes_sectors: if !is_read_only { discard_sectors } else { 0 },
+            max_write_zeroes_seg: if !is_read_only { 1 } else { 0 },
+            write_zeroes_may_unmap: if !is_read_only { 1 } else { 0 },
+            ..Default::default()
         };
 
         Ok(VirtioBlock {
@@ -142,8 +143,7 @@ impl Persist<'_> for VirtioBlock {
 
             queues,
             queue_evts,
-            device_state,
-            irq_trigger,
+            device_state: DeviceState::Inactive,
 
             id: state.id.clone(),
             partuuid: state.partuuid.clone(),
@@ -161,14 +161,12 @@ impl Persist<'_> for VirtioBlock {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::Ordering;
-
     use vmm_sys_util::tempfile::TempFile;
 
     use super::*;
     use crate::devices::virtio::block::virtio::device::VirtioBlockConfig;
     use crate::devices::virtio::device::VirtioDevice;
-    use crate::devices::virtio::test_utils::default_mem;
+    use crate::devices::virtio::test_utils::{default_interrupt, default_mem};
     use crate::snapshot::Snapshot;
 
     #[test]
@@ -193,7 +191,9 @@ mod tests {
         // Save the block device.
         let mut mem = vec![0; 4096];
 
-        Snapshot::serialize(&mut mem.as_mut_slice(), &block.save()).unwrap();
+        Snapshot::new(block.save())
+            .save(&mut mem.as_mut_slice())
+            .unwrap();
     }
 
     #[test]
@@ -236,25 +236,26 @@ mod tests {
         // Save the block device.
         let mut mem = vec![0; 4096];
 
-        Snapshot::serialize(&mut mem.as_mut_slice(), &block.save()).unwrap();
+        Snapshot::new(block.save())
+            .save(&mut mem.as_mut_slice())
+            .unwrap();
 
         // Restore the block device.
         let restored_block = VirtioBlock::restore(
             BlockConstructorArgs { mem: guest_mem },
-            &Snapshot::deserialize(&mut mem.as_slice()).unwrap(),
+            &Snapshot::load_without_crc_check(mem.as_slice())
+                .unwrap()
+                .data,
         )
         .unwrap();
 
         // Test that virtio specific fields are the same.
-        assert_eq!(restored_block.device_type(), TYPE_BLOCK);
+        assert_eq!(restored_block.device_type(), VIRTIO_ID_BLOCK);
         assert_eq!(restored_block.avail_features(), block.avail_features());
         assert_eq!(restored_block.acked_features(), block.acked_features());
         assert_eq!(restored_block.queues(), block.queues());
-        assert_eq!(
-            restored_block.interrupt_status().load(Ordering::Relaxed),
-            block.interrupt_status().load(Ordering::Relaxed)
-        );
-        assert_eq!(restored_block.is_activated(), block.is_activated());
+        assert!(!block.is_activated());
+        assert!(!restored_block.is_activated());
 
         // Test that block specific fields are the same.
         assert_eq!(restored_block.disk.file_path, block.disk.file_path);

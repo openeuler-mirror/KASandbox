@@ -16,20 +16,10 @@ type MutexBalloon = Arc<Mutex<Balloon>>;
 pub enum BalloonConfigError {
     /// No balloon device found.
     DeviceNotFound,
-    /// Device is inactive, check if balloon driver is enabled in guest kernel.
-    DeviceNotActive,
-    /// Cannot enable/disable the statistics after boot.
-    InvalidStatsUpdate,
     /// Amount of pages requested is too large.
     TooManyPagesRequested,
-    /// Statistics for the balloon device are not enabled
-    StatsNotFound,
     /// Error creating the balloon device: {0}
     CreateFailure(crate::devices::virtio::balloon::BalloonError),
-    /// Error updating the balloon device configuration: {0}
-    UpdateFailure(std::io::Error),
-    /// Firecracker's huge pages support is incompatible with memory ballooning.
-    HugePages,
 }
 
 /// This struct represents the strongly typed equivalent of the json body
@@ -44,6 +34,12 @@ pub struct BalloonDeviceConfig {
     /// Interval in seconds between refreshing statistics.
     #[serde(default)]
     pub stats_polling_interval_s: u16,
+    /// Free page hinting enabled
+    #[serde(default)]
+    pub free_page_hinting: bool,
+    /// Free page reporting enabled
+    #[serde(default)]
+    pub free_page_reporting: bool,
 }
 
 impl From<BalloonConfig> for BalloonDeviceConfig {
@@ -52,6 +48,8 @@ impl From<BalloonConfig> for BalloonDeviceConfig {
             amount_mib: state.amount_mib,
             deflate_on_oom: state.deflate_on_oom,
             stats_polling_interval_s: state.stats_polling_interval_s,
+            free_page_hinting: state.free_page_hinting,
+            free_page_reporting: state.free_page_reporting,
         }
     }
 }
@@ -96,9 +94,8 @@ impl BalloonBuilder {
             cfg.amount_mib,
             cfg.deflate_on_oom,
             cfg.stats_polling_interval_s,
-            // `restored` flag is false because this code path
-            // is never called by snapshot restore functionality.
-            false,
+            cfg.free_page_hinting,
+            cfg.free_page_reporting,
         )?)));
 
         Ok(())
@@ -141,6 +138,8 @@ pub(crate) mod tests {
             amount_mib: 0,
             deflate_on_oom: false,
             stats_polling_interval_s: 0,
+            free_page_hinting: false,
+            free_page_reporting: false,
         }
     }
 
@@ -151,6 +150,8 @@ pub(crate) mod tests {
             amount_mib: 0,
             deflate_on_oom: false,
             stats_polling_interval_s: 0,
+            free_page_hinting: false,
+            free_page_reporting: false,
         };
         assert_eq!(default_balloon_config, balloon_config);
         let mut builder = BalloonBuilder::new();
@@ -172,12 +173,16 @@ pub(crate) mod tests {
             amount_mib: 5,
             deflate_on_oom: false,
             stats_polling_interval_s: 3,
+            free_page_hinting: false,
+            free_page_reporting: false,
         };
 
         let actual_balloon_config = BalloonDeviceConfig::from(BalloonConfig {
             amount_mib: 5,
             deflate_on_oom: false,
             stats_polling_interval_s: 3,
+            free_page_hinting: false,
+            free_page_reporting: false,
         });
 
         assert_eq!(expected_balloon_config, actual_balloon_config);
@@ -186,7 +191,7 @@ pub(crate) mod tests {
     #[test]
     fn test_set_device() {
         let mut builder = BalloonBuilder::new();
-        let balloon = Balloon::new(0, true, 0, true).unwrap();
+        let balloon = Balloon::new(0, true, 0, false, false).unwrap();
         builder.set_device(Arc::new(Mutex::new(balloon)));
         assert!(builder.inner.is_some());
     }

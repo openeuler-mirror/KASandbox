@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Debug;
+use std::sync::Arc;
 
 use kvm_bindings::{
     CpuId, KVM_MAX_CPUID_ENTRIES, KVM_MAX_MSR_ENTRIES, Msrs, Xsave, kvm_debugregs, kvm_lapic_state,
@@ -24,6 +25,7 @@ use crate::arch::x86_64::msr::{MsrError, create_boot_msr_entries};
 use crate::arch::x86_64::regs::{SetupFpuError, SetupRegistersError, SetupSpecialRegistersError};
 use crate::cpu_config::x86_64::{CpuConfiguration, cpuid};
 use crate::logger::{IncMetric, METRICS};
+use crate::vstate::bus::Bus;
 use crate::vstate::memory::GuestMemoryMmap;
 use crate::vstate::vcpu::{VcpuConfig, VcpuEmulation, VcpuError};
 use crate::vstate::vm::Vm;
@@ -159,9 +161,9 @@ pub struct KvmVcpu {
 #[derive(Default, Debug)]
 pub struct Peripherals {
     /// Pio bus.
-    pub pio_bus: Option<crate::devices::Bus>,
+    pub pio_bus: Option<Arc<Bus>>,
     /// Mmio bus.
-    pub mmio_bus: Option<crate::devices::Bus>,
+    pub mmio_bus: Option<Arc<Bus>>,
 }
 
 impl KvmVcpu {
@@ -266,8 +268,21 @@ impl KvmVcpu {
     }
 
     /// Sets a Port Mapped IO bus for this vcpu.
-    pub fn set_pio_bus(&mut self, pio_bus: crate::devices::Bus) {
+    pub fn set_pio_bus(&mut self, pio_bus: Arc<Bus>) {
         self.peripherals.pio_bus = Some(pio_bus);
+    }
+
+    /// Calls KVM_KVMCLOCK_CTRL to avoid guest soft lockup watchdog panics on resume.
+    /// See https://docs.kernel.org/virt/kvm/api.html .
+    pub fn kvmclock_ctrl(&self) {
+        // We do not want to fail if the call is not successful, because that may be acceptable
+        // depending on the workload. For example, EINVAL is returned if kvm-clock is not
+        // activated (e.g., no-kvmclock is specified in the guest kernel parameter).
+        // https://elixir.bootlin.com/linux/v6.17.5/source/arch/x86/kvm/x86.c#L5736-L5737
+        if let Err(err) = self.fd.kvmclock_ctrl() {
+            METRICS.vcpu.kvmclock_ctrl_fails.inc();
+            warn!("KVM_KVMCLOCK_CTRL call failed {}", err);
+        }
     }
 
     /// Get the current XSAVE state for this vCPU.
@@ -705,6 +720,8 @@ impl KvmVcpu {
         self.fd
             .set_vcpu_events(&state.vcpu_events)
             .map_err(KvmVcpuError::VcpuSetVcpuEvents)?;
+
+        self.kvmclock_ctrl();
         Ok(())
     }
 }
@@ -718,7 +735,9 @@ impl Peripherals {
             VcpuExit::IoIn(addr, data) => {
                 if let Some(pio_bus) = &self.pio_bus {
                     let _metric = METRICS.vcpu.exit_io_in_agg.record_latency_metrics();
-                    pio_bus.read(u64::from(addr), data);
+                    if let Err(err) = pio_bus.read(u64::from(addr), data) {
+                        warn!("vcpu: IO read @ {addr:#x}:{:#x} failed: {err}", data.len());
+                    }
                     METRICS.vcpu.exit_io_in.inc();
                 }
                 Ok(VcpuEmulation::Handled)
@@ -726,7 +745,9 @@ impl Peripherals {
             VcpuExit::IoOut(addr, data) => {
                 if let Some(pio_bus) = &self.pio_bus {
                     let _metric = METRICS.vcpu.exit_io_out_agg.record_latency_metrics();
-                    pio_bus.write(u64::from(addr), data);
+                    if let Err(err) = pio_bus.write(u64::from(addr), data) {
+                        warn!("vcpu: IO write @ {addr:#x}:{:#x} failed: {err}", data.len());
+                    }
                     METRICS.vcpu.exit_io_out.inc();
                 }
                 Ok(VcpuEmulation::Handled)

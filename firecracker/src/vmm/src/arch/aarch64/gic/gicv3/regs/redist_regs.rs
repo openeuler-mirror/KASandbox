@@ -28,11 +28,11 @@ const GICR_ICFGR0: SimpleReg = SimpleReg::new(GICR_SGI_OFFSET + 0x0C00, 8);
 
 // List with relevant redistributor registers that we will be restoring.
 static VGIC_RDIST_REGS: &[SimpleReg] = &[
-    GICR_CTLR,
     GICR_STATUSR,
     GICR_WAKER,
     GICR_PROPBASER,
     GICR_PENDBASER,
+    GICR_CTLR,
 ];
 
 // List with relevant SGI associated redistributor registers that we will be restoring.
@@ -80,6 +80,13 @@ pub(crate) fn set_redist_regs(
     mpidr: u64,
     data: &[GicRegState<u32>],
 ) -> Result<(), GicError> {
+    // SGI/PPI active state is banked per vCPU and uses write-one-to-clear too.
+    // Drop the live active bits before replaying this vCPU's snapshot, whose
+    // ISACTIVER0 value restores any interrupts active at the target point.
+    let clear = GicRegState {
+        chunks: vec![u32::MAX],
+    };
+    RedistRegEngine::set_reg_data(fd, &GICR_ICACTIVER0, &clear, mpidr)?;
     RedistRegEngine::set_regs_data(fd, redist_regs(), data, mpidr)
 }
 
@@ -92,6 +99,75 @@ mod tests {
 
     use super::*;
     use crate::arch::aarch64::gic::{GICVersion, create_gic};
+
+    #[test]
+    fn test_restore_redist_active_state_in_place() {
+        let kvm = Kvm::new().unwrap();
+        let vm = kvm.create_vm().unwrap();
+        let mut init = kvm_vcpu_init::default();
+        vm.get_preferred_target(&mut init).unwrap();
+        let _vcpus: Vec<_> = (0..2)
+            .map(|id| {
+                let vcpu = vm.create_vcpu(id).unwrap();
+                vcpu.vcpu_init(&init).unwrap();
+                vcpu
+            })
+            .collect();
+        let gic = create_gic(&vm, 2, Some(GICVersion::GICV3)).unwrap();
+        let fd = gic.device_fd();
+        let mpidrs = [0, 1 << 32];
+        let clear = GicRegState {
+            chunks: vec![u32::MAX],
+        };
+
+        // SGIs and PPIs are banked: restoring one vCPU must not leave stale
+        // active bits in another vCPU or erase its target snapshot's bits.
+        for targets in [[0, 0], [0x0002_0001, 0x4000_8000], [u32::MAX, u32::MAX]] {
+            let snapshots: Vec<_> = mpidrs
+                .iter()
+                .zip(targets)
+                .map(|(&mpidr, target)| {
+                    RedistRegEngine::set_reg_data(fd, &GICR_ICACTIVER0, &clear, mpidr).unwrap();
+                    RedistRegEngine::set_reg_data(
+                        fd,
+                        &GICR_ISACTIVER0,
+                        &GicRegState {
+                            chunks: vec![target],
+                        },
+                        mpidr,
+                    )
+                    .unwrap();
+                    get_redist_regs(fd, mpidr).unwrap()
+                })
+                .collect();
+
+            for _ in 0..2 {
+                for (&mpidr, target) in mpidrs.iter().zip(targets) {
+                    RedistRegEngine::set_reg_data(fd, &GICR_ICACTIVER0, &clear, mpidr).unwrap();
+                    RedistRegEngine::set_reg_data(
+                        fd,
+                        &GICR_ISACTIVER0,
+                        &GicRegState {
+                            chunks: vec![!target],
+                        },
+                        mpidr,
+                    )
+                    .unwrap();
+                }
+                for (&mpidr, snapshot) in mpidrs.iter().zip(&snapshots) {
+                    set_redist_regs(fd, mpidr, snapshot).unwrap();
+                }
+                for (&mpidr, target) in mpidrs.iter().zip(targets) {
+                    assert_eq!(
+                        RedistRegEngine::get_reg_data(fd, &GICR_ISACTIVER0, mpidr)
+                            .unwrap()
+                            .chunks,
+                        vec![target]
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn test_access_redist_regs() {

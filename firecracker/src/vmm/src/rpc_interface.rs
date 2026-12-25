@@ -14,10 +14,13 @@ use super::{Vmm, VmmError};
 use crate::EventManager;
 use crate::builder::StartMicrovmError;
 use crate::cpu_config::templates::{CustomCpuTemplate, GuestConfigError};
+use crate::devices::virtio::balloon::device::{HintingStatus, StartHintingCmd};
+use crate::devices::virtio::mem::VirtioMemStatus;
 use crate::logger::{LoggerConfig, info, warn, *};
 use crate::mmds::data_store::{self, Mmds};
 use crate::persist::{CreateSnapshotError, RestoreFromSnapshotError, VmInfo};
 use crate::resources::VmmConfig;
+use crate::rollback::RollbackError;
 use crate::seccomp::BpfThreadMap;
 use crate::vmm_config::balloon::{
     BalloonConfigError, BalloonDeviceConfig, BalloonStats, BalloonUpdateConfig,
@@ -26,17 +29,20 @@ use crate::vmm_config::balloon::{
 use crate::vmm_config::boot_source::{BootSourceConfig, BootSourceConfigError};
 use crate::vmm_config::drive::{BlockDeviceConfig, BlockDeviceUpdateConfig, DriveError};
 use crate::vmm_config::entropy::{EntropyDeviceConfig, EntropyDeviceError};
-use crate::vmm_config::instance_info::{
-    InstanceInfo, MemoryDirty, MemoryMappingsResponse, MemoryResponse, VmState,
-};
+use crate::vmm_config::instance_info::VmState as InstanceState;
+use crate::vmm_config::instance_info::{InstanceInfo, VmState};
 use crate::vmm_config::machine_config::{MachineConfig, MachineConfigError, MachineConfigUpdate};
+use crate::vmm_config::meminfo::{MemoryDirty, MemoryMapingsResponse, MemoryResponse};
+use crate::vmm_config::memory_hotplug::{
+    MemoryHotplugConfig, MemoryHotplugConfigError, MemoryHotplugSizeUpdate,
+};
 use crate::vmm_config::metrics::{MetricsConfig, MetricsConfigError};
 use crate::vmm_config::mmds::{MmdsConfig, MmdsConfigError};
 use crate::vmm_config::net::{
     NetworkInterfaceConfig, NetworkInterfaceError, NetworkInterfaceUpdateConfig,
 };
-use crate::rollback::RollbackError;
-use crate::vmm_config::instance_info::VmState as InstanceState;
+use crate::vmm_config::pmem::{PmemConfig, PmemConfigError};
+use crate::vmm_config::serial::SerialConfig;
 use crate::vmm_config::snapshot::{
     CreateSnapshotParams, LoadSnapshotParams, RollbackSnapshotParams, SaveDirtyBitmapParams,
     SnapshotType,
@@ -57,6 +63,8 @@ pub enum VmmAction {
     /// Configure the metrics using as input the `MetricsConfig`. This action can only be called
     /// before the microVM has booted.
     ConfigureMetrics(MetricsConfig),
+    /// Configure the serial device. This action can only be called before the microVM has booted.
+    ConfigureSerial(SerialConfig),
     /// Create a snapshot using as input the `CreateSnapshotParams`. This action can only be called
     /// after the microVM has booted and only when the microVM is in `Paused` state.
     CreateSnapshot(CreateSnapshotParams),
@@ -66,6 +74,10 @@ pub enum VmmAction {
     /// Write the live dirty bitmap to a file in the FCDB sidecar format.
     /// Runtime only, requires `Paused`.
     SaveDirtyBitmap(SaveDirtyBitmapParams),
+    /// Same as `SaveDirtyBitmap` but also valid while the microVM is
+    /// running, so the orchestrator can learn the live dirty set before it
+    /// pauses the guest.
+    PeekDirtyBitmap(SaveDirtyBitmapParams),
     /// Get the balloon device configuration.
     GetBalloonConfig,
     /// Get the ballon device latest statistics.
@@ -78,12 +90,6 @@ pub enum VmmAction {
     GetVmMachineConfig,
     /// Get microVM instance information.
     GetVmInstanceInfo,
-    /// Get memory mappings with skippable pages bitmap.
-    GetMemoryMappings,
-    /// Get memory info (resident and empty pages).
-    GetMemory,
-    /// Get guest memory dirty pages information.
-    GetMemoryDirty,
     /// Get microVM version.
     GetVmmVersion,
     /// Flush the metrics. This action can only be called after the logger has been configured.
@@ -91,6 +97,8 @@ pub enum VmmAction {
     /// Add a new block device or update one that already exists using the `BlockDeviceConfig` as
     /// input. This action can only be called before the microVM has booted.
     InsertBlockDevice(BlockDeviceConfig),
+    /// Add a virtio-pmem device.
+    InsertPmemDevice(PmemConfig),
     /// Add a new network interface config or update one that already exists using the
     /// `NetworkInterfaceConfig` as input. This action can only be called before the microVM has
     /// booted.
@@ -122,6 +130,14 @@ pub enum VmmAction {
     /// Set the entropy device using `EntropyDeviceConfig` as input. This action can only be called
     /// before the microVM has booted.
     SetEntropyDevice(EntropyDeviceConfig),
+    /// Get the memory hotplug device configuration and status.
+    GetMemoryHotplugStatus,
+    /// Set the memory hotplug device using `MemoryHotplugConfig` as input. This action can only be
+    /// called before the microVM has booted.
+    SetMemoryHotplugDevice(MemoryHotplugConfig),
+    /// Updates the memory hotplug device using `MemoryHotplugConfigUpdate` as input. This action
+    /// can only be called after the microVM has booted.
+    UpdateMemoryHotplugSize(MemoryHotplugSizeUpdate),
     /// Launch the microVM. This action can only be called before the microVM has booted.
     StartMicroVm,
     /// Send CTRL+ALT+DEL to the microVM, using the i8042 keyboard function. If an AT-keyboard
@@ -132,6 +148,12 @@ pub enum VmmAction {
     UpdateBalloon(BalloonUpdateConfig),
     /// Update the balloon statistics polling interval, after microVM start.
     UpdateBalloonStatistics(BalloonUpdateStatsConfig),
+    /// Start a free page hinting run
+    StartFreePageHinting(StartHintingCmd),
+    /// Retrieve the status of the hinting run
+    GetFreePageHintingStatus,
+    /// Stops a free page hinting run
+    StopFreePageHinting,
     /// Update existing block device properties such as `path_on_host` or `rate_limiter`.
     UpdateBlockDevice(BlockDeviceUpdateConfig),
     /// Update a network interface, after microVM start. Currently, the only updatable properties
@@ -140,6 +162,12 @@ pub enum VmmAction {
     /// Update the microVM configuration (memory & vcpu) using `VmUpdateConfig` as input. This
     /// action can only be called before the microVM has booted.
     UpdateMachineConfiguration(MachineConfigUpdate),
+    /// Get the guest memory mappings to host memory
+    GetMemoryMappings,
+    /// Get guest memory resident and empty pages information
+    GetMemory,
+    /// Get cumulative dirty pages for the original direct-mem snapshot path.
+    GetMemoryDirty,
 }
 
 /// Wrapper for all errors associated with VMM actions.
@@ -147,6 +175,8 @@ pub enum VmmAction {
 pub enum VmmActionError {
     /// Balloon config error: {0}
     BalloonConfig(#[from] BalloonConfigError),
+    /// Balloon update error: {0}
+    BalloonUpdate(VmmError),
     /// Boot source error: {0}
     BootSource(#[from] BootSourceConfigError),
     /// Create snapshot error: {0}
@@ -159,6 +189,12 @@ pub enum VmmActionError {
     DriveConfig(#[from] DriveError),
     /// Entropy device error: {0}
     EntropyDevice(#[from] EntropyDeviceError),
+    /// Pmem device error: {0}
+    PmemDevice(#[from] PmemConfigError),
+    /// Memory hotplug config error: {0}
+    MemoryHotplugConfig(#[from] MemoryHotplugConfigError),
+    /// Memory hotplug update error: {0}
+    MemoryHotplugUpdate(VmmError),
     /// Internal VMM error: {0}
     InternalVmm(#[from] VmmError),
     /// Load snapshot error: {0}
@@ -214,28 +250,32 @@ pub enum VmmData {
     MmdsValue(serde_json::Value),
     /// The microVM instance information.
     InstanceInformation(InstanceInfo),
-    /// Memory mappings with skippable pages bitmap.
-    MemoryMappings(MemoryMappingsResponse),
-    /// Memory info (resident and empty pages).
-    Memory(MemoryResponse),
-    /// The guest memory dirty pages information.
-    MemoryDirty(MemoryDirty),
     /// The microVM version.
     VmmVersion(String),
+    /// The status of the memory hotplug device.
+    VirtioMemStatus(VirtioMemStatus),
+    /// The status of the virtio-balloon hinting run
+    HintingStatus(HintingStatus),
+    /// The guest memory mapping information.
+    MemoryMappings(MemoryMapingsResponse),
+    /// The guest memory resident and empty pages information
+    Memory(MemoryResponse),
+    /// The original direct-mem snapshot's cumulative dirty pages.
+    MemoryDirty(MemoryDirty),
 }
 
 /// Trait used for deduplicating the MMDS request handling across the two ApiControllers.
 /// The methods get a mutable reference to self because the methods should initialise the data
 /// store with the defaults if it's not already initialised.
 trait MmdsRequestHandler {
-    fn mmds(&mut self) -> MutexGuard<'_, Mmds>;
+    fn mmds(&mut self) -> Result<MutexGuard<'_, Mmds>, VmmActionError>;
 
     fn get_mmds(&mut self) -> Result<VmmData, VmmActionError> {
-        Ok(VmmData::MmdsValue(self.mmds().data_store_value()))
+        Ok(VmmData::MmdsValue(self.mmds()?.data_store_value()))
     }
 
     fn patch_mmds(&mut self, value: serde_json::Value) -> Result<VmmData, VmmActionError> {
-        self.mmds()
+        self.mmds()?
             .patch_data(value)
             .map(|()| VmmData::Empty)
             .map_err(|err| match err {
@@ -249,7 +289,7 @@ trait MmdsRequestHandler {
     }
 
     fn put_mmds(&mut self, value: serde_json::Value) -> Result<VmmData, VmmActionError> {
-        self.mmds()
+        self.mmds()?
             .put_data(value)
             .map(|()| VmmData::Empty)
             .map_err(|err| match err {
@@ -295,8 +335,10 @@ impl fmt::Debug for PrebootApiController<'_> {
 }
 
 impl MmdsRequestHandler for PrebootApiController<'_> {
-    fn mmds(&mut self) -> MutexGuard<'_, Mmds> {
-        self.vm_resources.locked_mmds_or_default()
+    fn mmds(&mut self) -> Result<MutexGuard<'_, Mmds>, VmmActionError> {
+        self.vm_resources
+            .locked_mmds_or_default()
+            .map_err(VmmActionError::MmdsConfig)
     }
 }
 
@@ -314,13 +356,15 @@ pub enum LoadSnapshotError {
 /// Shorthand type for a request containing a boxed VmmAction.
 pub type ApiRequest = Box<VmmAction>;
 /// Shorthand type for a response containing a boxed Result.
-pub type ApiResponse = Box<std::result::Result<VmmData, VmmActionError>>;
+pub type ApiResponse = Box<Result<VmmData, VmmActionError>>;
 
 /// Error type for `PrebootApiController::build_microvm_from_requests`.
-#[derive(Debug, thiserror::Error, displaydoc::Display, derive_more::From)]
+#[derive(Debug, thiserror::Error, displaydoc::Display)]
 pub enum BuildMicrovmFromRequestsError {
+    /// Configuring MMDS failed: {0}.
+    ConfigureMmds(#[from] MmdsConfigError),
     /// Populating MMDS from file failed: {0}.
-    Mmds(data_store::MmdsDatastoreError),
+    PopulateMmds(#[from] data_store::MmdsDatastoreError),
     /// Loading snapshot failed.
     Restore,
     /// Resuming MicroVM after loading snapshot failed.
@@ -358,22 +402,20 @@ impl<'a> PrebootApiController<'a> {
         to_api: &std::sync::mpsc::Sender<ApiResponse>,
         api_event_fd: &vmm_sys_util::eventfd::EventFd,
         boot_timer_enabled: bool,
+        pci_enabled: bool,
         mmds_size_limit: usize,
         metadata_json: Option<&str>,
     ) -> Result<(VmResources, Arc<Mutex<Vmm>>), BuildMicrovmFromRequestsError> {
-        let mut vm_resources = VmResources::default();
-        // Silence false clippy warning. Clippy suggests using
-        // VmResources { boot_timer: boot_timer_enabled, ..Default::default() }; but this will
-        // generate build errors because VmResources contains private fields.
-        #[allow(clippy::field_reassign_with_default)]
-        {
-            vm_resources.mmds_size_limit = mmds_size_limit;
-            vm_resources.boot_timer = boot_timer_enabled;
-        }
+        let mut vm_resources = VmResources {
+            boot_timer: boot_timer_enabled,
+            mmds_size_limit,
+            pci_enabled,
+            ..Default::default()
+        };
 
         // Init the data store from file, if present.
         if let Some(data) = metadata_json {
-            vm_resources.locked_mmds_or_default().put_data(
+            vm_resources.locked_mmds_or_default()?.put_data(
                 serde_json::from_str(data).expect("MMDS error: metadata provided not valid json"),
             )?;
 
@@ -437,6 +479,10 @@ impl<'a> PrebootApiController<'a> {
             ConfigureMetrics(metrics_cfg) => vmm_config::metrics::init_metrics(metrics_cfg)
                 .map(|()| VmmData::Empty)
                 .map_err(VmmActionError::Metrics),
+            ConfigureSerial(serial_cfg) => {
+                self.vm_resources.serial_out_path = serial_cfg.serial_out_path;
+                Ok(VmmData::Empty)
+            }
             GetBalloonConfig => self.balloon_config(),
             GetFullVmConfig => {
                 warn!(
@@ -450,11 +496,9 @@ impl<'a> PrebootApiController<'a> {
                 self.vm_resources.machine_config.clone(),
             )),
             GetVmInstanceInfo => Ok(VmmData::InstanceInformation(self.instance_info.clone())),
-            GetMemoryMappings | GetMemory | GetMemoryDirty => {
-                Err(VmmActionError::OperationNotSupportedPreBoot)
-            }
             GetVmmVersion => Ok(VmmData::VmmVersion(self.instance_info.vmm_version.clone())),
             InsertBlockDevice(config) => self.insert_block_device(config),
+            InsertPmemDevice(config) => self.insert_pmem_device(config),
             InsertNetworkDevice(config) => self.insert_net_device(config),
             LoadSnapshot(config) => self
                 .load_snapshot(&config)
@@ -470,18 +514,28 @@ impl<'a> PrebootApiController<'a> {
             StartMicroVm => self.start_microvm(),
             UpdateMachineConfiguration(config) => self.update_machine_config(config),
             SetEntropyDevice(config) => self.set_entropy_device(config),
+            SetMemoryHotplugDevice(config) => self.set_memory_hotplug_device(config),
             // Operations not allowed pre-boot.
             CreateSnapshot(_)
             | RollbackSnapshot(_)
             | SaveDirtyBitmap(_)
+            | PeekDirtyBitmap(_)
             | FlushMetrics
             | Pause
             | Resume
             | GetBalloonStats
+            | GetMemoryHotplugStatus
             | UpdateBalloon(_)
             | UpdateBalloonStatistics(_)
             | UpdateBlockDevice(_)
-            | UpdateNetworkInterface(_) => Err(VmmActionError::OperationNotSupportedPreBoot),
+            | UpdateMemoryHotplugSize(_)
+            | UpdateNetworkInterface(_)
+            | StartFreePageHinting(_)
+            | GetFreePageHintingStatus
+            | StopFreePageHinting
+            | GetMemoryMappings
+            | GetMemory
+            | GetMemoryDirty => Err(VmmActionError::OperationNotSupportedPreBoot),
             #[cfg(target_arch = "x86_64")]
             SendCtrlAltDel => Err(VmmActionError::OperationNotSupportedPreBoot),
         }
@@ -512,6 +566,14 @@ impl<'a> PrebootApiController<'a> {
             .build_net_device(cfg)
             .map(|()| VmmData::Empty)
             .map_err(VmmActionError::NetworkConfig)
+    }
+
+    fn insert_pmem_device(&mut self, cfg: PmemConfig) -> Result<VmmData, VmmActionError> {
+        self.boot_path = true;
+        self.vm_resources
+            .build_pmem_device(cfg)
+            .map(|()| VmmData::Empty)
+            .map_err(VmmActionError::PmemDevice)
     }
 
     fn set_balloon_device(&mut self, cfg: BalloonDeviceConfig) -> Result<VmmData, VmmActionError> {
@@ -571,6 +633,15 @@ impl<'a> PrebootApiController<'a> {
         Ok(VmmData::Empty)
     }
 
+    fn set_memory_hotplug_device(
+        &mut self,
+        cfg: MemoryHotplugConfig,
+    ) -> Result<VmmData, VmmActionError> {
+        self.boot_path = true;
+        self.vm_resources.set_memory_hotplug_config(cfg)?;
+        Ok(VmmData::Empty)
+    }
+
     // On success, this command will end the pre-boot stage and this controller
     // will be replaced by a runtime controller.
     fn start_microvm(&mut self) -> Result<VmmData, VmmActionError> {
@@ -593,8 +664,6 @@ impl<'a> PrebootApiController<'a> {
         &mut self,
         load_params: &LoadSnapshotParams,
     ) -> Result<VmmData, LoadSnapshotError> {
-        log_dev_preview_warning("Virtual machine snapshots", Option::None);
-
         let load_start_us = get_time_us(ClockType::Monotonic);
 
         if self.boot_path {
@@ -628,15 +697,9 @@ impl<'a> PrebootApiController<'a> {
         // Set the VM
         self.built_vmm = Some(vmm);
 
-        log_dev_preview_warning(
-            "Virtual machine snapshots",
-            Some(format!(
-                "'load snapshot' VMM action took {} us.",
-                update_metric_with_elapsed_time(
-                    &METRICS.latencies_us.vmm_load_snapshot,
-                    load_start_us
-                )
-            )),
+        debug!(
+            "'load snapshot' VMM action took {} us.",
+            update_metric_with_elapsed_time(&METRICS.latencies_us.vmm_load_snapshot, load_start_us)
         );
 
         Ok(VmmData::Empty)
@@ -651,12 +714,19 @@ pub struct RuntimeApiController {
 }
 
 impl MmdsRequestHandler for RuntimeApiController {
-    fn mmds(&mut self) -> MutexGuard<'_, Mmds> {
-        self.vm_resources.locked_mmds_or_default()
+    fn mmds(&mut self) -> Result<MutexGuard<'_, Mmds>, VmmActionError> {
+        self.vm_resources
+            .locked_mmds_or_default()
+            .map_err(VmmActionError::MmdsConfig)
     }
 }
 
 impl RuntimeApiController {
+    /// Whether device events may run after processing a runtime API request.
+    pub fn is_vm_running(&self) -> bool {
+        self.vmm.lock().expect("Poisoned lock").instance_info.state == InstanceState::Running
+    }
+
     /// Handles the incoming runtime `VmmAction` request and provides a response for it.
     pub fn handle_request(&mut self, request: VmmAction) -> Result<VmmData, VmmActionError> {
         use self::VmmAction::*;
@@ -665,6 +735,7 @@ impl RuntimeApiController {
             CreateSnapshot(snapshot_create_cfg) => self.create_snapshot(&snapshot_create_cfg),
             RollbackSnapshot(rollback_cfg) => self.rollback_snapshot(&rollback_cfg),
             SaveDirtyBitmap(cfg) => self.save_dirty_bitmap(&cfg),
+            PeekDirtyBitmap(cfg) => self.peek_dirty_bitmap(&cfg),
             FlushMetrics => self.flush_metrics(),
             GetBalloonConfig => self
                 .vmm
@@ -672,44 +743,29 @@ impl RuntimeApiController {
                 .expect("Poisoned lock")
                 .balloon_config()
                 .map(|state| VmmData::BalloonConfig(BalloonDeviceConfig::from(state)))
-                .map_err(|err| VmmActionError::BalloonConfig(BalloonConfigError::from(err))),
+                .map_err(VmmActionError::InternalVmm),
             GetBalloonStats => self
                 .vmm
                 .lock()
                 .expect("Poisoned lock")
                 .latest_balloon_stats()
                 .map(VmmData::BalloonStats)
-                .map_err(|err| VmmActionError::BalloonConfig(BalloonConfigError::from(err))),
+                .map_err(VmmActionError::InternalVmm),
             GetFullVmConfig => Ok(VmmData::FullVmConfig((&self.vm_resources).into())),
+            GetMemoryHotplugStatus => self
+                .vmm
+                .lock()
+                .expect("Poisoned lock")
+                .memory_hotplug_status()
+                .map(VmmData::VirtioMemStatus)
+                .map_err(VmmActionError::InternalVmm),
             GetMMDS => self.get_mmds(),
             GetVmMachineConfig => Ok(VmmData::MachineConfiguration(
                 self.vm_resources.machine_config.clone(),
             )),
-            GetVmInstanceInfo => {
-                let locked_vmm = self.vmm.lock().expect("Poisoned lock");
-                let instance_info = locked_vmm.instance_info();
-                Ok(VmmData::InstanceInformation(instance_info))
-            }
-            GetMemoryMappings => {
-                let locked_vmm = self.vmm.lock().expect("Poisoned lock");
-                let mappings = locked_vmm
-                    .vm
-                    .guest_memory_mappings(&VmInfo::from(&self.vm_resources));
-
-                Ok(VmmData::MemoryMappings(MemoryMappingsResponse { mappings }))
-            }
-            GetMemory => {
-                let locked_vmm = self.vmm.lock().expect("Poisoned lock");
-                let (resident_bitmap, empty_bitmap) = locked_vmm
-                    .vm
-                    .get_memory_info(&VmInfo::from(&self.vm_resources))
-                    .map_err(|e| VmmActionError::InternalVmm(VmmError::Vm(e)))?;
-                Ok(VmmData::Memory(MemoryResponse {
-                    resident: resident_bitmap,
-                    empty: empty_bitmap,
-                }))
-            }
-            GetMemoryDirty => self.get_dirty_memory_info(),
+            GetVmInstanceInfo => Ok(VmmData::InstanceInformation(
+                self.vmm.lock().expect("Poisoned lock").instance_info(),
+            )),
             GetVmmVersion => Ok(VmmData::VmmVersion(
                 self.vmm.lock().expect("Poisoned lock").version(),
             )),
@@ -725,22 +781,54 @@ impl RuntimeApiController {
                 .expect("Poisoned lock")
                 .update_balloon_config(balloon_update.amount_mib)
                 .map(|_| VmmData::Empty)
-                .map_err(|err| VmmActionError::BalloonConfig(BalloonConfigError::from(err))),
+                .map_err(VmmActionError::BalloonUpdate),
             UpdateBalloonStatistics(balloon_stats_update) => self
                 .vmm
                 .lock()
                 .expect("Poisoned lock")
                 .update_balloon_stats_config(balloon_stats_update.stats_polling_interval_s)
                 .map(|_| VmmData::Empty)
-                .map_err(|err| VmmActionError::BalloonConfig(BalloonConfigError::from(err))),
+                .map_err(VmmActionError::BalloonUpdate),
+            StartFreePageHinting(cmd) => self
+                .vmm
+                .lock()
+                .expect("Poisoned lock")
+                .start_balloon_hinting(cmd)
+                .map(|_| VmmData::Empty)
+                .map_err(VmmActionError::BalloonUpdate),
+            GetFreePageHintingStatus => self
+                .vmm
+                .lock()
+                .expect("Poisoned lock")
+                .get_balloon_hinting_status()
+                .map(VmmData::HintingStatus)
+                .map_err(VmmActionError::BalloonUpdate),
+            StopFreePageHinting => self
+                .vmm
+                .lock()
+                .expect("Poisoned lock")
+                .stop_balloon_hinting()
+                .map(|_| VmmData::Empty)
+                .map_err(VmmActionError::BalloonUpdate),
             UpdateBlockDevice(new_cfg) => self.update_block_device(new_cfg),
             UpdateNetworkInterface(netif_update) => self.update_net_rate_limiters(netif_update),
-
+            UpdateMemoryHotplugSize(cfg) => self
+                .vmm
+                .lock()
+                .expect("Poisoned lock")
+                .update_memory_hotplug_size(cfg.requested_size_mib)
+                .map(|_| VmmData::Empty)
+                .map_err(VmmActionError::MemoryHotplugUpdate),
+            GetMemoryMappings => self.get_guest_memory_mappings(),
+            GetMemory => self.get_guest_memory_info(),
+            GetMemoryDirty => self.get_dirty_memory_info(),
             // Operations not allowed post-boot.
             ConfigureBootSource(_)
             | ConfigureLogger(_)
             | ConfigureMetrics(_)
+            | ConfigureSerial(_)
             | InsertBlockDevice(_)
+            | InsertPmemDevice(_)
             | InsertNetworkDevice(_)
             | LoadSnapshot(_)
             | PutCpuConfiguration(_)
@@ -748,6 +836,7 @@ impl RuntimeApiController {
             | SetVsockDevice(_)
             | SetMmdsConfiguration(_)
             | SetEntropyDevice(_)
+            | SetMemoryHotplugDevice(_)
             | StartMicroVm
             | UpdateMachineConfiguration(_) => Err(VmmActionError::OperationNotSupportedPostBoot),
         }
@@ -758,7 +847,7 @@ impl RuntimeApiController {
         Self { vmm, vm_resources }
     }
 
-    /// Rolls the paused microVM back to a snapshot in place.
+    /// Writes the live dirty bitmap to a file in the FCDB sidecar format.
     fn save_dirty_bitmap(
         &mut self,
         params: &SaveDirtyBitmapParams,
@@ -766,7 +855,20 @@ impl RuntimeApiController {
         let mut locked_vmm = self.vmm.lock().unwrap();
         let track_dirty_pages = self.vm_resources.machine_config.track_dirty_pages;
 
-        crate::rollback::save_dirty_bitmap(&mut locked_vmm, &params.path, track_dirty_pages)
+        crate::rollback::save_dirty_bitmap(&mut locked_vmm, &params.path, track_dirty_pages, false)
+            .map(|()| VmmData::Empty)
+            .map_err(VmmActionError::RollbackSnapshot)
+    }
+
+    /// Same as save_dirty_bitmap but valid while the microVM is running.
+    fn peek_dirty_bitmap(
+        &mut self,
+        params: &SaveDirtyBitmapParams,
+    ) -> Result<VmmData, VmmActionError> {
+        let mut locked_vmm = self.vmm.lock().unwrap();
+        let track_dirty_pages = self.vm_resources.machine_config.track_dirty_pages;
+
+        crate::rollback::save_dirty_bitmap(&mut locked_vmm, &params.path, track_dirty_pages, true)
             .map(|()| VmmData::Empty)
             .map_err(VmmActionError::RollbackSnapshot)
     }
@@ -782,14 +884,19 @@ impl RuntimeApiController {
         match crate::rollback::rollback_snapshot(&mut locked_vmm, params, track_dirty_pages) {
             Ok(response) => {
                 if params.resume_vm {
-                    locked_vmm.resume_vm().map_err(VmmActionError::InternalVmm)?;
+                    locked_vmm
+                        .resume_vm()
+                        .map_err(VmmActionError::InternalVmm)?;
                 }
 
                 let elapsed_time_us = update_metric_with_elapsed_time(
                     &METRICS.latencies_us.vmm_pause_vm,
                     rollback_start_us,
                 );
-                info!("'rollback snapshot' VMM action took {} us.", elapsed_time_us);
+                info!(
+                    "'rollback snapshot' VMM action took {} us.",
+                    elapsed_time_us
+                );
 
                 Ok(VmmData::Rollback(response))
             }
@@ -861,15 +968,8 @@ impl RuntimeApiController {
         &mut self,
         create_params: &CreateSnapshotParams,
     ) -> Result<VmmData, VmmActionError> {
-        log_dev_preview_warning("Virtual machine snapshots", None);
-
-        if create_params.snapshot_type == SnapshotType::Diff
-            && !self.vm_resources.machine_config.track_dirty_pages
-        {
-            return Err(VmmActionError::NotSupported(
-                "Diff snapshots are not allowed on uVMs with dirty page tracking disabled."
-                    .to_string(),
-            ));
+        if create_params.snapshot_type == SnapshotType::Diff {
+            log_dev_preview_warning("Virtual machine diff snapshots", None);
         }
 
         let mut locked_vmm = self.vmm.lock().unwrap();
@@ -910,27 +1010,6 @@ impl RuntimeApiController {
             }
         }
         Ok(VmmData::Empty)
-    }
-
-    /// Get dirty pages information for guest memory.
-    fn get_dirty_memory_info(&self) -> Result<VmmData, VmmActionError> {
-        let start_us = get_time_us(ClockType::Monotonic);
-        let vmm = self.vmm.lock().expect("Poisoned lock");
-
-        // Dirty memory can only be queried while the VM is paused
-        if vmm.instance_info.state != VmState::Paused {
-            return Err(VmmActionError::OperationNotSupportedWhileRunning);
-        }
-
-        let page_size = self.vm_resources.machine_config.huge_pages.page_size();
-        let bitmap = vmm
-            .get_dirty_memory(page_size)
-            .map_err(VmmActionError::InternalVmm)?;
-
-        let elapsed_time_us = get_time_us(ClockType::Monotonic) - start_us;
-        info!("'get dirty memory' VMM action took {elapsed_time_us} us.");
-
-        Ok(VmmData::MemoryDirty(MemoryDirty { bitmap }))
     }
 
     /// Updates block device properties:
@@ -983,6 +1062,49 @@ impl RuntimeApiController {
             .map(|()| VmmData::Empty)
             .map_err(NetworkInterfaceError::DeviceUpdate)
             .map_err(VmmActionError::NetworkConfig)
+    }
+
+    /// Get guest memory mappings
+    fn get_guest_memory_mappings(&self) -> Result<VmmData, VmmActionError> {
+        let start_us = get_time_us(ClockType::Monotonic);
+
+        let vmm = self.vmm.lock().expect("Poisoned lock");
+        let page_size = self.vm_resources.machine_config.huge_pages.page_size();
+        let mappings = vmm.guest_memory_mappings(page_size);
+
+        let elapsed_time_us = get_time_us(ClockType::Monotonic) - start_us;
+        info!("'get memory mappings' VMM action took {elapsed_time_us} us.");
+        Ok(VmmData::MemoryMappings(MemoryMapingsResponse { mappings }))
+    }
+
+    /// Get resident and empty pages information for guest memory
+    fn get_guest_memory_info(&self) -> Result<VmmData, VmmActionError> {
+        let start_us = get_time_us(ClockType::Monotonic);
+        let vmm = self.vmm.lock().expect("Poisoned lock");
+
+        // Check if VM is paused
+        if vmm.instance_info.state != VmState::Paused {
+            return Err(VmmActionError::OperationNotSupportedWhileRunning);
+        }
+
+        let page_size = self.vm_resources.machine_config.huge_pages.page_size();
+        let (resident, empty) = vmm.guest_memory_info(page_size)?;
+
+        let elapsed_time_us = get_time_us(ClockType::Monotonic) - start_us;
+        info!("'get memory info' VMM action took {elapsed_time_us} us.");
+
+        Ok(VmmData::Memory(MemoryResponse { resident, empty }))
+    }
+
+    fn get_dirty_memory_info(&self) -> Result<VmmData, VmmActionError> {
+        let vmm = self.vmm.lock().expect("Poisoned lock");
+        if vmm.instance_info.state != VmState::Paused {
+            return Err(VmmActionError::OperationNotSupportedWhileRunning);
+        }
+
+        let page_size = self.vm_resources.machine_config.huge_pages.page_size();
+        let bitmap = vmm.vm.get_dirty_memory(page_size).map_err(VmmError::from)?;
+        Ok(VmmData::MemoryDirty(MemoryDirty { bitmap }))
     }
 }
 
@@ -1263,9 +1385,15 @@ mod tests {
         check_unsupported(preboot_request(VmmAction::Pause));
         check_unsupported(preboot_request(VmmAction::Resume));
         check_unsupported(preboot_request(VmmAction::GetBalloonStats));
+        check_unsupported(preboot_request(VmmAction::GetMemoryDirty));
         check_unsupported(preboot_request(VmmAction::UpdateBalloon(
             BalloonUpdateConfig { amount_mib: 0 },
         )));
+        check_unsupported(preboot_request(VmmAction::StartFreePageHinting(
+            Default::default(),
+        )));
+        check_unsupported(preboot_request(VmmAction::GetFreePageHintingStatus));
+        check_unsupported(preboot_request(VmmAction::StopFreePageHinting));
         check_unsupported(preboot_request(VmmAction::UpdateBalloonStatistics(
             BalloonUpdateStatsConfig {
                 stats_polling_interval_s: 0,
@@ -1291,6 +1419,11 @@ mod tests {
         )));
         #[cfg(target_arch = "x86_64")]
         check_unsupported(preboot_request(VmmAction::SendCtrlAltDel));
+        check_unsupported(preboot_request(VmmAction::UpdateMemoryHotplugSize(
+            MemoryHotplugSizeUpdate {
+                requested_size_mib: 0,
+            },
+        )));
     }
 
     fn runtime_request(request: VmmAction) -> Result<VmmData, VmmActionError> {
@@ -1391,6 +1524,7 @@ mod tests {
                 ipv4_address: None,
                 version: MmdsVersion::default(),
                 network_interfaces: Vec::new(),
+                imds_compat: false,
             },
         )));
         check_unsupported(runtime_request(VmmAction::UpdateMachineConfiguration(
@@ -1402,14 +1536,27 @@ mod tests {
                 mem_backend: MemBackendConfig {
                     backend_type: MemBackendType::File,
                     backend_path: PathBuf::new(),
+                    use_memfd: false,
                 },
-                enable_diff_snapshots: false,
+                track_dirty_pages: false,
                 resume_vm: false,
                 network_overrides: vec![],
+                clock_realtime: false,
+                #[cfg(feature = "gdb")]
+                gdb_socket_path: None,
             },
         )));
         check_unsupported(runtime_request(VmmAction::SetEntropyDevice(
             EntropyDeviceConfig::default(),
+        )));
+        check_unsupported(runtime_request(VmmAction::InsertPmemDevice(PmemConfig {
+            id: String::new(),
+            path_on_host: String::new(),
+            root_device: false,
+            read_only: false,
+        })));
+        check_unsupported(runtime_request(VmmAction::SetMemoryHotplugDevice(
+            MemoryHotplugConfig::default(),
         )));
     }
 }

@@ -37,10 +37,7 @@ impl Persist<'_> for MmdsNetworkStack {
         }
     }
 
-    fn restore(
-        mmds: Self::ConstructorArgs,
-        state: &Self::State,
-    ) -> std::result::Result<Self, Self::Error> {
+    fn restore(mmds: Self::ConstructorArgs, state: &Self::State) -> Result<Self, Self::Error> {
         Ok(MmdsNetworkStack::new(
             MacAddr::from_bytes_unchecked(&state.mac_addr),
             Ipv4Addr::from(state.ipv4_addr),
@@ -62,11 +59,15 @@ mod tests {
 
         let mut mem = vec![0; 4096];
 
-        Snapshot::serialize(&mut mem.as_mut_slice(), &ns.save()).unwrap();
+        Snapshot::new(ns.save())
+            .save(&mut mem.as_mut_slice())
+            .unwrap();
 
         let restored_ns = MmdsNetworkStack::restore(
             Arc::new(Mutex::new(Mmds::default())),
-            &Snapshot::deserialize(&mut mem.as_slice()).unwrap(),
+            &Snapshot::load_without_crc_check(mem.as_slice())
+                .unwrap()
+                .data,
         )
         .unwrap();
 

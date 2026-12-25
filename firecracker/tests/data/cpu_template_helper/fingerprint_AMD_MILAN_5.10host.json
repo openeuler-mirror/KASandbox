@@ -1,9 +1,9 @@
 {
-  "firecracker_version": "1.12.0-dev",
-  "kernel_version": "5.10.234-225.910.amzn2.x86_64",
-  "microcode_version": "0xa0011db",
+  "firecracker_version": "1.14.0-dev",
+  "kernel_version": "5.10.244-240.965.amzn2.x86_64",
+  "microcode_version": "0xa0011de",
   "bios_version": "1.0",
-  "bios_revision": "0.90",
+  "bios_revision": "0.98",
   "guest_cpu_config": {
     "kvm_capabilities": [],
     "cpuid_modifiers": [
@@ -543,7 +543,7 @@
         "modifiers": [
           {
             "register": "eax",
-            "bitmap": "0b10000000000000000000000000011111"
+            "bitmap": "0b10000000000000000000000000100001"
           },
           {
             "register": "ebx",
@@ -574,7 +574,7 @@
           },
           {
             "register": "ecx",
-            "bitmap": "0b00000000110000000000001111110111"
+            "bitmap": "0b00000000110000000000001111110011"
           },
           {
             "register": "edx",
@@ -773,11 +773,11 @@
         "modifiers": [
           {
             "register": "eax",
-            "bitmap": "0b00000000000000000000000000000001"
+            "bitmap": "0b00000000000000000000000000000000"
           },
           {
             "register": "ebx",
-            "bitmap": "0b00000000000000000000000000001000"
+            "bitmap": "0b00000000000000000000000000000000"
           },
           {
             "register": "ecx",
@@ -785,7 +785,7 @@
           },
           {
             "register": "edx",
-            "bitmap": "0b00000000000000000000000000001001"
+            "bitmap": "0b00000000000000000000000000000000"
           }
         ]
       },
@@ -1361,6 +1361,52 @@
           {
             "register": "edx",
             "bitmap": "0b00000000000000000000000111111110"
+          }
+        ]
+      },
+      {
+        "leaf": "0x80000020",
+        "subleaf": "0x0",
+        "flags": 0,
+        "modifiers": [
+          {
+            "register": "eax",
+            "bitmap": "0b00000000000000000000000000000000"
+          },
+          {
+            "register": "ebx",
+            "bitmap": "0b00000000000000000000000000000000"
+          },
+          {
+            "register": "ecx",
+            "bitmap": "0b00000000000000000000000000000000"
+          },
+          {
+            "register": "edx",
+            "bitmap": "0b00000000000000000000000000000000"
+          }
+        ]
+      },
+      {
+        "leaf": "0x80000021",
+        "subleaf": "0x0",
+        "flags": 0,
+        "modifiers": [
+          {
+            "register": "eax",
+            "bitmap": "0b00000000000000000000000001100101"
+          },
+          {
+            "register": "ebx",
+            "bitmap": "0b00000000000000000000000000000000"
+          },
+          {
+            "register": "ecx",
+            "bitmap": "0b00000000000000000110000000000000"
+          },
+          {
+            "register": "edx",
+            "bitmap": "0b00000000000000000000000000000000"
           }
         ]
       }

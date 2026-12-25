@@ -2,27 +2,39 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::io;
+use std::ops::Deref;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU32;
 
 use aws_lc_rs::rand;
+use log::info;
 use vm_memory::GuestMemoryError;
 use vmm_sys_util::eventfd::EventFd;
 
 use super::metrics::METRICS;
 use super::{RNG_NUM_QUEUES, RNG_QUEUE};
 use crate::devices::DeviceError;
-use crate::devices::virtio::device::{DeviceState, IrqTrigger, IrqType, VirtioDevice};
+use crate::devices::virtio::ActivateError;
+use crate::devices::virtio::device::{ActiveState, DeviceState, VirtioDevice};
 use crate::devices::virtio::generated::virtio_config::VIRTIO_F_VERSION_1;
+use crate::devices::virtio::generated::virtio_ids::VIRTIO_ID_RNG;
 use crate::devices::virtio::iov_deque::IovDequeError;
 use crate::devices::virtio::iovec::IoVecBufferMut;
-use crate::devices::virtio::queue::{FIRECRACKER_MAX_QUEUE_SIZE, Queue};
-use crate::devices::virtio::{ActivateError, TYPE_RNG};
+use crate::devices::virtio::queue::{FIRECRACKER_MAX_QUEUE_SIZE, InvalidAvailIdx, Queue};
+use crate::devices::virtio::transport::{VirtioInterrupt, VirtioInterruptType};
+use crate::impl_device_type;
 use crate::logger::{IncMetric, debug, error};
 use crate::rate_limiter::{RateLimiter, TokenType};
 use crate::vstate::memory::GuestMemoryMmap;
 
 pub const ENTROPY_DEV_ID: &str = "rng";
+
+/// Maximum number of bytes `handle_one()` will serve per request.
+///
+/// Overlapping descriptors within a single chain can cause `buffer.len()` to
+/// exceed the amount of distinct guest memory actually backing the request.
+/// Capping the per-request allocation to 64 KiB keeps host memory usage
+/// bounded regardless of how the descriptor chain is constructed.
+const MAX_ENTROPY_BYTES: u32 = 64 * 1024;
 
 #[derive(Debug, thiserror::Error, displaydoc::Display)]
 pub enum EntropyError {
@@ -47,7 +59,6 @@ pub struct Entropy {
     device_state: DeviceState,
     pub(crate) queues: Vec<Queue>,
     queue_events: Vec<EventFd>,
-    irq_trigger: IrqTrigger,
 
     // Device specific fields
     rate_limiter: RateLimiter,
@@ -69,7 +80,6 @@ impl Entropy {
         let queue_events = (0..RNG_NUM_QUEUES)
             .map(|_| EventFd::new(libc::EFD_NONBLOCK))
             .collect::<Result<Vec<EventFd>, io::Error>>()?;
-        let irq_trigger = IrqTrigger::new()?;
 
         Ok(Self {
             avail_features: 1 << VIRTIO_F_VERSION_1,
@@ -78,7 +88,6 @@ impl Entropy {
             device_state: DeviceState::Inactive,
             queues,
             queue_events,
-            irq_trigger,
             rate_limiter,
             buffer: IoVecBufferMut::new()?,
         })
@@ -89,8 +98,8 @@ impl Entropy {
     }
 
     fn signal_used_queue(&self) -> Result<(), DeviceError> {
-        self.irq_trigger
-            .trigger_irq(IrqType::Vring)
+        self.interrupt_trigger()
+            .trigger(VirtioInterruptType::Queue(RNG_QUEUE.try_into().unwrap()))
             .map_err(DeviceError::FailedSignalingIrq)
     }
 
@@ -118,21 +127,26 @@ impl Entropy {
             return Ok(0);
         }
 
-        let mut rand_bytes = vec![0; self.buffer.len() as usize];
+        // Cap the number of bytes we actually generate so that the host-side
+        // allocation stays bounded even when buffer.len() is inflated by
+        // overlapping descriptors in the chain.
+        let len = std::cmp::min(self.buffer.len(), MAX_ENTROPY_BYTES);
+
+        let mut rand_bytes = vec![0; len as usize];
         rand::fill(&mut rand_bytes).inspect_err(|_| {
             METRICS.host_rng_fails.inc();
         })?;
 
-        // It is ok to unwrap here. We are writing `iovec.len()` bytes at offset 0.
+        // It is ok to unwrap here. We are writing `len` bytes at offset 0.
         self.buffer.write_all_volatile_at(&rand_bytes, 0).unwrap();
-        Ok(self.buffer.len())
+        Ok(len)
     }
 
-    fn process_entropy_queue(&mut self) {
+    fn process_entropy_queue(&mut self) -> Result<(), InvalidAvailIdx> {
         let mut used_any = false;
-        while let Some(desc) = self.queues[RNG_QUEUE].pop() {
+        while let Some(desc) = self.queues[RNG_QUEUE].pop()? {
             // This is safe since we checked in the event handler that the device is activated.
-            let mem = self.device_state.mem().unwrap();
+            let mem = &self.device_state.active_state().unwrap().mem;
             let index = desc.index;
             METRICS.entropy_event_count.inc();
 
@@ -193,6 +207,8 @@ impl Entropy {
                 METRICS.entropy_event_fails.inc()
             });
         }
+
+        Ok(())
     }
 
     pub(crate) fn process_entropy_queue_event(&mut self) {
@@ -201,7 +217,7 @@ impl Entropy {
             METRICS.entropy_event_fails.inc();
         } else if !self.rate_limiter.is_blocked() {
             // We are not throttled, handle the entropy queue
-            self.process_entropy_queue();
+            self.process_entropy_queue().unwrap()
         } else {
             METRICS.rate_limiter_event_count.inc();
         }
@@ -212,7 +228,7 @@ impl Entropy {
         match self.rate_limiter.event_handler() {
             Ok(_) => {
                 // There might be enough budget now to process entropy requests.
-                self.process_entropy_queue();
+                self.process_entropy_queue().unwrap()
             }
             Err(err) => {
                 error!("entropy: Failed to handle rate-limiter event: {err:?}");
@@ -221,8 +237,8 @@ impl Entropy {
         }
     }
 
-    pub fn process_virtio_queues(&mut self) {
-        self.process_entropy_queue();
+    pub fn process_virtio_queues(&mut self) -> Result<(), InvalidAvailIdx> {
+        self.process_entropy_queue()
     }
 
     pub fn rate_limiter(&self) -> &RateLimiter {
@@ -237,12 +253,12 @@ impl Entropy {
         self.acked_features = features;
     }
 
-    pub(crate) fn set_irq_status(&mut self, status: u32) {
-        self.irq_trigger.irq_status = Arc::new(AtomicU32::new(status));
-    }
-
-    pub(crate) fn set_activated(&mut self, mem: GuestMemoryMmap) {
-        self.device_state = DeviceState::Activated(mem);
+    pub(crate) fn set_activated(
+        &mut self,
+        mem: GuestMemoryMmap,
+        interrupt: Arc<dyn VirtioInterrupt>,
+    ) {
+        self.device_state = DeviceState::Activated(ActiveState { mem, interrupt });
     }
 
     pub(crate) fn activate_event(&self) -> &EventFd {
@@ -251,9 +267,7 @@ impl Entropy {
 }
 
 impl VirtioDevice for Entropy {
-    fn device_type(&self) -> u32 {
-        TYPE_RNG
-    }
+    impl_device_type!(VIRTIO_ID_RNG);
 
     fn queues(&self) -> &[Queue] {
         &self.queues
@@ -267,8 +281,12 @@ impl VirtioDevice for Entropy {
         &self.queue_events
     }
 
-    fn interrupt_trigger(&self) -> &IrqTrigger {
-        &self.irq_trigger
+    fn interrupt_trigger(&self) -> &dyn VirtioInterrupt {
+        self.device_state
+            .active_state()
+            .expect("Device is not initialized")
+            .interrupt
+            .deref()
     }
 
     fn avail_features(&self) -> u64 {
@@ -291,7 +309,11 @@ impl VirtioDevice for Entropy {
         self.device_state.is_activated()
     }
 
-    fn activate(&mut self, mem: GuestMemoryMmap) -> Result<(), ActivateError> {
+    fn activate(
+        &mut self,
+        mem: GuestMemoryMmap,
+        interrupt: Arc<dyn VirtioInterrupt>,
+    ) -> Result<(), ActivateError> {
         for q in self.queues.iter_mut() {
             q.initialize(&mem)
                 .map_err(ActivateError::QueueMemoryError)?;
@@ -301,8 +323,15 @@ impl VirtioDevice for Entropy {
             METRICS.activate_fails.inc();
             ActivateError::EventFd
         })?;
-        self.device_state = DeviceState::Activated(mem);
+        self.device_state = DeviceState::Activated(ActiveState { mem, interrupt });
         Ok(())
+    }
+
+    fn kick(&mut self) {
+        if self.is_activated() {
+            info!("kick entropy {}.", self.id());
+            self.process_virtio_queues();
+        }
     }
 }
 
@@ -323,7 +352,7 @@ mod tests {
             self.queues = queues;
         }
 
-        fn num_queues() -> usize {
+        fn num_queues(&self) -> usize {
             RNG_NUM_QUEUES
         }
     }
@@ -350,7 +379,7 @@ mod tests {
     #[test]
     fn test_device_type() {
         let entropy_dev = default_entropy();
-        assert_eq!(entropy_dev.device_type(), TYPE_RNG);
+        assert_eq!(entropy_dev.device_type(), VIRTIO_ID_RNG);
     }
 
     #[test]
@@ -395,31 +424,6 @@ mod tests {
     }
 
     #[test]
-    fn test_virtio_device_features() {
-        let mut entropy_dev = default_entropy();
-
-        let features = 1 << VIRTIO_F_VERSION_1;
-
-        assert_eq!(
-            entropy_dev.avail_features_by_page(0),
-            (features & 0xFFFFFFFF) as u32,
-        );
-        assert_eq!(
-            entropy_dev.avail_features_by_page(1),
-            (features >> 32) as u32
-        );
-        for i in 2..10 {
-            assert_eq!(entropy_dev.avail_features_by_page(i), 0u32);
-        }
-
-        for i in 0..10 {
-            entropy_dev.ack_features_by_page(i, u32::MAX);
-        }
-
-        assert_eq!(entropy_dev.acked_features, features);
-    }
-
-    #[test]
     fn test_handle_one() {
         let mem = create_virtio_mem();
         let mut th = VirtioTestHelper::<Entropy>::new(&mem, default_entropy());
@@ -439,7 +443,7 @@ mod tests {
         let mut entropy_dev = th.device();
 
         // This should succeed, we just added two descriptors
-        let desc = entropy_dev.queues_mut()[RNG_QUEUE].pop().unwrap();
+        let desc = entropy_dev.queues_mut()[RNG_QUEUE].pop().unwrap().unwrap();
         assert!(matches!(
             // SAFETY: This descriptor chain is only loaded into one buffer
             unsafe { IoVecBufferMut::<256>::from_descriptor_chain(&mem, desc) },
@@ -447,7 +451,7 @@ mod tests {
         ));
 
         // This should succeed, we should have one more descriptor
-        let desc = entropy_dev.queues_mut()[RNG_QUEUE].pop().unwrap();
+        let desc = entropy_dev.queues_mut()[RNG_QUEUE].pop().unwrap().unwrap();
         // SAFETY: This descriptor chain is only loaded into one buffer
         entropy_dev.buffer = unsafe { IoVecBufferMut::from_descriptor_chain(&mem, desc).unwrap() };
         entropy_dev.handle_one().unwrap();
@@ -619,5 +623,126 @@ mod tests {
         );
         // The rate limiter event should have processed the pending buffer as well
         assert_eq!(METRICS.entropy_bytes.count(), entropy_bytes + 128);
+    }
+
+    /// Verify that handle_one() caps the host allocation to MAX_ENTROPY_BYTES
+    /// when overlapping descriptors inflate buffer.len() beyond the limit.
+    #[test]
+    fn test_handle_one_caps_overlapping_descriptors() {
+        use crate::devices::virtio::queue::VIRTQ_DESC_F_NEXT;
+        use crate::devices::virtio::test_utils::VirtQueue;
+        use crate::test_utils::single_region_mem;
+        use crate::vstate::memory::GuestAddress;
+
+        // 32 descriptors × 4 KiB = 128 KiB claimed, which exceeds MAX_ENTROPY_BYTES (64 KiB).
+        const N_DESC: u16 = 32;
+        const CHUNK: u32 = 4096;
+
+        let mem = single_region_mem(0x20000);
+        let vq = VirtQueue::new(GuestAddress(0), &mem, 256);
+        let mut queue = vq.create_queue();
+
+        let target: u64 = 0x10000;
+        for i in 0..N_DESC {
+            let flags = VIRTQ_DESC_F_WRITE | if i < N_DESC - 1 { VIRTQ_DESC_F_NEXT } else { 0 };
+            vq.dtable[i as usize].set(target, CHUNK, flags, i + 1);
+        }
+        vq.avail.ring[0].set(0);
+        vq.avail.idx.set(1);
+
+        let head = queue.pop().unwrap().unwrap();
+        // SAFETY: `mem` is a valid guest memory region and `head` is a descriptor chain
+        // obtained from the virtqueue backed by that memory.
+        let buf = unsafe { IoVecBufferMut::<256>::from_descriptor_chain(&mem, head).unwrap() };
+        // buffer.len() is inflated well past the cap.
+        assert_eq!(buf.len(), u32::from(N_DESC) * CHUNK); // 128 KiB
+
+        let mut dev = default_entropy();
+        dev.buffer = buf;
+        let bytes = dev.handle_one().unwrap();
+
+        assert_eq!(
+            bytes,
+            MAX_ENTROPY_BYTES,
+            "handle_one() must cap at MAX_ENTROPY_BYTES ({MAX_ENTROPY_BYTES}), got {bytes} for \
+             inflated buffer.len() = {}",
+            u32::from(N_DESC) * CHUNK
+        );
+    }
+
+    /// Verify that handle_one() caps a large inflated buffer (~4 GiB from
+    /// 255 overlapping descriptors) to MAX_ENTROPY_BYTES.
+    #[test]
+    fn test_handle_one_caps_large_inflated_buffer() {
+        use crate::devices::virtio::queue::VIRTQ_DESC_F_NEXT;
+        use crate::devices::virtio::test_utils::VirtQueue;
+        use crate::test_utils::single_region_mem;
+        use crate::vstate::memory::GuestAddress;
+
+        const N_DESC: u16 = 255;
+        const CHUNK: u32 = 16 * 1024 * 1024; // 16 MiB
+        const TOTAL: u64 = (N_DESC as u64) * (CHUNK as u64); // ~4 GiB
+
+        let mem = single_region_mem((CHUNK as usize) + 0x100000);
+        let vq = VirtQueue::new(GuestAddress(0), &mem, 256);
+        let mut queue = vq.create_queue();
+
+        let target: u64 = 0x80000;
+        for i in 0..N_DESC {
+            let flags = VIRTQ_DESC_F_WRITE | if i < N_DESC - 1 { VIRTQ_DESC_F_NEXT } else { 0 };
+            vq.dtable[i as usize].set(target, CHUNK, flags, i + 1);
+        }
+        vq.avail.ring[0].set(0);
+        vq.avail.idx.set(1);
+
+        let head = queue.pop().unwrap().unwrap();
+        // SAFETY: `mem` is a valid guest memory region and `head` is a descriptor chain
+        // obtained from the virtqueue backed by that memory.
+        let buf = unsafe { IoVecBufferMut::<256>::from_descriptor_chain(&mem, head).unwrap() };
+        assert_eq!(buf.len() as u64, TOTAL);
+
+        let mut dev = default_entropy();
+        dev.buffer = buf;
+        let bytes = dev.handle_one().unwrap();
+
+        assert_eq!(
+            bytes, MAX_ENTROPY_BYTES,
+            "handle_one() must cap at MAX_ENTROPY_BYTES, not allocate {} bytes",
+            TOTAL
+        );
+    }
+
+    /// Verify that a request within MAX_ENTROPY_BYTES is served in full
+    /// (the cap does not truncate legitimate small requests).
+    #[test]
+    fn test_handle_one_serves_small_request_in_full() {
+        use crate::devices::virtio::test_utils::VirtQueue;
+        use crate::test_utils::single_region_mem;
+        use crate::vstate::memory::GuestAddress;
+
+        const SIZE: u32 = 256;
+
+        let mem = single_region_mem(0x20000);
+        let vq = VirtQueue::new(GuestAddress(0), &mem, 256);
+        let mut queue = vq.create_queue();
+
+        vq.dtable[0].set(0x10000, SIZE, VIRTQ_DESC_F_WRITE, 0);
+        vq.avail.ring[0].set(0);
+        vq.avail.idx.set(1);
+
+        let head = queue.pop().unwrap().unwrap();
+        // SAFETY: `mem` is a valid guest memory region and `head` is a descriptor chain
+        // obtained from the virtqueue backed by that memory.
+        let buf = unsafe { IoVecBufferMut::<256>::from_descriptor_chain(&mem, head).unwrap() };
+        assert_eq!(buf.len(), SIZE);
+
+        let mut dev = default_entropy();
+        dev.buffer = buf;
+        let bytes = dev.handle_one().unwrap();
+
+        assert_eq!(
+            bytes, SIZE,
+            "small request ({SIZE} bytes) should be served in full, got {bytes}"
+        );
     }
 }

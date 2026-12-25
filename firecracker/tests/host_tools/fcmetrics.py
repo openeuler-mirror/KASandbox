@@ -3,12 +3,13 @@
 
 
 """Provides:
-    - Mechanism to collect and export Firecracker metrics every 60seconds to CloudWatch
-    - Utility functions to validate Firecracker metrics format and to validate Firecracker device metrics.
+- Mechanism to collect and export Firecracker metrics every 60seconds to CloudWatch
+- Utility functions to validate Firecracker metrics format and to validate Firecracker device metrics.
 """
 
 import datetime
 import json
+import logging
 import math
 import platform
 import time
@@ -17,7 +18,9 @@ from threading import Thread
 import jsonschema
 import pytest
 
+from framework import utils
 from framework.properties import global_props
+from framework.utils_repo import git_repo_files
 from host_tools.metrics import get_metrics_logger
 
 
@@ -92,6 +95,8 @@ def validate_fc_metrics(metrics):
         "rate_limiter_throttled_events",
         "io_engine_throttled_events",
         "remaining_reqs_count",
+        "discard_count",
+        "write_zeroes_count",
         {"read_agg": latency_agg_metrics_fields},
         {"write_agg": latency_agg_metrics_fields},
     ]
@@ -104,7 +109,6 @@ def validate_fc_metrics(metrics):
         "event_fails",
         "rx_queue_event_count",
         "rx_event_rate_limiter_count",
-        "rx_partial_writes",
         "rx_rate_limiter_throttled",
         "rx_tap_event_count",
         "rx_bytes_count",
@@ -118,7 +122,6 @@ def validate_fc_metrics(metrics):
         "tx_fails",
         "tx_count",
         "tx_packets_count",
-        "tx_partial_reads",
         "tx_queue_event_count",
         "tx_rate_limiter_event_count",
         "tx_rate_limiter_throttled",
@@ -131,8 +134,6 @@ def validate_fc_metrics(metrics):
         "api_server": [
             "process_startup_time_us",
             "process_startup_time_cpu_us",
-            "sync_response_fails",
-            "sync_vmm_send_timeout_count",
         ],
         "balloon": [
             "activate_fails",
@@ -141,17 +142,23 @@ def validate_fc_metrics(metrics):
             "stats_update_fails",
             "deflate_count",
             "event_fails",
+            "free_page_report_count",
+            "free_page_report_freed",
+            "free_page_report_fails",
+            "free_page_hint_count",
+            "free_page_hint_freed",
+            "free_page_hint_fails",
         ],
         "block": block_metrics,
         "deprecated_api": [
             "deprecated_http_api_calls",
-            "deprecated_cmd_line_api_calls",
         ],
         "get_api_requests": [
             "instance_info_count",
             "machine_cfg_count",
             "mmds_count",
             "vmm_version_count",
+            "hotplug_memory_count",
         ],
         "i8042": [
             "error_count",
@@ -177,13 +184,14 @@ def validate_fc_metrics(metrics):
             "missed_metrics_count",
             "metrics_fails",
             "missed_log_count",
-            "log_fails",
         ],
         "mmds": [
             "rx_accepted",
             "rx_accepted_err",
             "rx_accepted_unusual",
             "rx_bad_eth",
+            "rx_invalid_token",
+            "rx_no_token",
             "rx_count",
             "tx_bytes",
             "tx_count",
@@ -202,6 +210,8 @@ def validate_fc_metrics(metrics):
             "machine_cfg_fails",
             "mmds_count",
             "mmds_fails",
+            "hotplug_memory_count",
+            "hotplug_memory_fails",
         ],
         "put_api_requests": [
             "actions_count",
@@ -224,6 +234,12 @@ def validate_fc_metrics(metrics):
             "mmds_fails",
             "vsock_count",
             "vsock_fails",
+            "pmem_count",
+            "pmem_fails",
+            "serial_count",
+            "serial_fails",
+            "hotplug_memory_count",
+            "hotplug_memory_fails",
         ],
         "seccomp": [
             "num_faults",
@@ -241,7 +257,6 @@ def validate_fc_metrics(metrics):
             {"exit_mmio_write_agg": latency_agg_metrics_fields},
         ],
         "vmm": [
-            "device_events",
             "panic_count",
         ],
         "uart": [
@@ -291,6 +306,33 @@ def validate_fc_metrics(metrics):
             "host_rng_fails",
             "entropy_rate_limiter_throttled",
             "rate_limiter_event_count",
+        ],
+        "interrupts": ["triggers", "config_updates"],
+        "pmem": [
+            "activate_fails",
+            "cfg_fails",
+            "event_fails",
+            "queue_event_count",
+        ],
+        "memory_hotplug": [
+            "activate_fails",
+            "queue_event_fails",
+            "queue_event_count",
+            "plug_count",
+            "plug_bytes",
+            "plug_fails",
+            {"plug_agg": latency_agg_metrics_fields},
+            "unplug_count",
+            "unplug_bytes",
+            "unplug_fails",
+            "unplug_discard_fails",
+            {"unplug_agg": latency_agg_metrics_fields},
+            "state_count",
+            "state_fails",
+            {"state_agg": latency_agg_metrics_fields},
+            "unplug_all_count",
+            "unplug_all_fails",
+            {"unplug_all_agg": latency_agg_metrics_fields},
         ],
     }
 
@@ -478,7 +520,10 @@ def flush_fc_metrics_to_cw(fc_metrics, metrics):
     failure_metrics = {
         key: value
         for key, value in flattened_metrics.items()
-        if "err" in key or "fail" in key or "panic" in key or "num_faults" in key
+        if "err" in key.split(".")[-1]
+        or "fail" in key.split(".")[-1]
+        or "panic" in key.split(".")[-1]
+        or "num_faults" in key.split(".")[-1]
         if value
         if key not in ignored_failure_metrics
     }
@@ -544,8 +589,14 @@ class FCMetricsMonitor(Thread):
             # this should also avoid any race condition leading to
             # uploading the same metrics twice
             self.join()
-            self.vm.api.actions.put(action_type="FlushMetrics")
-            self._flush_metrics()
+            try:
+                self.vm.api.actions.put(action_type="FlushMetrics")
+            except:  # pylint: disable=bare-except
+                # if this doesn't work, ignore the failure. This function is called during teardown,
+                # and if it fails there, then the resulting exception hides the actual test failure.
+                logging.error("Failed to flush Firecracker metrics!")
+            finally:
+                self._flush_metrics()
 
     def run(self):
         self.running = True
@@ -559,3 +610,61 @@ class FCMetricsMonitor(Thread):
                 time.sleep(1)
                 if self.running is False:
                     break
+
+
+def find_metrics_files():
+    """Gets a list of all Firecracker sources files ending with 'metrics.rs'"""
+    return list(git_repo_files(root="..", glob="*metrics.rs"))
+
+
+def extract_fields(file_path):
+    """Gets a list of all metrics defined in the given file, in the form tuples (name, type)"""
+    fields = utils.run_cmd(
+        rf'grep -Po "(?<=pub )(\w+): (Shared(?:Inc|Store)Metric|LatencyAggregateMetrics)" {file_path}'
+    ).stdout.strip()
+
+    return [field.split(": ", maxsplit=1) for field in fields.splitlines()]
+
+
+def is_file_production(filepath):
+    """Returns True iff accesses to metric fields in the given file should cause the metric be considered 'used in production code'. Excludes, for example, files in which the metrics are defined, where accesses happen as part of copy constructors, etc."""
+    path = filepath.lower()
+    return (
+        "/test/" in path
+        or "/tests/" in path
+        or path.endswith("_test.rs")
+        or "test_" in path
+        or "tests.rs" in path
+        or ("metrics.rs" in path and "vmm" in path)
+    )
+
+
+KNOWN_FALSE_POSITIVES = [
+    "min_us",
+    "max_us",
+    "sum_us",
+    "process_startup_time_us",
+    "process_startup_time_cpu_us",
+]
+
+
+def is_metric_used(field, field_type):
+    """Returns True iff the given metric has a production use in the firecracker codebase"""
+    if field in KNOWN_FALSE_POSITIVES:
+        return True
+
+    if field_type in ("SharedIncMetric", "SharedStoreMetric"):
+        pattern = rf"{field}\s*\.\s*store|{field}\s*\.\s*inc|{field}\s*\.\s*add|{field}\s*\.\s*fetch|METRICS.*{field}"
+    elif field_type == "LatencyAggregateMetrics":
+        pattern = rf"{field}\s*\.\s*record_latency_metrics"
+    else:
+        raise RuntimeError(f"Unknown metric type: {field_type}")
+
+    result = utils.run_cmd(f'grep -RPzo "{pattern}" ../src')
+
+    for line in result.stdout.strip().split("\0"):
+        if not line:
+            continue
+        if not is_file_production(line.split(":", maxsplit=1)[0]):
+            return True
+    return False

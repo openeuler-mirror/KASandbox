@@ -23,11 +23,10 @@ class BkStep(str, Enum):
 cpu_template_test = {
     "rdmsr": {
         BkStep.COMMAND: [
-            "tools/devtool -y test --no-build -- -m nonci -n4 --dist worksteal integration_tests/functional/test_cpu_features_x86_64.py -k 'test_cpu_rdmsr' "
+            "tools/devtool -y test --no-build -- -m no_block_pr -n4 --dist worksteal integration_tests/functional/test_cpu_features_x86_64.py -k 'test_cpu_rdmsr' "
         ],
         BkStep.LABEL: "📖 rdmsr",
         "instances": [
-            "c5n.metal",
             "m5n.metal",
             "m6i.metal",
             "m7i.metal-24xl",
@@ -63,12 +62,10 @@ cpu_template_test = {
             BkStep.TIMEOUT: 30,
         },
         "cross_instances": {
-            "m5n.metal": ["c5n.metal", "m6i.metal"],
-            "c5n.metal": ["m5n.metal", "m6i.metal"],
-            "m6i.metal": ["m5n.metal", "c5n.metal"],
+            "m5n.metal": ["m6i.metal"],
+            "m6i.metal": ["m5n.metal"],
         },
         "instances": [
-            "c5n.metal",
             "m5n.metal",
             "m6i.metal",
             "m7i.metal-24xl",
@@ -88,16 +85,18 @@ def group_snapshot_restore(test_step):
     groups = []
 
     groups.append(
-        group(
-            label=test_step["snapshot"][BkStep.LABEL],
-            command=test_step["snapshot"][BkStep.COMMAND],
-            instances=test_step["instances"],
-            platforms=DEFAULT_PLATFORMS,
-            timeout=test_step["snapshot"][BkStep.TIMEOUT],
-            artifacts=test_step["snapshot"][BkStep.ARTIFACTS],
-        )
+        {
+            "key": "snapshot",
+            **group(
+                label=test_step["snapshot"][BkStep.LABEL],
+                command=test_step["snapshot"][BkStep.COMMAND],
+                instances=test_step["instances"],
+                platforms=DEFAULT_PLATFORMS,
+                timeout=test_step["snapshot"][BkStep.TIMEOUT],
+                artifacts=test_step["snapshot"][BkStep.ARTIFACTS],
+            ),
+        }
     )
-    groups.append("wait")
     snapshot_restore_combinations = []
     for dp in DEFAULT_PLATFORMS:
         for src_instance in test_step["instances"]:
@@ -137,7 +136,9 @@ def group_snapshot_restore(test_step):
             }
         )
 
-    groups.append({"group": "📸 restores snapshots", "steps": steps})
+    groups.append(
+        {"group": "📸 restores snapshots", "steps": steps, "depends_on": "snapshot"}
+    )
     return groups
 
 

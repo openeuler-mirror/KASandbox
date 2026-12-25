@@ -6,8 +6,6 @@ import platform
 import time
 from pathlib import Path
 
-import requests
-
 from framework import utils
 
 
@@ -76,9 +74,10 @@ def test_failing_filter(uvm_plain, seccompiler):
     test_microvm.basic_config(vcpu_count=1)
 
     # Try to start the VM with error checking off, because it will fail.
+    # pylint: disable=bare-except
     try:
         test_microvm.start()
-    except requests.exceptions.ConnectionError:
+    except:
         pass
 
     # Give time for the process to get killed
@@ -123,7 +122,7 @@ def test_invalid_bpf(uvm_plain):
     test_microvm.create_jailed_resource(bpf_path)
     test_microvm.jailer.extra_args.update({"seccomp-filter": bpf_path.name})
 
-    test_microvm.spawn()
+    test_microvm.spawn(serial_out_path=None)
     # give time for the process to get killed
     time.sleep(1)
     assert "Seccomp error: Filter deserialization failed" in test_microvm.log_data

@@ -104,8 +104,10 @@ def _get_optional_fields_from_file(vm_config_file):
         version = mmds_config.get("version", "V1")
         # Set to default if IPv4 is not specified .
         ipv4_address = mmds_config.get("ipv4_address", "169.254.169.254")
+        # Default to False if imds_compat is not specified.
+        imds_compat = mmds_config.get("imds_compat", False)
 
-        return version, ipv4_address
+        return version, ipv4_address, imds_compat
 
 
 @pytest.mark.parametrize("vm_config_file", ["framework/vm_config.json"])
@@ -115,7 +117,7 @@ def test_config_start_with_api(uvm_plain, vm_config_file):
     """
     test_microvm = uvm_plain
     vm_config = _configure_vm_from_json(test_microvm, vm_config_file)
-    test_microvm.spawn()
+    test_microvm.spawn(serial_out_path=None)
 
     assert test_microvm.state == "Running"
 
@@ -132,7 +134,7 @@ def test_config_start_no_api(uvm_plain, vm_config_file):
     test_microvm = uvm_plain
     _configure_vm_from_json(test_microvm, vm_config_file)
     test_microvm.jailer.extra_args.update({"no-api": None})
-    test_microvm.spawn()
+    test_microvm.spawn(serial_out_path=None)
 
     # Get names of threads in Firecracker.
     cmd = f"ps -T --no-headers -p {test_microvm.firecracker_pid} | awk '{{print $5}}'"
@@ -163,7 +165,7 @@ def test_config_start_no_api_exit(uvm_plain, vm_config_file):
     _configure_network_interface(test_microvm)
     test_microvm.jailer.extra_args.update({"no-api": None})
 
-    test_microvm.spawn()  # Start Firecracker and MicroVM
+    test_microvm.spawn(serial_out_path=None)  # Start Firecracker and MicroVM
     test_microvm.ssh.run("reboot")  # Exit
 
     test_microvm.mark_killed()  # waits for process to terminate
@@ -187,7 +189,7 @@ def test_config_bad_machine_config(uvm_plain, vm_config_file):
     test_microvm = uvm_plain
     _configure_vm_from_json(test_microvm, vm_config_file)
     test_microvm.jailer.extra_args.update({"no-api": None})
-    test_microvm.spawn()
+    test_microvm.spawn(serial_out_path=None)
     test_microvm.check_log_message("Configuration for VMM from one single json failed")
 
     test_microvm.mark_killed()
@@ -213,7 +215,7 @@ def test_config_machine_config_params(uvm_plain, test_config):
     _configure_vm_from_json(test_microvm, vm_config_file)
     test_microvm.jailer.extra_args.update({"no-api": None})
 
-    test_microvm.spawn()
+    test_microvm.spawn(serial_out_path=None)
 
     should_fail = False
     if cpu_template_used and "C3" not in SUPPORTED_CPU_TEMPLATES:
@@ -245,7 +247,7 @@ def test_config_start_with_limit(uvm_plain, vm_config_file):
 
     _configure_vm_from_json(test_microvm, vm_config_file)
     test_microvm.jailer.extra_args.update({"http-api-max-payload-size": "250"})
-    test_microvm.spawn()
+    test_microvm.spawn(serial_out_path=None)
 
     assert test_microvm.state == "Running"
 
@@ -275,7 +277,7 @@ def test_config_with_default_limit(uvm_plain, vm_config_file):
     test_microvm = uvm_plain
 
     _configure_vm_from_json(test_microvm, vm_config_file)
-    test_microvm.spawn()
+    test_microvm.spawn(serial_out_path=None)
 
     assert test_microvm.state == "Running"
 
@@ -309,7 +311,7 @@ def test_start_with_metadata(uvm_plain):
     metadata_file = DIR / "metadata.json"
     _add_metadata_file(test_microvm, metadata_file)
 
-    test_microvm.spawn()
+    test_microvm.spawn(serial_out_path=None)
 
     test_microvm.check_log_message("Successfully added metadata to mmds from file")
 
@@ -330,7 +332,7 @@ def test_start_with_metadata_limit(uvm_plain):
     metadata_file = DIR / "metadata.json"
     _add_metadata_file(test_microvm, metadata_file)
 
-    test_microvm.spawn()
+    test_microvm.spawn(serial_out_path=None)
 
     test_microvm.check_log_message(
         "Populating MMDS from file failed: The MMDS patch request doesn't fit."
@@ -350,7 +352,7 @@ def test_start_with_metadata_default_limit(uvm_plain):
 
     _add_metadata_file(test_microvm, metadata_file)
 
-    test_microvm.spawn()
+    test_microvm.spawn(serial_out_path=None)
 
     test_microvm.check_log_message(
         "Populating MMDS from file failed: The MMDS patch request doesn't fit."
@@ -370,8 +372,8 @@ def test_start_with_missing_metadata(uvm_plain):
     test_microvm.metadata_file = vm_metadata_path
 
     try:
-        test_microvm.spawn()
-    except FileNotFoundError:
+        test_microvm.spawn(serial_out_path=None)
+    except:  # pylint: disable=bare-except
         pass
     finally:
         test_microvm.check_log_message(
@@ -393,8 +395,8 @@ def test_start_with_invalid_metadata(uvm_plain):
     test_microvm.metadata_file = vm_metadata_path
 
     try:
-        test_microvm.spawn()
-    except FileNotFoundError:
+        test_microvm.spawn(serial_out_path=None)
+    except:  # pylint: disable=bare-except
         pass
     finally:
         test_microvm.check_log_message("MMDS error: metadata provided not valid json")
@@ -416,7 +418,7 @@ def test_config_start_and_mmds_with_api(uvm_plain, vm_config_file):
     _configure_network_interface(test_microvm)
 
     # Network namespace has already been created.
-    test_microvm.spawn()
+    test_microvm.spawn(serial_out_path=None)
 
     data_store = {
         "latest": {
@@ -436,7 +438,7 @@ def test_config_start_and_mmds_with_api(uvm_plain, vm_config_file):
     assert response.json() == data_store
 
     # Get MMDS version and IPv4 address configured from the file.
-    version, ipv4_address = _get_optional_fields_from_file(vm_config_file)
+    version, ipv4_address, imds_compat = _get_optional_fields_from_file(vm_config_file)
 
     cmd = "ip route add {} dev eth0".format(ipv4_address)
     _, stdout, stderr = test_microvm.ssh.run(cmd)
@@ -446,12 +448,16 @@ def test_config_start_and_mmds_with_api(uvm_plain, vm_config_file):
     cmd = _build_cmd_to_fetch_metadata(test_microvm.ssh, version, ipv4_address)
     cmd += "/latest/meta-data/"
     _, stdout, _ = test_microvm.ssh.run(cmd)
-    assert json.loads(stdout) == data_store["latest"]["meta-data"]
+    if imds_compat:
+        assert stdout == "ami-id\nreservation-id"
+    else:
+        assert json.loads(stdout) == data_store["latest"]["meta-data"]
 
     # Validate MMDS configuration.
     response = test_microvm.api.vm_config.get()
     assert response.json()["mmds-config"] == {
         "network_interfaces": ["1"],
+        "imds_compat": imds_compat,
         "ipv4_address": ipv4_address,
         "version": version,
     }
@@ -474,10 +480,10 @@ def test_with_config_and_metadata_no_api(uvm_plain, vm_config_file, metadata_fil
     _add_metadata_file(test_microvm, metadata_file)
     _configure_network_interface(test_microvm)
     test_microvm.jailer.extra_args.update({"no-api": None})
-    test_microvm.spawn()
+    test_microvm.spawn(serial_out_path=None)
 
     # Get MMDS version and IPv4 address configured from the file.
-    version, ipv4_address = _get_optional_fields_from_file(vm_config_file)
+    version, ipv4_address, imds_compat = _get_optional_fields_from_file(vm_config_file)
 
     cmd = "ip route add {} dev eth0".format(ipv4_address)
     _, stdout, stderr = test_microvm.ssh.run(cmd)
@@ -488,4 +494,8 @@ def test_with_config_and_metadata_no_api(uvm_plain, vm_config_file, metadata_fil
     _, stdout, _ = test_microvm.ssh.run(cmd)
 
     # Compare response against the expected MMDS contents.
-    assert json.loads(stdout) == json.load(Path(metadata_file).open(encoding="UTF-8"))
+    metadata = json.load(Path(metadata_file).open(encoding="UTF-8"))
+    if imds_compat:
+        assert stdout == "2016-09-02/\n2019-08-01/\nlatest/"
+    else:
+        assert json.loads(stdout) == metadata

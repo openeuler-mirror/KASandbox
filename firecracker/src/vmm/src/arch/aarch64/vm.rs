@@ -2,13 +2,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::os::unix::io::AsRawFd;
+use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
 use crate::Kvm;
 use crate::arch::aarch64::gic::GicState;
-use crate::logger::info;
 use crate::vstate::memory::{GuestMemoryExtension, GuestMemoryState};
+use crate::vstate::resources::ResourceAllocator;
 use crate::vstate::vm::{VmCommon, VmError};
 
 /// Structure representing the current architecture's understand of what a "virtual machine" is.
@@ -52,8 +53,7 @@ impl ArchVm {
         // IRQ chip because the `KVM_CREATE_VCPU` ioctl will return error if the IRQCHIP
         // was already initialized.
         // Search for `kvm_arch_vcpu_create` in arch/arm/kvm/arm.c.
-        self.setup_irqchip(nr_vcpus)?;
-        Ok(())
+        self.setup_irqchip(nr_vcpus)
     }
 
     /// Enables ARM HDBSS (Hardware Dirty state tracking Structure) so the CPU
@@ -113,6 +113,7 @@ impl ArchVm {
                 .get_irqchip()
                 .save_device(mpidrs)
                 .map_err(ArchVmError::SaveGic)?,
+            resource_allocator: self.resource_allocator().clone(),
         })
     }
 
@@ -125,6 +126,7 @@ impl ArchVm {
         self.get_irqchip()
             .restore_device(mpidrs, &state.gic)
             .map_err(ArchVmError::RestoreGic)?;
+        self.common.resource_allocator = Mutex::new(state.resource_allocator.clone());
 
         Ok(())
     }
@@ -137,4 +139,6 @@ pub struct VmState {
     pub memory: GuestMemoryState,
     /// GIC state.
     pub gic: GicState,
+    /// resource allocator
+    pub resource_allocator: ResourceAllocator,
 }

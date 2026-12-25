@@ -22,12 +22,13 @@ import time
 import uuid
 from collections import namedtuple
 from dataclasses import dataclass
-from enum import Enum
-from functools import lru_cache
+from enum import Enum, auto
+from functools import cached_property, lru_cache
 from pathlib import Path
 from typing import Optional
 
-from tenacity import retry, stop_after_attempt, wait_fixed
+import psutil
+from tenacity import Retrying, retry, stop_after_attempt, wait_fixed
 
 import host_tools.cargo_build as build_tools
 import host_tools.network as net_tools
@@ -49,12 +50,32 @@ LOG = logging.getLogger("microvm")
 class SnapshotType(Enum):
     """Supported snapshot types."""
 
-    FULL = "Full"
-    DIFF = "Diff"
+    FULL = auto()
+    DIFF = auto()
+    DIFF_MINCORE = auto()
 
     def __repr__(self):
         cls_name = self.__class__.__name__
         return f"{cls_name}.{self.name}"
+
+    @property
+    def needs_rebase(self) -> bool:
+        """Does this snapshot type need rebasing on top of a base snapshot before restoration?"""
+        return self in [SnapshotType.DIFF, SnapshotType.DIFF_MINCORE]
+
+    @property
+    def needs_dirty_page_tracking(self) -> bool:
+        """Does taking this snapshot type require dirty page tracking to be enabled?"""
+        return self == SnapshotType.DIFF
+
+    @property
+    def api_type(self) -> str:
+        """Converts this `SnapshotType` to the string value expected by the Firecracker API"""
+        match self:
+            case SnapshotType.FULL:
+                return "Full"
+            case SnapshotType.DIFF | SnapshotType.DIFF_MINCORE:
+                return "Diff"
 
 
 def hardlink_or_copy(src, dst):
@@ -79,15 +100,10 @@ class Snapshot:
     snapshot_type: SnapshotType
     meta: dict
 
-    @property
-    def is_diff(self) -> bool:
-        """Is this a DIFF snapshot?"""
-        return self.snapshot_type == SnapshotType.DIFF
-
     def rebase_snapshot(self, base, use_snapshot_editor=False):
         """Rebases current incremental snapshot onto a specified base layer."""
-        if not self.is_diff:
-            raise ValueError("Can only rebase DIFF snapshots")
+        if not self.snapshot_type.needs_rebase:
+            raise ValueError(f"Cannot rebase {self.snapshot_type}")
         if use_snapshot_editor:
             build_tools.run_snap_editor_rebase(base.mem, self.mem)
         else:
@@ -191,6 +207,7 @@ class Microvm:
         jailer_kwargs: Optional[dict] = None,
         numa_node=None,
         custom_cpu_template: Path = None,
+        pci: bool = False,
     ):
         """Set up microVM attributes, paths, and data structures."""
         # pylint: disable=too-many-statements
@@ -221,6 +238,10 @@ class Microvm:
             **jailer_kwargs,
         )
 
+        self.pci_enabled = pci
+        if pci:
+            self.jailer.extra_args["enable-pci"] = None
+
         # Copy the /etc/localtime file in the jailer root
         self.jailer.jailed_path("/etc/localtime", subdir="etc")
 
@@ -239,6 +260,7 @@ class Microvm:
 
         self.api = None
         self.log_file = None
+        self.serial_out_path = None
         self.metrics_file = None
         self._spawned = False
         self._killed = False
@@ -266,6 +288,8 @@ class Microvm:
 
         self.help = MicrovmHelpers(self)
 
+        self.gdb_socket = None
+
     def __repr__(self):
         return f"<Microvm id={self.id}>"
 
@@ -280,7 +304,7 @@ class Microvm:
 
         self._killed = True
 
-    def kill(self):
+    def kill(self, might_be_dead=False):
         """All clean up associated with this microVM should go here."""
         # pylint: disable=subprocess-run-check
         # if it was already killed, return
@@ -293,7 +317,7 @@ class Microvm:
 
         # Kill all background SSH connections
         for connection in self._connections:
-            connection.close()
+            connection.close(strict=not might_be_dead)
 
         # We start with vhost-user backends,
         # because if we stop Firecracker first, the backend will want
@@ -304,8 +328,10 @@ class Microvm:
 
         assert (
             "Shutting down VM after intercepting signal" not in self.log_data
+            or might_be_dead
         ), self.log_data
 
+        # pylint: disable=bare-except
         try:
             if self.firecracker_pid:
                 os.kill(self.firecracker_pid, signal.SIGKILL)
@@ -313,11 +339,16 @@ class Microvm:
             if self.screen_pid:
                 os.kill(self.screen_pid, signal.SIGKILL)
         except:
-            LOG.error(
-                "Failed to kill Firecracker Process. Did it already die (or did the UFFD handler process die and take it down)?"
-            )
-            LOG.error(self.log_data)
-            raise
+            if not might_be_dead:
+                msg = (
+                    "Failed to kill Firecracker Process. Did it already die (or did the UFFD handler process die and take it down)?"
+                    if self.uffd_handler
+                    else "Failed to kill Firecracker Process. Did it already die?"
+                )
+
+                self._dump_debug_information(msg)
+
+                raise
 
         # if microvm was spawned then check if it gets killed
         if self._spawned:
@@ -329,13 +360,26 @@ class Microvm:
             # https://github.com/firecracker-microvm/firecracker/pull/4442/commits/d63eb7a65ffaaae0409d15ed55d99ecbd29bc572
 
             # filter ps results for the jailer's unique id
-            _, stdout, stderr = utils.check_output(
-                f"ps aux | grep {self.jailer.jailer_id}"
+            _, stdout, stderr = utils.run_cmd(
+                f"ps ax -o pid,cmd -ww | grep {self.jailer.jailer_id}"
             )
+
+            assert not stderr, f"error querying processes using `ps`: {stderr}"
+
+            offenders = []
+            for proc in stdout.splitlines():
+                _, cmd = proc.lower().split(maxsplit=1)
+                if "firecracker" in proc and not cmd.startswith("screen"):
+                    offenders.append(proc)
+
             # make sure firecracker was killed
-            assert (
-                stderr == "" and "firecracker" not in stdout
-            ), f"Firecracker reported its pid {self.firecracker_pid}, which was killed, but there still exist processes using the supposedly dead Firecracker's jailer_id: {stdout}"
+            assert not offenders, (
+                f"Firecracker reported its pid {self.firecracker_pid}, which was killed, but there still exist processes using the supposedly dead Firecracker's jailer_id: \n"
+                + "\n".join(offenders)
+            )
+
+        if self.uffd_handler and self.uffd_handler.is_running():
+            self.uffd_handler.kill()
 
         # Mark the microVM as not spawned, so we avoid trying to kill twice.
         self._spawned = False
@@ -427,21 +471,11 @@ class Microvm:
         return self.log_file.read_text()
 
     @property
-    def console_data(self):
-        """Return the output of microVM's console"""
-        if self.screen_log is None:
-            return None
-        file = Path(self.screen_log)
-        if not file.exists():
-            return None
-        return file.read_text(encoding="utf-8")
-
-    @property
     def state(self):
         """Get the InstanceInfo property and return the state field."""
         return self.api.describe.get().json()["state"]
 
-    @property
+    @cached_property
     def firecracker_pid(self):
         """Return Firecracker's PID
 
@@ -449,8 +483,21 @@ class Microvm:
         """
         if not self._spawned:
             return None
-        # Read the PID stored inside the file.
-        return int(self.jailer.pid_file.read_text(encoding="ascii"))
+
+        # Read the PID from Firecracker's pidfile. Retry if
+        # file doesn't exist yet, or doesn't yet contain an integer
+        for attempt in Retrying(
+            stop=stop_after_attempt(5),
+            wait=wait_fixed(0.1),
+            reraise=True,
+        ):
+            with attempt:
+                return int(self.jailer.pid_file.read_text(encoding="ascii"))
+
+    @cached_property
+    def ps(self):
+        """Returns a handle to the psutil.Process for this VM"""
+        return psutil.Process(self.firecracker_pid)
 
     @property
     def dimensions(self):
@@ -463,6 +510,7 @@ class Microvm:
             "rootfs": self.rootfs_file.name,
             "vcpus": str(self.vcpus_count),
             "guest_memory": f"{self.mem_size_bytes / (1024 * 1024)}MB",
+            "pci": f"{self.pci_enabled}",
         }
 
     @property
@@ -588,17 +636,25 @@ class Microvm:
     def spawn(
         self,
         log_file="fc.log",
+        serial_out_path="serial.log",
         log_level="Debug",
         log_show_level=False,
         log_show_origin=False,
         metrics_path="fc.ndjson",
         emit_metrics: bool = False,
+        validate_api: bool = True,
     ):
         """Start a microVM as a daemon or in a screen session."""
         # pylint: disable=subprocess-run-check
         # pylint: disable=too-many-branches
         self.jailer.setup()
-        self.api = Api(self.jailer.api_socket_path())
+        self.api = Api(
+            self.jailer.api_socket_path(),
+            validate=validate_api,
+            on_error=lambda verb, uri, err_msg: self._dump_debug_information(
+                f"Error during {verb} {uri}: {err_msg}"
+            ),
+        )
 
         if log_file is not None:
             self.log_file = Path(self.path) / log_file
@@ -612,6 +668,11 @@ class Microvm:
                 self.jailer.extra_args["show-level"] = None
             if log_show_origin:
                 self.jailer.extra_args["show-log-origin"] = None
+
+        if serial_out_path is not None:
+            self.serial_out_path = Path(self.path) / serial_out_path
+            self.serial_out_path.touch()
+            self.create_jailed_resource(self.serial_out_path)
 
         if metrics_path is not None:
             self.metrics_file = Path(self.path) / metrics_path
@@ -666,21 +727,38 @@ class Microvm:
         if emit_metrics:
             self.monitors.append(FCMetricsMonitor(self))
 
-        # Wait for the jailer to create resources needed, and Firecracker to
-        # create its API socket.
-        # We expect the jailer to start within 80 ms. However, we wait for
-        # 1 sec since we are rechecking the existence of the socket 5 times
-        # and leave 0.2 delay between them.
-        if "no-api" not in self.jailer.extra_args:
-            self._wait_create()
+        # Ensure Firecracker is in as good a state as possible wrts guest
+        # responsiveness / API availability.
+        # If we are using a config file and it has a network device specified,
+        # use SSH to wait until guest userspace is available. If we are
+        # using the API, wait until the log message indicating the API server
+        # has finished initializing is printed (if logging is enabled), or
+        # until the API socket file has been created.
+        # If none of these apply, do a last ditch effort to make sure the
+        # Firecracker process itself at least came up by checking
+        # for the startup log message. Otherwise, you're on your own kid.
         if "config-file" in self.jailer.extra_args and self.iface:
+            assert not serial_out_path
             self.wait_for_ssh_up()
-        if self.log_file and log_level in ("Trace", "Debug", "Info"):
+        elif "no-api" not in self.jailer.extra_args:
+            if self.log_file and log_level in ("Trace", "Debug", "Info"):
+                self.check_log_message("API server started.")
+            else:
+                self._wait_for_api_socket()
+
+            if serial_out_path is not None:
+                self.api.serial.put(serial_out_path=serial_out_path)
+        elif self.log_file and log_level in ("Trace", "Debug", "Info"):
+            assert not serial_out_path
             self.check_log_message("Running Firecracker")
 
     @retry(wait=wait_fixed(0.2), stop=stop_after_attempt(5), reraise=True)
-    def _wait_create(self):
+    def _wait_for_api_socket(self):
         """Wait until the API socket and chroot folder are available."""
+
+        # We expect the jailer to start within 80 ms. However, we wait for
+        # 1 sec since we are rechecking the existence of the socket 5 times
+        # and leave 0.2 delay between them.
         os.stat(self.jailer.api_socket_path())
 
     @retry(wait=wait_fixed(0.2), stop=stop_after_attempt(5), reraise=True)
@@ -742,10 +820,9 @@ class Microvm:
         The function checks the response status code and asserts that
         the response is within the interval [200, 300).
 
-        If boot_args is None, the default boot_args in Firecracker is
-            reboot=k panic=1 pci=off nomodule 8250.nr_uarts=0
-            i8042.noaux i8042.nomux i8042.nopnp i8042.dumbkbd
-
+        If boot_args is None, the default boot_args used in tests is
+            reboot=k panic=1 nomodule swiotlb=noforce console=ttyS0 [pci=off]
+        which differs from Firecracker's default only in the enabling of the serial console.
         Reference: file:../../src/vmm/src/vmm_config/boot_source.rs::DEFAULT_KERNEL_CMDLINE
         """
         self.api.machine_config.put(
@@ -769,6 +846,10 @@ class Microvm:
 
         if boot_args is not None:
             self.boot_args = boot_args
+        else:
+            self.boot_args = "reboot=k panic=1 nomodule swiotlb=noforce console=ttyS0"
+            if not self.pci_enabled:
+                self.boot_args += " pci=off"
         boot_source_args = {
             "kernel_image_path": self.create_jailed_resource(self.kernel_file),
             "boot_args": self.boot_args,
@@ -902,6 +983,24 @@ class Microvm:
 
         return iface
 
+    def add_pmem(
+        self,
+        pmem_id,
+        path_on_host,
+        root_device=False,
+        read_only=False,
+    ):
+        """Add a pmem device."""
+
+        path_on_jail = self.create_jailed_resource(path_on_host)
+        self.api.pmem.put(
+            id=pmem_id,
+            path_on_host=path_on_jail,
+            root_device=root_device,
+            read_only=read_only,
+        )
+        self.disks[pmem_id] = path_on_host
+
     def start(self):
         """Start the microvm.
 
@@ -928,7 +1027,7 @@ class Microvm:
 
     def make_snapshot(
         self,
-        snapshot_type: SnapshotType | str,
+        snapshot_type: SnapshotType,
         *,
         mem_path: str = "mem",
         vmstate_path="vmstate",
@@ -940,12 +1039,11 @@ class Microvm:
 
         It pauses the microvm before taking the snapshot.
         """
-        snapshot_type = SnapshotType(snapshot_type)
         self.pause()
         self.api.snapshot_create.put(
             mem_file_path=str(mem_path),
             snapshot_path=str(vmstate_path),
-            snapshot_type=snapshot_type.value,
+            snapshot_type=snapshot_type.api_type,
         )
         root = Path(self.chroot())
         return Snapshot(
@@ -963,27 +1061,36 @@ class Microvm:
 
     def snapshot_diff(self, *, mem_path: str = "mem", vmstate_path="vmstate"):
         """Make a Diff snapshot"""
-        return self.make_snapshot("Diff", mem_path=mem_path, vmstate_path=vmstate_path)
+        return self.make_snapshot(
+            SnapshotType.DIFF, mem_path=mem_path, vmstate_path=vmstate_path
+        )
 
     def snapshot_full(self, *, mem_path: str = "mem", vmstate_path="vmstate"):
         """Make a Full snapshot"""
-        return self.make_snapshot("Full", mem_path=mem_path, vmstate_path=vmstate_path)
+        return self.make_snapshot(
+            SnapshotType.FULL, mem_path=mem_path, vmstate_path=vmstate_path
+        )
 
     def restore_from_snapshot(
         self,
-        snapshot: Snapshot = None,
+        snapshot: Snapshot,
         resume: bool = False,
         rename_interfaces: dict = None,
+        clock_realtime: bool = False,
+        *,
+        uffd_handler_name: str = None,
+        gdb_socket_path: str = None,
     ):
         """Restore a snapshot"""
-        if self.uffd_handler is None:
-            assert (
-                snapshot is not None
-            ), "snapshot file must be provided if no uffd handler is attached!"
 
-            jailed_snapshot = snapshot.copy_to_chroot(Path(self.chroot()))
-        else:
-            jailed_snapshot = self.uffd_handler.snapshot
+        jailed_snapshot = snapshot.copy_to_chroot(Path(self.chroot()))
+
+        if uffd_handler_name:
+            self.uffd_handler = spawn_pf_handler(
+                self,
+                uffd_handler(uffd_handler_name, binary_dir=self.fc_binary_path.parent),
+                jailed_snapshot,
+            )
 
         jailed_mem = Path("/") / jailed_snapshot.mem.name
         jailed_vmstate = Path("/") / jailed_snapshot.vmstate.name
@@ -1027,15 +1134,24 @@ class Microvm:
             # can be inline in the snapshot_load command below
             optional_kwargs["network_overrides"] = iface_overrides
 
+        if clock_realtime:
+            optional_kwargs["clock_realtime"] = clock_realtime
+
+        # Restore-time GDB: start the gdb server on this socket. The guest is then
+        # held at the entry breakpoint, so the usual post-resume SSH check is skipped.
+        if gdb_socket_path is not None:
+            optional_kwargs["gdb_socket_path"] = gdb_socket_path
+            self.gdb_socket = gdb_socket_path
+
         self.api.snapshot_load.put(
             mem_backend=mem_backend,
             snapshot_path=str(jailed_vmstate),
-            enable_diff_snapshots=jailed_snapshot.is_diff,
+            enable_diff_snapshots=jailed_snapshot.snapshot_type.needs_dirty_page_tracking,
             resume_vm=resume,
             **optional_kwargs,
         )
         # This is not a "wait for boot", but rather a "VM still works after restoration"
-        if jailed_snapshot.net_ifaces and resume:
+        if jailed_snapshot.net_ifaces and resume and gdb_socket_path is None:
             self.wait_for_ssh_up()
         return jailed_snapshot
 
@@ -1058,7 +1174,9 @@ class Microvm:
             user="root",
             host=guest_ip,
             control_path=Path(self.chroot()) / f"ssh-{iface_idx}.sock",
-            on_error=self._dump_debug_information,
+            on_error=lambda exc: self._dump_debug_information(
+                f"Failure executing command via SSH in microVM: {exc}"
+            ),
         )
         self._connections.append(connection)
         return connection
@@ -1074,29 +1192,59 @@ class Microvm:
         backtraces = []
         for thread_name, thread_pids in utils.get_threads(self.firecracker_pid).items():
             for pid in thread_pids:
-                backtraces.append(
-                    f"{thread_name} ({pid=}):\n"
-                    f"{utils.check_output(f'cat /proc/{pid}/stack').stdout}"
-                )
+                try:
+                    stack = Path(f"/proc/{pid}/stack").read_text("UTF-8")
+                except FileNotFoundError:
+                    continue  # process might've gone away between get_threads() call and here
+
+                backtraces.append(f"{thread_name} ({pid=}):\n{stack}")
         return "\n".join(backtraces)
 
-    def _dump_debug_information(self, exc: Exception):
+    def _dump_debug_information(self, what: str):
         """
         Dumps debug information about this microvm
 
         Used for example when running a command inside the guest via `SSHConnection.check_output` fails.
         """
-        print(
-            f"Failure executing command via SSH in microVM: {exc}\n\n"
-            f"Firecracker logs:\n{self.log_data}\n"
-            f"Thread backtraces:\n{self.thread_backtraces}"
-        )
+        LOG.error(what)
+        LOG.error("Firecracker logs:\n%s", self.log_data)
+        if self.uffd_handler:
+            LOG.error("Uffd logs:\n%s", self.uffd_handler.log_data)
+        if not self._killed:
+            LOG.error("Thread backtraces:\n%s", self.thread_backtraces)
 
     def wait_for_ssh_up(self):
         """Wait for guest running inside the microVM to come up and respond."""
         # Ensure that we have an initialized SSH connection to the guest that can
         # run commands. The actual connection retry loop happens in SSHConnection._init_connection
         _ = self.ssh_iface(0)
+
+    def enable_gdb(self):
+        """Enables GDB debugging"""
+        self.gdb_socket = "gdb.socket"
+        self.api.machine_config.patch(gdb_socket_path=self.gdb_socket)
+
+    def hotplug_memory(
+        self, requested_size_mib: int, timeout: int = 60, poll: float = 0.1
+    ):
+        """Send a hot(un)plug request and wait up to timeout seconds for completion polling every poll seconds
+
+        Returns: api latency (secs), total latency (secs)
+        """
+        api_start = time.time()
+        self.api.memory_hotplug.patch(requested_size_mib=requested_size_mib)
+        api_end = time.time()
+        # Wait for the hotplug to complete
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if (
+                self.api.memory_hotplug.get().json()["plugged_size_mib"]
+                == requested_size_mib
+            ):
+                plug_end = time.time()
+                return api_end - api_start, plug_end - api_start
+            time.sleep(poll)
+        raise TimeoutError(f"Hotplug did not complete within {timeout} seconds")
 
 
 class MicroVMFactory:
@@ -1149,11 +1297,18 @@ class MicroVMFactory:
             vm.ssh_key = ssh_key
         return vm
 
-    def build_from_snapshot(self, snapshot: Snapshot):
+    def build_from_snapshot(
+        self, snapshot: Snapshot, uffd_handler_name=None, clock_realtime=False
+    ):
         """Build a microvm from a snapshot"""
         vm = self.build()
         vm.spawn()
-        vm.restore_from_snapshot(snapshot, resume=True)
+        vm.restore_from_snapshot(
+            snapshot,
+            resume=True,
+            uffd_handler_name=uffd_handler_name,
+            clock_realtime=clock_realtime,
+        )
         return vm
 
     def build_n_from_snapshot(
@@ -1164,35 +1319,40 @@ class MicroVMFactory:
         uffd_handler_name=None,
         incremental=False,
         use_snapshot_editor=True,
+        no_netns_reuse=False,
     ):
         """A generator of `n` microvms restored, either all restored from the same given snapshot
         (incremental=False), or created by taking successive snapshots of restored VMs
         """
         last_snapshot = None
         for _ in range(nr_vms):
-            microvm = self.build()
+            microvm = self.build(
+                **(
+                    {"netns": net_tools.NetNs(str(uuid.uuid4()))}
+                    if no_netns_reuse
+                    else {}
+                )
+            )
             microvm.spawn()
 
-            if uffd_handler_name is not None:
-                spawn_pf_handler(
-                    microvm,
-                    uffd_handler(uffd_handler_name, binary_dir=self.binary_path),
-                    current_snapshot,
-                )
-
-            snapshot_copy = microvm.restore_from_snapshot(current_snapshot, resume=True)
+            snapshot_copy = microvm.restore_from_snapshot(
+                current_snapshot, resume=True, uffd_handler_name=uffd_handler_name
+            )
 
             yield microvm
 
             if incremental:
                 # When doing diff snapshots, we continuously overwrite the same base snapshot file from the first
                 # iteration in-place with successive snapshots, so don't delete it!
-                if last_snapshot is not None and not last_snapshot.is_diff:
+                if (
+                    last_snapshot is not None
+                    and not last_snapshot.snapshot_type.needs_rebase
+                ):
                     last_snapshot.delete()
 
                 next_snapshot = microvm.make_snapshot(current_snapshot.snapshot_type)
 
-                if current_snapshot.is_diff:
+                if current_snapshot.snapshot_type.needs_rebase:
                     next_snapshot = next_snapshot.rebase_snapshot(
                         current_snapshot, use_snapshot_editor
                     )
@@ -1203,7 +1363,7 @@ class MicroVMFactory:
             microvm.kill()
             snapshot_copy.delete()
 
-        if last_snapshot is not None and not last_snapshot.is_diff:
+        if last_snapshot is not None and not last_snapshot.snapshot_type.needs_rebase:
             last_snapshot.delete()
         current_snapshot.delete()
 
@@ -1242,9 +1402,9 @@ class Serial:
             time.sleep(0.2)
             attempt += 1
 
-        screen_log_fd = os.open(self._vm.screen_log, os.O_RDONLY)
+        serial_log_fd = os.open(self._vm.screen_log, os.O_RDONLY)
         self._poller = select.poll()
-        self._poller.register(screen_log_fd, select.POLLIN | select.POLLHUP)
+        self._poller.register(serial_log_fd, select.POLLIN | select.POLLHUP)
 
     def tx(self, input_string, end="\n"):
         # pylint: disable=invalid-name

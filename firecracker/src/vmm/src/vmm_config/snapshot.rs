@@ -44,8 +44,6 @@ pub struct CreateSnapshotParams {
     /// Path to the file that will contain the microVM state.
     pub snapshot_path: PathBuf,
     /// Path to the file that will contain the guest memory.
-    /// If not specified, the memory is not dumped to a file.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub mem_file_path: Option<PathBuf>,
     /// Path to a sidecar file receiving the bitmap of pages this snapshot
     /// wrote to the memory file (requires `mem_file_path`). The orchestrator
@@ -62,8 +60,13 @@ pub struct CreateSnapshotParams {
 pub struct RollbackSnapshotParams {
     /// Path to the file that contains the microVM state to roll back to.
     pub snapshot_path: PathBuf,
-    /// Path to the full memory view of that snapshot.
-    pub mem_file_path: PathBuf,
+    /// Path to the full memory view of that snapshot. Omitted when the
+    /// orchestrator has already written the revert set directly into this
+    /// process's guest memory through the `/memory/mappings` layout: then
+    /// the memory write-back is skipped and Firecracker restores only the
+    /// vCPU, interrupt-controller and device state. The caller is on the
+    /// hook for every byte of guest memory the revert set touches.
+    pub mem_file_path: Option<PathBuf>,
     /// Optional bitmap of pages to revert, in the sidecar format produced by
     /// `dirty_bitmap_path`. The live dirty bitmap is always unioned in; this
     /// carries the pages dirtied in *earlier* epochs since the target
@@ -131,14 +134,22 @@ pub struct LoadSnapshotParams {
     pub snapshot_path: PathBuf,
     /// Specifies guest memory backend configuration.
     pub mem_backend: MemBackendConfig,
-    /// Setting this flag will enable KVM dirty page tracking and will
-    /// allow taking subsequent incremental snapshots.
-    pub enable_diff_snapshots: bool,
+    /// Whether KVM dirty page tracking should be enabled, to space optimization
+    /// of differential snapshots.
+    pub track_dirty_pages: bool,
     /// When set to true, the vm is also resumed if the snapshot load
     /// is successful.
     pub resume_vm: bool,
     /// The network devices to override on load.
     pub network_overrides: Vec<NetworkOverride>,
+    /// [x86_64 only] When set to true, passes `KVM_CLOCK_REALTIME` to `KVM_SET_CLOCK` on restore,
+    /// advancing kvmclock by the wall-clock time elapsed since the snapshot was taken. When false
+    /// (default), kvmclock resumes from where it was at snapshot time.
+    pub clock_realtime: bool,
+    /// [gdb] When set, start the GDB server on this unix socket for the restored
+    /// guest. A restore-time override (not configured via machine-config).
+    #[cfg(feature = "gdb")]
+    pub gdb_socket_path: Option<String>,
 }
 
 /// Stores the configuration for loading a snapshot that is provided by the user.
@@ -157,13 +168,24 @@ pub struct LoadSnapshotConfig {
     pub mem_backend: Option<MemBackendConfig>,
     /// Whether or not to enable KVM dirty page tracking.
     #[serde(default)]
+    #[deprecated]
     pub enable_diff_snapshots: bool,
+    /// Whether KVM dirty page tracking should be enabled.
+    #[serde(default)]
+    pub track_dirty_pages: bool,
     /// Whether or not to resume the vm post snapshot load.
     #[serde(default)]
     pub resume_vm: bool,
     /// The network devices to override on load.
     #[serde(default)]
     pub network_overrides: Vec<NetworkOverride>,
+    /// [x86_64 only] When set to true, passes `KVM_CLOCK_REALTIME` to `KVM_SET_CLOCK` on restore.
+    #[serde(default)]
+    pub clock_realtime: bool,
+    /// [gdb] Unix socket path for the GDB server (debug builds only).
+    #[cfg(feature = "gdb")]
+    #[serde(default)]
+    pub gdb_socket_path: Option<String>,
 }
 
 /// Stores the configuration used for managing snapshot memory.
@@ -174,6 +196,10 @@ pub struct MemBackendConfig {
     pub backend_path: PathBuf,
     /// Specifies the guest memory backend type.
     pub backend_type: MemBackendType,
+    /// When true, guest memory is backed by a memfd and its file descriptor is sent to the UFFD
+    /// handler over the UFFD socket. Only valid when `backend_type` is `Uffd`.
+    #[serde(default)]
+    pub use_memfd: bool,
 }
 
 /// The microVM state options.

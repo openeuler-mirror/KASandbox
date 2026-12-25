@@ -1,7 +1,7 @@
 {
   "boot-source": {
     "kernel_image_path": "vmlinux.bin",
-    "boot_args": "console=ttyS0 reboot=k panic=1 pci=off",
+    "boot_args": "console=ttyS0 reboot=k panic=1",
     "initrd_path": null
   },
   "drives": [
@@ -39,7 +39,8 @@
   "mmds-config": {
     "network_interfaces": ["1"],
     "ipv4_address": "169.254.169.250",
-    "version": "V2"
+    "version": "V2",
+    "imds_compat": true
   },
   "entropy": null
 }
