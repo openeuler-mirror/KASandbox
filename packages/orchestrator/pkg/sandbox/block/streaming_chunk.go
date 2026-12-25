@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"sync"
 	"time"
 
@@ -27,6 +28,10 @@ const (
 	// pwriteBufSize bounds one read of a pwrite fetch. Smaller reads look sequential to the kernel, which then reads
 	// ahead past the end of the chunk.
 	pwriteBufSize = 2 << 20
+	// pwriteStep bounds one write of a pwrite fetch. The kernel can back one write with a single folio of its size,
+	// and Interleave picks the node per folio, from the first node for each chunk: with 2 MiB folios the 4 MiB chunks
+	// of a template end up on two nodes.
+	pwriteStep = 64 << 10
 	// pwriteBufCount bounds the buffers, so their memory to 2 GB: when many templates start cold, thousands of fetches
 	// wait on the disk at once.
 	pwriteBufCount = 1024
@@ -415,10 +420,12 @@ func readIntoFile(out *os.File, r io.Reader, buf []byte, off, n int64) (int, err
 	var done int64
 	for done < n {
 		read, readErr := io.ReadFull(r, buf[:min(int64(len(buf)), n-done)])
-		written, err := out.WriteAt(buf[:read], off+done)
-		done += int64(written)
-		if err != nil {
-			return int(done), fmt.Errorf("pwrite cache file at %d: %w", off+done, err)
+		for part := range slices.Chunk(buf[:read], pwriteStep) {
+			written, err := out.WriteAt(part, off+done)
+			done += int64(written)
+			if err != nil {
+				return int(done), fmt.Errorf("pwrite cache file at %d: %w", off+done, err)
+			}
 		}
 		if readErr != nil {
 			return int(done), readErr
