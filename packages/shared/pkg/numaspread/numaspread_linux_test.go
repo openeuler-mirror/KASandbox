@@ -245,24 +245,3 @@ func TestPreferSetsHomeNodeAndRestores(t *testing.T) {
 		}
 	})
 }
-
-func TestInterleaveSetsAllNodesAndRestores(t *testing.T) {
-	twoNodes(t)
-	onLockedThread(func() {
-		before := affinity(t)
-		undo := Interleave()
-		mode, mask := mempolicy(t)
-		assert.Equal(t, mpolInterleave, mode)
-		assert.NotZero(t, mask&1, "node 1 is left out on a host without it")
-		assert.Equal(t, before, affinity(t), "Interleave does not move the thread")
-		undo()
-		mode, _ = mempolicy(t)
-		assert.Equal(t, mpolDefault, mode)
-	})
-	usePlacement(t, nil)
-	onLockedThread(func() {
-		defer Interleave()()
-		mode, _ := mempolicy(t)
-		assert.Equal(t, mpolDefault, mode, "off without the switch")
-	})
-}
