@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"log"
-	"sync"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -49,40 +48,23 @@ func runtimeStateString(s e2bState) string {
 }
 
 // tryLockSandbox 获取 sandbox 级 operation lock（TryLock 语义，拿不到立即返回 false）
-func (e *grpcE2BEngine) tryLockSandbox(criSandboxID string) (*sync.Mutex, bool) {
-	m, _ := e.opLocks.LoadOrStore(criSandboxID, &sync.Mutex{})
-	mu := m.(*sync.Mutex)
-	return mu, mu.TryLock()
+func (e *grpcE2BEngine) tryLockSandbox(criSandboxID string) (*keyedLock, bool) {
+	return e.opLocks.TryLock(criSandboxID)
 }
 
 // lockSandbox 阻塞式获取 sandbox 级 operation lock：等待正在进行的
 // Pause/Checkpoint（或上一次 Delete）结束后拿锁，锁等待随 ctx 取消。
 // 与 tryLockSandbox 操作的是同一把锁，保证与 AdminPause/AdminCheckpoint 互斥。
-func (e *grpcE2BEngine) lockSandbox(ctx context.Context, criSandboxID string) (*sync.Mutex, error) {
-	m, _ := e.opLocks.LoadOrStore(criSandboxID, &sync.Mutex{})
-	mu := m.(*sync.Mutex)
-	if mu.TryLock() {
-		return mu, nil
+// 锁用完即回收：没有持有者也没有等待者时，opLocks 里不留这个 ID 的条目。
+func (e *grpcE2BEngine) lockSandbox(ctx context.Context, criSandboxID string) (*keyedLock, error) {
+	l, err := e.opLocks.Lock(ctx, criSandboxID)
+	if err == nil {
+		return l, nil
 	}
-	acquired := make(chan struct{})
-	go func() {
-		mu.Lock()
-		close(acquired)
-	}()
-	select {
-	case <-acquired:
-		return mu, nil
-	case <-ctx.Done():
-		// 等待 goroutine 最终仍会拿到锁，善后 goroutine 负责立即释放，避免锁泄漏。
-		go func() {
-			<-acquired
-			mu.Unlock()
-		}()
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return nil, status.Errorf(codes.DeadlineExceeded, "timed out waiting for sandbox %s operation lock", criSandboxID)
-		}
-		return nil, status.Errorf(codes.Canceled, "canceled while waiting for sandbox %s operation lock", criSandboxID)
+	if errors.Is(err, context.DeadlineExceeded) {
+		return nil, status.Errorf(codes.DeadlineExceeded, "timed out waiting for sandbox %s operation lock", criSandboxID)
 	}
+	return nil, status.Errorf(codes.Canceled, "canceled while waiting for sandbox %s operation lock", criSandboxID)
 }
 
 func (e *grpcE2BEngine) lookupOperation(operationID string) (E2BOperation, bool) {
@@ -111,7 +93,7 @@ func (e *grpcE2BEngine) saveOperation(op E2BOperation) {
 // admin.sock 仅节点本地可达，"Pod 在本节点"由 tracker 命中天然保证。
 func (e *grpcE2BEngine) validateAdminOpTarget(op E2BOperation) (*podInfo, error) {
 	pod, ok := e.tracker.Get(op.CRISandboxID)
-	if !ok || pod.state == stateRemoved {
+	if !ok || e.tracker.State(pod) == stateRemoved {
 		return nil, status.Errorf(codes.NotFound, "sandbox %s not found on this node", op.CRISandboxID)
 	}
 	if pod.e2bSandboxID != op.E2BSandboxID {
@@ -126,16 +108,16 @@ func (e *grpcE2BEngine) validateAdminOpTarget(op E2BOperation) (*podInfo, error)
 		return nil, status.Errorf(codes.FailedPrecondition,
 			"team mismatch: pod %s belongs to team %q, request has %q", op.CRISandboxID, pod.teamID, op.TeamID)
 	}
-	if pod.state != stateRunning {
+	if st := e.tracker.State(pod); st != stateRunning {
 		return nil, status.Errorf(codes.FailedPrecondition,
-			"sandbox %s state %s does not allow the operation", op.CRISandboxID, runtimeStateString(pod.state))
+			"sandbox %s state %s does not allow the operation", op.CRISandboxID, runtimeStateString(st))
 	}
 	return pod, nil
 }
 
 // beginAdminOperation 做 operation_id 幂等检查、sandbox 锁、写入 Running 记录。
 // 返回 (lock, startedAt, done)；done 为 nil 表示命中幂等/冲突，直接按返回错误处理。
-func (e *grpcE2BEngine) beginAdminOperation(op E2BOperation) (*sync.Mutex, E2BOperation, error) {
+func (e *grpcE2BEngine) beginAdminOperation(op E2BOperation) (*keyedLock, E2BOperation, error) {
 	if op.OperationID == "" || op.CRISandboxID == "" || op.E2BSandboxID == "" {
 		return nil, op, status.Error(codes.InvalidArgument, "operation_id, cri_sandbox_id and e2b_sandbox_id are required")
 	}
@@ -163,7 +145,7 @@ func (e *grpcE2BEngine) beginAdminOperation(op E2BOperation) (*sync.Mutex, E2BOp
 var errOperationAlreadySucceeded = errors.New("operation already succeeded")
 
 // finishAdminOperation 写回 Succeeded/Failed 终态并释放 sandbox 锁。
-func (e *grpcE2BEngine) finishAdminOperation(mu *sync.Mutex, op E2BOperation, opErr error) E2BOperation {
+func (e *grpcE2BEngine) finishAdminOperation(mu *keyedLock, op E2BOperation, opErr error) E2BOperation {
 	op.FinishedAt = time.Now()
 	if opErr != nil {
 		op.State = OperationStateFailed
@@ -230,7 +212,7 @@ func (e *grpcE2BEngine) AdminPause(ctx context.Context, op E2BOperation, timeout
 		return rec.StartedAt, rec.FinishedAt, mapped
 	}
 
-	pod.state = statePaused
+	e.tracker.SetState(pod, statePaused)
 	e.persistPodState(pod)
 	rec = e.finishAdminOperation(mu, rec, nil)
 	log.Printf("[GrpcE2BEngine] AdminPause succeeded: cri_id=%s e2b_id=%s operation=%s", op.CRISandboxID, op.E2BSandboxID, op.OperationID)
@@ -289,7 +271,7 @@ func (e *grpcE2BEngine) AdminGetRuntime(criID, e2bID string) (*RuntimeInfo, []E2
 	} else {
 		pod, ok = e.tracker.GetByE2B(e2bID)
 	}
-	if !ok || pod.state == stateRemoved {
+	if !ok || e.tracker.State(pod) == stateRemoved {
 		return nil, nil, status.Errorf(codes.NotFound, "sandbox (cri_id=%q e2b_id=%q) not found on this node", criID, e2bID)
 	}
 
@@ -304,7 +286,7 @@ func (e *grpcE2BEngine) AdminGetRuntime(criID, e2bID string) (*RuntimeInfo, []E2
 		TemplateID:   pod.templateID,
 		BuildID:      pod.buildID,
 		ExecutionID:  pod.executionID,
-		RuntimeState: runtimeStateString(pod.state),
+		RuntimeState: runtimeStateString(e.tracker.State(pod)),
 		CNI:          cloneCNIRecord(pod.cniRecord),
 		HostPorts:    append([]PortMapping(nil), pod.portMappings...),
 	}

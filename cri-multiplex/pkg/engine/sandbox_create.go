@@ -86,6 +86,13 @@ func (e *grpcE2BEngine) createE2BSandboxExclusive(ctx context.Context, p e2bCrea
 		return nil, err
 	}
 	defer mu.Unlock()
+	// 同一个 e2b sandbox ID 上的创建与删除串行：Pause 之后的源 Pod 可能还没删完，它晚到的
+	// Stop/Remove 要等这次创建有了结果，再按归属决定删不删 orchestrator 侧的沙箱。
+	unlockE2B, lockErr := e.lockE2BSandboxID(ctx, cfg.GetSandboxId())
+	if lockErr != nil {
+		return nil, lockErr
+	}
+	defer unlockE2B()
 
 	// expose-ports 提前解析（设计文档 4.4.2.6）：malformed 直接 InvalidArgument
 	// fail-fast，不进入 CNI/orchestrator，避免"声明被静默丢弃但业务以为已暴露"。
