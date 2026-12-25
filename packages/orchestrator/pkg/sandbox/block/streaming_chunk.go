@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"slices"
 	"sync"
 	"time"
 
@@ -16,7 +15,6 @@ import (
 
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/block/metrics"
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
-	"github.com/e2b-dev/infra/packages/shared/pkg/numaspread"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
 )
 
@@ -28,10 +26,6 @@ const (
 	// pwriteBufSize bounds one read of a pwrite fetch. Smaller reads look sequential to the kernel, which then reads
 	// ahead past the end of the chunk.
 	pwriteBufSize = 2 << 20
-	// pwriteStep bounds one write of a pwrite fetch. The kernel can back one write with a single folio of its size,
-	// and Interleave picks the node per folio, from the first node for each chunk: with 2 MiB folios the 4 MiB chunks
-	// of a template end up on two nodes.
-	pwriteStep = 64 << 10
 	// pwriteBufCount bounds the buffers, so their memory to 2 GB: when many templates start cold, thousands of fetches
 	// wait on the disk at once.
 	pwriteBufCount = 1024
@@ -374,12 +368,6 @@ func (c *Chunker) progressiveFetch(ctx context.Context, s *fetchSession, mmapSli
 		fill = func(from, to int64) (int, error) { return readIntoFile(out, reader, buf, s.chunkOff+from, to-from) }
 	}
 
-	// All sandboxes of the build read the pages this fetch puts in the page cache. Only for local files: their reads
-	// block the thread anyway, while a remote read would hold the thread it locks for as long as the network takes.
-	if source == storage.SourceFS {
-		defer numaspread.Interleave()()
-	}
-
 	blockSize := c.cache.BlockSize()
 	readBatch := max(blockSize, int64(c.featureFlags.IntFlag(ctx, featureflags.MinChunkerReadSizeKB))*1024)
 
@@ -420,12 +408,10 @@ func readIntoFile(out *os.File, r io.Reader, buf []byte, off, n int64) (int, err
 	var done int64
 	for done < n {
 		read, readErr := io.ReadFull(r, buf[:min(int64(len(buf)), n-done)])
-		for part := range slices.Chunk(buf[:read], pwriteStep) {
-			written, err := out.WriteAt(part, off+done)
-			done += int64(written)
-			if err != nil {
-				return int(done), fmt.Errorf("pwrite cache file at %d: %w", off+done, err)
-			}
+		written, err := out.WriteAt(buf[:read], off+done)
+		done += int64(written)
+		if err != nil {
+			return int(done), fmt.Errorf("pwrite cache file at %d: %w", off+done, err)
 		}
 		if readErr != nil {
 			return int(done), readErr
