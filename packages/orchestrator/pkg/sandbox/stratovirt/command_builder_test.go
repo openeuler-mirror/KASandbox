@@ -63,6 +63,28 @@ func TestLinuxRestoreCommand(t *testing.T) {
 	require.NotContains(t, restoreWithTapFD.Value, "fd=4")
 	require.NotContains(t, restore.PrepareArgv, "-mem-path")
 
+	svVersionsDir := t.TempDir()
+	svBinDir := filepath.Join(svVersionsDir, versions.StratoVirtVersion)
+	require.NoError(t, os.MkdirAll(svBinDir, 0o755))
+	svBinPath := filepath.Join(svBinDir, StratoVirtBinaryName)
+	probeConfig := config
+	probeConfig.StratoVirtVersionsDir = svVersionsDir
+	probeBuilder := NewCommandBuilder(probeConfig)
+
+	require.NoError(t, os.WriteFile(svBinPath, []byte("older stratovirt without preset options"), 0o755))
+	legacyRestore := probeBuilder.Build(versions, files, slot, bootArgs, false, 1024, 1, false, incoming, 3, 4, "")
+	require.Contains(t, legacyRestore.PrepareArgv, "tap,id=netdev,fd=4")
+
+	require.NoError(t, os.WriteFile(svBinPath, []byte("partial stratovirt build with "+stratoVirtPresetVnetHdrOption), 0o755))
+	partialRestore := probeBuilder.Build(versions, files, slot, bootArgs, false, 1024, 1, false, incoming, 3, 4, "")
+	require.Contains(t, partialRestore.PrepareArgv, "tap,id=netdev,fd=4")
+
+	require.NoError(t, os.WriteFile(svBinPath, []byte("stratovirt supporting "+stratoVirtPresetVnetHdrOption+" and "+stratoVirtPresetOffloadOption), 0o755))
+	presetRestore := probeBuilder.Build(versions, files, slot, bootArgs, false, 1024, 1, false, incoming, 3, 4, "")
+	require.Contains(t, presetRestore.PrepareArgv, "tap,id=netdev,fd=4,preset-vnet-hdr=12,preset-offload=0x17")
+	require.Contains(t, presetRestore.Value, quoteShellArg("tap,id=netdev,ifname="+slot.TapName()))
+	require.NotContains(t, presetRestore.Value, "preset-vnet-hdr")
+
 	// A shared memfd baseline must reach StratoVirt on both the helper and the
 	// shell launcher paths.
 	sharedMem := builder.Build(versions, files, slot, bootArgs, false, 1024, 1, false, incoming, 3, 0, "/proc/1/fd/7")
@@ -82,8 +104,9 @@ func TestLinuxRestoreCommand(t *testing.T) {
 func TestLinuxNetdevArg(t *testing.T) {
 	t.Parallel()
 
-	assert.Equal(t, "tap,id=netdev,ifname=tap0", linuxNetdevArg("tap0", 0))
-	assert.Equal(t, "tap,id=netdev,fd=4", linuxNetdevArg("tap0", 4))
+	assert.Equal(t, "tap,id=netdev,ifname=tap0", linuxNetdevArg("tap0", 0, false))
+	assert.Equal(t, "tap,id=netdev,fd=4", linuxNetdevArg("tap0", 4, false))
+	assert.Equal(t, "tap,id=netdev,fd=4,preset-vnet-hdr=12,preset-offload=0x17", linuxNetdevArg("tap0", 4, true))
 }
 
 func TestDefaultKernelArgsUsesSerialConsoleForVirt(t *testing.T) {
@@ -102,4 +125,59 @@ func TestDefaultKernelArgsUsesSerialConsoleForVirt(t *testing.T) {
 	assert.False(t, hasQuiet)
 	_, hasPCIOff := args["pci"]
 	assert.False(t, hasPCIOff)
+}
+
+func TestDefaultKernelArgs_CmdlineArgsOverlaid(t *testing.T) {
+	t.Parallel()
+
+	base := defaultKernelArgs("/sbin/init", "10.0.0.2", vmm.ProcessOptions{})
+	got := defaultKernelArgs("/sbin/init", "10.0.0.2", vmm.ProcessOptions{
+		CmdlineArgs: map[string]string{
+			"psi":                              "1",
+			"systemd.unified_cgroup_hierarchy": "1",
+			"nokaslr":                          "",
+		},
+	})
+
+	require.Equal(t, "1", got["psi"])
+	require.Equal(t, "1", got["systemd.unified_cgroup_hierarchy"])
+	_, hasNoKASLR := got["nokaslr"]
+	require.True(t, hasNoKASLR)
+	assert.Contains(t, got.String(), "psi=1")
+	assert.Contains(t, got.String(), "systemd.unified_cgroup_hierarchy=1")
+	assert.Contains(t, got.String(), "nokaslr")
+
+	delete(got, "psi")
+	delete(got, "systemd.unified_cgroup_hierarchy")
+	delete(got, "nokaslr")
+	assert.Equal(t, base, got, "nothing outside the supplied args may change")
+}
+
+func TestDefaultKernelArgs_ReservedKeyRejectsWholeOverlay(t *testing.T) {
+	t.Parallel()
+
+	want := defaultKernelArgs("/sbin/init", "10.0.0.2", vmm.ProcessOptions{}).String()
+	got := defaultKernelArgs("/sbin/init", "10.0.0.2", vmm.ProcessOptions{
+		CmdlineArgs: map[string]string{
+			"psi":                              "1",
+			"systemd.unified_cgroup_hierarchy": "1",
+			"init":                             "/evil",
+		},
+	})
+
+	assert.Equal(t, want, got.String(), "a rejected overlay must leave the default cmdline unchanged")
+	assert.NotContains(t, got.String(), "/evil")
+	assert.NotContains(t, got.String(), "psi=1")
+	assert.NotContains(t, got.String(), "systemd.unified_cgroup_hierarchy=1")
+}
+
+func TestDefaultKernelArgs_EmptyCmdlineArgsUnchanged(t *testing.T) {
+	t.Parallel()
+
+	want := defaultKernelArgs("/sbin/init", "10.0.0.2", vmm.ProcessOptions{}).String()
+	got := defaultKernelArgs("/sbin/init", "10.0.0.2", vmm.ProcessOptions{
+		CmdlineArgs: map[string]string{},
+	}).String()
+
+	assert.Equal(t, want, got)
 }

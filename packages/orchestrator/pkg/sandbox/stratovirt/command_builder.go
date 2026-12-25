@@ -2,6 +2,7 @@ package stratovirt
 
 import (
 	"fmt"
+	"maps"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -13,7 +14,11 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
 )
 
-const androidMobileNetdevID = "eth1"
+const (
+	androidMobileNetdevID         = "eth1"
+	stratoVirtPresetVnetHdrOption = "preset-vnet-hdr"
+	stratoVirtPresetOffloadOption = "preset-offload"
+)
 
 type CommandBuilder struct {
 	config cfg.BuilderConfig
@@ -84,8 +89,11 @@ func (b *CommandBuilder) Build(
 		serialBackend = "redirect-to-log"
 	}
 
+	svPath := versions.StratoVirtPath(b.config)
+	tapPreset := tapFD > 0 && stratoVirtSupportsTapPreset(svPath)
+
 	argv := []string{
-		versions.StratoVirtPath(b.config), "-disable-seccomp",
+		svPath, "-disable-seccomp",
 		"-machine", "type=" + machineType,
 		"-kernel", kernelPath,
 		"-smp", strconv.FormatInt(vcpuCount, 10),
@@ -95,7 +103,7 @@ func (b *CommandBuilder) Build(
 		"-device", fmt.Sprintf("virtio-rng-pci,id=rng0,rng=objrng0,bus=pcie.0,addr=0x5,max-bytes=%d,period=%d", entropyBytesSize, entropyRefillTime),
 		"-drive", fmt.Sprintf("file=%s,id=rootfs,readonly=off,aio=off,direct=off", rootfsPath),
 		"-device", "virtio-blk-pci,drive=rootfs,id=blk,bus=pcie.0,addr=0x2",
-		"-netdev", linuxNetdevArg(slot.TapName(), tapFD),
+		"-netdev", linuxNetdevArg(slot.TapName(), tapFD, tapPreset),
 		"-device", fmt.Sprintf("virtio-net-pci,netdev=netdev,id=%s,bus=pcie.0,addr=0x8,mac=%s", slot.VpeerName(), slot.TapMAC()),
 		"-qmp", "unix:" + qmpSocket + ",server,nowait",
 		"-serial", serialBackend,
@@ -129,7 +137,7 @@ func (b *CommandBuilder) Build(
 	shellArgs := make([]string, len(argv))
 	for i, arg := range argv {
 		if tapFD > 0 && i > 0 && argv[i-1] == "-netdev" {
-			arg = linuxNetdevArg(slot.TapName(), 0)
+			arg = linuxNetdevArg(slot.TapName(), 0, false)
 		}
 		shellArgs[i] = quoteShellArg(arg)
 	}
@@ -172,8 +180,16 @@ func quoteShellArg(arg string) string {
 	return "'" + strings.ReplaceAll(arg, "'", "'\\''") + "'"
 }
 
-func linuxNetdevArg(tapName string, tapFD int) string {
+func stratoVirtSupportsTapPreset(svPath string) bool {
+	return vmm.BinaryHas(svPath, stratoVirtPresetVnetHdrOption, stratoVirtPresetOffloadOption)
+}
+
+func linuxNetdevArg(tapName string, tapFD int, tapPreset bool) string {
 	if tapFD > 0 {
+		if tapPreset {
+			return fmt.Sprintf("tap,id=netdev,fd=%d,%s=%d,%s=%#x", tapFD, stratoVirtPresetVnetHdrOption, network.TapQueueVnetHdrSize, stratoVirtPresetOffloadOption, network.TapQueueOffload)
+		}
+
 		return fmt.Sprintf("tap,id=netdev,fd=%d", tapFD)
 	}
 
@@ -411,6 +427,10 @@ func defaultKernelArgs(initScriptPath string, ipv4 string, options vmm.ProcessOp
 		} else {
 			args["console"] = "ttyAMA0"
 		}
+	}
+
+	if vmm.ValidateCmdlineArgs(options.CmdlineArgs) == nil {
+		maps.Copy(args, options.CmdlineArgs)
 	}
 
 	return args
