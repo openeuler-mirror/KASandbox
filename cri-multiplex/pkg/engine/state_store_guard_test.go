@@ -21,6 +21,9 @@ func TestBackendStateRejectsReservedSections(t *testing.T) {
 		if err := store.DeleteBackendState(path); err == nil {
 			t.Fatalf("DeleteBackendState(%q) accepted a reserved section", path)
 		}
+		if err := UpdateBackendState(store, path, func(v *map[string]string) (bool, error) { return true, nil }); err == nil {
+			t.Fatalf("UpdateBackendState(%q) accepted a reserved section", path)
+		}
 	}
 }
 

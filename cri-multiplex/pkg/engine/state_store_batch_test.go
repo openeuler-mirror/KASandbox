@@ -63,23 +63,34 @@ func awaitStateResult(t *testing.T, done <-chan error) error {
 	}
 }
 
-// e2bSection 从 persistedState 的 "e2b" section 里取出一个子键，避免测试直接依赖 typed 字段。
+// e2bSection 从 persistedState 的 "e2b" section 里取出一个子键，兼容 json.RawMessage 与已展开的 map[string]any。
 func e2bSection[T any](t *testing.T, s persistedState, key string) T {
 	t.Helper()
 	var out T
-	raw, ok := s.Sections["e2b"]
-	if !ok {
+	sec, ok := s.Sections["e2b"]
+	if !ok || sec == nil {
 		return out
 	}
-	var children map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &children); err != nil {
-		t.Fatalf("decode e2b section: %v", err)
+	var val any
+	switch cur := sec.(type) {
+	case map[string]any:
+		val, ok = cur[key]
+		if !ok {
+			return out
+		}
+	case json.RawMessage:
+		var children map[string]json.RawMessage
+		if err := json.Unmarshal(cur, &children); err != nil {
+			t.Fatalf("decode e2b section: %v", err)
+		}
+		val, ok = children[key]
+		if !ok {
+			return out
+		}
+	default:
+		t.Fatalf("unexpected e2b section type %T", sec)
 	}
-	value, ok := children[key]
-	if !ok {
-		return out
-	}
-	if err := json.Unmarshal(value, &out); err != nil {
+	if err := decodeEntryInto("e2b."+key, val, &out); err != nil {
 		t.Fatalf("decode e2b.%s: %v", key, err)
 	}
 	return out
@@ -256,6 +267,9 @@ func TestStateStoreConcurrentPodRouteRecovery(t *testing.T) {
 		return write(data)
 	}
 	runConcurrentStateSaves(t, store, 50)
+	if writes.Load() >= 50 {
+		t.Fatalf("100 concurrent mutations were not coalesced: writes=%d", writes.Load())
+	}
 	t.Logf("100 mutations persisted in %d atomic snapshot writes", writes.Load())
 }
 
@@ -271,7 +285,8 @@ func TestStateStorePodStateAndRoutesShareSnapshot(t *testing.T) {
 	if err := json.Unmarshal(write.data, &saved); err != nil {
 		t.Fatal(err)
 	}
-	if string(saved.Sections["agentenv"]) == "" || len(saved.Routes) != 1 || saved.Routes[0].ID != "pod-1" {
+	rawAgentEnv, _ := saved.Sections["agentenv"].(json.RawMessage)
+	if len(rawAgentEnv) == 0 || len(saved.Routes) != 1 || saved.Routes[0].ID != "pod-1" {
 		t.Fatalf("同一快照缺少 Pod 状态或路由：%+v", saved)
 	}
 	select {
@@ -337,7 +352,8 @@ func TestStateStoreFailedPodSnapshotKeepsNewerRoutes(t *testing.T) {
 	var section struct {
 		Pods []string `json:"pods"`
 	}
-	if err := json.Unmarshal(saved.Sections["agentenv"], &section); err != nil || len(section.Pods) != 1 || section.Pods[0] != "original" {
+	rawAgentEnv, _ := saved.Sections["agentenv"].(json.RawMessage)
+	if err := json.Unmarshal(rawAgentEnv, &section); err != nil || len(section.Pods) != 1 || section.Pods[0] != "original" {
 		t.Fatalf("下一批快照带入失败的 Pod 状态：%+v，错误=%v", section, err)
 	}
 	next.release <- nil
@@ -356,7 +372,6 @@ func runConcurrentStateSaves(t *testing.T, store *JSONStateStore, count int) ([]
 	errs := make(chan error, count)
 	timings := make([]stateProbeTiming, count)
 	var wg sync.WaitGroup
-	var upsertMu sync.Mutex
 	for i := 0; i < count; i++ {
 		wg.Add(1)
 		go func(i int) {
@@ -364,7 +379,7 @@ func runConcurrentStateSaves(t *testing.T, store *JSONStateStore, count int) ([]
 			<-start
 			id := fmt.Sprintf("state-probe-%03d", i)
 			started := time.Now()
-			if err := upsertE2BPodForTest(store, &upsertMu, map[string]any{
+			if err := upsertE2BPodForTest(store, map[string]any{
 				"sandbox_id": id, "e2b_sandbox_id": id, "state": 0,
 				"envd_access_token": "secret-test-token",
 			}); err != nil {
@@ -414,14 +429,168 @@ func runConcurrentStateSaves(t *testing.T, store *JSONStateStore, count int) ([]
 	return timings, wall
 }
 
-// upsertE2BPodForTest 在测试里保留旧 typed 方法的 upsert 语义：
-// KV 只有单次调用原子性，读改写需要调用方自己串行化。
-func upsertE2BPodForTest(store *JSONStateStore, mu *sync.Mutex, pod map[string]any) error {
-	mu.Lock()
-	defer mu.Unlock()
-	var pods []map[string]any
-	if _, err := store.LoadBackendState("e2b.pods", &pods); err != nil {
-		return err
+// upsertE2BPodForTest 使用 UpdateBackendState 原地合批更新，无需外部互斥锁。
+func upsertE2BPodForTest(store *JSONStateStore, pod map[string]any) error {
+	return UpdateBackendState(store, "e2b.pods", func(pods *[]map[string]any) (bool, error) {
+		*pods = append(*pods, pod)
+		return true, nil
+	})
+}
+
+func TestStateStoreUpdateBackendStateCoalescesConcurrentWrites(t *testing.T) {
+	store := newStateStoreTestStore(t)
+	writes := blockStateWrites(t, store)
+
+	firstDone := make(chan error, 1)
+	go func() {
+		firstDone <- upsertE2BPodForTest(store, map[string]any{"sandbox_id": "first"})
+	}()
+	first := awaitStateWrite(t, writes)
+
+	done := make(chan error, 49)
+	for i := 0; i < 49; i++ {
+		go func(i int) {
+			done <- upsertE2BPodForTest(store, map[string]any{"sandbox_id": fmt.Sprintf("p-%d", i)})
+		}(i)
 	}
-	return store.SaveBackendState("e2b.pods", append(pods, pod))
+	awaitStateMutation(t, store, func(s persistedState) bool {
+		return len(e2bSection[[]map[string]any](t, s, "pods")) == 50
+	})
+	select {
+	case err := <-done:
+		t.Fatalf("update returned before its snapshot was written: %v", err)
+	default:
+	}
+
+	first.release <- nil
+	second := awaitStateWrite(t, writes)
+	if err := awaitStateResult(t, firstDone); err != nil {
+		t.Fatal(err)
+	}
+	var snapshot persistedState
+	if err := json.Unmarshal(second.data, &snapshot); err != nil {
+		t.Fatal(err)
+	}
+	if pods := e2bSection[[]map[string]any](t, snapshot, "pods"); len(pods) != 50 {
+		t.Fatalf("pending updates did not share a complete snapshot: pods=%d", len(pods))
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("update returned before its own batch completed: %v", err)
+	default:
+	}
+	second.release <- nil
+	for i := 0; i < 49; i++ {
+		if err := awaitStateResult(t, done); err != nil {
+			t.Fatal(err)
+		}
+	}
+	select {
+	case <-writes:
+		t.Fatal("50 concurrent updates required more than two snapshot writes")
+	default:
+	}
+
+	reopened, err := NewJSONStateStore(filepath.Dir(store.path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pods []map[string]any
+	if ok, err := reopened.LoadBackendState("e2b.pods", &pods); err != nil || !ok || len(pods) != 50 {
+		t.Fatalf("reopened pods = (ok=%v, err=%v, len=%d), want 50", ok, err, len(pods))
+	}
+}
+
+func TestStateStoreUpdateBackendStateNoOpSkipsFlush(t *testing.T) {
+	store := newStateStoreTestStore(t)
+	var writes atomic.Int64
+	write := store.writeSnapshot
+	store.writeSnapshot = func(data []byte) error {
+		writes.Add(1)
+		return write(data)
+	}
+	if err := UpdateBackendState(store, "e2b.pods", func(pods *[]map[string]any) (bool, error) {
+		return false, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if writes.Load() != 0 {
+		t.Fatalf("no-op update flushed %d times", writes.Load())
+	}
+	if _, exists := store.state.Sections["e2b"]; exists {
+		t.Fatalf("no-op update created empty section: %+v", store.state.Sections)
+	}
+}
+
+func TestStateStoreUpdateBackendStateInteropAndLegacy(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "state.json")
+	if err := os.WriteFile(path, []byte(`{"version":1,"e2b":{"pods":[{"sandbox_id":"old"}],"images":["img-1"]},"legacy":{"k":"v"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store, err := NewJSONStateStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	type podItem struct {
+		SandboxID string `json:"sandbox_id"`
+	}
+	if err := UpdateBackendState(store, "e2b.pods", func(pods *[]podItem) (bool, error) {
+		*pods = append(*pods, podItem{SandboxID: "new"})
+		return true, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify in-memory node was replaced in-place with *[]podItem while sibling stays json.RawMessage.
+	children := store.state.Sections["e2b"].(map[string]any)
+	if _, ok := children["pods"].(*[]podItem); !ok {
+		t.Fatalf("expected e2b.pods to be replaced with *[]podItem, got %T", children["pods"])
+	}
+	if _, ok := children["images"].(json.RawMessage); !ok {
+		t.Fatalf("expected untouched sibling e2b.images to remain json.RawMessage, got %T", children["images"])
+	}
+
+	// Cross-type LoadBackendState returns an isolated copy.
+	var asMaps []map[string]any
+	if ok, err := store.LoadBackendState("e2b.pods", &asMaps); err != nil || !ok || len(asMaps) != 2 {
+		t.Fatalf("LoadBackendState cross-type = (ok=%v, err=%v, pods=%+v)", ok, err, asMaps)
+	}
+	asMaps[0]["sandbox_id"] = "mutated"
+	var asTyped []podItem
+	if ok, err := store.LoadBackendState("e2b.pods", &asTyped); err != nil || !ok || asTyped[0].SandboxID != "old" {
+		t.Fatalf("LoadBackendState did not isolate copy: ok=%v err=%v pods=%+v", ok, err, asTyped)
+	}
+
+	// Cross-type UpdateBackendState works without panic.
+	if err := UpdateBackendState(store, "e2b.pods", func(pods *[]map[string]any) (bool, error) {
+		*pods = append(*pods, map[string]any{"sandbox_id": "cross"})
+		return true, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Sibling and unknown sections remain intact.
+	var images []string
+	if ok, err := store.LoadBackendState("e2b.images", &images); err != nil || !ok || len(images) != 1 || images[0] != "img-1" {
+		t.Fatalf("sibling images lost: ok=%v err=%v images=%v", ok, err, images)
+	}
+	var legacy map[string]string
+	if ok, err := store.LoadBackendState("legacy", &legacy); err != nil || !ok || legacy["k"] != "v" {
+		t.Fatalf("legacy section lost: ok=%v err=%v legacy=%v", ok, err, legacy)
+	}
+
+	// SaveBackendState followed by UpdateBackendState and DeleteBackendState stays consistent.
+	if err := store.SaveBackendState("e2b.pods", []podItem{{SandboxID: "reset"}}); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := store.LoadBackendState("e2b.pods", &asTyped); err != nil || !ok || len(asTyped) != 1 || asTyped[0].SandboxID != "reset" {
+		t.Fatalf("after SaveBackendState: ok=%v err=%v pods=%+v", ok, err, asTyped)
+	}
+	if err := store.DeleteBackendState("e2b.pods"); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := store.LoadBackendState("e2b.pods", &asTyped); err != nil || ok {
+		t.Fatalf("after DeleteBackendState: ok=%v err=%v pods=%+v", ok, err, asTyped)
+	}
 }

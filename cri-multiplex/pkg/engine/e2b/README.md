@@ -32,5 +32,5 @@ cri-multiplex 的 E2B 后端：把 CRI 的 pod/container 操作翻译成 E2B orc
 
 ## 已知限制
 
-- 进程内的 `e2b.*` 状态读改写由 `Engine.stateMu` 串行化；跨进程并发写同一 `state.json` 不受支持。
+- 进程内的 `e2b.*` 状态读改写经 `StateStore.UpdateBackendState` 原子更新并合批落盘；跨进程并发写同一 `state.json` 不受支持。
 - 对账依赖 orchestrator `List`；orchestrator 不可达时本轮运行时对账跳过（只记日志）。

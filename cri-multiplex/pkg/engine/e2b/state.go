@@ -88,15 +88,12 @@ func (e *Engine) savePod(p E2BPodState) error {
 		return nil
 	}
 
-	e.stateMu.Lock()
-	defer e.stateMu.Unlock()
-
-	pods, err := e.loadPods()
-	if err != nil {
-		return err
-	}
-	p.UpdatedAt = time.Now()
-	return e.stateStore.SaveBackendState("e2b.pods", upsertE2BPodState(pods, p))
+	cloned := cloneE2BPodState(p)
+	cloned.UpdatedAt = time.Now()
+	return engine.UpdateBackendState(e.stateStore, "e2b.pods", func(pods *[]E2BPodState) (bool, error) {
+		*pods = upsertE2BPodState(*pods, cloned)
+		return true, nil
+	})
 }
 
 func (e *Engine) deletePod(sandboxID string) error {
@@ -104,14 +101,15 @@ func (e *Engine) deletePod(sandboxID string) error {
 		return nil
 	}
 
-	e.stateMu.Lock()
-	defer e.stateMu.Unlock()
-
-	pods, err := e.loadPods()
-	if err != nil {
-		return err
-	}
-	return e.stateStore.SaveBackendState("e2b.pods", deleteE2BPodState(pods, sandboxID))
+	return engine.UpdateBackendState(e.stateStore, "e2b.pods", func(pods *[]E2BPodState) (bool, error) {
+		before := len(*pods)
+		next := deleteE2BPodState(*pods, sandboxID)
+		if len(next) == before {
+			return false, nil
+		}
+		*pods = next
+		return true, nil
+	})
 }
 
 func (e *Engine) loadImages() ([]string, error) {
@@ -130,14 +128,15 @@ func (e *Engine) saveImage(imageRef string) error {
 		return nil
 	}
 
-	e.stateMu.Lock()
-	defer e.stateMu.Unlock()
-
-	images, err := e.loadImages()
-	if err != nil {
-		return err
-	}
-	return e.stateStore.SaveBackendState("e2b.images", upsertStrings(images, imageRef))
+	return engine.UpdateBackendState(e.stateStore, "e2b.images", func(images *[]string) (bool, error) {
+		before := len(*images)
+		next := upsertStrings(*images, imageRef)
+		if len(next) == before {
+			return false, nil
+		}
+		*images = next
+		return true, nil
+	})
 }
 
 func (e *Engine) deleteImage(imageRef string) error {
@@ -145,14 +144,15 @@ func (e *Engine) deleteImage(imageRef string) error {
 		return nil
 	}
 
-	e.stateMu.Lock()
-	defer e.stateMu.Unlock()
-
-	images, err := e.loadImages()
-	if err != nil {
-		return err
-	}
-	return e.stateStore.SaveBackendState("e2b.images", deleteStrings(images, imageRef))
+	return engine.UpdateBackendState(e.stateStore, "e2b.images", func(images *[]string) (bool, error) {
+		before := len(*images)
+		next := deleteStrings(*images, imageRef)
+		if len(next) == before {
+			return false, nil
+		}
+		*images = next
+		return true, nil
+	})
 }
 
 func (e *Engine) loadOperations() (map[string]E2BOperation, error) {
@@ -171,26 +171,27 @@ func (e *Engine) persistOperation(op E2BOperation) error {
 		return nil
 	}
 
-	e.stateMu.Lock()
-	defer e.stateMu.Unlock()
-
-	operations, err := e.loadOperations()
-	if err != nil {
-		return err
-	}
-	operations[op.OperationID] = op
-	return e.saveOperations(operations)
+	return engine.UpdateBackendState(e.stateStore, "e2b_operations", func(operations *map[string]E2BOperation) (bool, error) {
+		if *operations == nil {
+			*operations = make(map[string]E2BOperation)
+		}
+		(*operations)[op.OperationID] = op
+		return true, nil
+	})
 }
 
-func (e *Engine) saveOperations(operations map[string]E2BOperation) error {
-
-	if e == nil || e.stateStore == nil {
-		return nil
-	}
-	if len(operations) == 0 {
-		return e.stateStore.DeleteBackendState("e2b_operations")
-	}
-	return e.stateStore.SaveBackendState("e2b_operations", operations)
+func cloneE2BPodState(p E2BPodState) E2BPodState {
+	out := p
+	out.Labels = copyStringMap(p.Labels)
+	out.Annotations = copyStringMap(p.Annotations)
+	out.EndedAt = cloneTimePtr(p.EndedAt)
+	out.ContainerLabels = copyStringMap(p.ContainerLabels)
+	out.ContainerAnnotations = copyStringMap(p.ContainerAnnotations)
+	out.ContainerCommand = append([]string(nil), p.ContainerCommand...)
+	out.ContainerArgs = append([]string(nil), p.ContainerArgs...)
+	out.CNIRecord = cloneCNIRecord(p.CNIRecord)
+	out.PortMappings = append([]util.PortMapping(nil), p.PortMappings...)
+	return out
 }
 
 func upsertStrings(values []string, v string) []string {
@@ -211,6 +212,7 @@ func deleteStrings(values []string, v string) []string {
 			out = append(out, item)
 		}
 	}
+	clear(values[len(out):])
 	return out
 }
 
@@ -231,34 +233,34 @@ func deleteE2BPodState(records []E2BPodState, sandboxID string) []E2BPodState {
 			out = append(out, record)
 		}
 	}
+	clear(records[len(out):])
 	return out
 }
 
 // failInFlightOperations 把重启前仍在运行的操作标记为失败（旧 JSONStateStore 的构造期语义）。
 func (e *Engine) failInFlightOperations() error {
-	e.stateMu.Lock()
-	defer e.stateMu.Unlock()
-
-	operations, err := e.loadOperations()
-	if err != nil || len(operations) == 0 {
-		return err
-	}
-	now := time.Now()
-	changed := false
-	for id, op := range operations {
-		if op.State != OperationStateRunning && op.State != legacyOperationStatePending {
-			continue
-		}
-		op.State = OperationStateFailed
-		op.Error = operationRestartError
-		if op.FinishedAt.IsZero() {
-			op.FinishedAt = now
-		}
-		operations[id] = op
-		changed = true
-	}
-	if !changed {
+	if e == nil || e.stateStore == nil {
 		return nil
 	}
-	return e.saveOperations(operations)
+
+	return engine.UpdateBackendState(e.stateStore, "e2b_operations", func(operations *map[string]E2BOperation) (bool, error) {
+		if len(*operations) == 0 {
+			return false, nil
+		}
+		now := time.Now()
+		changed := false
+		for id, op := range *operations {
+			if op.State != OperationStateRunning && op.State != legacyOperationStatePending {
+				continue
+			}
+			op.State = OperationStateFailed
+			op.Error = operationRestartError
+			if op.FinishedAt.IsZero() {
+				op.FinishedAt = now
+			}
+			(*operations)[id] = op
+			changed = true
+		}
+		return changed, nil
+	})
 }

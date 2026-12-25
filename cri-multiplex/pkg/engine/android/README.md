@@ -26,7 +26,7 @@ cri-multiplex 的 Android (Cuttlefish) 后端：以 CRI pod sandbox 的形式拉
 
 ## 状态 section
 
-`android.pods`（嵌套在顶层 `android` 下），经 `StateStore` 通用 KV 读写；读改写出 `Engine.stateMu` 串行化。
+`android.pods`（嵌套在顶层 `android` 下），经 `StateStore` 通用 KV 读写；读改写经 `StateStore.UpdateBackendState` 原子更新并合批落盘。
 
 ## 已知限制
 

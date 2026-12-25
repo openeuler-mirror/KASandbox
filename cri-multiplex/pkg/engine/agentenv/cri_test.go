@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -103,6 +104,27 @@ func (s *memoryStateStore) DeleteBackendState(path string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.sections, path)
+	return nil
+}
+
+func (s *memoryStateStore) UpdateBackendState(path string, _ reflect.Type, newValue func() any, mutate func(val any) (bool, error)) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ptr := newValue()
+	if data, ok := s.sections[path]; ok && len(data) > 0 {
+		if err := json.Unmarshal(data, ptr); err != nil {
+			return err
+		}
+	}
+	changed, err := mutate(ptr)
+	if err != nil || !changed {
+		return err
+	}
+	data, err := json.Marshal(ptr)
+	if err != nil {
+		return err
+	}
+	s.sections[path] = data
 	return nil
 }
 

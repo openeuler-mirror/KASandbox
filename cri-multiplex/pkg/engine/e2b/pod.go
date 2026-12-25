@@ -113,7 +113,7 @@ func (p *podInfo) toPersistedState() E2BPodState {
 		Annotations:          copyStringMap(p.annotations),
 		CreatedAt:            p.createdAt,
 		JoinSeq:              p.joinSeq,
-		EndedAt:              p.endedAt,
+		EndedAt:              cloneTimePtr(p.endedAt),
 		State:                p.state,
 		TemplateID:           p.templateID,
 		BuildID:              p.buildID,
@@ -195,6 +195,14 @@ func cloneCNIRecord(rec *util.CNIRecord) *util.CNIRecord {
 	out.DNS = append([]string(nil), rec.DNS...)
 	out.ResultJSON = append([]byte(nil), rec.ResultJSON...)
 	return &out
+}
+
+func cloneTimePtr(t *time.Time) *time.Time {
+	if t == nil {
+		return nil
+	}
+	v := *t
+	return &v
 }
 
 func copyStringMap(in map[string]string) map[string]string {

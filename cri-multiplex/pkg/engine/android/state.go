@@ -3,6 +3,7 @@ package android
 import (
 	"time"
 
+	"github.com/cri-multiplex/pkg/engine"
 	"github.com/cri-multiplex/pkg/engine/util"
 )
 
@@ -68,27 +69,37 @@ func (e *Engine) savePod(p AndroidPodState) error {
 	if e == nil || e.stateStore == nil {
 		return nil
 	}
-	e.stateMu.Lock()
-	defer e.stateMu.Unlock()
-	pods, err := e.loadPods()
-	if err != nil {
-		return err
-	}
-	p.UpdatedAt = time.Now()
-	return e.stateStore.SaveBackendState("android.pods", upsertAndroidPodState(pods, p))
+	cloned := cloneAndroidPodState(p)
+	cloned.UpdatedAt = time.Now()
+	return engine.UpdateBackendState(e.stateStore, "android.pods", func(pods *[]AndroidPodState) (bool, error) {
+		*pods = upsertAndroidPodState(*pods, cloned)
+		return true, nil
+	})
 }
 
 func (e *Engine) deletePod(sandboxID string) error {
 	if e == nil || e.stateStore == nil {
 		return nil
 	}
-	e.stateMu.Lock()
-	defer e.stateMu.Unlock()
-	pods, err := e.loadPods()
-	if err != nil {
-		return err
-	}
-	return e.stateStore.SaveBackendState("android.pods", deleteAndroidPodState(pods, sandboxID))
+	return engine.UpdateBackendState(e.stateStore, "android.pods", func(pods *[]AndroidPodState) (bool, error) {
+		before := len(*pods)
+		next := deleteAndroidPodState(*pods, sandboxID)
+		if len(next) == before {
+			return false, nil
+		}
+		*pods = next
+		return true, nil
+	})
+}
+
+func cloneAndroidPodState(p AndroidPodState) AndroidPodState {
+	out := p
+	out.Labels = copyStringMap(p.Labels)
+	out.Annotations = copyStringMap(p.Annotations)
+	out.CNIRecord = cloneCNIRecord(p.CNIRecord)
+	out.ContainerLabels = copyStringMap(p.ContainerLabels)
+	out.ContainerAnnotations = copyStringMap(p.ContainerAnnotations)
+	return out
 }
 
 func upsertAndroidPodState(records []AndroidPodState, p AndroidPodState) []AndroidPodState {
