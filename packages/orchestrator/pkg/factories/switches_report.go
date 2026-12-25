@@ -44,12 +44,12 @@ var switchSpecs = map[string]switchSpec{
 	"E2B_VMM_DIRECT_HELPER":       {kind: kindBool, needs: []string{"E2B_VMM_PREPARE_VM"}},
 	"E2B_VMM_SLIM_MOUNT_NS":       {kind: kindBool},
 	"E2B_VMM_SPAWNER":             {kind: kindInt},
-	"E2B_FC_SETPGID":              {kind: kindBool},
+	"E2B_VMM_SETPGID":             {kind: kindBool},
 	"E2B_VMM_EXIT_NETPOLL":        {kind: kindBool},
 	"SOCKET_WAIT_TIMEOUT_SECONDS": {kind: kindInt},
 	// Network slots and firewall (the pool sizes are checked with the rest of the configuration)
 	"E2B_SLOT_DISABLE_IPV6":         {kind: kindBool},
-	"E2B_FW_KEEPER_CLOSE":           {kind: kindBool, needs: []string{"E2B_VMM_SLIM_MOUNT_NS", "E2B_PAUSE_DEFER_FC_EXIT"}},
+	"E2B_FW_KEEPER_CLOSE":           {kind: kindBool, needs: []string{"E2B_VMM_SLIM_MOUNT_NS", "E2B_PAUSE_DEFER_VMM_EXIT"}},
 	"E2B_FW_STICKY_CONN":            {kind: kindBool, needs: []string{"E2B_VMM_SLIM_MOUNT_NS"}},
 	"E2B_THROWAWAY_SLOT_RETURN_NOW": {kind: kindBool},
 	// NBD rootfs
@@ -66,7 +66,7 @@ var switchSpecs = map[string]switchSpec{
 	"E2B_CACHE_META_SKIP_FSYNC":     {kind: kindBool},
 	"E2B_FS_STORE_LINK":             {kind: kindBool},
 	// Pause, checkpoint and resume
-	"E2B_PAUSE_DEFER_FC_EXIT":        {kind: kindBool, needs: []string{"E2B_NBD_ASYNC_TEARDOWN"}},
+	"E2B_PAUSE_DEFER_VMM_EXIT":       {kind: kindBool, needs: []string{"E2B_NBD_ASYNC_TEARDOWN"}},
 	"E2B_INPLACE_CHECKPOINT":         {kind: kindBool},
 	"E2B_CHECKPOINT_EXPEDITE_EXPORT": {kind: kindBool, needs: []string{"E2B_SKIP_UNCHANGED_MAX_BLOCKS"}},
 	"E2B_INHERIT_PREFETCH":           {kind: kindEnum, values: []string{"checkpoint", "pause", "all"}},

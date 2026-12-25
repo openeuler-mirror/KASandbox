@@ -210,11 +210,11 @@ func (p *Process) Create(
 		applyStratoVirtLogLevel(cmd, true, env.IsDebug())
 	}
 	// Cold boot opens the TAP by name. A reused slot may still have an open
-	// queue in the TAP keeper when E2B_PAUSE_DEFER_FC_EXIT is enabled.
+	// queue in the TAP keeper when E2B_PAUSE_DEFER_VMM_EXIT is enabled.
 	if p.slot != nil {
 		p.slot.ReleaseHeldTap(ctx)
 	}
-	sysProcAttr := &syscall.SysProcAttr{Setsid: true}
+	sysProcAttr := vmm.SysProcAttr()
 	if cgroupFD >= 0 {
 		sysProcAttr.UseCgroupFD = true
 		sysProcAttr.CgroupFD = cgroupFD
@@ -359,7 +359,7 @@ func (p *Process) Resume(
 	})
 	defer closeStartFiles()
 	applyStratoVirtLogLevel(cmd, false, env.IsDebug())
-	sysProcAttr := &syscall.SysProcAttr{Setsid: true}
+	sysProcAttr := vmm.SysProcAttr()
 	if cgroupFD >= 0 {
 		sysProcAttr.UseCgroupFD = true
 		sysProcAttr.CgroupFD = cgroupFD

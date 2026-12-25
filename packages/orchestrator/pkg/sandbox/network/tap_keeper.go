@@ -27,12 +27,14 @@ import (
 const (
 	// TapQueueOffload is what Firecracker sets for a guest that negotiates GUEST_CSUM, TSO4, TSO6 and UFO.
 	TapQueueOffload = unix.TUN_F_CSUM | unix.TUN_F_TSO4 | unix.TUN_F_TSO6 | unix.TUN_F_UFO
+	// TapQueueVnetHdrSize is the sizeof(struct virtio_net_hdr_v1) that --tap-keeper sets via TUNSETVNETHDRSZ.
+	TapQueueVnetHdrSize = 12
 )
 
 // tapHold has the tap keeper hold each slot's TAP queue, outside the orchestrator, whose fd table every fork copies;
 // Firecracker gets a copy, so neither its start nor the tun_detach of its exit takes rtnl for the TAP. On with
-// E2B_PAUSE_DEFER_FC_EXIT.
-var tapHold = env.SwitchOn("E2B_PAUSE_DEFER_FC_EXIT")
+// E2B_PAUSE_DEFER_VMM_EXIT.
+var tapHold = env.SwitchOn("E2B_PAUSE_DEFER_VMM_EXIT")
 
 type tapKeeper struct {
 	mu    sync.Mutex
@@ -46,7 +48,7 @@ type tapKeeper struct {
 
 var keeper atomic.Pointer[tapKeeper]
 
-// StartTapKeeper starts the tap keeper under E2B_PAUSE_DEFER_FC_EXIT, before the network pool fills; a failed start is retried.
+// StartTapKeeper starts the tap keeper under E2B_PAUSE_DEFER_VMM_EXIT, before the network pool fills; a failed start is retried.
 func StartTapKeeper(_ context.Context, helper string) {
 	if !tapHold || helper == "" || helper == "disabled" || helper == "ip-netns-exec" {
 		return

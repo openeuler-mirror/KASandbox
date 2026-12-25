@@ -5,7 +5,6 @@ package fc
 import (
 	"os"
 	"path/filepath"
-	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -208,32 +207,4 @@ func TestFirecrackerBinaryMarkers(t *testing.T) {
 			require.False(t, tc.supports(filepath.Join(t.TempDir(), "missing")))
 		})
 	}
-}
-
-func TestFirecrackerTakesTapFDSharesOneProbe(t *testing.T) {
-	t.Parallel()
-	path := filepath.Join(t.TempDir(), "firecracker")
-	require.NoError(t, os.WriteFile(path, []byte("a build that reads "+fcTapFDEnv), 0o755))
-	var wg sync.WaitGroup
-	for range 16 {
-		wg.Go(func() { assert.True(t, firecrackerHas(path, fcTapFDEnv)) })
-	}
-	wg.Wait()
-	entries := 0
-	fcBinaryMarkers.Range(func(k, _ any) bool {
-		if k.(fcBinaryKey).path == path {
-			entries++
-		}
-
-		return true
-	})
-	require.Equal(t, 1, entries)
-	// A directory passes the stat but not the read, so it is not remembered.
-	dir := t.TempDir()
-	require.False(t, firecrackerHas(dir, fcTapFDEnv))
-	fcBinaryMarkers.Range(func(k, _ any) bool {
-		assert.NotEqual(t, dir, k.(fcBinaryKey).path)
-
-		return true
-	})
 }

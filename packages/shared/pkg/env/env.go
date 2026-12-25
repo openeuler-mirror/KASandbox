@@ -69,10 +69,13 @@ func SwitchValueOn(value string) bool {
 // E2B_FC_ names, which existing configurations still set.
 var LegacySwitchNames = map[string]string{
 	"E2B_VMM_SPAWNER":       "E2B_FC_SPAWNER",
+	"E2B_VMM_SETPGID":       "E2B_FC_SETPGID",
 	"E2B_VMM_EXIT_NETPOLL":  "E2B_FC_EXIT_NETPOLL",
 	"E2B_VMM_DIRECT_HELPER": "E2B_FC_DIRECT_HELPER",
 	"E2B_VMM_SLIM_MOUNT_NS": "E2B_FC_SLIM_MOUNT_NS",
 	"E2B_VMM_PREPARE_VM":    "E2B_FC_PREPARE_VM",
+
+	"E2B_PAUSE_DEFER_VMM_EXIT": "E2B_PAUSE_DEFER_FC_EXIT",
 }
 
 // SwitchValue returns the value of the switch key, or, when key is unset or empty, the value of its former name.

@@ -202,7 +202,7 @@ an absent field means unknown. The API caches this report and exposes it as opti
 unknown counts. This observational count does not authorize node deletion. It also counts the
 teardown that keeps running after a sandbox's cleanup has returned (`pkg/bgwork`, reported as
 `orchestrator.background.inflight{kind}`): the NBD disconnect and device release with
-`E2B_NBD_ASYNC_TEARDOWN=1`, and with `E2B_PAUSE_DEFER_FC_EXIT=1` the wait for the Firecracker
+`E2B_NBD_ASYNC_TEARDOWN=1`, and with `E2B_PAUSE_DEFER_VMM_EXIT=1` the wait for the VMM
 exit, the uffd stop and the release of the cgroup and the network slot. The shutdown drain does
 not wait for that teardown; a node stopped meanwhile leaves its NBD devices and network
 namespaces to the reclaim of its next start.
@@ -230,7 +230,7 @@ Key mechanisms (all under `pkg/sandbox/`):
   (with SNI/Host-inspecting TCP firewall for domain allow/deny lists). Slots are pooled and
   reused; slot indexes are allocated locally against the node's netns state (leftover
   namespaces from a previous run are torn down by startup reclaim). With
-  `E2B_PAUSE_DEFER_FC_EXIT=1` a tap keeper process holds the tap queues of the pooled slots (see
+  `E2B_PAUSE_DEFER_VMM_EXIT=1` a tap keeper process holds the tap queues of the pooled slots (see
   [SWITCHES.md](SWITCHES.md)).
 - **Sandbox proxy** (:5007, `pkg/proxy/`): reverse-proxies incoming traffic from client-proxy to
   the sandbox's slot IP and requested port over HTTP or configured HTTPS, enforcing per-sandbox
