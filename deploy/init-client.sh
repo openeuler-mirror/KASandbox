@@ -102,11 +102,11 @@ sudo udevadm control --reload-rules
 sudo udevadm trigger
 
 # Load the nbd module with 4096 devices
-sudo modprobe nbd nbds_max=4096
+sudo modprobe nbd nbds_max=4096 pre_defined_connections=4
 
 # 配置 nbd 模块开机自动加载
 echo "nbd" > /etc/modules-load.d/nbd.conf
-echo "options nbd nbds_max=4096" > /etc/modprobe.d/nbd.conf
+echo "options nbd nbds_max=4096 pre_defined_connections=4" > /etc/modprobe.d/nbd.conf
 
 # Create the directory for the fc mounts
 mkdir -p /fc-vm
