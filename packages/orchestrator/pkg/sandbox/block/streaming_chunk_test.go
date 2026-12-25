@@ -9,8 +9,10 @@ import (
 	"fmt"
 	"io"
 	"math/rand/v2"
+	"os"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/metric/noop"
@@ -685,4 +687,113 @@ func TestChunker_CorruptCompressedFrameNotServedOrCached(t *testing.T) {
 	slice, err := chunker.Slice(t.Context(), lastOff, testBlockSize, file, ft)
 	require.NoError(t, err)
 	require.Equal(t, data[lastOff:], slice)
+}
+
+// TestChunker_CacheFileMatchesSource: every chunk and the short last block reach the mapping and the cache file intact,
+// under concurrent readers of the same and of different chunks.
+func TestChunker_CacheFileMatchesSource(t *testing.T) {
+	t.Parallel()
+
+	data := makeTestData(2*storage.MemoryChunkSize + pwriteBufSize + testBlockSize/2)
+	file := &fakeSeekable{data: data}
+	c := newTestChunker(t, int64(len(data)))
+	defer c.Close()
+
+	var eg errgroup.Group
+	for i := range 64 {
+		eg.Go(func() error {
+			off := int64(i) * int64(len(data)) / 64 / testBlockSize * testBlockSize
+			got, err := c.Slice(t.Context(), off, testBlockSize, file, nil)
+			if err != nil {
+				return err
+			}
+			if want := data[off:min(off+testBlockSize, int64(len(data)))]; !bytes.Equal(want, got) {
+				return fmt.Errorf("block at %d differs", off)
+			}
+
+			return nil
+		})
+	}
+	require.NoError(t, eg.Wait())
+
+	got, err := c.Slice(t.Context(), 0, int64(len(data)), file, nil)
+	require.NoError(t, err)
+	require.True(t, bytes.Equal(data, got))
+	onDisk, err := os.ReadFile(c.cache.filePath)
+	require.NoError(t, err)
+	require.True(t, bytes.Equal(data, onDisk))
+}
+
+// TestChunker_CacheFileGone: a cache file that cannot be opened fails the fetch instead of serving zeroes.
+func TestChunker_CacheFileGone(t *testing.T) {
+	t.Parallel()
+
+	data := makeTestData(testFileSize)
+	c := newTestChunker(t, int64(len(data)))
+	defer c.Close()
+
+	require.NoError(t, os.Remove(c.cache.filePath))
+	_, err := c.Slice(t.Context(), 0, testBlockSize, &fakeSeekable{data: data}, nil)
+	require.ErrorIs(t, err, os.ErrNotExist)
+}
+
+// TestChunker_BufferWaitTimesOut: a fetch that gets no buffer within the fetch timeout fails, and the next one works.
+//
+//nolint:paralleltest // takes every pwrite buffer
+func TestChunker_BufferWaitTimesOut(t *testing.T) {
+	data := makeTestData(testFileSize)
+	file := &fakeSeekable{data: data}
+	c := newTestChunker(t, int64(len(data)))
+	defer c.Close()
+
+	c.fetchTimeout = 50 * time.Millisecond
+	for range pwriteBufCount {
+		pwriteSlots <- struct{}{}
+	}
+	_, err := c.Slice(t.Context(), 0, testBlockSize, file, nil)
+	for range pwriteBufCount {
+		<-pwriteSlots
+	}
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+
+	c.fetchTimeout = defaultFetchTimeout
+	got, err := c.Slice(t.Context(), 0, testBlockSize, file, nil)
+	require.NoError(t, err)
+	require.True(t, bytes.Equal(data[:testBlockSize], got))
+}
+
+// TestChunker_BuffersStayWithinSlots: fetches reuse the idle buffers, so no more buffers exist than slots were free.
+//
+//nolint:paralleltest // counts the package's pwrite buffers
+func TestChunker_BuffersStayWithinSlots(t *testing.T) {
+	const free = 2
+	for range pwriteBufCount - free {
+		pwriteSlots <- struct{}{}
+	}
+	defer func() {
+		for range pwriteBufCount - free {
+			<-pwriteSlots
+		}
+	}()
+	for len(pwriteBufs) > 0 {
+		<-pwriteBufs
+	}
+
+	data := makeTestData(testFileSize)
+	var eg errgroup.Group
+	for range 16 {
+		c := newTestChunker(t, int64(len(data)))
+		defer c.Close()
+		eg.Go(func() error {
+			_, err := c.Slice(t.Context(), 0, testBlockSize, &fakeSeekable{data: data}, nil)
+
+			return err
+		})
+	}
+	require.NoError(t, eg.Wait())
+
+	// A fetch gives its buffer back after it has released its waiters.
+	require.Eventually(t, func() bool { return len(pwriteSlots) == pwriteBufCount-free }, 5*time.Second, time.Millisecond)
+	require.Positive(t, len(pwriteBufs))
+	require.LessOrEqual(t, len(pwriteBufs), free)
 }

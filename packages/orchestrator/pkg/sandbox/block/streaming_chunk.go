@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"sync"
 	"time"
 
@@ -21,7 +22,32 @@ const (
 	// defaultFetchTimeout is the maximum time a single 4MB chunk fetch may take.
 	// Acts as a safety net: if the upstream hangs, the goroutine won't live forever.
 	defaultFetchTimeout = 60 * time.Second
+
+	// pwriteBufSize bounds one read of a pwrite fetch. Smaller reads look sequential to the kernel, which then reads
+	// ahead past the end of the chunk.
+	pwriteBufSize = 2 << 20
+	// pwriteBufCount bounds the buffers, so their memory to 2 GB: when many templates start cold, thousands of fetches
+	// wait on the disk at once.
+	pwriteBufCount = 1024
 )
+
+var (
+	pwriteSlots = make(chan struct{}, pwriteBufCount)
+	// pwriteBufs holds the idle buffers. A sync.Pool would allocate past the bound: a buffer idle on one P is not
+	// always found from another.
+	pwriteBufs = make(chan []byte, pwriteBufCount)
+)
+
+// getPwriteBuf returns an idle buffer or a new one. The caller holds a slot and gives the buffer back before the slot,
+// so no more than pwriteBufCount buffers ever exist.
+func getPwriteBuf() []byte {
+	select {
+	case buf := <-pwriteBufs:
+		return buf
+	default:
+		return make([]byte, pwriteBufSize)
+	}
+}
 
 type Chunker struct {
 	cache        *Cache
@@ -312,6 +338,36 @@ func (c *Chunker) progressiveFetch(ctx context.Context, s *fetchSession, mmapSli
 		storage.RecordReadRead(ctx, readDur, readBytes, attrs)
 	}()
 
+	fill := func(from, to int64) (int, error) { return io.ReadFull(reader, mmapSlice[from:to]) }
+	// Uncompressed local files go into the cache file with pwrite. Read straight into the mapping, each new 4K page
+	// faults in kernel mode, where the fault takes the process-wide mmap_lock, and the fetches of many templates queue
+	// on it. Other sources decode or receive into the destination and would copy twice.
+	if source == storage.SourceFS && !ft.IsCompressed() {
+		// Held for the whole chunk: if taken per read, each read would queue behind every other waiting fetch.
+		select {
+		case pwriteSlots <- struct{}{}:
+		case <-ctx.Done():
+			return res, fmt.Errorf("wait for a pwrite buffer: %w", ctx.Err())
+		}
+		defer func() { <-pwriteSlots }()
+		buf := getPwriteBuf()
+		defer func() { pwriteBufs <- buf }()
+
+		// The caller holds the cache's read lock, so Close cannot remove the file before the last write.
+		out, openErr := os.OpenFile(c.cache.filePath, os.O_WRONLY, 0)
+		if openErr != nil {
+			return res, fmt.Errorf("open cache file for pwrite: %w", openErr)
+		}
+		defer func() {
+			// Some file systems report a failed write only here.
+			if closeErr := out.Close(); closeErr != nil && err == nil {
+				err = fmt.Errorf("close cache file after pwrite: %w", closeErr)
+			}
+		}()
+
+		fill = func(from, to int64) (int, error) { return readIntoFile(out, reader, buf, s.chunkOff+from, to-from) }
+	}
+
 	blockSize := c.cache.BlockSize()
 	readBatch := max(blockSize, int64(c.featureFlags.IntFlag(ctx, featureflags.MinChunkerReadSizeKB))*1024)
 
@@ -320,7 +376,7 @@ func (c *Chunker) progressiveFetch(ctx context.Context, s *fetchSession, mmapSli
 		// Read in batches of max(blockSize, minReadBatchSize) to align notification
 		// granularity with the read size and minimize lock/notify overhead.
 		readEnd := min(totalRead+readBatch, s.chunkLen)
-		n, readErr := io.ReadFull(reader, mmapSlice[totalRead:readEnd])
+		n, readErr := fill(totalRead, readEnd)
 		totalRead += int64(n)
 
 		if n > 0 && !ft.IsCompressed() {
@@ -344,6 +400,25 @@ func (c *Chunker) progressiveFetch(ctx context.Context, s *fetchSession, mmapSli
 	}
 
 	return res, nil
+}
+
+// readIntoFile copies n bytes from r to out at off through buf. Like io.ReadFull it returns the count stored
+// along with the error, so the bytes that arrived before a failure are still served.
+func readIntoFile(out *os.File, r io.Reader, buf []byte, off, n int64) (int, error) {
+	var done int64
+	for done < n {
+		read, readErr := io.ReadFull(r, buf[:min(int64(len(buf)), n-done)])
+		written, err := out.WriteAt(buf[:read], off+done)
+		done += int64(written)
+		if err != nil {
+			return int(done), fmt.Errorf("pwrite cache file at %d: %w", off+done, err)
+		}
+		if readErr != nil {
+			return int(done), readErr
+		}
+	}
+
+	return int(done), nil
 }
 
 // releaseSession removes s from the active list (swap-delete).
