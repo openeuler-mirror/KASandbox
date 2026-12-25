@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/containernetworking/plugins/pkg/ns"
 	"github.com/google/nftables"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -63,6 +64,26 @@ func TestApplyRules_MaxBoundaryCIDRs(t *testing.T) { //nolint:paralleltest // mu
 	require.NoError(t, slot.CreateNetwork(t.Context()))
 	t.Cleanup(func() { _ = slot.RemoveNetwork() })
 
+	// The firewall's sockets open in the namespace of the calling thread, so enter the slot's as the slot methods do.
+	inSlot := func(f func() error) error {
+		return ns.WithNetNSPath(slot.NamespacePath(), func(ns.NetNS) error { return f() })
+	}
+	applyRules := func(t *testing.T, allowed, denied []string) error {
+		t.Helper()
+
+		return inSlot(func() error { return slot.Firewall.ApplyRules(t.Context(), false, allowed, denied) })
+	}
+	setElements := func(t *testing.T, set *nftables.Set) (elements []nftables.SetElement) {
+		t.Helper()
+		require.NoError(t, inSlot(func() (err error) {
+			elements, err = slot.Firewall.conn.GetSetElements(set)
+
+			return err
+		}))
+
+		return elements
+	}
+
 	// Boundary cases that regressed, then passing neighbours as controls.
 	cidrs := []string{
 		"240.0.0.0/4", "248.0.0.0/5", "255.0.0.0/8", "224.0.0.0/3", "128.0.0.0/1",
@@ -72,11 +93,11 @@ func TestApplyRules_MaxBoundaryCIDRs(t *testing.T) { //nolint:paralleltest // mu
 
 	for _, cidr := range cidrs { //nolint:paralleltest // shares the test's single netns/nftables slot, cannot run in parallel
 		t.Run("deny/"+cidr, func(t *testing.T) {
-			require.NoErrorf(t, slot.Firewall.ApplyRules(t.Context(), false, nil, []string{cidr}),
+			require.NoErrorf(t, applyRules(t, nil, []string{cidr}),
 				"denyOut %s must apply without error", cidr)
 		})
 		t.Run("allow/"+cidr, func(t *testing.T) {
-			require.NoErrorf(t, slot.Firewall.ApplyRules(t.Context(), false, []string{cidr}, nil),
+			require.NoErrorf(t, applyRules(t, []string{cidr}, nil),
 				"allowOut %s must apply without error", cidr)
 		})
 	}
@@ -95,11 +116,11 @@ func TestApplyRules_MaxBoundaryCIDRs(t *testing.T) { //nolint:paralleltest // mu
 	}
 	for _, b := range batches { //nolint:paralleltest // shares the test's single netns/nftables slot, cannot run in parallel
 		t.Run("deny-batch/"+strings.Join(b, ","), func(t *testing.T) {
-			require.NoErrorf(t, slot.Firewall.ApplyRules(t.Context(), false, nil, b),
+			require.NoErrorf(t, applyRules(t, nil, b),
 				"denyOut %v must apply without error", b)
 		})
 		t.Run("allow-batch/"+strings.Join(b, ","), func(t *testing.T) {
-			require.NoErrorf(t, slot.Firewall.ApplyRules(t.Context(), false, b, nil),
+			require.NoErrorf(t, applyRules(t, b, nil),
 				"allowOut %v must apply without error", b)
 		})
 	}
@@ -132,16 +153,12 @@ func TestApplyRules_MaxBoundaryCIDRs(t *testing.T) { //nolint:paralleltest // mu
 	for _, tc := range overlaps { //nolint:paralleltest // shares the test's single netns/nftables slot, cannot run in parallel
 		name := strings.Join(tc.cidrs, ",")
 		t.Run("deny-overlap/"+name, func(t *testing.T) {
-			require.NoError(t, slot.Firewall.ApplyRules(t.Context(), false, nil, tc.cidrs))
-			elements, err := slot.Firewall.conn.GetSetElements(slot.Firewall.userDenySet.Set())
-			require.NoError(t, err)
-			assertIPv4SetMembership(t, elements, tc.probes)
+			require.NoError(t, applyRules(t, nil, tc.cidrs))
+			assertIPv4SetMembership(t, setElements(t, slot.Firewall.userDenySet.Set()), tc.probes)
 		})
 		t.Run("allow-overlap/"+name, func(t *testing.T) {
-			require.NoError(t, slot.Firewall.ApplyRules(t.Context(), false, tc.cidrs, nil))
-			elements, err := slot.Firewall.conn.GetSetElements(slot.Firewall.userAllowSet.Set())
-			require.NoError(t, err)
-			assertIPv4SetMembership(t, elements, tc.probes)
+			require.NoError(t, applyRules(t, tc.cidrs, nil))
+			assertIPv4SetMembership(t, setElements(t, slot.Firewall.userAllowSet.Set()), tc.probes)
 		})
 	}
 }
