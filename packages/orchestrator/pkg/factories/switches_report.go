@@ -44,7 +44,7 @@ var switchSpecs = map[string]switchSpec{
 	"SOCKET_WAIT_TIMEOUT_SECONDS": {kind: kindInt},
 	// Network slots and firewall (the pool sizes are checked with the rest of the configuration)
 	"E2B_SLOT_DISABLE_IPV6":         {kind: kindBool},
-	"E2B_FW_KEEPER_CLOSE":           {kind: kindBool, needs: []string{"E2B_PAUSE_DEFER_FC_EXIT"}},
+	"E2B_FW_KEEPER_CLOSE":           {kind: kindBool, needs: []string{"E2B_PAUSE_DEFER_VMM_EXIT"}},
 	"E2B_THROWAWAY_SLOT_RETURN_NOW": {kind: kindBool},
 	// Guest memory and the memfd export
 	"E2B_UFFD_PREFETCH_COPIERS":     {kind: kindInt},
@@ -53,7 +53,7 @@ var switchSpecs = map[string]switchSpec{
 	"E2B_CACHE_META_SKIP_FSYNC":     {kind: kindBool},
 	"E2B_FS_STORE_LINK":             {kind: kindBool},
 	// Pause, checkpoint and resume
-	"E2B_PAUSE_DEFER_FC_EXIT":        {kind: kindBool},
+	"E2B_PAUSE_DEFER_VMM_EXIT":       {kind: kindBool},
 	"E2B_INPLACE_CHECKPOINT":         {kind: kindBool},
 	"E2B_CHECKPOINT_EXPEDITE_EXPORT": {kind: kindBool, needs: []string{"E2B_SKIP_UNCHANGED_MAX_BLOCKS"}},
 	"E2B_HARVEST_FAULT_ONLY":         {kind: kindBool},
@@ -84,7 +84,7 @@ var removedSwitches = []string{
 	"E2B_NBD_FAIL_FAST",
 	"E2B_NBD_QUIET_DISCONNECT",
 	"E2B_VMM_EXIT_NETPOLL", "E2B_FC_EXIT_NETPOLL",
-	"E2B_FC_SETPGID",
+	"E2B_VMM_SETPGID", "E2B_FC_SETPGID",
 	"E2B_MEMFD_COPY_PWRITE",
 	"E2B_INHERIT_PREFETCH",
 }

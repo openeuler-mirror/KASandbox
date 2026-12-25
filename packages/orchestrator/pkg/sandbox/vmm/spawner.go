@@ -59,7 +59,7 @@ type spawnRequest struct {
 	Args   []string `json:"args"`
 	Env    []string `json:"env"`
 	Setsid bool     `json:"setsid"`
-	// Setpgid puts the child in a process group of its own (see fcSysProcAttr).
+	// Setpgid puts the child in a process group of its own (see SysProcAttr).
 	Setpgid bool `json:"setpgid"`
 	Files   int  `json:"files"`
 }

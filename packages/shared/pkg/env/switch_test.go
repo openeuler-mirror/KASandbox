@@ -32,5 +32,7 @@ func TestSwitchValueFallsBackToFormerName(t *testing.T) {
 	assert.Equal(t, "4", SwitchValue("E2B_VMM_SPAWNER"), "empty new name: the former one is read")
 	t.Setenv("E2B_VMM_SPAWNER", "2")
 	assert.Equal(t, "2", SwitchValue("E2B_VMM_SPAWNER"), "the new name wins")
+	t.Setenv("E2B_PAUSE_DEFER_FC_EXIT", "1")
+	assert.True(t, SwitchOn("E2B_PAUSE_DEFER_VMM_EXIT"))
 	assert.Equal(t, "", SwitchValue("E2B_FS_STORE_LINK"), "a switch that was not renamed has no former name")
 }

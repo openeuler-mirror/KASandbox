@@ -15,21 +15,21 @@ func TestCheckSwitches(t *testing.T) {
 	t.Parallel()
 	set, problems, unknown, renamed := checkSwitches([]string{
 		"PATH=/usr/bin",
-		"E2B_PAUSE_DEFER_FC_EXIT=true",
+		"E2B_PAUSE_DEFER_VMM_EXIT=true",
 		"E2B_FW_KEEPER_CLOSE=1", // true turns the one it needs on
 		"SOCKET_WAIT_TIMEOUT_SECONDS=30s",
 		"MAX_STARTING_INSTANCES_SCOPE=node",
-		"E2B_PAUSE_DEFER_FC_EXITT=1",
+		"E2B_PAUSE_DEFER_VMM_EXITT=1",
 		"E2B_API_KEY=secret", // not a switch, not reported
 		"E2B_FS_STORE_LINK=ture",
 		"E2B_SLOT_DISABLE_IPV6=",       // empty: the default, as a rendered template leaves it
 		"E2B_SNAPSHOT_SLOT_SCOPE_VM= ", // likewise
 	})
-	assert.Contains(t, set, "E2B_PAUSE_DEFER_FC_EXIT=true")
+	assert.Contains(t, set, "E2B_PAUSE_DEFER_VMM_EXIT=true")
 	assert.NotContains(t, strings.Join(set, " "), "secret")
 	assert.NotContains(t, strings.Join(set, " "), "E2B_SLOT_DISABLE_IPV6")
 	assert.NotContains(t, strings.Join(set, " "), "E2B_SNAPSHOT_SLOT_SCOPE_VM")
-	assert.Equal(t, []string{"E2B_PAUSE_DEFER_FC_EXITT"}, unknown)
+	assert.Equal(t, []string{"E2B_PAUSE_DEFER_VMM_EXITT"}, unknown)
 	assert.ElementsMatch(t, []string{
 		`E2B_FS_STORE_LINK="ture" is neither true nor false, so it is off`,
 		`SOCKET_WAIT_TIMEOUT_SECONDS="30s" is not an integer: the switch keeps its default`,
@@ -37,11 +37,11 @@ func TestCheckSwitches(t *testing.T) {
 	}, problems)
 	assert.Empty(t, renamed)
 	_, problems, _, _ = checkSwitches([]string{
-		"E2B_PAUSE_DEFER_FC_EXIT=0", // off, needs nothing
+		"E2B_PAUSE_DEFER_VMM_EXIT=0", // off, needs nothing
 		"E2B_FW_KEEPER_CLOSE=1",
 	})
 	assert.ElementsMatch(t, []string{
-		"E2B_FW_KEEPER_CLOSE is on but has no effect without E2B_PAUSE_DEFER_FC_EXIT",
+		"E2B_FW_KEEPER_CLOSE is on but has no effect without E2B_PAUSE_DEFER_VMM_EXIT",
 	}, problems)
 }
 
@@ -50,6 +50,7 @@ func TestCheckSwitchesReportsRenamedAndRemoved(t *testing.T) {
 	set, problems, unknown, renamed := checkSwitches([]string{
 		"E2B_FC_SPAWNER=4", // ignored: the new name is set
 		"E2B_VMM_SPAWNER=2",
+		"E2B_PAUSE_DEFER_FC_EXIT=true", // read as E2B_PAUSE_DEFER_VMM_EXIT
 		"E2B_FC_SLIM_MOUNT_NS=1",
 		"E2B_FC_PREPARE_VM=", // empty: nothing to report
 		"E2B_VMM_PREPARE_VM=off",
@@ -58,9 +59,11 @@ func TestCheckSwitchesReportsRenamedAndRemoved(t *testing.T) {
 	assert.Equal(t, []string{
 		"E2B_FC_SLIM_MOUNT_NS=1 is ignored: the switch was removed, see docs/SWITCHES.md",
 		"E2B_FC_SPAWNER is ignored: E2B_VMM_SPAWNER is set",
+		"E2B_PAUSE_DEFER_FC_EXIT is read as E2B_PAUSE_DEFER_VMM_EXIT; rename it",
 		"E2B_VMM_PREPARE_VM=off is ignored: the switch was removed, see docs/SWITCHES.md",
 	}, renamed)
 	assert.Contains(t, set, "E2B_VMM_SPAWNER=2")
+	assert.Contains(t, set, "E2B_PAUSE_DEFER_VMM_EXIT=true")
 	assert.NotContains(t, strings.Join(set, " "), "SLIM_MOUNT_NS")
 	assert.Empty(t, problems)
 	// Alone, the former name is read, and its value checked, as the switch.

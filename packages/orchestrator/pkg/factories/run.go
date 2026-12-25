@@ -942,7 +942,7 @@ func run(config cfg.Config, opts Options) (success bool) {
 		// mount table is minimal and references no netns. A failure only logs,
 		// and sandboxes start with plain unshare -m as before.
 		vmm.WarmupPinnedMountNS(ctx, config.BuilderConfig)
-		// The tap keeper (E2B_PAUSE_DEFER_FC_EXIT) likewise has to start before the network pool fills. Closers run in
+		// The tap keeper (E2B_PAUSE_DEFER_VMM_EXIT) likewise has to start before the network pool fills. Closers run in
 		// reverse, so it stops after the network pool released its slots.
 		network.StartTapKeeper(ctx, config.BuilderConfig.VMMNetnsExecHelper)
 		closers = append(closers, closer{"tap keeper", network.StopTapKeeper})
