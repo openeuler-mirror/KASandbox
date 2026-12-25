@@ -230,7 +230,7 @@ func (e *Engine) resolveAdminRef(ref engine.SandboxRef) (*podInfo, error) {
 	switch {
 	case ref.CRISandboxID != "":
 		pod, ok := e.tracker.Get(ref.CRISandboxID)
-		if !ok || pod.state == stateRemoved {
+		if !ok || e.tracker.State(pod) == stateRemoved {
 			return nil, status.Errorf(codes.NotFound, "sandbox %s not found on this node", ref.CRISandboxID)
 		}
 		if ref.SandboxID != "" && pod.e2bSandboxID != ref.SandboxID {
@@ -241,7 +241,7 @@ func (e *Engine) resolveAdminRef(ref engine.SandboxRef) (*podInfo, error) {
 		return pod, nil
 	case ref.SandboxID != "":
 		pod, ok := e.tracker.GetByE2B(ref.SandboxID)
-		if !ok || pod.state == stateRemoved {
+		if !ok || e.tracker.State(pod) == stateRemoved {
 			return nil, status.Errorf(codes.NotFound, "sandbox %s not found on this node", ref.SandboxID)
 		}
 		return pod, nil

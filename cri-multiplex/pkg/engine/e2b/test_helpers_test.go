@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 
@@ -70,6 +71,10 @@ func (f *fakeCNIManager) Del(ctx context.Context, rec *util.CNIRecord, podCfg *r
 }
 
 type fakeSandboxServiceClient struct {
+	mu         sync.Mutex
+	createHook func()          // Create 一进来就调用，用来把创建停在 orchestrator 一侧
+	live       map[string]bool // 已 Create 且未 Delete 的 sandbox ID
+
 	createResp    *orchestrator.SandboxCreateResponse
 	createErr     error
 	updateErr     error
@@ -97,11 +102,20 @@ type fakeSandboxServiceClient struct {
 }
 
 func (f *fakeSandboxServiceClient) Create(ctx context.Context, in *orchestrator.SandboxCreateRequest, opts ...grpc.CallOption) (*orchestrator.SandboxCreateResponse, error) {
+	if f.createHook != nil {
+		f.createHook()
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.createCalls++
 	f.lastCreate = in
 	if f.createErr != nil {
 		return nil, f.createErr
 	}
+	if f.live == nil {
+		f.live = map[string]bool{}
+	}
+	f.live[in.GetSandbox().GetSandboxId()] = true
 	if f.createResp != nil {
 		return f.createResp, nil
 	}
@@ -115,6 +129,8 @@ func (f *fakeSandboxServiceClient) Update(ctx context.Context, in *orchestrator.
 }
 
 func (f *fakeSandboxServiceClient) List(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*orchestrator.SandboxListResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.listCalls++
 	if f.listErr != nil {
 		return nil, f.listErr
@@ -126,12 +142,17 @@ func (f *fakeSandboxServiceClient) List(ctx context.Context, in *emptypb.Empty, 
 }
 
 func (f *fakeSandboxServiceClient) Delete(ctx context.Context, in *orchestrator.SandboxDeleteRequest, opts ...grpc.CallOption) (*emptypb.Empty, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.deleteCalls++
 	f.lastDelete = in
+	delete(f.live, in.GetSandboxId())
 	return &emptypb.Empty{}, f.deleteErr
 }
 
 func (f *fakeSandboxServiceClient) Pause(ctx context.Context, in *orchestrator.SandboxPauseRequest, opts ...grpc.CallOption) (*orchestrator.SandboxPauseResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.pauseCalls++
 	f.lastPause = in
 	return &orchestrator.SandboxPauseResponse{}, f.pauseErr

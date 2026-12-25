@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestPodTrackerAddGetDelete(t *testing.T) {
@@ -86,4 +87,38 @@ func TestPodTrackerConcurrentAccess(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
+}
+
+func TestPodTrackerResumePodTakesOverE2BIndex(t *testing.T) {
+	tracker := newPodTracker()
+	base := time.Unix(1700000000, 0)
+	tracker.Add("pod-old", &podInfo{sandboxID: "pod-old", e2bSandboxID: "sbx", state: statePaused, createdAt: base})
+	tracker.Add("pod-new", &podInfo{sandboxID: "pod-new", e2bSandboxID: "sbx", state: stateRunning, createdAt: base.Add(time.Minute)})
+
+	if owner, ok := tracker.E2BOwner("sbx"); !ok || owner != "pod-new" {
+		t.Fatalf("E2BOwner = (%q, %v), want pod-new", owner, ok)
+	}
+	// 源 Pod 的删除晚到，不能带走已经指向 Resume Pod 的反查
+	tracker.Delete("pod-old")
+	if got, ok := tracker.GetByE2B("sbx"); !ok || got.sandboxID != "pod-new" {
+		t.Fatalf("GetByE2B after deleting the source pod = (%+v, %v), want pod-new", got, ok)
+	}
+	tracker.Delete("pod-new")
+	if _, ok := tracker.E2BOwner("sbx"); ok {
+		t.Fatal("e2b index should be gone once no pod carries the id")
+	}
+}
+
+func TestPodTrackerDeleteHandsE2BIndexToNewestRemaining(t *testing.T) {
+	tracker := newPodTracker()
+	base := time.Unix(1700000000, 0)
+	for i, id := range []string{"pod-1", "pod-2", "pod-3"} {
+		tracker.Add(id, &podInfo{sandboxID: id, e2bSandboxID: "sbx", createdAt: base.Add(time.Duration(i) * time.Minute)})
+	}
+	for _, step := range []struct{ del, want string }{{"pod-3", "pod-2"}, {"pod-2", "pod-1"}} {
+		tracker.Delete(step.del)
+		if owner, ok := tracker.E2BOwner("sbx"); !ok || owner != step.want {
+			t.Fatalf("E2BOwner after deleting %s = (%q, %v), want %s", step.del, owner, ok, step.want)
+		}
+	}
 }

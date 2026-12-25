@@ -877,7 +877,7 @@ func (e *Engine) handleExecStream(w http.ResponseWriter, r *http.Request) {
 	}
 
 	pod, ok := e.tracker.Get(sreq.sandboxID)
-	if !ok || pod.state != stateRunning {
+	if !ok || e.tracker.State(pod) != stateRunning {
 		http.Error(w, "sandbox not running", http.StatusNotFound)
 		return
 	}
@@ -972,7 +972,7 @@ func (e *Engine) handleAttachStream(w http.ResponseWriter, r *http.Request) {
 	}
 
 	pod, ok := e.tracker.Get(areq.sandboxID)
-	if !ok || pod.state != stateRunning {
+	if !ok || e.tracker.State(pod) != stateRunning {
 		http.Error(w, "sandbox not running", http.StatusNotFound)
 		return
 	}
