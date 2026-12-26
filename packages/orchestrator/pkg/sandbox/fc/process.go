@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -309,6 +310,9 @@ func (p *Process) configure(
 			}
 
 			logger.L().Error(ctx, "error waiting for fc process", zap.Error(waitErr))
+			if strings.Contains(p.startOutput.String(), "Failed to set the requested seccomp filters") {
+				logger.L().Warn(ctx, "firecracker could not install its seccomp filters; set E2B_FC_NO_SECCOMP=true to start it without them")
+			}
 
 			errMsg := fmt.Errorf("error waiting for fc process: %w", waitErr)
 			cause := p.recordStartExit(waitErr, errMsg)

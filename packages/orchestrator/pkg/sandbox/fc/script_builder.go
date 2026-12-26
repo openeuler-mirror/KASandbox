@@ -20,6 +20,7 @@ import (
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/artifact"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/network"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/vmm"
+	"github.com/e2b-dev/infra/packages/shared/pkg/env"
 	"github.com/e2b-dev/infra/packages/shared/pkg/fallback"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
 	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
@@ -130,6 +131,9 @@ func (sb *StartScriptBuilder) firecrackerCommand(args startScriptArgs, rootfsPat
 		args.FirecrackerPath,
 		args.FirecrackerSocket,
 	)
+	if env.SwitchOn("E2B_FC_NO_SECCOMP") {
+		firecrackerArgs += " --no-seccomp"
+	}
 
 	helper := strings.TrimSpace(sb.builderConfig.VMMNetnsExecHelper)
 	if helper == "" || helper == "disabled" || helper == "ip-netns-exec" {
@@ -223,8 +227,12 @@ func (sb *StartScriptBuilder) PrepareVMArgv(
 		KernelName:   args.SandboxKernelFile,
 	}
 
-	return prep.Argv(sb.builderConfig.VMMNetnsExecHelper, args.NamespaceID,
-		args.FirecrackerPath, "--api-sock", args.FirecrackerSocket)
+	fcArgs := []string{args.FirecrackerPath, "--api-sock", args.FirecrackerSocket}
+	if env.SwitchOn("E2B_FC_NO_SECCOMP") {
+		fcArgs = append(fcArgs, "--no-seccomp")
+	}
+
+	return prep.Argv(sb.builderConfig.VMMNetnsExecHelper, args.NamespaceID, fcArgs...)
 }
 
 const fcTapFDEnv = "FC_TAP_FD"
