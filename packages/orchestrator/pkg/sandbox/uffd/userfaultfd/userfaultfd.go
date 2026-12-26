@@ -719,7 +719,11 @@ func (u *Userfaultfd) Serve(
 						// the faulting one, so a MISSING queued after the
 						// first WAKE is never cleared by the kernel's PTE recheck.
 						if wakeErr := u.fd.wake(addr, copySize); wakeErr != nil {
-							u.logger.Warn(ctx, "UFFD serve failed waking resident shared page", zap.Error(wakeErr))
+							if errors.Is(wakeErr, unix.ESRCH) {
+								u.logger.Debug(ctx, "UFFD serve wake resident shared page: process no longer exists", zap.Error(wakeErr))
+							} else {
+								u.logger.Warn(ctx, "UFFD serve failed waking resident shared page", zap.Error(wakeErr))
+							}
 						}
 					} else {
 						u.mapWrittenPage(pf.flags&UFFD_PAGEFAULT_FLAG_MINOR != 0, addr)
@@ -1085,6 +1089,14 @@ func (u *Userfaultfd) faultPage(
 		}
 		if fillErr == nil {
 			return faultInstalled, nil
+		}
+
+		// ESRCH: faulting thread exited during sandbox teardown. No install
+		// happened, but retrying is pointless — the mm is going away.
+		if errors.Is(fillErr, unix.ESRCH) {
+			span.SetAttributes(attribute.Bool("uffd.process_exited", true))
+			u.logger.Debug(ctx, "UFFD baseline fill: process no longer exists", zap.Error(fillErr))
+			return faultDiscarded, nil
 		}
 
 		if errors.Is(fillErr, unix.EAGAIN) {
