@@ -32,16 +32,16 @@ import (
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/envdbin"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/fc"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/hostservice"
-	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/stratovirt"
-	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/vmm"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/nbd"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/network"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/rootfs"
 	rootfspkg "github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/rootfs"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/stratovirt"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/template"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/uffd"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/uffd/prefetch"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/uffd/userfaultfd"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/vmm"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/scheduling"
 	buildenvd "github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/core/envd"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/metadata"
@@ -111,9 +111,12 @@ var ErrWaitForEnvdTimeout = errors.New("syncing took too long")
 var ErrFcProcessExited = errors.New("fc process exited prematurely")
 
 var SandboxHttpTransport = otelhttp.NewTransport(
-	&http.Transport{
-		DisableKeepAlives: true,
-		ForceAttemptHTTP2: false,
+	requestScopedDialTransport{
+		base: &http.Transport{
+			DisableKeepAlives: true,
+			ForceAttemptHTTP2: false,
+			DialContext:       sandboxDialContext,
+		},
 	},
 )
 
@@ -428,12 +431,12 @@ type Sandbox struct {
 
 	featureFlags *featureflags.Client
 
-	process      vmm.Process
+	process vmm.Process
 
 	// androidServices are the Android host services of this sandbox; set only
 	// for Android guests, stopped before the VM is stopped or paused.
 	androidServices *hostservice.AndroidServices
-	cgroupHandle *cgroup.CgroupHandle
+	cgroupHandle    *cgroup.CgroupHandle
 
 	// inPlaceCheckpointInFlight excludes concurrent in-place checkpoints of
 	// this sandbox: it stays live and addressable through one (no MarkStopping),
@@ -565,7 +568,6 @@ func newVMMProcessFactory(t vmm.BackendType) vmm.Factory {
 
 	return fc.NewDefaultFactory()
 }
-
 
 // BeginInPlaceCheckpoint marks an in-place checkpoint in flight; false means
 // one is already running and the caller must refuse. Pair with
@@ -1075,11 +1077,11 @@ func (f *Factory) CreateSandbox(
 	var androidServices *hostservice.AndroidServices
 	if config.VMM.OsType.OrDefault() == vmm.OsAndroid {
 		androidServices, err = hostservice.StartAndroidServices(ctx, hostservice.AndroidServicesParams{
-			Config:         f.config,
-			CIDPool:        f.cidPool,
-			Process:        fcHandle,
-			Cleanup:        cleanup,
-			Mux:            f.vsockMux,
+			Config:  f.config,
+			CIDPool: f.cidPool,
+			Process: fcHandle,
+			Cleanup: cleanup,
+			Mux:     f.vsockMux,
 			LoggerMetadata: sbxlogger.SandboxMetadata{
 				SandboxID:  runtime.SandboxID,
 				TemplateID: runtime.TemplateID,
@@ -1138,12 +1140,12 @@ func (f *Factory) CreateSandbox(
 		Metadata:     metadata,
 		cgroupHandle: cgroupHandle,
 
-		Template:  template,
-		config:    f.config,
-		files:     sandboxFiles,
-	androidServices: androidServices,
-		process:   fcHandle,
-		sandboxes: f.Sandboxes,
+		Template:        template,
+		config:          f.config,
+		files:           sandboxFiles,
+		androidServices: androidServices,
+		process:         fcHandle,
+		sandboxes:       f.Sandboxes,
 
 		cleanup:      cleanup,
 		featureFlags: f.featureFlags,
@@ -1843,11 +1845,11 @@ func (f *Factory) resumeSandbox(
 	var androidServices *hostservice.AndroidServices
 	if config.VMM.OsType.OrDefault() == vmm.OsAndroid {
 		androidServices, err = hostservice.StartAndroidServices(ctx, hostservice.AndroidServicesParams{
-			Config:         f.config,
-			CIDPool:        f.cidPool,
-			Process:        fcHandle,
-			Cleanup:        cleanup,
-			Mux:            f.vsockMux,
+			Config:  f.config,
+			CIDPool: f.cidPool,
+			Process: fcHandle,
+			Cleanup: cleanup,
+			Mux:     f.vsockMux,
 			LoggerMetadata: sbxlogger.SandboxMetadata{
 				SandboxID:  runtime.SandboxID,
 				TemplateID: runtime.TemplateID,
@@ -1919,13 +1921,13 @@ func (f *Factory) resumeSandbox(
 		Metadata:     metadata,
 		cgroupHandle: cgroupHandle,
 
-		Template:  t,
-		config:    f.config,
-		files:     sandboxFiles,
+		Template:        t,
+		config:          f.config,
+		files:           sandboxFiles,
 		androidServices: androidServices,
-		process:   fcHandle,
-		sandboxes: f.Sandboxes,
-		numaHome:  numaHome,
+		process:         fcHandle,
+		sandboxes:       f.Sandboxes,
+		numaHome:        numaHome,
 
 		cleanup:      cleanup,
 		featureFlags: f.featureFlags,

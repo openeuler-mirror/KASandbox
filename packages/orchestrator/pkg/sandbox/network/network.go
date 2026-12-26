@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -560,13 +561,25 @@ func enableNamespaceIPv4Forwarding() error {
 	return nil
 }
 
-// deleteNeighbor deletes the IPv4 neighbor entry for ip on the named link in
-// the network namespace of the calling thread. A missing entry is not an
-// error.
-func deleteNeighbor(linkName string, ip net.IP) error {
+// deleteIncompleteNeighbor deletes the IPv4 neighbor entry for ip on the named
+// link in the network namespace of the calling thread if it is INCOMPLETE. A
+// resolved entry is kept: deleting it while the guest is stalled would drop the
+// SYNs other connections then queue behind the new resolution.
+func deleteIncompleteNeighbor(linkName string, ip net.IP) error {
 	link, err := netlink.LinkByName(linkName)
 	if err != nil {
 		return fmt.Errorf("error finding %s: %w", linkName, err)
+	}
+
+	neighs, err := netlink.NeighList(link.Attrs().Index, netlink.FAMILY_V4)
+	if err != nil {
+		return fmt.Errorf("error listing neighbor entries on %s: %w", linkName, err)
+	}
+
+	if !slices.ContainsFunc(neighs, func(n netlink.Neigh) bool {
+		return n.State == netlink.NUD_INCOMPLETE && n.IP.Equal(ip)
+	}) {
+		return nil
 	}
 
 	err = netlink.NeighDel(&netlink.Neigh{

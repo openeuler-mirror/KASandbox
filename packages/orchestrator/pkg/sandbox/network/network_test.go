@@ -123,7 +123,7 @@ func TestEnableNamespaceIPv4Forwarding(t *testing.T) {
 	})
 }
 
-func TestDeleteNeighbor(t *testing.T) {
+func TestDeleteIncompleteNeighbor(t *testing.T) {
 	inNewNetNS(t, func() {
 		const linkName = "tap0"
 
@@ -139,39 +139,41 @@ func TestDeleteNeighbor(t *testing.T) {
 			t.Fatalf("find link: %v", err)
 		}
 
-		err = netlink.NeighAdd(&netlink.Neigh{
-			LinkIndex:    link.Attrs().Index,
-			Family:       netlink.FAMILY_V4,
-			State:        netlink.NUD_PERMANENT,
-			IP:           guestIP,
-			HardwareAddr: net.HardwareAddr{0x02, 0xfc, 0x00, 0x00, 0x00, 0x05},
-		})
-		if err != nil {
-			t.Fatalf("add neighbor: %v", err)
-		}
+		for _, tc := range []struct {
+			state int
+			mac   net.HardwareAddr
+			want  int
+		}{
+			{state: netlink.NUD_INCOMPLETE, want: 0},
+			{state: netlink.NUD_REACHABLE, mac: net.HardwareAddr{0x02, 0xfc, 0x00, 0x00, 0x00, 0x05}, want: 1},
+		} {
+			err = netlink.NeighAdd(&netlink.Neigh{
+				LinkIndex:    link.Attrs().Index,
+				Family:       netlink.FAMILY_V4,
+				State:        tc.state,
+				IP:           guestIP,
+				HardwareAddr: tc.mac,
+			})
+			if err != nil {
+				t.Fatalf("add neighbor in state %#x: %v", tc.state, err)
+			}
 
-		if err := deleteNeighbor(linkName, guestIP); err != nil {
-			t.Fatalf("deleteNeighbor: %v", err)
-		}
+			if err := deleteIncompleteNeighbor(linkName, guestIP); err != nil {
+				t.Fatalf("deleteIncompleteNeighbor in state %#x: %v", tc.state, err)
+			}
 
-		neighs, err := netlink.NeighList(link.Attrs().Index, netlink.FAMILY_V4)
-		if err != nil {
-			t.Fatalf("list neighbors: %v", err)
-		}
+			neighs, err := netlink.NeighList(link.Attrs().Index, netlink.FAMILY_V4)
+			if err != nil {
+				t.Fatalf("list neighbors: %v", err)
+			}
 
-		for _, n := range neighs {
-			if n.IP.Equal(guestIP) {
-				t.Fatalf("neighbor entry for %s still present: %+v", guestIP, n)
+			if len(neighs) != tc.want {
+				t.Fatalf("neighbor entries left in state %#x: %+v, want %d", tc.state, neighs, tc.want)
 			}
 		}
 
-		// Deleting again: a missing entry is not an error.
-		if err := deleteNeighbor(linkName, guestIP); err != nil {
-			t.Fatalf("deleteNeighbor without an entry: %v", err)
-		}
-
-		if err := deleteNeighbor("missing0", guestIP); err == nil {
-			t.Fatal("deleteNeighbor on a missing link returned nil")
+		if err := deleteIncompleteNeighbor("missing0", guestIP); err == nil {
+			t.Fatal("deleteIncompleteNeighbor on a missing link returned nil")
 		}
 	})
 }

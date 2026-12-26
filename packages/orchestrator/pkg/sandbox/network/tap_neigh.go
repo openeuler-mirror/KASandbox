@@ -41,8 +41,8 @@ import (
 // would be declared FAILED after about 95 s, so the probe count is recomputed
 // for 500 ms to keep the window. Other kernels before v5.7 share the floor, but
 // only 4.19 is handled here. When a guest misses the first ARP request, envd
-// /init flushes the INCOMPLETE neighbour entry before each redial
-// (Sandbox.envdRedialHook) instead of waiting out the 500 ms floor.
+// /init flushes the INCOMPLETE neighbour entry before it retries a timed-out
+// request (Sandbox.envdRedialHook) instead of waiting out the 500 ms floor.
 
 // Paths under procSysNetIPv4Neigh resolve in the netns of the calling thread;
 // the caller must have locked the OS thread and switched to the target netns.

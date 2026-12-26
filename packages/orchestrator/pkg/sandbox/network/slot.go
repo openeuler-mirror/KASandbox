@@ -313,10 +313,10 @@ func (s *Slot) AdvanceLeaseGeneration() {
 	s.neighborFlushMu.Unlock()
 }
 
-// FlushGuestNeighborForLease deletes the slot tap's neighbor entry for the
-// guest IP only while the slot is still on expectedGen, holding
+// FlushGuestNeighborForLease deletes the slot tap's INCOMPLETE neighbor entry
+// for the guest IP only while the slot is still on expectedGen, holding
 // neighborFlushMu so slot recycling waits for an in-flight flush to finish.
-// A missing entry is not an error.
+// Without such an entry it does nothing.
 func (s *Slot) FlushGuestNeighborForLease(expectedGen uint64) error {
 	return s.flushGuestNeighborForLease(expectedGen, s.flushGuestNeighborLocked)
 }
@@ -345,7 +345,7 @@ func (s *Slot) flushGuestNeighborLocked() error {
 	defer n.Close()
 
 	return n.Do(func(_ ns.NetNS) error {
-		return deleteNeighbor(s.TapName(), guestIP)
+		return deleteIncompleteNeighbor(s.TapName(), guestIP)
 	})
 }
 
