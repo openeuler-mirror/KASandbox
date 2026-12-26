@@ -11,6 +11,10 @@ cat <<EOH >/etc/udev/rules.d/97-nbd-device.rules
 # Disable inotify watching of change events for NBD devices
 ACTION=="add|change", KERNEL=="nbd*", OPTIONS:="nowatch"
 EOH
+cat <<EOH >/etc/udev/rules.d/59-e2b-nbd-noprobe.rules
+# Skip the blkid probe on NBD devices; must sort before 60-persistent-storage.rules
+SUBSYSTEM=="block", KERNEL=="nbd*", ENV{UDEV_DISABLE_PERSISTENT_STORAGE_RULES_FLAG}="1"
+EOH
 udevadm control --reload-rules
 udevadm trigger
 ```

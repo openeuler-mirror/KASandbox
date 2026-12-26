@@ -56,6 +56,8 @@ type Process interface {
 	CreateSnapshot(ctx context.Context, snapfilePath string) error
 	MemoryInfo(ctx context.Context, blockSize int64) (*header.DiffMetadata, error)
 	DirtyMemory(ctx context.Context, blockSize int64) (*header.DiffMetadata, error)
+	// ExportMemory resolves metaOut itself whenever it returns no error, maybe only after it has returned, with the
+	// blocks the diff really holds. The caller waits for it and never fills it in: the header would not match the diff.
 	ExportMemory(
 		ctx context.Context,
 		include *roaring.Bitmap,
