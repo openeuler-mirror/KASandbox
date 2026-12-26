@@ -34,6 +34,14 @@ Kubelet ──Unix socket──▶ cri-multiplex
 
 `-hide-sandbox-label`（如 `flux-sandbox.io/direct=true`)：携带该 label 的 E2B sandbox 会从 `ListPodSandbox`/`ListContainers` 响应中剔除。kubelet 的 PLEG/runtimeCache 因此看不到它们，`HandlePodCleanups` 的孤儿 sandbox 清杀不会命中——供 sandbox-agent 直连 `RunPodSandbox`（无 K8s Pod 对象）的场景使用。按 ID 的定向接口（`PodSandboxStatus`/`StopPodSandbox`/`RemovePodSandbox`/Admin API）不受影响。默认为空，即全部可见（原行为）。
 
+### 状态存储与 `CRI_TYPE`
+
+`CRI_TYPE` 环境变量控制状态存储模式：
+
+- 缺省或 `systemd`：持久化到 `-state-dir/state.json`（原行为）。
+- `agentpod`：只保留内存态，不读取也不写入 `state.json`（状态目录仍会按 `-state-dir` 启动时创建一次）。进程内的路由、清理重试、Admin operation 幂等等逻辑仍正常工作，只是失去重启恢复能力（agentpod Pod 内 emptyDir 随 Pod 重建丢失，持久化没有恢复价值，且全量刷盘会拖累并发）。
+- 其他值：按 `systemd` 处理。
+
 ### Admin API
 
 Node-local gRPC service (`E2BSandboxAdminService`, proto `proto/admin.proto`) on `-admin-socket`, intended for the Node Agent: `PauseSandbox`, `CheckpointSandbox`, `GetSandboxRuntime`. Write operations are idempotent by `operation_id` and guarded by a per-sandbox operation lock.
