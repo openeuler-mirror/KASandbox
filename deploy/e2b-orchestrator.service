@@ -14,7 +14,10 @@ ExecStart=/opt/e2b-infra/bin/orchestrator-run.sh
 Restart=always
 RestartSec=3
 
-# SIGTERM 后留 10 分钟排空沙箱
+# SIGTERM 后留 10 分钟排空在途构建与活跃沙箱
+# 必须设为 mixed：仅先向主进程 orchestrator 发 SIGTERM，避免默认 control-group 同步杀掉
+# 在途模板构建与活跃 Firecracker 子进程；超时后仍由 systemd 对整个 cgroup 发 SIGKILL 兜底
+KillMode=mixed
 KillSignal=SIGTERM
 TimeoutStopSec=600
 

@@ -6,6 +6,9 @@ metadata:
   namespace: e2b
 spec:
   replicas: 1
+  # 单副本 + hostNetwork：滚动更新新旧 Pod 必抢宿主机端口死锁，Recreate 先杀旧再起新
+  strategy:
+    type: Recreate
   selector:
     matchLabels: { app: redis }
   template:

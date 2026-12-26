@@ -221,7 +221,12 @@ build_and_push_dockerfiles() {
             step "镜像 $tag 已存在，跳过构建"
         else
             step "构建镜像 $tag"
-            $DOCKER_CMD build --pull=false -t "$tag" -f "$dockerfile" .
+            if [ "$DOCKER_CMD" = "docker" ]; then
+                $DOCKER_CMD build --pull=false -t "$tag" -f "$dockerfile" .
+            else
+                # nerdctl（尤其老版本）不认 --pull=false；BuildKit 默认本地有基础镜像就不去拉
+                $DOCKER_CMD build -t "$tag" -f "$dockerfile" .
+            fi
         fi
         if [ "$push_images" = true ]; then
             step "推送镜像 $tag"
@@ -426,6 +431,14 @@ wait_for_pods() {
     kubectl get pods -n e2b || true
 }
 
+# K8S 模式（含 deploy-webhook）依赖 helm（3.2+），脚本不负责安装；缺了会在推完镜像之后才报错，提前检查
+check_k8s_helm() {
+    if ! command -v helm >/dev/null 2>&1; then
+        echo "==> ERROR: K8S 模式需要 helm（3.2 以上），当前未安装；请先安装 helm 再运行（见 docs/zh/e2b_user_guide.md）"
+        exit 1
+    fi
+}
+
 deploy_k8s() (
     prepare_k8s_deployment
     render_helm_values
@@ -444,6 +457,7 @@ deploy_webhook() (
         warn "ENABLE_WEBHOOK=false，跳过 e2b-webhook 部署（请在 .env 中设置 ENABLE_WEBHOOK=true）"
         exit 1
     fi
+    check_k8s_helm
 
     info "deploy-webhook mode: 仅部署 e2b-webhook（不通过 helm，避免影响其它 Pod）"
 
@@ -500,7 +514,7 @@ $E2B_USE_HUGE_PAGES $E2B_VMM_NETNS_EXEC_HELPER $E2B_USE_FC_NETNS_EXEC_HELPER
 $API_RESOURCES_CPU_COUNT $API_RESOURCES_MEMORY_MB $API_LIMITS_CPU_COUNT $API_LIMITS_MEMORY_MB $API_GOGC
 $TEMPLATE_MANAGER_RESOURCES_CPU_COUNT $TEMPLATE_MANAGER_RESOURCES_MEMORY_MB $TEMPLATE_MANAGER_LIMITS_CPU_COUNT $TEMPLATE_MANAGER_LIMITS_MEMORY_MB
 $COMPRESS_ENABLED $COMPRESS_TYPE $COMPRESS_LEVEL
-$MAX_STARTING_INSTANCES_SCOPE $E2B_SNAPSHOT_SLOT_SCOPE_VM $E2B_VMM_PREPARE_VM $E2B_VMM_DIRECT_HELPER $E2B_VMM_SLIM_MOUNT_NS $E2B_VMM_SPAWNER $E2B_FC_SETPGID $E2B_VMM_EXIT_NETPOLL $E2B_SLOT_DISABLE_IPV6 $E2B_FW_KEEPER_CLOSE $E2B_FW_STICKY_CONN $E2B_THROWAWAY_SLOT_RETURN_NOW $E2B_NBD_ASYNC_TEARDOWN $E2B_NBD_WRITE_BUF_POOL $E2B_NBD_FAIL_FAST $E2B_NBD_QUIET_DISCONNECT $E2B_UFFD_MINOR_MAX_STARTING $E2B_UFFD_PREFETCH_COPIERS $E2B_NUMA_SPREAD_WORKERS $E2B_MEMFD_COPY_PWRITE $E2B_SKIP_UNCHANGED_MAX_BLOCKS $E2B_CACHE_META_SKIP_FSYNC $E2B_FS_STORE_LINK $FC_PREGROW_STACK_KB $E2B_PAUSE_DEFER_FC_EXIT $E2B_INPLACE_CHECKPOINT $E2B_CHECKPOINT_EXPEDITE_EXPORT $E2B_INHERIT_PREFETCH $E2B_HARVEST_FAULT_ONLY $E2B_BUILD_KERNEL_CMDLINE_ARGS $E2B_FF_OVERRIDES_HCL'
+$MAX_STARTING_INSTANCES_SCOPE $E2B_SNAPSHOT_SLOT_SCOPE_VM $E2B_VMM_PREPARE_VM $E2B_VMM_DIRECT_HELPER $E2B_VMM_SLIM_MOUNT_NS $E2B_VMM_SPAWNER $E2B_FC_SETPGID $E2B_FC_NO_SECCOMP $E2B_VMM_EXIT_NETPOLL $E2B_SLOT_DISABLE_IPV6 $E2B_FW_KEEPER_CLOSE $E2B_FW_STICKY_CONN $E2B_THROWAWAY_SLOT_RETURN_NOW $E2B_NBD_ASYNC_TEARDOWN $E2B_NBD_WRITE_BUF_POOL $E2B_NBD_FAIL_FAST $E2B_NBD_QUIET_DISCONNECT $E2B_UFFD_MINOR_MAX_STARTING $E2B_UFFD_PREFETCH_COPIERS $E2B_NUMA_SPREAD_WORKERS $E2B_MEMFD_COPY_PWRITE $E2B_SKIP_UNCHANGED_MAX_BLOCKS $E2B_CACHE_META_SKIP_FSYNC $E2B_FS_STORE_LINK $FC_PREGROW_STACK_KB $E2B_PAUSE_DEFER_FC_EXIT $E2B_INPLACE_CHECKPOINT $E2B_CHECKPOINT_EXPEDITE_EXPORT $E2B_INHERIT_PREFETCH $E2B_HARVEST_FAULT_ONLY $E2B_BUILD_KERNEL_CMDLINE_ARGS $E2B_FF_OVERRIDES_HCL'
 
     # E2B_FF_OVERRIDES is a JSON object: escape its backslashes and quotes for the HCL string it lands in.
     local ff=${E2B_FF_OVERRIDES:-}
@@ -854,6 +868,9 @@ main() {
         info "createapikey mode: skipping build/push/deploy"
         init_database
     else
+        if [ "$DEPLOY_TYPE" = "k8s" ]; then
+            check_k8s_helm
+        fi
         build_and_push_dockerfiles true "$BUILD_IMAGES"
         push_prebuilt_images true "$BUILD_IMAGES"
 

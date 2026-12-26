@@ -3,6 +3,10 @@
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")"  # 切到脚本所在目录，使 source .env 与 ./bin/* 不受调用方 cwd 影响
 source .env
+case "${E2B_USE_HUGE_PAGES:-}" in
+    ""|true|false) ;;
+    *) echo "E2B_USE_HUGE_PAGES 只能留空或设为 true/false，当前为 ${E2B_USE_HUGE_PAGES}" >&2; exit 2 ;;
+esac
 # Set timestamp format
 PS4='[\D{%Y-%m-%d %H:%M:%S}] '
 # Enable command tracing
@@ -205,6 +209,17 @@ else
     echo "未找到 /usr/bin/stratovirt，跳过 StratoVirt 二进制安装"
 fi
 
+# E2B_USE_HUGE_PAGES=false 时沙箱不用大页，跳过下面整段大页配置。段内有 heredoc
+# 结束标记必须顶格，所以没有缩进。
+if [ "${E2B_USE_HUGE_PAGES:-}" = "false" ]; then
+    echo "[hugepages] E2B_USE_HUGE_PAGES=false，跳过大页预留"
+    if { [ -r /proc/sys/vm/nr_hugepages ] && [ "$(cat /proc/sys/vm/nr_hugepages)" != "0" ]; } || systemctl is-enabled --quiet e2b-hugepages.service 2>/dev/null; then
+        echo "[hugepages] 本机还保留着之前的大页配置，脚本不会清理。确认没有其他程序使用大页后，可手动执行：" >&2
+        echo "  systemctl disable e2b-hugepages.service; umount /mnt/hugepages; 删除 /etc/fstab 中的 hugetlbfs 行;" >&2
+        echo "  echo 0 > /proc/sys/vm/nr_overcommit_hugepages; echo 0 > /proc/sys/vm/nr_hugepages" >&2
+    fi
+else
+
 # Set up huge pages
 # We are not enabling Transparent Huge Pages for now, as they are not swappable and may result in slowdowns + we are not using swap right now.
 # The THP are by default set to madvise
@@ -355,6 +370,7 @@ WantedBy=multi-user.target
 SERVICE_EOF
 systemctl daemon-reload
 systemctl enable e2b-hugepages.service 2>/dev/null || true
+fi
 
 # dnsmasq配置
 mkdir -p /etc/dnsmasq.d

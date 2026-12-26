@@ -27,7 +27,7 @@ class StaticNodeDeploymentTests(unittest.TestCase):
         # handlers so a regression cannot contact services or change the host.
         stubs = "\n".join(
             f'{name}() {{ printf "%s %s\\n" "{name}" "$*" >> "$COMMAND_LOG"; }}'
-            for name in ("set_container_runtime", "build_and_push_dockerfiles",
+            for name in ("set_container_runtime", "check_k8s_helm", "build_and_push_dockerfiles",
                          "push_prebuilt_images", "deploy_webhook", "init_database",
                          "deploy_k8s", "deploy_nomad")
         )
@@ -119,12 +119,31 @@ class OrchestratorNodeIdentityTests(unittest.TestCase):
         self.bin = self.work / "bin"
         self.bin.mkdir()
         self.calls = self.work / "curl-args"
+        self.mount_calls = self.work / "mount-args"
+        self.unshare_calls = self.work / "unshare-args"
+        self.netns_dir = self.work / "run" / "netns"
         self.env = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}",
-                        CURL_ARGS=str(self.calls), NOMAD_RESPONSE='{"config":{"NodeName":"nomad-node1"}}')
-        for name in ("NODE_ID", "NOMAD_ADDR", "NOMAD_ACL_TOKEN"):
+                        CURL_ARGS=str(self.calls),
+                        MOUNT_ARGS=str(self.mount_calls),
+                        UNSHARE_ARGS=str(self.unshare_calls),
+                        E2B_NETNS_DIR=str(self.netns_dir),
+                        NOMAD_RESPONSE='{"config":{"NodeName":"nomad-node1"}}')
+        for name in ("NODE_ID", "NOMAD_ADDR", "NOMAD_ACL_TOKEN", "ORCHESTRATOR_ISOLATE_NETNS_DIR"):
             self.env.pop(name, None)
         self.stub("curl", 'printf "%s\\n" "$@" > "$CURL_ARGS"\nprintf "%s" "$NOMAD_RESPONSE"\n')
         self.stub("hostname", 'if [ "${1:-}" = -s ]; then echo host-short; else echo host.example; fi\n')
+        self.stub("mountpoint", 'exit "${MOCK_MOUNTPOINT_RC:-1}"\n')
+        self.stub("mount", 'printf "%s\\n" "$*" >> "$MOUNT_ARGS"\n')
+        self.stub("umount", 'printf "umount %s\\n" "$*" >> "$MOUNT_ARGS"\n')
+        self.stub("pgrep", 'exit "${MOCK_PGREP_RC:-1}"\n')
+        self.stub("unshare", (
+            'printf "%s\\n" "$*" > "$UNSHARE_ARGS"\n'
+            'while [ "$#" -gt 0 ]; do\n'
+            '    if [ "$1" = "--" ]; then shift; break; fi\n'
+            '    shift\n'
+            'done\n'
+            'exec "$@"\n'
+        ))
         self.stub("orchestrator", 'printf "NODE_ID=%s\\nHOST_IP=%s\\n" "$NODE_ID" "$HOST_IP"\n')
         self.script = self.work / "orchestrator-run.sh"
         self.script.write_text((DEPLOY / "orchestrator-run.sh").read_text().replace(
@@ -184,6 +203,32 @@ class OrchestratorNodeIdentityTests(unittest.TestCase):
         result = self.run_wrapper()
         self.assert_node(result, "host-short")
         self.assertIn("ORCHESTRATOR_STATIC_NODES", result.stderr)
+
+    def test_wrapper_isolates_mount_namespace_with_slave_propagation(self):
+        self.stub("orchestrator", 'printf "ISOLATE=%s\\n" "$ORCHESTRATOR_ISOLATE_NETNS_DIR"\n')
+        self.netns_dir.mkdir(parents=True)
+        for name in ("ns-7", "ns-7x", "cni-1"):
+            (self.netns_dir / name).touch()
+        # /run/netns becomes a shared mount point before unshare, so that a later "ip netns add" on the host does not
+        # mount over the ns-* the orchestrator made. Leftover slots are unmounted first, unless an instance is running.
+        bind = [f"--rbind {self.netns_dir} {self.netns_dir}", f"--make-rshared {self.netns_dir}"]
+        for pgrep_rc, leftover in (("1", [f"umount -l {self.netns_dir}/ns-7"]), ("0", [])):
+            with self.subTest(pgrep_rc=pgrep_rc):
+                self.mount_calls.unlink(missing_ok=True)
+                self.env["MOCK_PGREP_RC"] = pgrep_rc
+                result = self.run_wrapper(mode="k8s")
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(result.stdout.strip(), "ISOLATE=false")
+                self.assertEqual(self.mount_calls.read_text().splitlines(),
+                                 [f"--make-shared {self.netns_dir.parent}", *leftover, *bind])
+                self.assertIn("--mount --propagation slave --", self.unshare_calls.read_text())
+
+        self.mount_calls.unlink()
+        self.env["MOCK_MOUNTPOINT_RC"] = "0"
+        result = self.run_wrapper(mode="k8s")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.mount_calls.read_text().splitlines(),
+                         [f"--make-shared {self.netns_dir}"])
 
 
 if __name__ == "__main__":
