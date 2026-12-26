@@ -120,6 +120,9 @@ type JSONStateStore struct {
 	path     string
 	state    persistedState
 	disabled bool
+	// persist 为 false 时只维护内存态：构造时不读取 state.json，保存时也不落盘。
+	// 进程内仍可通过 Load*/Save* 读写同一份内存状态。
+	persist bool
 	// pending/inflight/flushing are protected by mu. A single writer preserves
 	// snapshot order while later mutations accumulate into the next pending batch.
 	pending  *stateWriteBatch
@@ -143,6 +146,12 @@ type stateWriteBatch struct {
 }
 
 func NewJSONStateStore(dir string) (*JSONStateStore, error) {
+	return NewJSONStateStoreWithPersistence(dir, true)
+}
+
+// NewJSONStateStoreWithPersistence 构造状态存储。persist=false 时只保留内存态，
+// 不读取也不写入 state.json。
+func NewJSONStateStoreWithPersistence(dir string, persist bool) (*JSONStateStore, error) {
 	if dir == "" {
 		return nil, nil
 	}
@@ -150,12 +159,16 @@ func NewJSONStateStore(dir string) (*JSONStateStore, error) {
 		return nil, fmt.Errorf("create state dir %s: %w", dir, err)
 	}
 	store := &JSONStateStore{
-		path: filepath.Join(dir, "state.json"),
+		path:    filepath.Join(dir, "state.json"),
+		persist: persist,
 		state: persistedState{
 			Version: 1,
 		},
 	}
 	store.writeSnapshot = func(data []byte) error { return writeStateSnapshot(store.path, data) }
+	if !store.persist {
+		return store, nil
+	}
 	if data, err := os.ReadFile(store.path); err == nil && len(data) > 0 {
 		if err := json.Unmarshal(data, &store.state); err != nil {
 			// 规格：state 读取/解析失败不得阻断启动，必须降级为空状态继续服务。
@@ -334,6 +347,9 @@ func (s *JSONStateStore) SaveBackendStateWithPodRoutes(path string, value any, b
 		}
 	}
 	s.state.Routes = routes
+	if !s.persist {
+		return nil
+	}
 	s.scheduleFlushLocked()
 	s.pending.rollback = append(s.pending.rollback, func() {
 		if bytes.Equal(s.state.Sections[section], writtenSection) {
@@ -377,7 +393,7 @@ func (s *JSONStateStore) SaveBackendStateLazy(path string, value any) error {
 
 // Sync waits until all previously scheduled state writes have finished.
 func (s *JSONStateStore) Sync() error {
-	if s == nil || s.disabled {
+	if s == nil || s.disabled || !s.persist {
 		return nil
 	}
 	s.mu.Lock()
@@ -411,6 +427,9 @@ func (s *JSONStateStore) saveBackendStateLocked(path string, value any) error {
 }
 
 func (s *JSONStateStore) scheduleFlushLocked() {
+	if s == nil || s.disabled || !s.persist {
+		return
+	}
 	if s.pending == nil {
 		s.pending = &stateWriteBatch{done: make(chan struct{})}
 	}
@@ -549,7 +568,7 @@ func (s *JSONStateStore) deleteBackendStateLocked(path string) error {
 // There is no timer or asynchronous acknowledgement: calls still wait for
 // file sync, rename and directory sync; only concurrent writes are combined.
 func (s *JSONStateStore) flushLocked() error {
-	if s == nil || s.disabled {
+	if s == nil || s.disabled || !s.persist {
 		return nil
 	}
 	s.scheduleFlushLocked()

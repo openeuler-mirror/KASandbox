@@ -31,6 +31,14 @@ const (
 	defaultAdminSocket           = "/run/cri-multiplex/admin.sock"
 )
 
+// statePersistenceEnabled 判断是否持久化状态文件。
+// agentpod 部署下，cri-multiplex 重启会触发整个 Pod 重启，该能力由 fuyao 控制；
+// cri-multiplex 不需要重启恢复能力，因此 CRI_TYPE=agentpod 时只保留内存态，
+// 跳过 state.json 的读写。
+func statePersistenceEnabled(criType string) bool {
+	return !strings.EqualFold(strings.TrimSpace(criType), "agentpod")
+}
+
 // logRegistrySnapshot 打印冻结后的后端快照（只含 Descriptor 与能力开关，不含任何密钥）。
 func logRegistrySnapshot(reg *engine.Registry) {
 	for _, mod := range reg.Modules() {
@@ -152,10 +160,13 @@ func main() {
 			*unknownHandlerPolicy, server.UnknownHandlerPassthrough, server.UnknownHandlerReject)
 	}
 
-	stateStore, err := engine.NewJSONStateStore(*stateDir)
+	criType := os.Getenv("CRI_TYPE")
+	persistState := statePersistenceEnabled(criType)
+	stateStore, err := engine.NewJSONStateStoreWithPersistence(*stateDir, persistState)
 	if err != nil {
 		log.Fatalf("initialize state store: %v", err)
 	}
+	log.Printf("state store: cri-type=%q persist=%t state-dir=%s", criType, persistState, *stateDir)
 
 	containerEng := containerd.New(*containerdSocket)
 	defer containerEng.Close()

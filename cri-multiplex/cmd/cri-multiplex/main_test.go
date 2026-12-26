@@ -48,3 +48,21 @@ func TestSelectNodeIPKeepsFirstEligible(t *testing.T) {
 		t.Fatalf("selected %q", got)
 	}
 }
+
+func TestStatePersistenceEnabled(t *testing.T) {
+	cases := []struct {
+		criType string
+		want    bool
+	}{
+		{criType: "", want: true},
+		{criType: "systemd", want: true},
+		{criType: "agentpod", want: false},
+		{criType: " AgentPod ", want: false},
+		{criType: "unknown", want: true},
+	}
+	for _, tc := range cases {
+		if got := statePersistenceEnabled(tc.criType); got != tc.want {
+			t.Errorf("statePersistenceEnabled(%q) = %t, want %t", tc.criType, got, tc.want)
+		}
+	}
+}
