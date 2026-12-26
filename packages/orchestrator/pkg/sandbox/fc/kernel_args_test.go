@@ -237,3 +237,27 @@ func insertX86KernelArgs(armBase string) string {
 	sort.Strings(parts)
 	return strings.Join(parts, " ")
 }
+
+func TestMergeLinux419CmdlineArgs(t *testing.T) {
+	t.Parallel()
+
+	// Non-4.19 returns explicit unchanged.
+	explicit := map[string]string{"psi": "1"}
+	assert.Equal(t, explicit, MergeLinux419CmdlineArgs(explicit, false))
+	assert.Nil(t, MergeLinux419CmdlineArgs(nil, false))
+
+	// 4.19 fills missing virtio_net offload args without mutating caller map.
+	got := MergeLinux419CmdlineArgs(explicit, true)
+	assert.Equal(t, map[string]string{"psi": "1", "virtio_net.csum": "0", "virtio_net.gso": "0"}, got)
+	assert.Equal(t, map[string]string{"psi": "1"}, explicit)
+
+	// Explicit operator overrides take precedence.
+	override := map[string]string{"virtio_net.csum": "1"}
+	assert.Equal(t, map[string]string{"virtio_net.csum": "1", "virtio_net.gso": "0"}, MergeLinux419CmdlineArgs(override, true))
+
+	// Full boot args also accept MergeLinux419CmdlineArgs directly.
+	boot := buildKernelArgs("169.254.0.21::169.254.0.22:255.255.255.252:instance:eth0:off:1.1.1.1", ProcessOptions{InitScriptPath: "/init"})
+	mergedBoot := KernelArgs(MergeLinux419CmdlineArgs(boot, true))
+	assert.Contains(t, mergedBoot.String(), "virtio_net.csum=0")
+	assert.Contains(t, mergedBoot.String(), "virtio_net.gso=0")
+}

@@ -32,6 +32,7 @@ import (
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/template"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/vmm"
 	"github.com/e2b-dev/infra/packages/shared/pkg/fc/client/operations"
+	"github.com/e2b-dev/infra/packages/shared/pkg/hostkernel"
 	"github.com/e2b-dev/infra/packages/shared/pkg/keys"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	sbxlogger "github.com/e2b-dev/infra/packages/shared/pkg/logger/sandbox"
@@ -424,8 +425,12 @@ func (p *Process) Create(
 
 	// IPv4 configuration - format: [local_ip]::[gateway_ip]:[netmask]:hostname:iface:dhcp_option:[dns]
 	ipv4 := fmt.Sprintf("%s::%s:%s:instance:%s:off:%s", p.slot.NamespaceIP(), p.slot.TapIPString(), p.slot.TapMaskString(), p.slot.VpeerName(), p.slot.TapName())
-	kernelArgs := buildKernelArgs(ipv4, options).String()
-	err = p.client.setBootSource(ctx, kernelArgs, p.kernelPath)
+	kernelArgs := buildKernelArgs(ipv4, options)
+	if merged := MergeLinux419CmdlineArgs(kernelArgs, hostkernel.IsLinux419()); len(merged) > len(kernelArgs) {
+		kernelArgs = merged
+		logger.L().Info(ctx, "Linux 4.19 host detected, disabling guest virtio-net TX offloads")
+	}
+	err = p.client.setBootSource(ctx, kernelArgs.String(), p.kernelPath)
 	if err != nil {
 		fcStopErr := p.Stop(ctx)
 
