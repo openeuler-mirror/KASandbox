@@ -132,17 +132,20 @@ type JSONStateStore struct {
 	// persist 为 false 时只维护内存态：构造时不读取 state.json，保存时也不落盘。
 	// 进程内仍可通过 Load*/Save* 读写同一份内存状态。
 	persist bool
-	// pending/inflight/flushing are protected by mu. A single writer preserves
+	// pending/inflight/flushing/dirty are protected by mu. A single writer preserves
 	// snapshot order while later mutations accumulate into the next pending batch.
+	// dirty marks that the last flush failed so in-memory state may be newer than disk.
 	pending  *stateWriteBatch
 	inflight *stateWriteBatch // batch currently being written (may be nil)
 	flushing bool
+	dirty    bool
 	// Set at construction; tests can wrap the real writer before starting calls.
 	writeSnapshot func([]byte) error
 }
 
 // LazyStateStore is an optional StateStore extension: update memory and schedule
-// a durable flush without waiting for fsync. Sync drains pending writes.
+// a durable flush without waiting for fsync. Sync waits for scheduled writes and
+// retries if the last flush failed.
 type LazyStateStore interface {
 	SaveBackendStateLazy(path string, value any) error
 	Sync() error
@@ -423,32 +426,38 @@ func (s *JSONStateStore) SaveBackendStateLazy(path string, value any) error {
 	return nil
 }
 
-// Sync waits until all previously scheduled state writes have finished.
+// Sync waits until all previously scheduled state writes have finished, and
+// flushes again if the last flush failed.
 func (s *JSONStateStore) Sync() error {
 	if s == nil || s.disabled || !s.persist {
 		return nil
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for {
-		if s.pending != nil {
-			if err := s.flushLocked(); err != nil {
-				return err
-			}
-			continue
-		}
-		if s.inflight == nil {
-			return nil
-		}
+	return s.syncIfDirtyLocked()
+}
+
+// syncIfDirtyLocked 等待覆盖当前内存状态的落盘完成；若上次写盘失败导致内存仍有未落盘变更，
+// 则触发一次补刷。按 pending -> inflight -> dirty 顺序至多等待一个批次，避免持续写入下饥饿。
+func (s *JSONStateStore) syncIfDirtyLocked() error {
+	if !s.persist {
+		return nil
+	}
+	if s.pending != nil {
+		return s.flushLocked()
+	}
+	if s.inflight != nil {
 		batch := s.inflight
 		s.mu.Unlock()
 		<-batch.done
 		err := batch.err
 		s.mu.Lock()
-		if err != nil {
-			return err
-		}
+		return err
 	}
+	if s.dirty {
+		return s.flushLocked()
+	}
+	return nil
 }
 
 func (s *JSONStateStore) saveBackendStateLocked(path string, value any) error {
@@ -580,7 +589,7 @@ func (s *JSONStateStore) UpdateBackendState(path string, targetType reflect.Type
 		return err
 	}
 	if !changed {
-		if existed && ptr != cur {
+		if existed && ptr != cur && s.inflight == nil && s.pending == nil {
 			if _, wasRaw := cur.(json.RawMessage); wasRaw {
 				if key == "" {
 					s.state.Sections[section] = ptr
@@ -589,7 +598,7 @@ func (s *JSONStateStore) UpdateBackendState(path string, targetType reflect.Type
 				}
 			}
 		}
-		return nil
+		return s.syncIfDirtyLocked()
 	}
 
 	s.state.Version = 1
@@ -690,11 +699,11 @@ func (s *JSONStateStore) deleteBackendStateLocked(path string) error {
 		return err
 	}
 	if s.state.Sections == nil {
-		return nil
+		return s.syncIfDirtyLocked()
 	}
 	if key == "" {
 		if _, ok := s.state.Sections[section]; !ok {
-			return nil
+			return s.syncIfDirtyLocked()
 		}
 		delete(s.state.Sections, section)
 		return s.flushLocked()
@@ -705,10 +714,10 @@ func (s *JSONStateStore) deleteBackendStateLocked(path string) error {
 		return err
 	}
 	if !secExisted {
-		return nil
+		return s.syncIfDirtyLocked()
 	}
 	if _, ok := children[key]; !ok {
-		return nil
+		return s.syncIfDirtyLocked()
 	}
 	delete(children, key)
 	if len(children) == 0 {
@@ -760,6 +769,9 @@ func (s *JSONStateStore) flushBatches() {
 			for i := len(batch.rollback) - 1; i >= 0; i-- {
 				batch.rollback[i]()
 			}
+			s.dirty = true
+		} else {
+			s.dirty = false
 		}
 		batch.err = err
 		close(batch.done)

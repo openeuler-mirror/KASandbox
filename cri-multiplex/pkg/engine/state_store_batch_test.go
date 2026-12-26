@@ -594,3 +594,688 @@ func TestStateStoreUpdateBackendStateInteropAndLegacy(t *testing.T) {
 		t.Fatalf("after DeleteBackendState: ok=%v err=%v pods=%+v", ok, err, asTyped)
 	}
 }
+
+func deleteStringForTest(store *JSONStateStore, path, target string) error {
+	return deleteStringWithEnterHookForTest(store, path, target, nil)
+}
+
+func deleteStringWithEnterHookForTest(store *JSONStateStore, path, target string, entered chan<- struct{}) error {
+	return UpdateBackendState(store, path, func(values *[]string) (bool, error) {
+		if entered != nil {
+			close(entered)
+		}
+		out := (*values)[:0]
+		changed := false
+		for _, v := range *values {
+			if v == target {
+				changed = true
+				continue
+			}
+			out = append(out, v)
+		}
+		if !changed {
+			return false, nil
+		}
+		clear((*values)[len(out):])
+		*values = out
+		return true, nil
+	})
+}
+
+// awaitUpdateEnteredWait waits until mutate has started, then acquires and releases
+// store.mu to prove UpdateBackendState has exited mutate, finished syncIfDirtyLocked's
+// branch checks, and released the lock to block on the batch channel.
+func awaitUpdateEnteredWait(t *testing.T, store *JSONStateStore, entered <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("UpdateBackendState did not enter mutate")
+	}
+	store.mu.Lock()
+	store.mu.Unlock()
+}
+
+func TestStateStoreUpdateBackendStateNoOpFlushesAfterFailedWrite(t *testing.T) {
+	store := newStateStoreTestStore(t)
+	if err := store.SaveBackendState("e2b.images", []string{"img-a", "img-b"}); err != nil {
+		t.Fatal(err)
+	}
+	writes := blockStateWrites(t, store)
+
+	// First delete mutates memory and fails to persist; disk still has img-a.
+	done := make(chan error, 1)
+	go func() { done <- deleteStringForTest(store, "e2b.images", "img-a") }()
+	w1 := awaitStateWrite(t, writes)
+	errFirst := errors.New("ENOSPC 1")
+	w1.release <- errFirst
+	if err := awaitStateResult(t, done); !errors.Is(err, errFirst) {
+		t.Fatalf("first delete err = %v, want %v", err, errFirst)
+	}
+
+	// Retry sees changed=false in memory, must still flush and surface write error.
+	go func() { done <- deleteStringForTest(store, "e2b.images", "img-a") }()
+	w2 := awaitStateWrite(t, writes)
+	errSecond := errors.New("ENOSPC 2")
+	w2.release <- errSecond
+	if err := awaitStateResult(t, done); !errors.Is(err, errSecond) {
+		t.Fatalf("second no-op retry err = %v, want %v", err, errSecond)
+	}
+
+	// Once disk recovers, no-op retry flushes and persists the deletion.
+	go func() { done <- deleteStringForTest(store, "e2b.images", "img-a") }()
+	w3 := awaitStateWrite(t, writes)
+	w3.release <- nil
+	if err := awaitStateResult(t, done); err != nil {
+		t.Fatalf("recovery no-op retry err = %v", err)
+	}
+
+	reopened, err := NewJSONStateStore(filepath.Dir(store.path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var images []string
+	if ok, err := reopened.LoadBackendState("e2b.images", &images); err != nil || !ok || len(images) != 1 || images[0] != "img-b" {
+		t.Fatalf("reopened images = (ok=%v, err=%v, images=%v), want [img-b]", ok, err, images)
+	}
+
+	// Store is clean again: subsequent no-op skips flush completely.
+	go func() { done <- deleteStringForTest(store, "e2b.images", "img-a") }()
+	if err := awaitStateResult(t, done); err != nil {
+		t.Fatalf("clean no-op retry err = %v", err)
+	}
+	select {
+	case <-writes:
+		t.Fatal("clean no-op triggered an unexpected snapshot write")
+	default:
+	}
+}
+
+func TestStateStoreUpdateBackendStateNoOpWaitsForInflightAndPending(t *testing.T) {
+	t.Run("inflight_success", func(t *testing.T) {
+		store := newStateStoreTestStore(t)
+		if err := store.SaveBackendState("e2b.images", []string{"img-a"}); err != nil {
+			t.Fatal(err)
+		}
+		writes := blockStateWrites(t, store)
+
+		firstDone := make(chan error, 1)
+		go func() { firstDone <- deleteStringForTest(store, "e2b.images", "img-a") }()
+		w1 := awaitStateWrite(t, writes)
+
+		entered := make(chan struct{})
+		secondDone := make(chan error, 1)
+		go func() { secondDone <- deleteStringWithEnterHookForTest(store, "e2b.images", "img-a", entered) }()
+		awaitUpdateEnteredWait(t, store, entered)
+		select {
+		case err := <-secondDone:
+			t.Fatalf("concurrent no-op returned before inflight write finished: %v", err)
+		default:
+		}
+
+		w1.release <- nil
+		if err := awaitStateResult(t, firstDone); err != nil {
+			t.Fatal(err)
+		}
+		if err := awaitStateResult(t, secondDone); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-writes:
+			t.Fatal("concurrent no-op triggered a redundant snapshot write")
+		default:
+		}
+	})
+
+	t.Run("inflight_error_propagated", func(t *testing.T) {
+		store := newStateStoreTestStore(t)
+		if err := store.SaveBackendState("e2b.images", []string{"img-a"}); err != nil {
+			t.Fatal(err)
+		}
+		writes := blockStateWrites(t, store)
+
+		firstDone := make(chan error, 1)
+		go func() { firstDone <- deleteStringForTest(store, "e2b.images", "img-a") }()
+		w1 := awaitStateWrite(t, writes)
+
+		entered := make(chan struct{})
+		secondDone := make(chan error, 1)
+		go func() { secondDone <- deleteStringWithEnterHookForTest(store, "e2b.images", "img-a", entered) }()
+		awaitUpdateEnteredWait(t, store, entered)
+		select {
+		case err := <-secondDone:
+			t.Fatalf("concurrent no-op returned before inflight write finished: %v", err)
+		default:
+		}
+
+		diskErr := errors.New("inflight failure")
+		w1.release <- diskErr
+		if err := awaitStateResult(t, firstDone); !errors.Is(err, diskErr) {
+			t.Fatalf("first err = %v, want %v", err, diskErr)
+		}
+		if err := awaitStateResult(t, secondDone); !errors.Is(err, diskErr) {
+			t.Fatalf("second err = %v, want %v", err, diskErr)
+		}
+	})
+
+	t.Run("pending", func(t *testing.T) {
+		store := newStateStoreTestStore(t)
+		if err := store.SaveBackendState("e2b.images", []string{"img-a"}); err != nil {
+			t.Fatal(err)
+		}
+		writes := blockStateWrites(t, store)
+
+		holdDone := make(chan error, 1)
+		go func() { holdDone <- store.SaveRoute(RouteRecord{Kind: "pod", ID: "hold"}) }()
+		w1 := awaitStateWrite(t, writes)
+
+		firstDone := make(chan error, 1)
+		go func() { firstDone <- deleteStringForTest(store, "e2b.images", "img-a") }()
+		awaitStateMutation(t, store, func(s persistedState) bool {
+			return len(e2bSection[[]string](t, s, "images")) == 0
+		})
+
+		entered := make(chan struct{})
+		secondDone := make(chan error, 1)
+		go func() { secondDone <- deleteStringWithEnterHookForTest(store, "e2b.images", "img-a", entered) }()
+		awaitUpdateEnteredWait(t, store, entered)
+		select {
+		case err := <-secondDone:
+			t.Fatalf("no-op returned before pending batch started: %v", err)
+		default:
+		}
+
+		w1.release <- nil
+		w2 := awaitStateWrite(t, writes)
+		if err := awaitStateResult(t, holdDone); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case err := <-secondDone:
+			t.Fatalf("no-op returned when prior inflight batch finished instead of waiting for pending batch: %v", err)
+		default:
+		}
+
+		w2.release <- nil
+		if err := awaitStateResult(t, firstDone); err != nil {
+			t.Fatal(err)
+		}
+		if err := awaitStateResult(t, secondDone); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-writes:
+			t.Fatal("pending no-op triggered an unexpected third snapshot write")
+		default:
+		}
+	})
+
+	t.Run("pending_error_propagated", func(t *testing.T) {
+		store := newStateStoreTestStore(t)
+		if err := store.SaveBackendState("e2b.images", []string{"img-a"}); err != nil {
+			t.Fatal(err)
+		}
+		writes := blockStateWrites(t, store)
+
+		holdDone := make(chan error, 1)
+		go func() { holdDone <- store.SaveRoute(RouteRecord{Kind: "pod", ID: "hold"}) }()
+		w1 := awaitStateWrite(t, writes)
+
+		firstDone := make(chan error, 1)
+		go func() { firstDone <- deleteStringForTest(store, "e2b.images", "img-a") }()
+		awaitStateMutation(t, store, func(s persistedState) bool {
+			return len(e2bSection[[]string](t, s, "images")) == 0
+		})
+
+		entered := make(chan struct{})
+		secondDone := make(chan error, 1)
+		go func() { secondDone <- deleteStringWithEnterHookForTest(store, "e2b.images", "img-a", entered) }()
+		awaitUpdateEnteredWait(t, store, entered)
+
+		w1.release <- nil
+		w2 := awaitStateWrite(t, writes)
+		if err := awaitStateResult(t, holdDone); err != nil {
+			t.Fatal(err)
+		}
+
+		// Failing w2 with a distinct error proves secondDone waited for the pending
+		// batch w2 instead of returning when the prior inflight batch w1 succeeded.
+		pendingErr := errors.New("pending batch failed")
+		w2.release <- pendingErr
+		if err := awaitStateResult(t, firstDone); !errors.Is(err, pendingErr) {
+			t.Fatalf("first err = %v, want %v", err, pendingErr)
+		}
+		if err := awaitStateResult(t, secondDone); !errors.Is(err, pendingErr) {
+			t.Fatalf("second err = %v, want %v", err, pendingErr)
+		}
+		select {
+		case <-writes:
+			t.Fatal("pending no-op triggered an unexpected third snapshot write")
+		default:
+		}
+	})
+}
+
+func TestStateStoreDeleteBackendStateNoOpRetriesAndWaits(t *testing.T) {
+	cases := []struct {
+		name      string
+		seed      map[string]any
+		delPath   string
+		checkPath string
+	}{
+		{
+			name:      "top_level_section",
+			seed:      map[string]any{"legacy": map[string]string{"k": "v"}},
+			delPath:   "legacy",
+			checkPath: "legacy",
+		},
+		{
+			name:      "nested_emptying_section",
+			seed:      map[string]any{"sec.only": "val"},
+			delPath:   "sec.only",
+			checkPath: "sec.only",
+		},
+		{
+			name:      "nested_with_sibling",
+			seed:      map[string]any{"sec.a": "1", "sec.b": "2"},
+			delPath:   "sec.a",
+			checkPath: "sec.a",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// Phase 1: deterministic sequential failure -> no-op retry persists deletion.
+			store := newStateStoreTestStore(t)
+			for k, v := range tc.seed {
+				if err := store.SaveBackendState(k, v); err != nil {
+					t.Fatal(err)
+				}
+			}
+			writes := blockStateWrites(t, store)
+
+			d1 := make(chan error, 1)
+			go func() { d1 <- store.DeleteBackendState(tc.delPath) }()
+			w1 := awaitStateWrite(t, writes)
+			diskErr := errors.New("delete sync failed")
+			w1.release <- diskErr
+			if err := awaitStateResult(t, d1); !errors.Is(err, diskErr) {
+				t.Fatalf("d1 err = %v, want %v", err, diskErr)
+			}
+
+			// Retry on already-deleted in-memory entry must flush and persist.
+			go func() { d1 <- store.DeleteBackendState(tc.delPath) }()
+			w2 := awaitStateWrite(t, writes)
+			w2.release <- nil
+			if err := awaitStateResult(t, d1); err != nil {
+				t.Fatalf("retry DeleteBackendState err = %v", err)
+			}
+
+			reopened, err := NewJSONStateStore(filepath.Dir(store.path))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got any
+			if ok, err := reopened.LoadBackendState(tc.checkPath, &got); err != nil || ok {
+				t.Fatalf("reopened %s = (ok=%v, err=%v, got=%v), want absent", tc.checkPath, ok, err, got)
+			}
+			if tc.name == "nested_with_sibling" {
+				var sib string
+				if ok, err := reopened.LoadBackendState("sec.b", &sib); err != nil || !ok || sib != "2" {
+					t.Fatalf("sibling sec.b = (ok=%v, err=%v, sib=%q), want 2", ok, err, sib)
+				}
+			}
+
+			// Phase 2: concurrent delete waits on inflight write (released with nil so slow
+			// scheduling of d2 cannot hang waiting on a second write).
+			store2 := newStateStoreTestStore(t)
+			for k, v := range tc.seed {
+				if err := store2.SaveBackendState(k, v); err != nil {
+					t.Fatal(err)
+				}
+			}
+			writes2 := blockStateWrites(t, store2)
+			go func() { d1 <- store2.DeleteBackendState(tc.delPath) }()
+			w3 := awaitStateWrite(t, writes2)
+			d2 := make(chan error, 1)
+			go func() { d2 <- store2.DeleteBackendState(tc.delPath) }()
+			select {
+			case err := <-d2:
+				t.Fatalf("concurrent DeleteBackendState returned before inflight write finished: %v", err)
+			case <-time.After(20 * time.Millisecond):
+			}
+			w3.release <- nil
+			if err := awaitStateResult(t, d1); err != nil {
+				t.Fatal(err)
+			}
+			if err := awaitStateResult(t, d2); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-writes2:
+				t.Fatal("concurrent DeleteBackendState triggered a redundant snapshot write")
+			default:
+			}
+		})
+	}
+
+	t.Run("nil_sections", func(t *testing.T) {
+		store := newStateStoreTestStore(t)
+		writes := blockStateWrites(t, store)
+
+		rDone := make(chan error, 1)
+		go func() { rDone <- store.SaveRoute(RouteRecord{Kind: "pod", ID: "r1"}) }()
+		w1 := awaitStateWrite(t, writes)
+		diskErr := errors.New("route sync failed")
+		w1.release <- diskErr
+		if err := awaitStateResult(t, rDone); !errors.Is(err, diskErr) {
+			t.Fatalf("SaveRoute err = %v, want %v", err, diskErr)
+		}
+
+		// Sections is still nil, but dirty is true: DeleteBackendState must retry flush.
+		dDone := make(chan error, 1)
+		go func() { dDone <- store.DeleteBackendState("nonexistent") }()
+		w2 := awaitStateWrite(t, writes)
+		w2.release <- nil
+		if err := awaitStateResult(t, dDone); err != nil {
+			t.Fatalf("DeleteBackendState on nil Sections retry err = %v", err)
+		}
+
+		reopened, err := NewJSONStateStore(filepath.Dir(store.path))
+		if err != nil {
+			t.Fatal(err)
+		}
+		routes, err := reopened.LoadRoutes()
+		if err != nil || len(routes) != 1 || routes[0].ID != "r1" {
+			t.Fatalf("reopened routes = (err=%v, routes=%+v), want [r1]", err, routes)
+		}
+	})
+}
+
+func TestStateStoreDirtyWithInflightDoesNotTriggerRedundantWrite(t *testing.T) {
+	store := newStateStoreTestStore(t)
+	if err := store.SaveBackendState("e2b.images", []string{"img-a"}); err != nil {
+		t.Fatal(err)
+	}
+	writes := blockStateWrites(t, store)
+
+	done1 := make(chan error, 1)
+	go func() { done1 <- deleteStringForTest(store, "e2b.images", "img-a") }()
+	w1 := awaitStateWrite(t, writes)
+	diskErr := errors.New("initial write failed")
+	w1.release <- diskErr
+	if err := awaitStateResult(t, done1); !errors.Is(err, diskErr) {
+		t.Fatalf("initial delete err = %v, want %v", err, diskErr)
+	}
+
+	// Start retry 1; while it is inflight, dirty is still true and pending is nil.
+	retry1 := make(chan error, 1)
+	go func() { retry1 <- deleteStringForTest(store, "e2b.images", "img-a") }()
+	wRetry := awaitStateWrite(t, writes)
+
+	entered := make(chan struct{})
+	retry2 := make(chan error, 1)
+	syncDone := make(chan error, 1)
+	go func() { retry2 <- deleteStringWithEnterHookForTest(store, "e2b.images", "img-a", entered) }()
+	go func() { syncDone <- store.Sync() }()
+	awaitUpdateEnteredWait(t, store, entered)
+
+	select {
+	case err := <-retry2:
+		t.Fatalf("retry2 returned before inflight retry finished: %v", err)
+	case err := <-syncDone:
+		t.Fatalf("Sync returned before inflight retry finished: %v", err)
+	default:
+	}
+
+	wRetry.release <- nil
+	for name, ch := range map[string]chan error{"retry1": retry1, "retry2": retry2, "sync": syncDone} {
+		if err := awaitStateResult(t, ch); err != nil {
+			t.Fatalf("%s err = %v", name, err)
+		}
+	}
+	select {
+	case <-writes:
+		t.Fatal("dirty && inflight triggered a redundant snapshot write")
+	default:
+	}
+}
+
+func TestStateStoreSyncIfDirtyDoesNotStarveUnderContinuousWrites(t *testing.T) {
+	store := newStateStoreTestStore(t)
+	writes := blockStateWrites(t, store)
+
+	r1Done := make(chan error, 1)
+	go func() { r1Done <- store.SaveRoute(RouteRecord{Kind: "pod", ID: "r1"}) }()
+	w1 := awaitStateWrite(t, writes)
+
+	entered := make(chan struct{})
+	noopDone := make(chan error, 1)
+	go func() { noopDone <- deleteStringWithEnterHookForTest(store, "e2b.images", "absent", entered) }()
+	awaitUpdateEnteredWait(t, store, entered)
+	select {
+	case err := <-noopDone:
+		t.Fatalf("no-op returned before B1 finished: %v", err)
+	default:
+	}
+
+	// Queue B2 in pending only after noopDone is deterministically waiting on B1.
+	r2Done := make(chan error, 1)
+	go func() { r2Done <- store.SaveRoute(RouteRecord{Kind: "pod", ID: "r2"}) }()
+	awaitStateMutation(t, store, func(s persistedState) bool { return len(s.Routes) == 2 })
+
+	// Release B1 while keeping B2 blocked: callers waiting on B1 must return immediately.
+	w1.release <- nil
+	w2 := awaitStateWrite(t, writes)
+	for name, ch := range map[string]chan error{"r1": r1Done, "noop": noopDone} {
+		if err := awaitStateResult(t, ch); err != nil {
+			t.Fatalf("%s err = %v", name, err)
+		}
+	}
+	select {
+	case err := <-r2Done:
+		t.Fatalf("r2 returned before B2 finished: %v", err)
+	default:
+	}
+	w2.release <- nil
+	if err := awaitStateResult(t, r2Done); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestStateStoreLazySaveFailureRetriedBySyncAndMixedBatchRollback(t *testing.T) {
+	t.Run("lazy_save_failure_retried_by_sync", func(t *testing.T) {
+		store := newStateStoreTestStore(t)
+		writes := blockStateWrites(t, store)
+
+		if err := store.SaveBackendStateLazy("cube.pods", map[string]any{"k": "v"}); err != nil {
+			t.Fatal(err)
+		}
+		w1 := awaitStateWrite(t, writes)
+		err1 := errors.New("lazy write failed 1")
+		w1.release <- err1
+
+		// Wait until background flush finishes and marks store dirty.
+		ready := false
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			store.mu.Lock()
+			ready = store.inflight == nil && store.pending == nil && store.dirty
+			store.mu.Unlock()
+			if ready {
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+		if !ready {
+			t.Fatal("timed out waiting for store to become dirty")
+		}
+
+		syncDone := make(chan error, 1)
+		go func() { syncDone <- store.Sync() }()
+		w2 := awaitStateWrite(t, writes)
+		err2 := errors.New("lazy write failed 2")
+		w2.release <- err2
+		if err := awaitStateResult(t, syncDone); !errors.Is(err, err2) {
+			t.Fatalf("Sync err = %v, want %v", err, err2)
+		}
+
+		go func() { syncDone <- store.Sync() }()
+		w3 := awaitStateWrite(t, writes)
+		w3.release <- nil
+		if err := awaitStateResult(t, syncDone); err != nil {
+			t.Fatalf("recovery Sync err = %v", err)
+		}
+
+		reopened, err := NewJSONStateStore(filepath.Dir(store.path))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got map[string]string
+		if ok, err := reopened.LoadBackendState("cube.pods", &got); err != nil || !ok || got["k"] != "v" {
+			t.Fatalf("reopened cube.pods = (ok=%v, err=%v, got=%v)", ok, err, got)
+		}
+	})
+
+	t.Run("mixed_batch_rollback_and_retry", func(t *testing.T) {
+		store := newStateStoreTestStore(t)
+		if err := store.SaveBackendState("agentenv.pods", []string{"orig"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.SaveBackendState("e2b.images", []string{"img-a", "img-b"}); err != nil {
+			t.Fatal(err)
+		}
+		writes := blockStateWrites(t, store)
+
+		holdDone := make(chan error, 1)
+		go func() { holdDone <- store.SaveRoute(RouteRecord{Kind: "pod", ID: "hold"}) }()
+		wHold := awaitStateWrite(t, writes)
+
+		podRouteDone := make(chan error, 1)
+		imgDone := make(chan error, 1)
+		go func() {
+			podRouteDone <- store.SaveBackendStateWithPodRoutes("agentenv.pods", []string{"p1"}, EngineTypeAgentENV, []string{"p1"})
+		}()
+		go func() {
+			imgDone <- deleteStringForTest(store, "e2b.images", "img-a")
+		}()
+		awaitStateMutation(t, store, func(s persistedState) bool {
+			hasP1 := false
+			for _, r := range s.Routes {
+				if r.ID == "p1" {
+					hasP1 = true
+				}
+			}
+			return hasP1 && len(e2bSection[[]string](t, s, "images")) == 1
+		})
+
+		wHold.release <- nil
+		wMixed := awaitStateWrite(t, writes)
+		if err := awaitStateResult(t, holdDone); err != nil {
+			t.Fatal(err)
+		}
+		diskErr := errors.New("mixed batch failed")
+		wMixed.release <- diskErr
+		if err := awaitStateResult(t, podRouteDone); !errors.Is(err, diskErr) {
+			t.Fatalf("podRouteDone err = %v, want %v", err, diskErr)
+		}
+		if err := awaitStateResult(t, imgDone); !errors.Is(err, diskErr) {
+			t.Fatalf("imgDone err = %v, want %v", err, diskErr)
+		}
+
+		// No-op retry must flush the rolled-back agentenv.pods/routes AND the retained e2b.images deletion.
+		retryDone := make(chan error, 1)
+		go func() { retryDone <- deleteStringForTest(store, "e2b.images", "img-a") }()
+		wRetry := awaitStateWrite(t, writes)
+		wRetry.release <- nil
+		if err := awaitStateResult(t, retryDone); err != nil {
+			t.Fatalf("retry err = %v", err)
+		}
+
+		reopened, err := NewJSONStateStore(filepath.Dir(store.path))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var pods []string
+		if ok, err := reopened.LoadBackendState("agentenv.pods", &pods); err != nil || !ok || len(pods) != 1 || pods[0] != "orig" {
+			t.Fatalf("reopened agentenv.pods = (ok=%v, err=%v, pods=%v), want [orig]", ok, err, pods)
+		}
+		routes, err := reopened.LoadRoutes()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, r := range routes {
+			if r.ID == "p1" {
+				t.Fatalf("rolled-back route p1 was persisted: %+v", routes)
+			}
+		}
+		var images []string
+		if ok, err := reopened.LoadBackendState("e2b.images", &images); err != nil || !ok || len(images) != 1 || images[0] != "img-b" {
+			t.Fatalf("reopened e2b.images = (ok=%v, err=%v, images=%v), want [img-b]", ok, err, images)
+		}
+	})
+}
+
+func TestStateStoreUpdateBackendStateNoOpDoesNotBreakConcurrentRollback(t *testing.T) {
+	store := newStateStoreTestStore(t)
+	if err := store.SaveBackendState("agentenv.pods", []string{"orig"}); err != nil {
+		t.Fatal(err)
+	}
+	writes := blockStateWrites(t, store)
+
+	podRouteDone := make(chan error, 1)
+	go func() {
+		podRouteDone <- store.SaveBackendStateWithPodRoutes("agentenv.pods", []string{"p1"}, EngineTypeAgentENV, []string{"p1"})
+	}()
+	w1 := awaitStateWrite(t, writes)
+
+	// Concurrent no-op UpdateBackendState on the same path must not replace json.RawMessage
+	// with *[]string while w1 is inflight, or w1's rollback cannot match writtenRaw.
+	entered := make(chan struct{})
+	noopDone := make(chan error, 1)
+	go func() {
+		noopDone <- UpdateBackendState(store, "agentenv.pods", func(pods *[]string) (bool, error) {
+			close(entered)
+			return false, nil
+		})
+	}()
+	awaitUpdateEnteredWait(t, store, entered)
+
+	diskErr := errors.New("pod route write failed")
+	w1.release <- diskErr
+	if err := awaitStateResult(t, podRouteDone); !errors.Is(err, diskErr) {
+		t.Fatalf("podRouteDone err = %v, want %v", err, diskErr)
+	}
+	if err := awaitStateResult(t, noopDone); !errors.Is(err, diskErr) {
+		t.Fatalf("noopDone err = %v, want %v", err, diskErr)
+	}
+
+	var pods []string
+	if ok, err := store.LoadBackendState("agentenv.pods", &pods); err != nil || !ok || len(pods) != 1 || pods[0] != "orig" {
+		t.Fatalf("in-memory agentenv.pods after rollback = (ok=%v, err=%v, pods=%v), want [orig]", ok, err, pods)
+	}
+	routes, err := store.LoadRoutes()
+	if err != nil || len(routes) != 0 {
+		t.Fatalf("in-memory routes after rollback = (err=%v, routes=%+v), want empty", err, routes)
+	}
+
+	// Ensure a subsequent flush persists the rolled-back state cleanly.
+	syncDone := make(chan error, 1)
+	go func() { syncDone <- store.Sync() }()
+	w2 := awaitStateWrite(t, writes)
+	w2.release <- nil
+	if err := awaitStateResult(t, syncDone); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := NewJSONStateStore(filepath.Dir(store.path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := reopened.LoadBackendState("agentenv.pods", &pods); err != nil || !ok || len(pods) != 1 || pods[0] != "orig" {
+		t.Fatalf("reopened agentenv.pods = (ok=%v, err=%v, pods=%v), want [orig]", ok, err, pods)
+	}
+	routes, err = reopened.LoadRoutes()
+	if err != nil || len(routes) != 0 {
+		t.Fatalf("reopened routes = (err=%v, routes=%+v), want empty", err, routes)
+	}
+}
