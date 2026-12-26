@@ -98,6 +98,13 @@ cat <<EOH >/etc/udev/rules.d/97-nbd-device.rules
 ACTION=="add|change", KERNEL=="nbd*", OPTIONS:="nowatch"
 EOH
 
+# Skip the blkid probe on NBD devices: nothing uses their /dev/disk/by-* links,
+# and the extra reads slow down concurrent sandbox starts. The file must sort
+# before 60-persistent-storage.rules.
+cat <<EOH >/etc/udev/rules.d/59-e2b-nbd-noprobe.rules
+SUBSYSTEM=="block", KERNEL=="nbd*", ENV{UDEV_DISABLE_PERSISTENT_STORAGE_RULES_FLAG}="1"
+EOH
+
 sudo udevadm control --reload-rules
 sudo udevadm trigger
 
