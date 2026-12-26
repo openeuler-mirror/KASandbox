@@ -5,10 +5,15 @@ package network
 import (
 	"errors"
 	"fmt"
+	"net"
 	"os"
+	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"github.com/vishvananda/netlink"
+	"github.com/vishvananda/netns"
 	"golang.org/x/sys/unix"
 )
 
@@ -46,4 +51,127 @@ func TestExpectedAbsentClassifiers(t *testing.T) {
 
 	require.True(t, isNamespaceNotExist(&os.PathError{Op: "remove", Path: "/var/run/netns/missing", Err: unix.ENOENT}))
 	require.False(t, isNamespaceNotExist(unix.EPERM))
+}
+
+// inNewNetNS runs fn in a throwaway network namespace and switches back to
+// the original namespace afterwards.
+func inNewNetNS(t *testing.T, fn func()) {
+	t.Helper()
+
+	if os.Geteuid() != 0 {
+		t.Skip("needs root")
+	}
+
+	runtime.LockOSThread()
+
+	origin, err := netns.Get()
+	if err != nil {
+		runtime.UnlockOSThread()
+		t.Fatalf("netns.Get: %v", err)
+	}
+	defer origin.Close()
+
+	created, err := netns.New()
+	if err != nil {
+		runtime.UnlockOSThread()
+		// root in a container often lacks CAP_SYS_ADMIN to create one
+		t.Skipf("cannot create a network namespace: %v", err)
+	}
+	defer created.Close()
+
+	defer func() {
+		if err := netns.Set(origin); err != nil {
+			// The thread stays in the throwaway namespace: keep it locked so
+			// the runtime discards it when the goroutine ends.
+			t.Errorf("restore netns: %v", err)
+
+			return
+		}
+
+		runtime.UnlockOSThread()
+	}()
+
+	fn()
+}
+
+func TestEnableNamespaceIPv4Forwarding(t *testing.T) {
+	inNewNetNS(t, func() {
+		const path = "/proc/sys/net/ipv4/ip_forward"
+
+		if err := os.WriteFile(path, []byte("0"), 0o644); err != nil {
+			// The test condition cannot be set up (e.g. /proc/sys mounted read-only).
+			t.Skipf("cannot disable forwarding for the test: %v", err)
+		}
+
+		if err := enableNamespaceIPv4Forwarding(); err != nil {
+			t.Fatalf("enableNamespaceIPv4Forwarding: %v", err)
+		}
+
+		value, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read %s: %v", path, err)
+		}
+
+		if got := strings.TrimSpace(string(value)); got != "1" {
+			t.Fatalf("%s = %q, want 1", path, got)
+		}
+
+		// Already on: returns without writing.
+		if err := enableNamespaceIPv4Forwarding(); err != nil {
+			t.Fatalf("enableNamespaceIPv4Forwarding with forwarding already on: %v", err)
+		}
+	})
+}
+
+func TestDeleteNeighbor(t *testing.T) {
+	inNewNetNS(t, func() {
+		const linkName = "tap0"
+
+		guestIP := net.ParseIP("169.254.0.21")
+
+		err := netlink.LinkAdd(&netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: linkName}, PeerName: linkName + "p"})
+		if err != nil {
+			t.Fatalf("add link: %v", err)
+		}
+
+		link, err := netlink.LinkByName(linkName)
+		if err != nil {
+			t.Fatalf("find link: %v", err)
+		}
+
+		err = netlink.NeighAdd(&netlink.Neigh{
+			LinkIndex:    link.Attrs().Index,
+			Family:       netlink.FAMILY_V4,
+			State:        netlink.NUD_PERMANENT,
+			IP:           guestIP,
+			HardwareAddr: net.HardwareAddr{0x02, 0xfc, 0x00, 0x00, 0x00, 0x05},
+		})
+		if err != nil {
+			t.Fatalf("add neighbor: %v", err)
+		}
+
+		if err := deleteNeighbor(linkName, guestIP); err != nil {
+			t.Fatalf("deleteNeighbor: %v", err)
+		}
+
+		neighs, err := netlink.NeighList(link.Attrs().Index, netlink.FAMILY_V4)
+		if err != nil {
+			t.Fatalf("list neighbors: %v", err)
+		}
+
+		for _, n := range neighs {
+			if n.IP.Equal(guestIP) {
+				t.Fatalf("neighbor entry for %s still present: %+v", guestIP, n)
+			}
+		}
+
+		// Deleting again: a missing entry is not an error.
+		if err := deleteNeighbor(linkName, guestIP); err != nil {
+			t.Fatalf("deleteNeighbor without an entry: %v", err)
+		}
+
+		if err := deleteNeighbor("missing0", guestIP); err == nil {
+			t.Fatal("deleteNeighbor on a missing link returned nil")
+		}
+	})
 }
