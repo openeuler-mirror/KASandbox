@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -144,4 +145,52 @@ func TestEnvdInitEmptyCaBundle(t *testing.T) { //nolint:paralleltest
 	defer resp.Body.Close()
 
 	assert.Empty(t, captured.CaBundle, "caBundle should be omitted when empty")
+}
+
+// TestEnvdInitRetriesAfterHungAttempt verifies that a hung /init attempt is
+// aborted by EnvdInitRequestTimeout and retried within the parent WaitForEnvd
+// context budget.
+//
+// Not parallel: overrides the package-level sandboxHttpClient.
+func TestEnvdInitRetriesAfterHungAttempt(t *testing.T) { //nolint:paralleltest
+	sbx := &Sandbox{
+		Metadata: &Metadata{
+			internalConfig: internalConfig{EnvdInitRequestTimeout: 100 * time.Millisecond},
+			Config:         NewConfig(Config{}),
+			Runtime:        RuntimeMetadata{SandboxID: "test-sandbox-retry"},
+		},
+	}
+
+	var calls atomic.Int32
+	serverDone := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			select {
+			case <-r.Context().Done():
+			case <-serverDone:
+			}
+
+			return
+		}
+
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer func() {
+		close(serverDone)
+		server.Close()
+	}()
+
+	orig := sandboxHttpClient
+	sandboxHttpClient = http.Client{Timeout: 5 * time.Second}
+	defer func() { sandboxHttpClient = orig }()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+
+	resp, attempts, err := sbx.doRequestWithInfiniteRetries(ctx, http.MethodPost, server.URL+"/init")
+	require.NoError(t, err)
+	defer resp.Body.Close()
+
+	assert.Equal(t, int64(2), attempts)
+	assert.Equal(t, http.StatusNoContent, resp.StatusCode)
 }

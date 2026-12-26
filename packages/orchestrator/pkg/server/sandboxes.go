@@ -359,15 +359,14 @@ func (s *Server) Create(ctx context.Context, req *orchestrator.SandboxCreateRequ
 		}
 
 		err = errors.Join(err, context.Cause(ctx))
-		telemetry.ReportCriticalError(ctx, "failed to create sandbox", err)
-		logger.L().Error(ctx, "failed to create sandbox", zap.Error(err),
-			zap.Bool("filesystem_boot_requested", req.GetFilesystemBoot()),
-			logger.WithSandboxID(runtime.SandboxID),
-			logger.WithBuildID(runtime.BuildID),
-			logger.WithTemplateID(runtime.TemplateID),
-			logger.WithEnvdVersion(config.Envd.Version),
-			logger.WithKernelVersion(config.FirecrackerConfig.KernelVersion),
-			logger.WithFirecrackerVersion(config.FirecrackerConfig.FirecrackerVersion),
+		telemetry.ReportCriticalError(ctx, "failed to create sandbox", err,
+			attribute.Bool("filesystem_boot_requested", req.GetFilesystemBoot()),
+			telemetry.WithSandboxID(runtime.SandboxID),
+			telemetry.WithBuildID(runtime.BuildID),
+			telemetry.WithTemplateID(runtime.TemplateID),
+			telemetry.WithEnvdVersion(config.Envd.Version),
+			telemetry.WithKernelVersion(config.FirecrackerConfig.KernelVersion),
+			telemetry.WithFirecrackerVersion(config.FirecrackerConfig.FirecrackerVersion),
 		)
 
 		return nil, status.Errorf(codes.Internal, "failed to create sandbox: %s", err)
