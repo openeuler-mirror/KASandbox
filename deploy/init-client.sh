@@ -108,6 +108,71 @@ EOH
 sudo udevadm control --reload-rules
 sudo udevadm trigger
 
+# ---- Linux 4.19 hosts (e.g. openEuler 20.03, Kylin V10) ----
+case "$(uname -r)" in
+4.19|4.19.*)
+    # Neighbor (ARP/NDP) table limits. The table is shared by every network
+    # namespace on the host and the kernel default gc_thresh3 is 1024; a
+    # 1000-sandbox test hit "neighbor table overflow" at about 500 sandboxes,
+    # seen as random network failures. These values leave headroom for that
+    # scale; they are not derived from an exact per-sandbox entry count.
+    cat <<'EOF' >/etc/sysctl.d/99-e2b-neigh.conf
+# e2b: raise neighbor-table limits for thousands of sandbox veth/tap devices
+net.ipv4.neigh.default.gc_thresh1 = 8192
+net.ipv4.neigh.default.gc_thresh2 = 16384
+net.ipv4.neigh.default.gc_thresh3 = 32768
+net.ipv6.neigh.default.gc_thresh1 = 8192
+net.ipv6.neigh.default.gc_thresh2 = 16384
+net.ipv6.neigh.default.gc_thresh3 = 32768
+EOF
+    # -e: hosts booted with ipv6.disable=1 have no ipv6 keys.
+    sysctl -e -p /etc/sysctl.d/99-e2b-neigh.conf
+    # /etc/sysctl.conf is applied after /etc/sysctl.d both at boot and by
+    # `sysctl --system`, so limits set there (KubeKey writes 512/2048/4096)
+    # win again after a reboot. Warn when the last value set there for any of
+    # them is lower than ours, instead of editing the host's baseline.
+    if awk -F= '
+        /^[ \t]*net\.ipv[46]\.neigh\.default\.gc_thresh[123][ \t]*=/ {
+            key = $1; val = $2; gsub(/[ \t]/, "", key); gsub(/[ \t]/, "", val); last[key] = val
+        }
+        END {
+            want[1] = 8192; want[2] = 16384; want[3] = 32768
+            for (k in last) if (last[k] + 0 < want[substr(k, length(k))]) exit 0
+            exit 1
+        }' /etc/sysctl.conf 2>/dev/null; then
+        cat >&2 <<'EOW'
+[E2B WARNING] /etc/sysctl.conf sets neighbor-table gc_thresh values below
+  8192/16384/32768. It is applied after /etc/sysctl.d, so after a reboot or
+  'sysctl --system' its values replace /etc/sysctl.d/99-e2b-neigh.conf.
+  Raise them in /etc/sysctl.conf, or accept the lower limits.
+EOW
+    fi
+
+    # Keep NetworkManager away from the orchestrator's veth/tap devices.
+    # NetworkManager (observed with 1.26.2) took over a veth the moment it was
+    # moved into the host namespace, before it had an address, and flushed the
+    # address and prefix route the orchestrator added next; at 1000 sandboxes
+    # more than 85% of slot creations failed. "+=" appends to unmanaged-devices
+    # set by other configuration files instead of replacing it. The file is
+    # written whenever NetworkManager is installed, so it also applies when
+    # NetworkManager is started after this script ran. Only a running
+    # NetworkManager reloads its configuration; it is not restarted.
+    if [ -d /etc/NetworkManager ]; then
+        mkdir -p /etc/NetworkManager/conf.d
+        cat <<'EOF' >/etc/NetworkManager/conf.d/99-e2b-unmanaged.conf
+[keyfile]
+unmanaged-devices+=interface-name:veth-*;interface-name:tap*
+EOF
+        if systemctl is-active --quiet NetworkManager 2>/dev/null; then
+            nmcli general reload conf \
+                || echo "WARN: nmcli reload failed; the configuration applies on the next NetworkManager reload"
+        fi
+    else
+        echo "NetworkManager not installed, skip unmanaged-devices config"
+    fi
+    ;;
+esac
+
 # Load the nbd module with 4096 devices
 sudo modprobe nbd nbds_max=4096 pre_defined_connections=4
 
