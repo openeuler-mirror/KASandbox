@@ -8,12 +8,14 @@ import os
 import re
 import shutil
 import time
+import uuid
 from pathlib import Path
 
+from ..core import http
 from ..core.bundle import default_bundle
 from ..core.bundle_compat import load_bundle_compat
 from ..core.env import read_env_file
-from ..core.errors import CliError
+from ..core.errors import CliError, CommandTimeout
 from ..core.exec import run
 from ..core.paths import log_dir
 from ..core.paths import E2B_API_PORT, E2B_DIR, E2B_ENV
@@ -33,10 +35,9 @@ def find_ready_alias(alias: str) -> dict | None:
     alias = alias.strip()
     if not alias:
         return None
-    try:
-        records = list_template_records()
-    except CliError:
-        return None
+    # API/auth failures must not masquerade as "no such alias": let them reach
+    # the user instead of silently rebuilding over a template we could not see.
+    records = list_template_records()
     for rec in records:
         names = [part.strip() for part in str(rec.get("alias") or "").split(",")]
         if alias in names and str(rec.get("status") or "").lower() == "ready":
@@ -82,17 +83,20 @@ def list_template_records() -> list[dict]:
     base, key = api_base()
     if not key:
         raise CliError("Missing E2B Team API key; cannot list templates")
-    headers = ["-H", f"X-API-Key: {key}"]
-    result = run(
-        ["curl", "-sk", "-m", "15", *headers, f"{base}/templates"], timeout=20
+    # get_json checks the HTTP status: a 401/500 must raise, never read as an
+    # empty template list.  The API key stays in the request header.
+    data = http.get_json(
+        f"{base}/templates",
+        headers={"X-API-Key": key},
+        timeout=20,
     )
-    if result.returncode != 0:
-        raise CliError(f"Cannot list E2B templates (API {base})")
-    try:
-        data = json.loads(result.stdout or "[]")
-    except json.JSONDecodeError as exc:
-        raise CliError("E2B template response is not valid JSON") from exc
-    items = data if isinstance(data, list) else data.get("templates") or data.get("items") or []
+    items = (
+        data
+        if isinstance(data, list)
+        else (data.get("templates") or data.get("items") or [])
+        if isinstance(data, dict)
+        else []
+    )
     records: list[dict] = []
     for item in items if isinstance(items, list) else []:
         if not isinstance(item, dict):
@@ -123,21 +127,21 @@ def list_templates() -> str:
             "Missing E2B Team API key. Check teamApiKey in /root/.e2b/config.json "
             "or set E2B_API_KEY in .env"
         )
-    headers = ["-H", f"X-API-Key: {key}"]
+    headers = {"X-API-Key": key}
     last_detail = ""
     for path in ("/templates", "/v1/templates", "/v2/templates"):
-        args = ["curl", "-sk", "-o", "-", "-w", "\n%{http_code}", *headers, f"{base}{path}"]
-        result = run(args, timeout=60)
-        body = result.stdout or ""
-        if "\n" not in body:
-            continue
-        payload, code_s = body.rsplit("\n", 1)
-        code = code_s.strip()
-        if code == "401":
-            raise CliError(
-                f"E2B API authentication failed ({base}{path}). teamApiKey may have expired; re-run the seed step or update config.json"
+        try:
+            code, payload = http.request(
+                "GET", f"{base}{path}", headers=headers, timeout=60
             )
-        if code != "200":
+        except CliError as exc:
+            last_detail = str(exc)
+            continue
+        if code in (401, 403):
+            raise CliError(
+                f"E2B API authentication failed (HTTP {code}, {base}{path}). teamApiKey may have expired; re-run the seed step or update config.json"
+            )
+        if code != 200:
             last_detail = f"HTTP {code}: {payload[:160]}"
             continue
         try:
@@ -145,7 +149,13 @@ def list_templates() -> str:
         except json.JSONDecodeError:
             return payload
         lines = [f"{'ALIAS':<28} {'STATUS':<10} ID", "-" * 56]
-        items = data if isinstance(data, list) else data.get("templates") or data.get("items") or []
+        items = (
+            data
+            if isinstance(data, list)
+            else (data.get("templates") or data.get("items") or [])
+            if isinstance(data, dict)
+            else []
+        )
         if not isinstance(items, list):
             return payload
         for item in items:
@@ -307,7 +317,11 @@ def _preflight_image_tag(image: str) -> None:
     name = repo[len(ep.project) + 1 :] if repo.startswith(f"{ep.project}/") else repo
     try:
         tags = list_artifacts(name, ep)
-    except CliError:
+    except CliError as exc:
+        # Only a missing repository is turned into the helpful hint below;
+        # auth/5xx responses must stay visible instead of looking like 404.
+        if "HTTP 404" not in str(exc):
+            raise
         available = _pull_404_hint()
         raise CliError(
             f"Harbor 里没有仓库 {ep.project}/{name}（{ep.host}）；"
@@ -352,6 +366,15 @@ _BAKE_HINT = (
 )
 
 
+def _remove_container(name: str) -> None:
+    """Best-effort removal of a preflight container after a client timeout."""
+
+    try:
+        run(["docker", "rm", "-f", name], timeout=30, check=False)
+    except (CliError, OSError):
+        pass
+
+
 def _preflight_missing_packages(image: str) -> list[str] | None:
     """Return provision packages missing from an RPM-based image; ``None`` skips the check."""
 
@@ -364,11 +387,28 @@ def _preflight_missing_packages(image: str) -> list[str] | None:
         "if command -v rpm >/dev/null 2>&1; then "
         f"rpm -q {' '.join(_PROVISION_PACKAGES)}; else echo NON_RPM_IMAGE; fi"
     )
+    # A named container can be force-removed if the docker client times out;
+    # killing the client alone can leave ``docker run --rm`` containers behind.
+    container = f"kasandbox-e2b-preflight-{os.getpid()}-{uuid.uuid4().hex[:8]}"
     try:
         result = run(
-            ["docker", "run", "--rm", "--entrypoint", "/bin/sh", image, "-c", probe],
+            [
+                "docker",
+                "run",
+                "--rm",
+                "--name",
+                container,
+                "--entrypoint",
+                "/bin/sh",
+                image,
+                "-c",
+                probe,
+            ],
             timeout=300,
         )
+    except CommandTimeout:
+        _remove_container(container)
+        return None
     except (CliError, OSError, TimeoutError):
         return None
     if result.returncode != 0:
@@ -377,6 +417,16 @@ def _preflight_missing_packages(image: str) -> list[str] | None:
     if "NON_RPM_IMAGE" in out:
         return None
     return re.findall(r"package (\S+) is not installed", out)
+
+
+def _cleanup_timed_out_templates(aliases: list[str]) -> None:
+    """Best-effort cleanup after a build timed out with an unknown job state."""
+
+    for alias in aliases:
+        try:
+            delete_template(alias)
+        except (CliError, OSError):
+            pass
 
 
 
@@ -425,23 +475,30 @@ def create_template(image: str, *, template_count: int = 1, force: bool = False)
         harbor_ip = (values.get("SERVER_IP") or "127.0.0.1").strip()
     started = time.monotonic()
     _log_timing("开始构建", image, 0.0)
+    build_aliases = [f"{prefix}-{index}" for index in range(1, count + 1)]
     if script is not None and script.is_file():
-        result = run(
-            [
-                "python3",
-                str(script),
-                "--server-ip",
-                "127.0.0.1",
-                "--harbor-ip",
-                harbor_ip,
-                "--image",
-                image,
-                "--template-count",
-                str(count),
-            ],
-            cwd=E2B_DIR,
-            timeout=3600,
-        )
+        try:
+            result = run(
+                [
+                    "python3",
+                    str(script),
+                    "--server-ip",
+                    "127.0.0.1",
+                    "--harbor-ip",
+                    harbor_ip,
+                    "--image",
+                    image,
+                    "--template-count",
+                    str(count),
+                ],
+                cwd=E2B_DIR,
+                timeout=3600,
+            )
+        except CommandTimeout:
+            # The server-side build may still be running; remove whatever was
+            # created so a timed-out build does not leak templates.
+            _cleanup_timed_out_templates(build_aliases)
+            raise
         if result.returncode != 0:
             detail = _format_create_failure(result.stdout or "")
             if "404" in detail and "failed to pull image" in detail:
@@ -462,18 +519,33 @@ def create_template(image: str, *, template_count: int = 1, force: bool = False)
     except CliError:
         full = image
     alias = f"{prefix}-1" if count == 1 else prefix
-    key = team_api_key().replace('"', '\\"')
+    key = team_api_key()
+    if not key:
+        raise CliError(
+            "Missing E2B Team API key; cannot build a template without create_template.py"
+        )
+    # The key is passed via the child environment only (never argv / source).
     py = (
         "import os\n"
         f"os.environ['E2B_API_URL']='http://127.0.0.1:{E2B_API_PORT}'\n"
         "os.environ['E2B_HTTP_SSL']='false'\n"
-        f"os.environ['E2B_API_KEY']='{key}'\n"
+        "key = os.environ.get('E2B_API_KEY', '')\n"
+        "if not key:\n"
+        "    raise SystemExit('E2B_API_KEY is not set')\n"
         "from e2b import Template, default_build_logger\n"
         f"Template.build(Template().from_image({full!r}), alias={alias!r}, "
         "cpu_count=2, memory_mb=2048, on_build_logs=default_build_logger(), skip_cache=True)\n"
         "print('OK')\n"
     )
-    result = run(["python3", "-c", py], timeout=3600)
+    try:
+        result = run(
+            ["python3", "-c", py],
+            timeout=3600,
+            env={**os.environ, "E2B_API_KEY": key},
+        )
+    except CommandTimeout:
+        _cleanup_timed_out_templates([alias])
+        raise
     if result.returncode != 0:
         raise CliError(
             "E2B build failed: no create_template script on this node and e2b.Template.build is unavailable. "
@@ -489,36 +561,20 @@ def delete_template(template_id: str) -> str:
     if not template_id:
         raise CliError("template id/alias must not be empty")
     base, key = api_base()
-    headers = ["-H", f"X-API-Key: {key}"] if key else []
+    headers = {"X-API-Key": key} if key else {}
     for path in (
         f"/templates/{template_id}",
         f"/v1/templates/{template_id}",
         f"/v2/templates/{template_id}",
     ):
-        args = [
-            "curl",
-            "-sk",
-            "-o",
-            "-",
-            "-w",
-            "\n%{http_code}",
-            "-X",
-            "DELETE",
-            *headers,
-            f"{base}{path}",
-        ]
-        result = run(args, timeout=120)
-        body = result.stdout or ""
-        if "\n" not in body:
-            continue
-        payload, code_s = body.rsplit("\n", 1)
-        code = code_s.strip()
-        if code in ("200", "204", "202"):
+        code, payload = http.request(
+            "DELETE", f"{base}{path}", headers=headers, timeout=120
+        )
+        if code in (200, 204, 202):
             return f"Deleted {template_id} (HTTP {code})"
-        if code == "404":
+        if code == 404:
             continue
-        if code and code != "000":
-            raise CliError(f"Deletion failed (HTTP {code}): {payload[:300]}")
+        raise CliError(f"Deletion failed (HTTP {code}): {payload[:300]}")
     raise CliError(
         f"The current E2B API ({base}) does not provide a template deletion endpoint; delete {template_id} via the console or an upstream tool"
     )

@@ -2,20 +2,27 @@
 
 from __future__ import annotations
 
-import json
-import time
-from pathlib import Path
 import re
+import time
 from dataclasses import dataclass
+from pathlib import Path
 from urllib.parse import quote
 
+from ..core import http
 from ..core.env import read_env_file
 from ..core.errors import CliError
 from ..core.exec import CommandRunner, run
+from ..core.fs import atomic_write, atomic_write_bytes
+from ..core.http import basic_auth_header
 from ..core.k8s import local_k8s_node
 from ..core.paths import E2B_ENV, HARBOR_HTTPS_PORT
+from ..translations import tr
 
 _LOOPBACK = frozenset({"127.0.0.1", "localhost", "::1", "0.0.0.0"})
+#: The installation flow stores Harbor data under ``/data`` (see ``build.sh``).
+_DEFAULT_HARBOR_DATA_DIR = "/data"
+#: PEM certificates written to runtime trust stores are world-readable.
+_CERT_MODE = 0o644
 
 
 def _registry_host_for_docker(configured: str, cert_names: set[str], port: str) -> str:
@@ -32,7 +39,12 @@ def _registry_host_for_docker(configured: str, cert_names: set[str], port: str) 
         if re.fullmatch(r"\d+\.\d+\.\d+\.\d+", item) and item not in _LOOPBACK
     )
     if not addresses:
-        raise CliError("Harbor certificate has no non-loopback address; cannot log in to the HTTPS registry")
+        raise CliError(
+            tr(
+                "Harbor 证书没有可用的非回环地址，无法登录 HTTPS 仓库",
+                "Harbor certificate has no non-loopback address; cannot log in to the HTTPS registry",
+            )
+        )
     return f"{addresses[0]}:{port}"
 
 
@@ -43,6 +55,8 @@ class HarborEndpoint:
     user: str
     password: str
     project: str
+    #: CA certificate used to verify the self-signed Harbor HTTPS endpoint.
+    ca_file: str = ""
 
     @property
     def registry(self) -> str:
@@ -65,9 +79,85 @@ def load_harbor_endpoint(*, use_cache: bool = True) -> HarborEndpoint:
     return endpoint
 
 
+def _harbor_cert_candidates(values: dict[str, str]) -> list[Path]:
+    """Candidate paths of the Harbor server/CA certificate."""
+
+    data_dir = (values.get("HARBOR_DATA_DIR") or "").strip() or _DEFAULT_HARBOR_DATA_DIR
+    certs_dir = (values.get("HARBOR_CERTS_DIR") or "").strip()
+    candidates = [Path(data_dir) / "secret" / "cert" / "server.crt"]
+    if certs_dir:
+        candidates.append(Path(certs_dir) / "harbor.crt")
+    candidates.append(Path("/etc/harbor/certs/harbor.crt"))
+    return candidates
+
+
+def _harbor_cert_file(values: dict[str, str]) -> Path | None:
+    """Return the first existing Harbor certificate file, if any."""
+
+    for candidate in _harbor_cert_candidates(values):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _harbor_ca_file(values: dict[str, str]) -> str:
+    """Return the CA file for urllib verification.
+
+    An existing but unreadable certificate is an error: silently falling back
+    to an unverified TLS context would defeat certificate validation.  When no
+    Harbor certificate exists we return ``""`` so the system trust store is
+    used (and a self-signed Harbor will fail loudly rather than trust anything).
+    """
+
+    for candidate in _harbor_cert_candidates(values):
+        try:
+            with candidate.open("rb") as handle:
+                handle.read(1)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise CliError(
+                tr(
+                    f"无法读取 Harbor CA 证书 {candidate}: {exc}",
+                    f"Cannot read Harbor CA certificate {candidate}: {exc}",
+                )
+            ) from exc
+        return str(candidate)
+    return ""
+
+
+def _certificate_sans(cert: Path) -> set[str]:
+    """Parse DNS names and IP addresses from ``openssl x509 -ext subjectAltName``."""
+
+    try:
+        result = run(
+            [
+                "openssl",
+                "x509",
+                "-in",
+                str(cert),
+                "-noout",
+                "-ext",
+                "subjectAltName",
+            ],
+            timeout=10,
+            merge_stderr=False,
+        )
+    except (OSError, CliError):
+        return set()
+    if result.returncode != 0:
+        return set()
+    return set(re.findall(r"(?:DNS|IP Address):\s*([^\s,]+)", result.stdout or ""))
+
+
 def _load_harbor_endpoint_uncached() -> HarborEndpoint:
     if not E2B_ENV.is_file():
-        raise CliError(f"Missing Harbor configuration: {E2B_ENV}")
+        raise CliError(
+            tr(
+                f"缺少 Harbor 配置: {E2B_ENV}",
+                f"Missing Harbor configuration: {E2B_ENV}",
+            )
+        )
     values = read_env_file(E2B_ENV)
     port = values.get("HARBOR_HTTPS_PORT") or str(HARBOR_HTTPS_PORT)
     host = (values.get("HARBOR_HOST") or "").strip()
@@ -77,33 +167,34 @@ def _load_harbor_endpoint_uncached() -> HarborEndpoint:
     if not host or host.startswith(":") or "$" in host:
         server = (values.get("SERVER_IP") or node_ip or "").strip()
         if not server:
-            raise CliError("Cannot resolve the Harbor address (HARBOR_HOST and SERVER_IP are empty)")
+            raise CliError(
+                tr(
+                    "无法解析 Harbor 地址（HARBOR_HOST 与 SERVER_IP 都为空）",
+                    "Cannot resolve the Harbor address (HARBOR_HOST and SERVER_IP are empty)",
+                )
+            )
         host = f"{server}:{port}" if ":" not in server else server
     cert_names = {node_ip, "harbor", "localhost", "127.0.0.1"}
     cert_names.update(
-        item
+        item.strip()
         for item in (values.get("HARBOR_CERT_SANS") or "").split(",")
         if item.strip()
     )
-    # IPs from the certificate, if present.
-    cert_dir = values.get("HARBOR_DATA_DIR") or "/home/zhoudong/harbor/data"
-    try:
-        from pathlib import Path
-
-        ca = Path(cert_dir) / "secret" / "cert" / "server.crt"
-        if ca.is_file():
-            text = ca.read_text(encoding="utf-8", errors="ignore")
-            for match in re.finditer(r"IP Address:([0-9.]+)", text):
-                cert_names.add(match.group(1))
-            for match in re.finditer(r"DNS:([^\s,]+)", text):
-                cert_names.add(match.group(1).strip())
-    except OSError:
-        pass
+    # Resolve the CA before contacting Harbor: an unreadable existing cert is
+    # an error, and urllib must never silently fall back to no verification.
+    ca_file = _harbor_ca_file(values)
+    # SAN entries come from the actual certificate (the PEM body does not
+    # contain human-readable "IP Address:" markers).
+    cert = _harbor_cert_file(values)
+    if cert is not None:
+        cert_names.update(_certificate_sans(cert))
     docker_host = _registry_host_for_docker(host, {n for n in cert_names if n}, port)
     user = values.get("HARBOR_USERNAME") or "admin"
     password = values.get("HARBOR_PASSWORD") or ""
     if not password:
-        raise CliError("HARBOR_PASSWORD is not configured")
+        raise CliError(
+            tr("尚未配置 HARBOR_PASSWORD", "HARBOR_PASSWORD is not configured")
+        )
     project = (
         values.get("REGISTRY_PROJECT")
         or values.get("HARBOR_PROJECT")
@@ -115,124 +206,76 @@ def _load_harbor_endpoint_uncached() -> HarborEndpoint:
         user=user,
         password=password,
         project=project,
+        ca_file=ca_file,
     )
 
 
-def _curl_json(
+def _auth_headers(endpoint: HarborEndpoint) -> dict[str, str]:
+    return basic_auth_header(endpoint.user, endpoint.password)
+
+
+def _request(
+    endpoint: HarborEndpoint,
     method: str,
-    url: str,
+    path: str,
     *,
-    user: str,
-    password: str,
-    data: str | None = None,
-    timeout: int = 60,
+    timeout: float = 30,
 ) -> tuple[int, str]:
-    args = ["curl", "-sk", "-o", "-", "-w", "\n%{http_code}", "-u", f"{user}:{password}", "-X", method]
-    if data is not None:
-        args.extend(["-H", "Content-Type: application/json", "-d", data])
-    args.append(url)
-    result = run(args, timeout=timeout)
-    body = result.stdout or ""
-    if "\n" in body:
-        payload, code_s = body.rsplit("\n", 1)
-    else:
-        payload, code_s = body, "000"
-    try:
-        code = int(code_s.strip() or "0")
-    except ValueError:
-        code = 0
-    return code, payload
+    """Perform one authenticated Harbor API request via urllib.
+
+    The password travels in the Authorization header only; it never appears in
+    a process argument list.  TLS verification always stays enabled and uses
+    the Harbor CA file when one is available.
+    """
+
+    return http.request(
+        method,
+        f"{endpoint.api}{path}",
+        headers=_auth_headers(endpoint),
+        timeout=timeout,
+        ca_file=endpoint.ca_file or None,
+    )
 
 
-def ensure_project(endpoint: HarborEndpoint | None = None) -> str:
-    ep = endpoint or load_harbor_endpoint()
-    code, body = _curl_json(
-        "GET",
-        f"{ep.api}/projects/{quote(ep.project, safe='')}",
-        user=ep.user,
-        password=ep.password,
-        timeout=30,
-    )
-    if code == 200 and '"name"' in body:
-        return f"{ep.project} (already exists) @ {ep.host}"
-    payload = json.dumps({"project_name": ep.project, "public": True})
-    code, body = _curl_json(
-        "POST",
-        f"{ep.api}/projects",
-        user=ep.user,
-        password=ep.password,
-        data=payload,
-        timeout=60,
-    )
-    if code in (201, 409) or "CONFLICT" in body:
-        state = "already exists" if code == 409 or "CONFLICT" in body else "created"
-        return f"{ep.project} ({state}) @ {ep.host}"
-    # Verify the project after the create attempt.
-    code2, body2 = _curl_json(
-        "GET",
-        f"{ep.api}/projects/{quote(ep.project, safe='')}",
-        user=ep.user,
-        password=ep.password,
-        timeout=30,
-    )
-    if code2 == 200 and '"name"' in body2:
-        return f"{ep.project} (already exists) @ {ep.host}"
-    raise CliError(f"Failed to create the Harbor project (HTTP {code}): {body[:200]}")
+def _get_json(endpoint: HarborEndpoint, path: str, *, timeout: float = 30):
+    """GET a Harbor API path, raising CliError for non-200/invalid JSON."""
 
-
-def list_repositories(endpoint: HarborEndpoint | None = None) -> list[str]:
-    ep = endpoint or load_harbor_endpoint()
-    code, body = _curl_json(
-        "GET",
-        f"{ep.api}/projects/{quote(ep.project, safe='')}/repositories?page_size=100",
-        user=ep.user,
-        password=ep.password,
-        timeout=60,
+    return http.get_json(
+        f"{endpoint.api}{path}",
+        headers=_auth_headers(endpoint),
+        timeout=timeout,
+        ca_file=endpoint.ca_file or None,
     )
-    if code != 200:
-        raise CliError(f"Failed to list repositories (HTTP {code}): {body[:200]}")
-    try:
-        items = json.loads(body) if body.strip() else []
-    except json.JSONDecodeError as exc:
-        raise CliError(f"Harbor response is not valid JSON: {body[:200]}") from exc
-    names: list[str] = []
-    for item in items if isinstance(items, list) else []:
-        name = str(item.get("name") or "")
-        # Harbor often prefixes the project name.
-        if name.startswith(f"{ep.project}/"):
-            name = name[len(ep.project) + 1 :]
-        if name:
-            names.append(name)
-    return names
 
 
 def list_repositories_with_counts(
     endpoint: HarborEndpoint | None = None,
 ) -> list[tuple[str, int]]:
-    """Return (repository, artifact count) pairs in one API call."""
+    """Return every (repository, artifact count) pair, following Harbor pages."""
 
     ep = endpoint or load_harbor_endpoint()
-    code, body = _curl_json(
-        "GET",
-        f"{ep.api}/projects/{quote(ep.project, safe='')}/repositories?page_size=100",
-        user=ep.user,
-        password=ep.password,
-        timeout=15,
-    )
-    if code != 200:
-        raise CliError(f"Failed to list repositories (HTTP {code}): {body[:200]}")
-    try:
-        items = json.loads(body) if body.strip() else []
-    except json.JSONDecodeError as exc:
-        raise CliError(f"Harbor response is not valid JSON: {body[:200]}") from exc
     result: list[tuple[str, int]] = []
-    for item in items if isinstance(items, list) else []:
-        if not isinstance(item, dict):
-            continue
-        name = str(item.get("name") or "")
-        name = name[len(ep.project) + 1 :] if name.startswith(ep.project + "/") else name
-        if name:
-            result.append((name, int(item.get("artifact_count") or 0)))
+    page = 1
+    page_size = 100
+    while True:
+        items = _get_json(
+            ep,
+            f"/projects/{quote(ep.project, safe='')}/repositories"
+            f"?page={page}&page_size={page_size}",
+            timeout=15,
+        )
+        if not isinstance(items, list):
+            break
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or "")
+            name = name[len(ep.project) + 1 :] if name.startswith(ep.project + "/") else name
+            if name:
+                result.append((name, int(item.get("artifact_count") or 0)))
+        if len(items) < page_size:
+            break
+        page += 1
     return result
 
 
@@ -242,19 +285,11 @@ def _fetch_artifacts(repository: str, endpoint: HarborEndpoint | None) -> tuple[
     if repo.startswith(f"{ep.project}/"):
         repo = repo[len(ep.project) + 1 :]
     encoded = quote(repo, safe="")
-    code, body = _curl_json(
-        "GET",
-        f"{ep.api}/projects/{quote(ep.project, safe='')}/repositories/{encoded}/artifacts?page_size=50&with_tag=true",
-        user=ep.user,
-        password=ep.password,
+    items = _get_json(
+        ep,
+        f"/projects/{quote(ep.project, safe='')}/repositories/{encoded}/artifacts?page_size=50&with_tag=true",
         timeout=60,
     )
-    if code != 200:
-        raise CliError(f"Failed to list artifacts (HTTP {code}): {body[:200]}")
-    try:
-        items = json.loads(body) if body.strip() else []
-    except json.JSONDecodeError as exc:
-        raise CliError(f"Harbor response is not valid JSON: {body[:200]}") from exc
     return repo, items if isinstance(items, list) else []
 
 
@@ -270,20 +305,6 @@ def list_artifacts(repository: str, endpoint: HarborEndpoint | None = None) -> l
         if digest and not (item.get("tags") or []):
             tags.append(f"{repo}@{digest}")
     return tags
-
-
-def list_artifact_ids(
-    repository: str, endpoint: HarborEndpoint | None = None
-) -> list[str]:
-    """Return short digests (image IDs) for the repository's artifacts."""
-
-    _, items = _fetch_artifacts(repository, endpoint)
-    ids: list[str] = []
-    for item in items:
-        digest = item.get("digest") or ""
-        if digest:
-            ids.append(digest.split(":", 1)[-1][:12])
-    return ids
 
 
 def list_artifact_tags(
@@ -328,7 +349,7 @@ def sync_host_trust(endpoint: HarborEndpoint | None = None) -> list[str]:
                 continue
             if not target.is_file() and name != "harbor.crt":
                 continue
-            target.write_bytes(payload)
+            atomic_write_bytes(target, payload, mode=_CERT_MODE)
             changed.append(str(target))
         if changed:
             run(["update-ca-trust", "extract"], timeout=120, check=False)
@@ -343,15 +364,15 @@ def sync_host_trust(endpoint: HarborEndpoint | None = None) -> list[str]:
     )
     if not hosts.is_file() or hosts.read_text(encoding="utf-8") != hosts_payload:
         certs_d.mkdir(parents=True, exist_ok=True)
-        (certs_d / "ca.crt").write_bytes(payload)
-        hosts.write_text(hosts_payload, encoding="utf-8")
+        atomic_write_bytes(certs_d / "ca.crt", payload, mode=_CERT_MODE)
+        atomic_write(hosts, hosts_payload, mode=_CERT_MODE)
         changed.append(str(hosts))
 
     docker_dir = Path(f"/etc/docker/certs.d/{ep.host}")
     docker_ca = docker_dir / "ca.crt"
     if not docker_ca.is_file() or docker_ca.read_bytes() != payload:
         docker_dir.mkdir(parents=True, exist_ok=True)
-        docker_ca.write_bytes(payload)
+        atomic_write_bytes(docker_ca, payload, mode=_CERT_MODE)
         changed.append(str(docker_ca))
 
     if changed:
@@ -364,20 +385,42 @@ def sync_host_trust(endpoint: HarborEndpoint | None = None) -> list[str]:
     return changed
 
 
+def docker_login_host(
+    host: str,
+    user: str,
+    password: str,
+    *,
+    runner: CommandRunner | None = None,
+    timeout: float = 120,
+) -> str:
+    """Log in to a Docker registry without exposing the password in argv.
+
+    This is the shared implementation for the duplicate flow flagged by review
+    comment #367: ``products/e2b_harbor.py:docker_login`` (reached through
+    ``products/e2b.py:docker_login``) delegates here instead of building its
+    own ``docker login`` command line.
+    """
+
+    args = ["docker", "login", host, "--username", user, "--password-stdin"]
+    stdin = password + "\n"
+    if runner is not None:
+        runner.run(args, timeout=timeout, input=stdin)
+    else:
+        result = run(args, timeout=timeout, input=stdin)
+        if result.returncode != 0:
+            detail = ((result.stdout or "") + (result.stderr or "")).strip()[-300:]
+            raise CliError(
+                tr(
+                    f"docker login 失败（{host}）: {detail}",
+                    f"docker login failed ({host}): {detail}",
+                )
+            )
+    return host
+
+
 def docker_login(endpoint: HarborEndpoint | None = None, runner: CommandRunner | None = None) -> str:
     ep = endpoint or load_harbor_endpoint()
-    cmd = [
-        "bash",
-        "-lc",
-        f"printf '%s' {json.dumps(ep.password)} | docker login '{ep.host}' -u '{ep.user}' --password-stdin",
-    ]
-    if runner is not None:
-        runner.run(cmd, timeout=120)
-    else:
-        result = run(cmd, timeout=120)
-        if result.returncode != 0:
-            raise CliError(f"docker login failed: {(result.stdout or '')[-300:]}")
-    return ep.host
+    return docker_login_host(ep.host, ep.user, ep.password, runner=runner)
 
 
 def push_image(
@@ -407,7 +450,13 @@ def push_image(
         else:
             result = run(cmd, timeout=900)
             if result.returncode != 0:
-                raise CliError(f"{' '.join(cmd)} failed: {(result.stdout or '')[-300:]}")
+                detail = ((result.stdout or "") + (result.stderr or "")).strip()[-300:]
+                raise CliError(
+                    tr(
+                        f"{' '.join(cmd)} 失败: {detail}",
+                        f"{' '.join(cmd)} failed: {detail}",
+                    )
+                )
     return dest
 
 
@@ -417,41 +466,27 @@ def delete_repository(repository: str, endpoint: HarborEndpoint | None = None) -
     if repo.startswith(f"{ep.project}/"):
         repo = repo[len(ep.project) + 1 :]
     encoded = quote(repo, safe="")
-    code, body = _curl_json(
+    code, body = _request(
+        ep,
         "DELETE",
-        f"{ep.api}/projects/{quote(ep.project, safe='')}/repositories/{encoded}",
-        user=ep.user,
-        password=ep.password,
+        f"/projects/{quote(ep.project, safe='')}/repositories/{encoded}",
         timeout=60,
     )
     if code not in (200, 202, 204):
-        raise CliError(f"Failed to delete the repository (HTTP {code}): {body[:200]}")
+        raise CliError(
+            tr(
+                f"删除 Harbor 仓库失败（HTTP {code}）: {body[:200]}",
+                f"Failed to delete the repository (HTTP {code}): {body[:200]}",
+            )
+        )
     return repo
 
 
-def delete_artifact_tag(
-    repository: str,
-    tag: str,
-    endpoint: HarborEndpoint | None = None,
-) -> str:
-    ep = endpoint or load_harbor_endpoint()
-    repo = repository.strip().lstrip("/")
-    if repo.startswith(f"{ep.project}/"):
-        repo = repo[len(ep.project) + 1 :]
-    encoded = quote(repo, safe="")
-    code, body = _curl_json(
-        "DELETE",
-        f"{ep.api}/projects/{quote(ep.project, safe='')}/repositories/{encoded}/artifacts/{quote(tag, safe='')}",
-        user=ep.user,
-        password=ep.password,
-        timeout=60,
-    )
-    if code not in (200, 202, 204):
-        raise CliError(f"Failed to delete the artifact (HTTP {code}): {body[:200]}")
-    return f"{repo}:{tag}"
+def probe_http(url: str, timeout: float = 3, *, ca_file: str | Path | None = None) -> bool:
+    """Return True whenever *url* answers with any HTTP status."""
 
-
-def probe_http(url: str, timeout: float = 3) -> bool:
-    result = run(["curl", "-sk", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", str(int(timeout)), url], timeout=timeout + 2)
-    code = (result.stdout or "").strip()
-    return code.isdigit() and code != "000"
+    try:
+        status, _body = http.request("GET", url, timeout=timeout, ca_file=ca_file or None)
+    except CliError:
+        return False
+    return status > 0

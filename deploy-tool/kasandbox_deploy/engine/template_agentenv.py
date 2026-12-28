@@ -8,11 +8,14 @@ import shutil
 import time
 from pathlib import Path
 
+from ..core import http
 from ..core.bundle import default_bundle
 from ..core.bundle_compat import load_bundle_compat
 from ..core.errors import CliError
 from ..core.exec import output, run
+from ..core.fs import atomic_write
 from ..core.paths import AGENTENV_HTTP_PORT
+from ..translations import tr
 from .harbor_registry import list_artifacts, load_harbor_endpoint
 from .template_naming import alias_from_image
 
@@ -22,22 +25,13 @@ AENV_CONFIG = Path("/var/lib/aenv/config/config.toml")
 def agentenv_available() -> bool:
     if shutil.which("aenv") is None:
         return False
-    result = run(
-        [
-            "curl",
-            "-sS",
-            "-o",
-            "/dev/null",
-            "-w",
-            "%{http_code}",
-            "--max-time",
-            "3",
-            f"http://127.0.0.1:{AGENTENV_HTTP_PORT}/",
-        ],
-        timeout=5,
-    )
-    code = (result.stdout or "").strip()
-    return code.isdigit() and code not in ("000",)
+    try:
+        status, _payload = http.request(
+            "GET", f"http://127.0.0.1:{AGENTENV_HTTP_PORT}/", timeout=3
+        )
+    except CliError:
+        return False
+    return status > 0
 
 
 def _is_registry_ref(image: str) -> bool:
@@ -60,9 +54,36 @@ def resolve_pull_image(image: str) -> str:
     tag = leaf.split(":", 1)[1] if ":" in leaf else ""
     try:
         ep = load_harbor_endpoint()
-        tags = list_artifacts(repo, ep)
     except CliError:
         return image
+    try:
+        tags = list_artifacts(repo, ep)
+    except CliError as exc:
+        # Only a missing repository/resolution may fall back to the original
+        # reference; auth/5xx errors from Harbor must surface to the user.
+        if "HTTP 404" in str(exc):
+            if tag:
+                raise CliError(
+                    tr(
+                        f"Harbor 的 {ep.registry}/{repo} 没有 tag {tag}（仓库不存在）",
+                        f"Harbor repository {ep.registry}/{repo} has no tag {tag} (repository not found)",
+                    )
+                ) from exc
+            return image
+        raise
+    if tag:
+        # An explicit tag must match exactly.  Silently substituting another
+        # version hides the user's typo and builds the wrong template.
+        wanted = f"{repo}:{tag}"
+        if wanted in tags:
+            return f"{ep.registry}/{wanted}"
+        available = ", ".join(tags) if tags else tr("（该仓库下没有 tag）", "(no tags in this repository)")
+        raise CliError(
+            tr(
+                f"Harbor 的 {ep.registry}/{repo} 没有 tag {tag}；可用标签: {available}",
+                f"Harbor repository {ep.registry}/{repo} has no tag {tag}; available tags: {available}",
+            )
+        )
     if not tags:
         return image
     compat = load_bundle_compat(default_bundle("agentenv"))
@@ -71,14 +92,11 @@ def resolve_pull_image(image: str) -> str:
         c_repo, sep, c_tag = candidate.partition(":")
         if sep and c_repo == repo and c_tag:
             compat_tags.append(c_tag)
-    preferred: list[str] = []
-    if tag:
-        preferred.append(f"{repo}:{tag}")
-    preferred.extend(f"{repo}:{c_tag}" for c_tag in compat_tags)
+    preferred = [f"{repo}:{c_tag}" for c_tag in compat_tags]
     for candidate in preferred:
         if candidate in tags:
             return f"{ep.registry}/{candidate}"
-    suffixes = ([f":{tag}"] if tag else []) + [f":{c_tag}" for c_tag in compat_tags]
+    suffixes = [f":{c_tag}" for c_tag in compat_tags]
     for suffix in suffixes:
         hits = [item for item in tags if item.endswith(suffix)]
         if hits:
@@ -89,7 +107,10 @@ def resolve_pull_image(image: str) -> str:
 def default_pull_image() -> str:
     """Return the default AgentENV pull image, preferring Harbor."""
 
-    resolved = resolve_pull_image("openeuler:24.03")
+    try:
+        resolved = resolve_pull_image("openeuler:24.03")
+    except CliError:
+        resolved = "openeuler:24.03"
     if _is_registry_ref(resolved):
         return resolved
     listed = output(["docker", "images", "--format", "{{.Repository}}:{{.Tag}}"], timeout=15)
@@ -100,7 +121,10 @@ def default_pull_image() -> str:
     ):
         if item in images:
             # Prefer the Harbor reference; aenv pulls through regctl, not local Docker images.
-            harbor = resolve_pull_image("openeuler:24.03")
+            try:
+                harbor = resolve_pull_image("openeuler:24.03")
+            except CliError:
+                harbor = item
             return harbor if _is_registry_ref(harbor) else item
     return load_bundle_compat(default_bundle("agentenv")).agentenv_template_fallback
 
@@ -144,7 +168,7 @@ def ensure_registry_allowed(image: str) -> str:
         + text[match.end() :]
     )
     try:
-        AENV_CONFIG.write_text(new_text, encoding="utf-8")
+        atomic_write(AENV_CONFIG, new_text)
     except OSError as exc:
         raise CliError(
             f"Cannot write {AENV_CONFIG} (root required). Add {host} to "
@@ -164,14 +188,29 @@ def ensure_registry_allowed(image: str) -> str:
     return f"Allowed registry {host} and restarted aenv"
 
 
-#: CLI errors meaning "no templates yet"; treat them as an empty list.
-_EMPTY_STATE_MARKERS = (
-    "authentication failed",
-    "401 unauthorized",
-    "aenv auth",
-    "no templates",
-    "not configured",
-    "unauthorized",
+#: Only an explicit "no templates" response means an empty list.  Auth errors
+#: and other failures must stay visible instead of looking like no templates.
+_EMPTY_STATE_MARKERS = ("no templates",)
+#: Template statuses that mean a build is still in progress and must not be
+#: deleted behind the user's back.  (aenv has shipped several spellings.)
+_IN_PROGRESS_STATUSES = frozenset(
+    {
+        "building",
+        "pending",
+        "creating",
+        "pulling",
+        "distributing",
+        "queued",
+        "initializing",
+        "preparing",
+        "importing",
+        "starting",
+        "in_progress",
+        "in-progress",
+        "rebuilding",
+        "processing",
+        "waiting",
+    }
 )
 
 
@@ -183,19 +222,33 @@ def _is_empty_state(result) -> bool:
 
 
 def list_template_records() -> list[dict]:
-    result = run(["aenv", "template", "list", "--output", "json"], timeout=60)
+    try:
+        result = run(
+            ["aenv", "template", "list", "--output", "json"],
+            timeout=60,
+            merge_stderr=False,
+        )
+    except OSError as exc:
+        raise CliError(f"aenv 不可用: {exc}") from exc
     if result.returncode != 0:
         if _is_empty_state(result):
             return []
-        raise CliError(f"aenv template list failed: {(result.stdout or '')[-300:]}")
+        detail = ((result.stdout or "") + (result.stderr or "")).strip()
+        raise CliError(f"aenv template list failed: {detail[-300:] or '无输出'}")
     raw = (result.stdout or "").strip()
-    if not raw or raw in ("(empty)", "(no templates)", "[]"):
+    if not raw or raw in ("(empty)", "(no templates)", "[]") or "no templates" in raw.lower():
         return []
     try:
         data = json.loads(raw)
-    except json.JSONDecodeError:
-        return []
-    items = data if isinstance(data, list) else data.get("templates") or data.get("items") or []
+    except json.JSONDecodeError as exc:
+        raise CliError(f"aenv template list is not valid JSON: {raw[:300]}") from exc
+    items = (
+        data
+        if isinstance(data, list)
+        else (data.get("templates") or data.get("items") or [])
+        if isinstance(data, dict)
+        else []
+    )
     records: list[dict] = []
     for item in items if isinstance(items, list) else []:
         if not isinstance(item, dict):
@@ -224,10 +277,8 @@ def find_template(name: str) -> dict | None:
     name = name.strip()
     if not name:
         return None
-    try:
-        records = list_template_records()
-    except CliError:
-        return None
+    # Do not swallow auth/API failures: only a successful list proves absence.
+    records = list_template_records()
     for rec in records:
         aliases = [part.strip() for part in str(rec.get("alias") or "").split(",")]
         if name in aliases:
@@ -240,13 +291,23 @@ def find_template(name: str) -> dict | None:
 def list_templates() -> str:
     """Return raw template list text, or an empty string when none exist."""
 
-    result = run(["aenv", "template", "list", "--output", "json"], timeout=60)
+    try:
+        result = run(
+            ["aenv", "template", "list", "--output", "json"],
+            timeout=60,
+            merge_stderr=False,
+        )
+    except OSError as exc:
+        raise CliError(f"aenv 不可用: {exc}") from exc
     if result.returncode != 0:
         if _is_empty_state(result):
             return ""
-        raise CliError(f"aenv template list failed: {(result.stdout or '')[-300:]}")
+        detail = ((result.stdout or "") + (result.stderr or "")).strip()
+        raise CliError(f"aenv template list failed: {detail[-300:] or '无输出'}")
     text = (result.stdout or "").strip()
-    return "" if text in ("(empty)", "(no templates)", "[]") else text
+    if not text or text in ("(empty)", "(no templates)", "[]") or "no templates" in text.lower():
+        return ""
+    return text
 
 
 def name_from_image(image: str) -> str:
@@ -271,11 +332,18 @@ def pull_template(image: str, name: str = "", *, force: bool = False) -> str:
             return (
                 f"Already ready: {name} (id={tid or '?'}); delete it to rebuild"
             )
+        if status in _IN_PROGRESS_STATUSES:
+            raise CliError(
+                tr(
+                    f"模板 {name} 正在构建中（状态: {status}），已跳过删除；"
+                    "请等待构建结束，或手动删除后再重试",
+                    f"Template {name} is still {status}; refusing to delete a template "
+                    "while its build is in progress. Wait for it to finish or delete it "
+                    "manually, then retry.",
+                )
+            )
         # Delete a conflicting same-named template before rebuilding.
-        if not force and status != "ready":
-            delete_template(tid or name)
-        elif force:
-            delete_template(tid or name)
+        delete_template(tid or name)
     allow_note = ensure_registry_allowed(resolved)
     started = time.monotonic()
     result = run(["aenv", "pull", resolved, "--name", name], timeout=3600)

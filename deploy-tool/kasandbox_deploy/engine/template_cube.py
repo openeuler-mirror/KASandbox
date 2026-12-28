@@ -5,13 +5,16 @@ from __future__ import annotations
 import json
 import os
 import re
+import uuid
 from dataclasses import dataclass
 
+from ..core import http
 from ..core.bundle import default_bundle
 from ..core.bundle_compat import load_bundle_compat
 from ..core.errors import CliError
 from ..core.exec import output, run
 from ..core.paths import CUBE_API_PORT, CUBE_PROXY_HTTP_PORT
+from ..translations import tr
 from . import harbor_registry
 from .harbor_registry import (
     HarborEndpoint,
@@ -20,6 +23,15 @@ from .harbor_registry import (
     probe_http,
 )
 from .template_naming import alias_from_image
+
+#: CubeMaster's default HTTP API (the cubemastercli global flags do not set
+#: another address/port).  Template creation is submitted directly so the
+#: registry password stays in the JSON body instead of the CLI argv.
+#: Request and response shapes mirror CubeMaster's
+#: ``cmd/cubemastercli/commands/cubebox/template.go``
+#: (``TemplateCreateFromImageCommand``) and its ``CreateTemplateFromImageReq``
+#: type; ``cubemastercli tpl watch`` is still used for build progress.
+CUBEMASTER_API = "http://127.0.0.1:8089"
 
 
 @dataclass(frozen=True)
@@ -36,18 +48,20 @@ def cube_available() -> bool:
 
 
 def list_template_rows_fast() -> list["CubeTemplateRow"] | None:
-    """Fetch templates via the cube-api; return ``None`` to fall back to the CLI."""
+    """Fetch templates via the cube-api.
 
-    result = run(
-        ["curl", "-sS", "-m", "5", f"http://127.0.0.1:{CUBE_API_PORT}/templates"],
-        timeout=8,
+    HTTP errors (401/500) and transport failures raise :class:`CliError`
+    instead of looking like an empty template list.  The return type keeps
+    ``None`` for callers that still implement a CLI fallback; this
+    implementation never returns ``None``.
+    """
+
+    data = http.get_json(
+        f"http://127.0.0.1:{CUBE_API_PORT}/templates",
+        timeout=5,
     )
-    if result.returncode != 0:
-        return None
-    try:
-        data = json.loads(result.stdout or "[]")
-    except json.JSONDecodeError:
-        return None
+    if not isinstance(data, (list, dict)):
+        raise CliError("cube-api template response is not a JSON array/object")
     if isinstance(data, dict):
         data = data.get("templates") or data.get("data") or []
     rows: list[CubeTemplateRow] = []
@@ -239,14 +253,100 @@ def find_ready_alias(alias: str) -> "CubeTemplateRow | None":
         return None
     try:
         rows = list_template_rows_fast()
-        if rows is None:
-            rows = parse_template_rows(list_templates())
     except CliError:
-        return None
+        rows = None
+    if rows is None:
+        # The fast cube-api failed; fall back to the CLI, and let its error
+        # surface when that fails too.
+        rows = parse_template_rows(list_templates())
     for row in rows:
         if row.alias == alias and row.status.upper() == "READY":
             return row
     return None
+
+
+def _create_from_image_payload(
+    image: str,
+    alias: str,
+    writable_layer: str,
+    endpoint: HarborEndpoint | None,
+) -> dict:
+    """Build the same request cubemastercli's create-from-image sends.
+
+    Credentials are JSON body fields only; keeping them out of argv prevents
+    other local users from reading the Harbor password via ps/proc.
+    """
+
+    probe_path = "/health"
+    probe_timeout_ms = 30000
+    probe_period_ms = 100
+    payload: dict = {
+        "requestID": str(uuid.uuid4()),
+        "source_image_ref": image,
+        "alias": alias,
+        "writable_layer_size": writable_layer,
+        "exposed_ports": [49999, 49983],
+        "instance_type": "cubebox",
+        "network_type": "tap",
+        "with_cube_ca": True,
+        "with_cube_ca_env": True,
+        "container_overrides": {
+            "probe": {
+                "probe_handler": {
+                    "http_get": {"path": probe_path, "port": 49999, "host": ""}
+                },
+                "timeout_ms": probe_timeout_ms,
+                "period_ms": probe_period_ms,
+                "failure_threshold": (probe_timeout_ms + probe_period_ms - 1)
+                // probe_period_ms,
+                "success_threshold": 1,
+                "probe_timeout_ms": 300,
+            }
+        },
+    }
+    if endpoint is not None:
+        payload["registry_username"] = endpoint.user
+        payload["registry_password"] = endpoint.password
+    return payload
+
+
+def _submit_create_from_image(payload: dict) -> dict:
+    """POST the create-from-image request to CubeMaster and validate the reply."""
+
+    data = http.request_json(
+        "POST",
+        f"{CUBEMASTER_API}/cube/template/from-image",
+        json_body=payload,
+        timeout=120,
+    )
+    if not isinstance(data, dict):
+        raise CliError(
+            f"CubeMaster returned an unexpected response: {json.dumps(data, ensure_ascii=False)[:300]}"
+        )
+    ret = data.get("ret")
+    if isinstance(ret, dict):
+        ret_code = ret.get("ret_code")
+        if ret_code not in (None, 200):
+            message = ret.get("ret_msg") or ret.get("ret_reason") or ""
+            raise CliError(
+                tr(
+                    f"CubeMaster 创建模板失败（ret_code {ret_code}）: {message} · "
+                    f"{json.dumps(data, ensure_ascii=False)[:300]}",
+                    f"CubeMaster failed to create the template (ret_code {ret_code}): {message} · "
+                    f"{json.dumps(data, ensure_ascii=False)[:300]}",
+                )
+            )
+    return data
+
+
+def _probe_failure_hint(detail: str) -> str:
+    if "49999" in detail and "connection refused" in detail:
+        return (
+            "\nReason: no process is listening on :49999/health inside the guest. "
+            f"Use the {default_guest_image()} image (includes envd and probe), "
+            "not openeuler:24.03 / :24.03-custom, which only provide a shell."
+        )
+    return ""
 
 
 def create_from_image(
@@ -273,25 +373,6 @@ def create_from_image(
             "delete it to rebuild"
         )
     ep = endpoint
-    args = [
-        "cubemastercli",
-        "tpl",
-        "create-from-image",
-        "--image",
-        image,
-        "--writable-layer-size",
-        writable_layer,
-        "--expose-port",
-        "49999",
-        "--expose-port",
-        "49983",
-        "--probe",
-        "49999",
-        "--probe-path",
-        "/health",
-        "--alias",
-        alias,
-    ]
     # Self-signed Harbor images require registry credentials.
     if ":30443/" in image or "harbor" in image.lower() or re.match(r"^\d+\.\d+\.\d+\.\d+:", image):
         ep = ep or load_harbor_endpoint()
@@ -300,26 +381,34 @@ def create_from_image(
             harbor_registry.sync_host_trust(ep)
         except (CliError, OSError):
             pass
-        args.extend(
-            [
-                "--registry-username",
-                ep.user,
-                "--registry-password",
-                ep.password,
-            ]
+    # Submit via CubeMaster's JSON API: the password lives in the request body
+    # and never in a process argument list.  Watching is delegated to the CLI,
+    # which needs no credentials for `tpl watch --job-id`.
+    response = _submit_create_from_image(
+        _create_from_image_payload(image, alias, writable_layer, ep)
+    )
+    job = response.get("job")
+    job_id = str(job.get("job_id") or "") if isinstance(job, dict) else ""
+    template_id = str(job.get("template_id") or "") if isinstance(job, dict) else ""
+    if not job_id:
+        raise CliError(
+            "CubeMaster response has no job_id: "
+            + json.dumps(response, ensure_ascii=False)[:300]
         )
-    result = run(args, timeout=1800)
+    result = run(
+        ["cubemastercli", "tpl", "watch", "--job-id", job_id], timeout=1800
+    )
     if result.returncode != 0:
-        detail = _failure_detail(result.stdout)
-        hint = ""
-        if "49999" in detail and "connection refused" in detail:
-            hint = (
-                "\nReason: no process is listening on :49999/health inside the guest. "
-                f"Use the {default_guest_image()} image (includes envd and probe), "
-                "not openeuler:24.03 / :24.03-custom, which only provide a shell."
-            )
-        raise CliError(f"Template build failed: {detail}{hint}")
-    body = (result.stdout or "").strip()
+        detail = _failure_detail(
+            (result.stdout or "") + (result.stderr or "")
+        )
+        raise CliError(f"Template build failed: {detail}{_probe_failure_hint(detail)}")
+    submitted = f"job_id: {job_id}" + (
+        f"\ntemplate_id: {template_id}" if template_id else ""
+    )
+    body = "\n".join(
+        part for part in (submitted, (result.stdout or "").strip()) if part
+    ).strip()
     hint = f"\nHint: set CUBE_PROXY_PORT_HTTP={CUBE_PROXY_HTTP_PORT} when running the SDK on the same host"
     return (body or f"Submitted create-from-image alias={alias}") + hint
 
