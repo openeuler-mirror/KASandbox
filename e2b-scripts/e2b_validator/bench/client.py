@@ -140,8 +140,9 @@ class BenchClient(E2BApiClient):
         return response.data
 
     def delete_snapshot(self, snapshot_id: str) -> ApiResponse:
+        """快照按模板删除（与 SDK 一致）：API 没有 DELETE /snapshots/{id}，对它的 404 不代表快照已删除。"""
         encoded = urllib.parse.quote(snapshot_id, safe="")
-        return self.request("DELETE", f"/snapshots/{encoded}", timeout=120)
+        return self.request("DELETE", f"/templates/{encoded}", timeout=120)
 
     def list_templates(self) -> list[dict[str, Any]]:
         response = self.request("GET", "/templates", timeout=60)

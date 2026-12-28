@@ -116,6 +116,35 @@ rounds = 3
 dirty_mb = 1024
 rounds = 3
 
+# Checkpoint：同一批沙箱保持运行，连续打 rounds 次；每次打之前可先在沙箱内改写 dirty_mb 内存。
+# 除单次与整批耗时外，还测源沙箱在打 checkpoint 期间停止应答多久
+[[checkpoint.tiers]]
+concurrency = 1  # 同时打 checkpoint 的沙箱数
+rounds = 5       # 对同一批沙箱连续打的次数
+dirty_mb = 0     # 每次打之前改写的内存量
+
+[[checkpoint.tiers]]
+concurrency = 10
+rounds = 5
+
+[[checkpoint.tiers]]
+concurrency = 100
+rounds = 5
+
+[[checkpoint.tiers]]
+concurrency = 1
+rounds = 10
+
+[[checkpoint.tiers]]
+concurrency = 1
+rounds = 5
+dirty_mb = 100
+
+[[checkpoint.tiers]]
+concurrency = 1
+rounds = 5
+dirty_mb = 500
+
 # 基于 Snapshot 并发启动：先制一个快照，再并发创建
 [[create_from_snapshot.tiers]]
 concurrency = 1  # 每轮并发创建数
@@ -218,6 +247,11 @@ snapshot_concurrency = { tiers = [
 snapshot_dirty = { tiers = [
     { dirty_mb = 0, rounds = 2 },
     { dirty_mb = 50, rounds = 2 },
+] }
+checkpoint = { tiers = [
+    { concurrency = 1, rounds = 3 },
+    { concurrency = 5, rounds = 3 },
+    { concurrency = 1, rounds = 3, dirty_mb = 100 },
 ] }
 create_from_snapshot = { tiers = [
     { concurrency = 1, rounds = 2 },

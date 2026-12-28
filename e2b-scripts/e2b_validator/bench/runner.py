@@ -8,6 +8,7 @@ import traceback
 
 from ..e2b_common import print_json
 from . import (
+    checkpoint,
     clone,
     create,
     create_from_snapshot,
@@ -43,6 +44,7 @@ BENCH_RUNNERS = {
     "density": density.run,
     "snapshot-concurrency": snapshot_concurrency.run,
     "snapshot-dirty": snapshot_dirty.run,
+    "checkpoint": checkpoint.run,
     "create-from-snapshot": create_from_snapshot.run,
     "rollback": rollback.run,
     "clone": clone.run,
@@ -51,7 +53,7 @@ BENCH_RUNNERS = {
 
 
 def register(subparsers) -> None:
-    parser = subparsers.add_parser("all", help="按 profile 编排全部 8 个测试项并生成汇总中文报告")
+    parser = subparsers.add_parser("all", help="按 profile 编排全部 10 个测试项并生成汇总中文报告")
     parser.add_argument(
         "--profile",
         choices=("quick", "full"),
@@ -108,6 +110,11 @@ def _bench_param_sets(cfg: dict, warmup: int) -> dict[str, list[dict]]:
             dict(dirty_mb=int(t["dirty_mb"]), rounds=int(t["rounds"]), warmup=warmup,
                  pre_wait=float(t.get("pre_wait", 0)))
             for t in cfg["snapshot_dirty"]["tiers"]
+        ],
+        "checkpoint": [
+            dict(concurrency=int(t["concurrency"]), rounds=int(t["rounds"]), dirty_mb=int(t.get("dirty_mb", 0)),
+                 warmup=warmup, pre_wait=float(t.get("pre_wait", 0)))
+            for t in cfg["checkpoint"]["tiers"]
         ],
         "create-from-snapshot": [
             dict(concurrency=int(t["concurrency"]), rounds=int(t["rounds"]), warmup=warmup,

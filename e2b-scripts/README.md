@@ -2,8 +2,8 @@
 
 本项目面向自托管 E2B（KASandbox），通过统一入口提供两类测试：
 
-- **功能验收（test-e2e）**：116 个真实 E2E 用例，覆盖控制面、数据面与 Python SDK 链路，用于版本上线验收和升级回归；
-- **性能测试（bench）**：9 个基准测试项，覆盖创建、规模、密度、快照、回滚、克隆和暂停恢复，输出耗时分布、吞吐、成功率与单机资源开销。
+- **功能验收（test-e2e）**：130 个真实 E2E 用例，覆盖控制面、数据面与 Python SDK 链路，用于版本上线验收和升级回归；
+- **性能测试（bench）**：10 个基准测试项，覆盖创建、规模、密度、快照、Checkpoint、回滚、克隆和暂停恢复，输出耗时分布、吞吐、成功率与单机资源开销。
 
 每轮运行生成唯一 `run_id`，本轮创建的 Sandbox、Template、Snapshot、后台进程和 PTY 均以此隔离；清理逻辑只处理本轮登记的资源，不影响运行前已存在的对象。两类测试互斥执行，运行前原子获取 `test-results/.run.lock`，避免相互干扰。
 
@@ -35,11 +35,11 @@
 | Sandbox SDK | `SI-001` ~ `SI-003`、`LC-001` | 4 | 状态、重连和生命周期 |
 | Network | `NET-001` | 1 | Host 路由 |
 | Snapshot | `SNP-001` ~ `SNP-004` | 4 | 创建、查询、恢复、删除和重复删除 |
-| Checkpoint / Restore | `CPR-001` ~ `CPR-008` | 8 | 精确回滚、状态隔离、系统路径和进程恢复 |
+| Checkpoint / Restore | `CPR-001` ~ `CPR-022` | 22 | 精确回滚、状态隔离、内存与磁盘内容一致、连续与多代 Checkpoint、并发、命名和错误状态 |
 | Pause / Resume / Connect | `PRC-001` ~ `PRC-011`、`PRC-014` ~ `PRC-015` | 13 | full-memory、memory 参数兼容、autoPause、autoResume 和错误边界 |
 | PTY | `PTY-001` ~ `PTY-003` | 3 | 创建、stdin、尺寸调整、重连和终止 |
 | Template SDK | `TSDK-001` ~ `TSDK-004` | 4 | 序列化、后台构建、状态、存在性和 tag |
-| **合计** | | **116** | 基础业务用例 60 个，扩展 SDK/API 用例 56 个 |
+| **合计** | | **130** | 基础业务用例 60 个，扩展 SDK/API 用例 70 个 |
 
 负向用例收到预期错误时记为 `PASS`。例如，不存在的 Template 被服务端拒绝，说明错误处理符合预期。
 
@@ -54,6 +54,7 @@
 | 单机密度 | `density` | 分批累积存活 Sandbox 时，宿主内存开销随规模的变化 | 单沙箱内存开销（MemAvailable、cgroup、PSS、私有脏页） |
 | 并发快照 | `snapshot-concurrency` | 多个 Sandbox 同时创建快照的耗时 | 耗时分布、整批 wall |
 | 脏页快照 | `snapshot-dirty` | 快照与恢复耗时随内存脏页规模的变化 | 不同脏页量下的快照、恢复耗时 |
+| 连续 Checkpoint | `checkpoint` | 对同一批运行中的 Sandbox 连续创建 Checkpoint 的耗时，以及 source 停止应答的时长 | 单次与整批耗时、首次与后续对比、中断时间 |
 | 快照恢复 | `create-from-snapshot` | 从同一快照并发恢复 Sandbox 的耗时 | 耗时分布、吞吐、成功率 |
 | 回滚 | `rollback` | 单个 Sandbox 创建 Checkpoint 并恢复到自身 Checkpoint 的往返耗时 | 耗时分布、成功率 |
 | 克隆 | `clone` | 由运行中 Sandbox 的 Checkpoint 派生 N 个新 Sandbox 的耗时 | 整批 wall、单实例均摊耗时 |
@@ -79,7 +80,7 @@ e2b-scripts/
     ├── run_lock.py                # test-e2e / bench 互斥锁
     ├── create_sandbox.py 等       # 单项资源操作：创建、查询、命令、上传、下载
     ├── e2e_test_cases.py          # 60 个基础业务用例
-    ├── e2e_extended_cases.py      # 56 个扩展 SDK/API 用例
+    ├── e2e_extended_cases.py      # 70 个扩展 SDK/API 用例
     ├── e2e_*_handlers.py          # 分业务 SDK 用例处理器
     ├── e2e_api_client.py          # 生命周期 REST 断言
     ├── e2e_diagnostics.py         # 人工与 Agent 诊断输出
@@ -277,7 +278,7 @@ bash start.sh --env-file /root/secure/e2b.env list-sandboxes
 ### 4.1 执行全量验收
 
 ```bash
-# 自动准备 fixture 并执行 116 个真实用例
+# 自动准备 fixture 并执行 130 个真实用例
 bash start.sh test-e2e --all
 ```
 
@@ -449,7 +450,7 @@ bash start.sh download-file \
 | `LTP-005` | 重复查询稳定性 | 连续执行查询 | 返回结构稳定，无随机解析差异 |
 | `LTP-006` | 分页值为负数 | `max-pages=-1` | 客户端拒绝负分页值 |
 
-#### 4.3.8 扩展 SDK/API 用例（56 个）
+#### 4.3.8 扩展 SDK/API 用例（70 个）
 
 扩展用例使用 E2B Python SDK 直接验证 API 与 data plane。所有临时对象名称、文件路径和 tag 都带有本轮 `run_id`；清理只处理账本中登记的本轮资源。
 
@@ -506,7 +507,7 @@ bash start.sh download-file \
 | `SNP-003` | 删除 Snapshot | 先终止本轮恢复 Sandbox，再删除本轮 Snapshot | 删除调用成功，账本记录清理状态 |
 | `SNP-004` | 重复删除 Snapshot | 删除已删除 Snapshot | 返回 `false` 或明确不存在响应 |
 
-**Checkpoint / Restore（8 个）**
+**Checkpoint / Restore（22 个）**
 
 | 编号 | 测试场景 | 参数或条件 | 关键断言 |
 | --- | --- | --- | --- |
@@ -518,6 +519,22 @@ bash start.sh download-file \
 | `CPR-006` | full-memory 进程恢复 | 创建心跳目录并在进程运行时创建 Checkpoint | 恢复后心跳文件继续增长 |
 | `CPR-007` | 系统路径恢复 | 读取 `/home/user-sandbox` 和 `/etc` 标记 | 两个路径的文件内容均被恢复 |
 | `CPR-008` | 无效 Checkpoint | 使用已删除 ID 和不存在 ID 恢复 | 两次请求均被拒绝；意外创建的 Sandbox 会立即登记为本轮资源 |
+| `CPR-009` | 内存内容一致 | 内存文件系统写入随机数据，进程在内存中持有随机标识 | source 与恢复实例的数据摘要、标识均不变，进程继续运行 |
+| `CPR-010` | 连续多次 Checkpoint | 连续 5 次，每次只改写 8 MB 内存并更新文件 | 每一份都恢复为各自那一次的内容 |
+| `CPR-011` | 多代派生 | A → B → C → D，每一代修改后再创建 Checkpoint | 每一代带有全部上代的改动，上代看不到下代的改动 |
+| `CPR-012` | 一份 Checkpoint 并发派生 | 同时恢复 5 个实例，再各自改写内存和文件 | ID 互不相同，内容一致，互相修改不影响 |
+| `CPR-013` | source 终止后恢复 | Checkpoint 后终止 source 再恢复 | 恢复成功，内存与文件正确 |
+| `CPR-014` | 删除旧 Checkpoint | 创建两份，删除第一份后恢复第二份 | 第二份内容正确 |
+| `CPR-015` | 写入过程中创建 Checkpoint | 后台持续追加带序号的记录 | 两边记录连续无缺损，写入继续进行 |
+| `CPR-016` | source 属性不变 | 对比 Checkpoint 前后的 Sandbox 详情、boot ID 和后台进程 | ID、metadata、起止时间不变，没有重启，进程仍在 |
+| `CPR-017` | 大文件一致 | 写入最多 512 MB 随机文件并清空页缓存 | 从磁盘读出的摘要与写入时一致；模板磁盘不足时为 `BLOCKED` |
+| `CPR-018` | 与 pause/resume 交叉 | Checkpoint、pause、恢复运行、修改、再次 Checkpoint | 两份分别恢复为各自时刻的内容 |
+| `CPR-019` | 命名 Checkpoint | 同一 `name` 先后创建两次 | 可按名称查询，两次 ID 相同，恢复得到最近一次的内容 |
+| `CPR-020` | 错误状态拒绝创建 | 对已暂停、已终止、不存在的 Sandbox 创建 | 均返回 `4xx`，不产生 Checkpoint，已暂停的 Sandbox 仍可恢复 |
+| `CPR-021` | 同一 source 并发创建 | 同时发起两次创建 | 至少一次成功，另一次成功或返回 `409`，source 与 Checkpoint 内容正确 |
+| `CPR-022` | fork 接口 | `POST /sandboxes/{id}/fork`，`count=3` | 3 个实例可用且内容一致，source 继续运行；没有该接口时为 `BLOCKED` |
+
+`CPR-009` 起的用例以内容摘要核对恢复结果，内存数据写在 tmpfs 中，只能由内存快照带回。数据量按模板可用内存的 40% 取值，最多 256 MB。每个用例使用独立的 source，结束时提前终止本用例的 Sandbox。
 
 **Pause / Resume / Connect（13 个）**
 
@@ -613,11 +630,11 @@ Template 删除失败不会影响测试结果判定，清理状态会写入 `res
 
 例如 `bash bench.sh create -c 50` 只执行一档：并发 50、请求数 20。
 
-> `-n` 在不同测试项中含义不同：`create` 中为请求总数；`snapshot-concurrency`、`snapshot-dirty`、`create-from-snapshot`、`rollback`、`pause-resume` 中为轮数；`clone` 中为每轮派生的 Sandbox 数（轮数使用 `--rounds`）。
+> `-n` 在不同测试项中含义不同：`create` 中为请求总数；`snapshot-concurrency`、`snapshot-dirty`、`create-from-snapshot`、`rollback`、`pause-resume` 中为轮数；`checkpoint` 中为对同一批 Sandbox 连续创建的次数；`clone` 中为每轮派生的 Sandbox 数（轮数使用 `--rounds`）。
 
 #### 5.1.1 通用参数
 
-以下参数适用于 9 个测试项与 `bench all`（个别例外已在表中注明）：
+以下参数适用于 10 个测试项与 `bench all`（个别例外已在表中注明）：
 
 | 参数 | 含义 | 默认值 |
 | --- | --- | --- |
@@ -725,9 +742,15 @@ bash bench.sh create-from-snapshot -c 20 -n 3
 | `create-from-snapshot` | `-c, --concurrency <N>` | 每轮从快照并发恢复的 Sandbox 数 | 10 |
 | | `-n, --rounds <N>` | 测量轮数 | 3 |
 
-#### 5.1.7 回滚、克隆与暂停恢复（rollback、clone、pause-resume）
+#### 5.1.7 Checkpoint、回滚、克隆与暂停恢复（checkpoint、rollback、clone、pause-resume）
 
 ```bash
+# 10 个 Sandbox 保持运行，同时创建 Checkpoint，连续 5 次
+bash bench.sh checkpoint -c 10 -n 5
+
+# 每次创建前改写 500 MB 内存，连续 5 次
+bash bench.sh checkpoint -c 1 -n 5 -d 500
+
 # 10 个 Sandbox 并发回滚，测 5 轮
 bash bench.sh rollback -c 10 -n 5
 
@@ -740,6 +763,9 @@ bash bench.sh pause-resume -c 10 -n 5
 
 | 测试项 | 参数 | 含义 | 单档默认值 |
 | --- | --- | --- | --- |
+| `checkpoint` | `-c, --concurrency <N>` | 同时创建 Checkpoint 的 Sandbox 数 | 1 |
+| | `-n, --rounds <N>` | 对同一批 Sandbox 连续创建的次数 | 5 |
+| | `-d, --dirty-mb <MB>` | 每次创建前在 Sandbox 内改写的内存量，`0` 表示不改写 | 0 |
 | `rollback` | `-c, --concurrency <N>` | 同时执行回滚的 Sandbox 数 | 5 |
 | | `-n, --rounds <N>` | 测量轮数 | 5 |
 | `clone` | `-n <N>` | 每轮从源 Sandbox 派生的新 Sandbox 数 | 10 |
@@ -833,7 +859,20 @@ bash bench.sh clean-host --dry-run
 | 默认档位 | 脏页 0 / 10 / 50 / 100 / 200 / 500 / 800 / 1024 MB，每档 3 轮；quick：0 / 50 MB，每档 2 轮 |
 | 主要指标 | 快照耗时、恢复耗时（`avg/min/p95/max_ms`）、恢复的 `server_*_ms` |
 
-#### 5.3.6 快照恢复（create-from-snapshot）
+#### 5.3.6 连续 Checkpoint（checkpoint）
+
+| 项目 | 说明 |
+| --- | --- |
+| 测量方法 | 创建 N 个 Sandbox 并保持运行，对它们同时创建 Checkpoint，连续多次；可在每次之前改写指定大小的内存。测试期间在独立进程中持续访问第一个 Sandbox 的健康接口 |
+| 计时范围 | 单次：创建请求发出至返回；整批：从并发放行至全部返回。改写内存、删除 Checkpoint 的时间不计入 |
+| 默认档位 | 并发 1 / 10 / 100，各连续 5 次；并发 1 连续 10 次；并发 1、每次改写 100 / 500 MB，各连续 5 次；quick：并发 1 / 5，并发 1 改写 100 MB，各连续 3 次 |
+| 主要指标 | 单次耗时（`checkpoint`）、首次与后续各次（`first`、`later`）、按轮整批耗时、source 中断时间（`interruption`）、`success_rate` |
+
+full 档位共创建约 575 个 Checkpoint，结束后删除。删除接口只移除记录，本地存储中的文件要由部署侧回收，运行前请预留足够的磁盘空间（在 2 vCPU / 2 GB 模板上每个约 140 MB，共约 80 GB）。
+
+source 中断时间是 Checkpoint 前后相邻两次成功应答的最长间隔。Sandbox 内部的时钟在快照期间停止，在内部计时看不到中断，因此从外部测量。结果包含 client-proxy 重新连接的时间，每 2 毫秒访问一次，平时的应答间隔见 `probe_interval_ms`。持续访问会让第一个 Sandbox 忙一些，实测单次 Checkpoint 耗时因此增加约 4～5 毫秒。编排服务刚重启后的头几次 Checkpoint 明显偏慢，对比数据前请用 `-w` 或先跑一遍热身。改写量较大时，模板内存需大于 `dirty_mb`。
+
+#### 5.3.7 快照恢复（create-from-snapshot）
 
 | 项目 | 说明 |
 | --- | --- |
@@ -842,16 +881,18 @@ bash bench.sh clean-host --dry-run
 | 默认档位 | 并发 1 / 10 / 20 / 50，每档 3 轮；quick：并发 1 / 10，每档 2 轮 |
 | 主要指标 | 按轮整批耗时、`per_unit_avg_ms`、`server_*_ms`、`server_batch_span_ms`、`success_rate` |
 
-#### 5.3.7 回滚（rollback）
+#### 5.3.8 回滚（rollback）
 
 | 项目 | 说明 |
 | --- | --- |
 | 测量方法 | 创建 N 个源 Sandbox，每轮并发对其各执行一次回滚：创建 Checkpoint，再以该 Checkpoint 恢复 |
-| 计时范围 | 从并发放行至本轮全部回滚完成，源 Sandbox 创建不计入 |
+| 计时范围 | 从最早一个 Checkpoint 请求发出至最晚一个恢复请求返回；源 Sandbox 创建、恢复实例终止和 Checkpoint 删除不计入 |
 | 默认档位 | 并发 1 / 5 / 10，每档 5 轮；quick：并发 1 / 5，每档 3 轮 |
-| 主要指标 | 按轮整批耗时、`per_unit_avg_ms`、`server_*_ms`、`success_rate` |
+| 主要指标 | 按轮整批耗时、`per_unit_avg_ms`、Checkpoint 与恢复各自的单次耗时、`server_*_ms`、`success_rate` |
 
-#### 5.3.8 克隆（clone）
+早期版本把终止恢复实例、删除 Checkpoint 的时间也计入整批耗时，数值偏大，不能与当前结果直接比较。
+
+#### 5.3.9 克隆（clone）
 
 | 项目 | 说明 |
 | --- | --- |
@@ -860,7 +901,7 @@ bash bench.sh clean-host --dry-run
 | 默认档位 | N=1 并发 1，5 轮；N=100 并发 10 / 20 / 50，各 2 轮；quick：N=1 并发 1，N=5 并发 5 |
 | 主要指标 | 按轮整批耗时、`per_unit_avg_ms`（整批耗时 ÷ N）、`server_*_ms`、`success_rate` |
 
-#### 5.3.9 暂停恢复（pause-resume）
+#### 5.3.10 暂停恢复（pause-resume）
 
 | 项目 | 说明 |
 | --- | --- |

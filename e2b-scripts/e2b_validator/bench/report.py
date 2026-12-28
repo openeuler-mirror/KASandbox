@@ -14,6 +14,7 @@ BENCH_TITLES = {
     "density": "单机部署密度（每沙箱内存开销）",
     "snapshot-concurrency": "Snapshot 制作耗时与并发的关系",
     "snapshot-dirty": "Snapshot 制作耗时与 Dirty Page 的关系",
+    "checkpoint": "Checkpoint（源沙箱保持运行，对同一沙箱连续打）",
     "create-from-snapshot": "基于 Snapshot 启动沙箱",
     "rollback": "Rollback（回滚到自身 checkpoint）",
     "clone": "Clone（从源沙箱派生新沙箱）",
@@ -168,6 +169,42 @@ def _render_snapshot_dirty(result: dict[str, Any]) -> list[str]:
     return lines
 
 
+def _render_checkpoint(result: dict[str, Any]) -> list[str]:
+    lines = [
+        "| 并发 | 改写内存 | 连续次数 | 单次 avg | 单次 min | 单次 p95 | 单次 max | 首次 avg | 后续 avg | 整批 avg | "
+        "源沙箱中断 avg | 源沙箱中断 max | 成功率 |",
+        "|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+    ]
+    for tier in result.get("tiers", []):
+        metrics, gap = tier["metrics"], tier["interruption"]
+        lines.append(
+            f"| {tier['concurrency']} | {tier['dirty_mb']} MB | {metrics.get('rounds', '—')} | "
+            + " | ".join(_stats_cells(tier["checkpoint"]))
+            + f" | {_ms(tier['first'].get('avg_ms'))} | {_ms(tier['later'].get('avg_ms'))}"
+            + f" | {_ms(metrics.get('avg_ms'))} | {_ms(gap.get('avg_ms'))} | {_ms(gap.get('max_ms'))}"
+            + f" | {_pct(tier.get('success_rate'))} |"
+        )
+    return lines
+
+
+def _render_rollback(result: dict[str, Any]) -> list[str]:
+    lines = _render_wall_tiers(result, unit_label="per-rollback avg")
+    lines += [
+        "",
+        "**单次耗时拆分：**",
+        "",
+        "| 并发 | checkpoint avg | checkpoint p95 | restore avg | restore p95 |",
+        "|---:|---:|---:|---:|---:|",
+    ]
+    for tier in result.get("tiers", []):
+        checkpoint, restore = tier["checkpoint"], tier["restore"]
+        lines.append(
+            f"| {tier['concurrency']} | {_ms(checkpoint.get('avg_ms'))} | {_ms(checkpoint.get('p95_ms'))} | "
+            f"{_ms(restore.get('avg_ms'))} | {_ms(restore.get('p95_ms'))} |"
+        )
+    return lines
+
+
 def _render_create_from_snapshot(result: dict[str, Any]) -> list[str]:
     lines = [
         "| 并发 | 每轮沙箱数 | 轮数 | wall avg | wall min | wall p95 | wall max | per-sandbox avg | 成功率 |",
@@ -225,8 +262,9 @@ RENDERERS = {
     "density": _render_density,
     "snapshot-concurrency": lambda r: _render_wall_tiers(r, unit_label="per-snapshot avg"),
     "snapshot-dirty": _render_snapshot_dirty,
+    "checkpoint": _render_checkpoint,
     "create-from-snapshot": _render_create_from_snapshot,
-    "rollback": lambda r: _render_wall_tiers(r, unit_label="per-rollback avg"),
+    "rollback": _render_rollback,
     "clone": _render_clone,
     "pause-resume": _render_pause_resume,
 }

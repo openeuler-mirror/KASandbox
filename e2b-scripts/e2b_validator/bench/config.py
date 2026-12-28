@@ -19,6 +19,7 @@ BENCH_SECTIONS = (
     "density",
     "snapshot_concurrency",
     "snapshot_dirty",
+    "checkpoint",
     "create_from_snapshot",
     "rollback",
     "clone",
@@ -64,6 +65,16 @@ BUILTIN: dict[str, Any] = {
         "tiers": [
             {"dirty_mb": value, "rounds": 3}
             for value in (0, 10, 50, 100, 200, 500, 800, 1024)
+        ],
+    },
+    "checkpoint": {
+        "tiers": [
+            {"concurrency": 1, "rounds": 5, "dirty_mb": 0},
+            {"concurrency": 10, "rounds": 5, "dirty_mb": 0},
+            {"concurrency": 100, "rounds": 5, "dirty_mb": 0},
+            {"concurrency": 1, "rounds": 10, "dirty_mb": 0},
+            {"concurrency": 1, "rounds": 5, "dirty_mb": 100},
+            {"concurrency": 1, "rounds": 5, "dirty_mb": 500},
         ],
     },
     "create_from_snapshot": {
@@ -116,6 +127,7 @@ BUILTIN: dict[str, Any] = {
             "density": {"batch_size": 10, "max_sandboxes": 20},
             "snapshot_concurrency": {"tiers": [{"concurrency": 1, "rounds": 3}, {"concurrency": 5, "rounds": 3}]},
             "snapshot_dirty": {"tiers": [{"dirty_mb": 0, "rounds": 2}, {"dirty_mb": 50, "rounds": 2}]},
+            "checkpoint": {"tiers": [{"concurrency": 1, "rounds": 3, "dirty_mb": 0}, {"concurrency": 5, "rounds": 3, "dirty_mb": 0}, {"concurrency": 1, "rounds": 3, "dirty_mb": 100}]},
             "create_from_snapshot": {"tiers": [{"concurrency": 1, "rounds": 2}, {"concurrency": 10, "rounds": 2}]},
             "rollback": {"tiers": [{"concurrency": 1, "rounds": 3}, {"concurrency": 5, "rounds": 3}]},
             "clone": {"tiers": [{"n": 1, "concurrency": 1, "rounds": 3}, {"n": 5, "concurrency": 5, "rounds": 2}]},
