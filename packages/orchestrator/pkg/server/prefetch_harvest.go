@@ -416,8 +416,9 @@ func (h *prefetchHarvester) resumeMapping(
 
 	// Load the just-written snapshot from the LOCAL cache (warm): the harvest
 	// pays no cold GCS/NFS fetch, only a local re-fault. isSnapshot=true mirrors
-	// Checkpoint's resume. The pause artifact carries no Prefetch (SameVersion
-	// dropped it), so no prefetcher runs and the trace is clean demand faults.
+	// Checkpoint's resume. The snapshot carries the startup prefetch list of its
+	// template, which a throwaway does not copy in, so the trace is clean demand
+	// faults.
 	tmpl, err := h.templates.GetTemplate(ctx, buildID, true, false,
 		sbxtemplate.GetTemplateOpts{MaxSandboxLengthHours: sbx.Config.MaxSandboxLengthHours})
 	if err != nil {

@@ -265,9 +265,8 @@ func (o *NBDProvider) Close(ctx context.Context) error {
 
 	var errs []error
 
-	async := nbd.AsyncTeardown()
 	var err error
-	if async && nbd.SkipFlushBuf() {
+	if nbd.SkipFlushBuf() {
 		// Wait for Open first, as o.sync does through Path: the teardown reads the device fields Open writes, so a
 		// close alongside Open could tear the device down twice, or leave the one Open connects in use.
 		if _, err = o.Path(); err == nil {
@@ -281,30 +280,23 @@ func (o *NBDProvider) Close(ctx context.Context) error {
 		errs = append(errs, fmt.Errorf("error flushing cow device: %w", err))
 	}
 
-	if async {
-		// The export depends only on the detached cache: go on once the device is quiesced and tear it down below.
-		err = o.mnt.Quiesce(ctx)
-	} else {
-		o.waitFCExit(ctx)
-		err = o.mnt.Close(ctx)
-	}
+	// The export depends only on the detached cache: go on once the device is quiesced and tear it down below.
+	err = o.mnt.Quiesce(ctx)
 	if err != nil {
 		errs = append(errs, fmt.Errorf("error closing overlay mount: %w", err))
 	}
 
 	o.finishedOperations <- flushErr
-	if async {
-		done := bgwork.Track(bgwork.NBDTeardown)
-		go func() {
-			defer done()
-			ctx := context.WithoutCancel(ctx)
-			o.mnt.SendDisconnect(ctx)
-			o.waitFCExit(ctx)
-			if err := o.mnt.Teardown(ctx); err != nil {
-				logger.L().Warn(ctx, "background nbd teardown failed", zap.Uint32("device_index", o.mnt.DeviceIndex()), zap.Error(err))
-			}
-		}()
-	}
+	done := bgwork.Track(bgwork.NBDTeardown)
+	go func() {
+		defer done()
+		ctx := context.WithoutCancel(ctx)
+		o.mnt.SendDisconnect(ctx)
+		o.waitFCExit(ctx)
+		if err := o.mnt.Teardown(ctx); err != nil {
+			logger.L().Warn(ctx, "background nbd teardown failed", zap.Uint32("device_index", o.mnt.DeviceIndex()), zap.Error(err))
+		}
+	}()
 
 	err = o.overlay.Close()
 	if err != nil {

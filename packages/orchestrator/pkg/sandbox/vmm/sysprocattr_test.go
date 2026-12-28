@@ -11,22 +11,19 @@ import (
 )
 
 func TestSysProcAttrChoosesGroupOrSession(t *testing.T) {
-	oldSet, oldNoTTY, oldSched := vmmSetpgid, noControllingTerminal, sessionSchedules
-	t.Cleanup(func() { vmmSetpgid, noControllingTerminal, sessionSchedules = oldSet, oldNoTTY, oldSched })
+	oldNoTTY, oldSched := noControllingTerminal, sessionSchedules
+	t.Cleanup(func() { noControllingTerminal, sessionSchedules = oldNoTTY, oldSched })
 	yes := func() bool { return true }
 	no := func() bool { return false }
 
-	vmmSetpgid, noControllingTerminal, sessionSchedules = false, yes, no
-	require.Equal(t, &syscall.SysProcAttr{Setsid: true}, SysProcAttr(), "off: a session of its own as before")
+	noControllingTerminal, sessionSchedules = yes, no
+	require.Equal(t, &syscall.SysProcAttr{Setpgid: true}, SysProcAttr(), "no terminal: only a group of its own")
 
-	vmmSetpgid, noControllingTerminal, sessionSchedules = true, yes, no
-	require.Equal(t, &syscall.SysProcAttr{Setpgid: true}, SysProcAttr(), "on, no terminal: only a group of its own")
+	noControllingTerminal, sessionSchedules = no, no
+	require.Equal(t, &syscall.SysProcAttr{Setsid: true}, SysProcAttr(), "from a terminal: still off the terminal")
 
-	vmmSetpgid, noControllingTerminal, sessionSchedules = true, no, no
-	require.Equal(t, &syscall.SysProcAttr{Setsid: true}, SysProcAttr(), "on, from a terminal: still off the terminal")
-
-	vmmSetpgid, noControllingTerminal, sessionSchedules = true, yes, yes
-	require.Equal(t, &syscall.SysProcAttr{Setsid: true}, SysProcAttr(), "on, autogroup schedules by session: keeps one")
+	noControllingTerminal, sessionSchedules = yes, yes
+	require.Equal(t, &syscall.SysProcAttr{Setsid: true}, SysProcAttr(), "autogroup schedules by session: keeps one")
 }
 
 func TestAutogroupOn(t *testing.T) {

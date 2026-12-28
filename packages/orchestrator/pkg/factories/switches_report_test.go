@@ -16,26 +16,24 @@ func TestCheckSwitches(t *testing.T) {
 	set, problems, unknown, renamed := checkSwitches([]string{
 		"PATH=/usr/bin",
 		"E2B_PAUSE_DEFER_VMM_EXIT=true",
-		"E2B_FW_KEEPER_CLOSE=1",
+		"E2B_FW_KEEPER_CLOSE=1", // true turns the one it needs on
 		"SOCKET_WAIT_TIMEOUT_SECONDS=30s",
-		"E2B_INHERIT_PREFETCH=checkpoints",
+		"MAX_STARTING_INSTANCES_SCOPE=node",
 		"E2B_PAUSE_DEFER_VMM_EXITT=1",
 		"E2B_API_KEY=secret", // not a switch, not reported
-		"E2B_NBD_FAIL_FAST=ture",
-		"E2B_NBD_WRITE_BUF_POOL=",        // empty: the default, as a rendered template leaves it
-		"MAX_STARTING_INSTANCES_SCOPE= ", // likewise
+		"E2B_FS_STORE_LINK=ture",
+		"E2B_SLOT_DISABLE_IPV6=",       // empty: the default, as a rendered template leaves it
+		"E2B_SNAPSHOT_SLOT_SCOPE_VM= ", // likewise
 	})
 	assert.Contains(t, set, "E2B_PAUSE_DEFER_VMM_EXIT=true")
 	assert.NotContains(t, strings.Join(set, " "), "secret")
-	assert.NotContains(t, strings.Join(set, " "), "E2B_NBD_WRITE_BUF_POOL")
-	assert.NotContains(t, strings.Join(set, " "), "MAX_STARTING_INSTANCES_SCOPE")
+	assert.NotContains(t, strings.Join(set, " "), "E2B_SLOT_DISABLE_IPV6")
+	assert.NotContains(t, strings.Join(set, " "), "E2B_SNAPSHOT_SLOT_SCOPE_VM")
 	assert.Equal(t, []string{"E2B_PAUSE_DEFER_VMM_EXITT"}, unknown)
 	assert.ElementsMatch(t, []string{
-		`E2B_NBD_FAIL_FAST="ture" is neither true nor false, so it is off`,
-		// true turns it on, and E2B_FW_KEEPER_CLOSE then has the switch it needs.
-		"E2B_PAUSE_DEFER_VMM_EXIT is on but has no effect without E2B_NBD_ASYNC_TEARDOWN",
+		`E2B_FS_STORE_LINK="ture" is neither true nor false, so it is off`,
 		`SOCKET_WAIT_TIMEOUT_SECONDS="30s" is not an integer: the switch keeps its default`,
-		`E2B_INHERIT_PREFETCH="checkpoints" is none of checkpoint, pause, all: the switch keeps its default`,
+		`MAX_STARTING_INSTANCES_SCOPE="node" is none of create, vm: the switch keeps its default`,
 	}, problems)
 	assert.Empty(t, renamed)
 	_, problems, _, _ = checkSwitches([]string{
@@ -52,28 +50,26 @@ func TestCheckSwitchesReportsRenamedAndRemoved(t *testing.T) {
 	set, problems, unknown, renamed := checkSwitches([]string{
 		"E2B_FC_SPAWNER=4", // ignored: the new name is set
 		"E2B_VMM_SPAWNER=2",
-		"E2B_FC_SETPGID=1",             // read as E2B_VMM_SETPGID
-		"E2B_PAUSE_DEFER_FC_EXIT=true", // read as E2B_PAUSE_DEFER_VMM_EXIT, which needs E2B_NBD_ASYNC_TEARDOWN
-		"E2B_NBD_ASYNC_TEARDOWN=true",
-		"E2B_FC_EXIT_NETPOLL=ture", // read, and its value checked, as E2B_VMM_EXIT_NETPOLL
+		"E2B_PAUSE_DEFER_FC_EXIT=true", // read as E2B_PAUSE_DEFER_VMM_EXIT
 		"E2B_FC_SLIM_MOUNT_NS=1",
 		"E2B_FC_PREPARE_VM=", // empty: nothing to report
 		"E2B_VMM_PREPARE_VM=off",
 	})
 	assert.Empty(t, unknown)
 	assert.Equal(t, []string{
-		"E2B_FC_EXIT_NETPOLL is read as E2B_VMM_EXIT_NETPOLL; rename it",
-		"E2B_FC_SETPGID is read as E2B_VMM_SETPGID; rename it",
 		"E2B_FC_SLIM_MOUNT_NS=1 is ignored: the switch was removed, see docs/SWITCHES.md",
 		"E2B_FC_SPAWNER is ignored: E2B_VMM_SPAWNER is set",
 		"E2B_PAUSE_DEFER_FC_EXIT is read as E2B_PAUSE_DEFER_VMM_EXIT; rename it",
 		"E2B_VMM_PREPARE_VM=off is ignored: the switch was removed, see docs/SWITCHES.md",
 	}, renamed)
 	assert.Contains(t, set, "E2B_VMM_SPAWNER=2")
-	assert.Contains(t, set, "E2B_VMM_SETPGID=1")
 	assert.Contains(t, set, "E2B_PAUSE_DEFER_VMM_EXIT=true")
 	assert.NotContains(t, strings.Join(set, " "), "SLIM_MOUNT_NS")
-	assert.Equal(t, []string{`E2B_VMM_EXIT_NETPOLL="ture" is neither true nor false, so it is off`}, problems)
+	assert.Empty(t, problems)
+	// Alone, the former name is read, and its value checked, as the switch.
+	_, problems, _, renamed = checkSwitches([]string{"E2B_FC_SPAWNER=many"})
+	assert.Equal(t, []string{"E2B_FC_SPAWNER is read as E2B_VMM_SPAWNER; rename it"}, renamed)
+	assert.Equal(t, []string{`E2B_VMM_SPAWNER="many" is not an integer: the switch keeps its default`}, problems)
 }
 
 func TestSwitchOnTakesTrueAndOne(t *testing.T) {
@@ -82,8 +78,8 @@ func TestSwitchOnTakesTrueAndOne(t *testing.T) {
 		"true": true, "TRUE": true, " true ": true, "1": true, "yes": true, "on": true,
 		"false": false, "0": false, "": false, "off": false, "ture": false, "2": false,
 	} {
-		assert.Equal(t, on, switchOn("E2B_VMM_SETPGID", value), "E2B_VMM_SETPGID=%q", value)
-		assert.Equal(t, on, switchOn("E2B_NBD_FAIL_FAST", value), "E2B_NBD_FAIL_FAST=%q", value)
+		assert.Equal(t, on, switchOn("E2B_SLOT_DISABLE_IPV6", value), "E2B_SLOT_DISABLE_IPV6=%q", value)
+		assert.Equal(t, on, switchOn("E2B_FS_STORE_LINK", value), "E2B_FS_STORE_LINK=%q", value)
 	}
 }
 

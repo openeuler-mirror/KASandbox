@@ -24,8 +24,6 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage/header"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
 	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
-
-	"github.com/e2b-dev/infra/packages/shared/pkg/env"
 )
 
 // Memfd wraps a memfd received from Firecracker. NewFromFd takes ownership of
@@ -154,18 +152,11 @@ func newCacheFromMemfd(
 	return cache, nil
 }
 
-// The pages of the cache file fault in one by one, so a few copies at once finish sooner than one.
+// A few copies at once finish sooner than one.
 const (
 	copyMemfdWorkers = 4
 	copyMemfdSegment = 16 << 20
 )
-
-// memfdCopyPwrite writes with pwrite: through the mapping each 4K page faults and takes XFS's ilock in page_mkwrite.
-// Its switch also skips the fsync of cache diffs (build/local_diff.go).
-var memfdCopyPwrite = env.SwitchOn("E2B_MEMFD_COPY_PWRITE")
-
-// copyMemfdChunk bounds one memmove so a GC stop-the-world does not wait for a whole segment.
-const copyMemfdChunk = 4 << 20
 
 func copyFromMemfd(ctx context.Context, cache *Cache, memfd *Memfd, dirty *roaring.Bitmap, blockSize int64) error {
 	maxSize := max(1, copyMemfdSegment/blockSize) * blockSize
@@ -181,16 +172,15 @@ func copyFromMemfd(ctx context.Context, cache *Cache, memfd *Memfd, dirty *roari
 		}
 	}
 
-	var out *os.File
-	if memfdCopyPwrite && len(segments) > 0 {
-		f, err := os.OpenFile(cache.filePath, os.O_WRONLY, 0)
-		if err != nil {
-			return fmt.Errorf("open cache file for pwrite: %w", err)
-		}
-		defer f.Close()
-
-		out = f
+	if len(segments) == 0 {
+		return nil
 	}
+	// pwrite: through the mapping each 4K page faults and takes XFS's ilock in page_mkwrite, and a full disk is a SIGBUS.
+	out, err := os.OpenFile(cache.filePath, os.O_WRONLY, 0)
+	if err != nil {
+		return fmt.Errorf("open cache file for pwrite: %w", err)
+	}
+	defer out.Close()
 
 	eg, ctx := errgroup.WithContext(ctx)
 	eg.SetLimit(copyMemfdWorkers)
@@ -204,12 +194,8 @@ func copyFromMemfd(ctx context.Context, cache *Cache, memfd *Memfd, dirty *roari
 			if err != nil {
 				return fmt.Errorf("memfd slice [%d,%d): %w", seg.from, seg.from+seg.size, err)
 			}
-			if out != nil {
-				if _, err := out.WriteAt(src, seg.to); err != nil {
-					return fmt.Errorf("pwrite cache [%d,%d): %w", seg.to, seg.to+seg.size, err)
-				}
-			} else {
-				copy((*cache.mmap)[seg.to:seg.to+seg.size], src)
+			if _, err := out.WriteAt(src, seg.to); err != nil {
+				return fmt.Errorf("pwrite cache [%d,%d): %w", seg.to, seg.to+seg.size, err)
 			}
 			cache.setIsCached(seg.to, seg.size)
 

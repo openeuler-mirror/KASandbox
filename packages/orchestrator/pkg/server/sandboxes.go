@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io/fs"
 	"maps"
-	"os"
 	"slices"
 	"sync"
 	"time"
@@ -28,6 +27,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/block"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/build"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/envdbin"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/fc"
@@ -982,7 +982,7 @@ func (s *Server) Pause(ctx context.Context, in *orchestrator.SandboxPauseRequest
 		return nil, status.Errorf(codes.Internal, "error snapshotting sandbox '%s': %s", in.GetSandboxId(), err)
 	}
 
-	if inheritPrefetchFor("pause") && !in.GetFilesystemOnly() {
+	if !in.GetFilesystemOnly() {
 		s.inheritParentPrefetch(ctx, sbx, in.GetBuildId())
 	}
 	s.uploadSnapshotAsync(ctx, sbx, res)
@@ -1308,9 +1308,9 @@ func (s *Server) checkpointInPlace(ctx context.Context, sbx *sandbox.Sandbox, in
 	// template over-prefetch. res.meta.Prefetch stays nil. The sandbox was already
 	// resumed in place inside Pause, so there is no resume-fresh / lifecycle setup
 	// / envd-upgrade / markSandboxLive here — the original sandbox keeps running.
-	// E2B_INHERIT_PREFETCH instead gives the produced template the source template's build-time init trace, without the
-	// over-prefetch above; only with E2B_INPLACE_CHECKPOINT, so the use_sync_wp in-place path is unchanged without it.
-	if inPlaceCheckpointForced && inheritPrefetchFor("checkpoint") {
+	// E2B_INPLACE_CHECKPOINT instead gives the produced template the source template's build-time init trace, without the
+	// over-prefetch above; the use_sync_wp in-place path is unchanged without it.
+	if inPlaceCheckpointForced {
 		s.inheritParentPrefetch(ctx, sbx, in.GetBuildId())
 	}
 
@@ -1377,9 +1377,7 @@ func (s *Server) checkpointResumeFresh(ctx context.Context, sbx *sandbox.Sandbox
 	if checkpointExpediteExport && res.expediteMemoryExport != nil {
 		res.expediteMemoryExport()
 	}
-	if inheritPrefetchFor("checkpoint") {
-		s.inheritParentPrefetch(ctx, sbx, in.GetBuildId())
-	}
+	inheritedPrefetch := s.inheritParentPrefetch(ctx, sbx, in.GetBuildId())
 	// Get the template for resume
 	template, err := s.templateCache.GetTemplate(ctx, in.GetBuildId(), true, false,
 		sbxtemplate.GetTemplateOpts{MaxSandboxLengthHours: sbx.Config.MaxSandboxLengthHours})
@@ -1423,7 +1421,7 @@ func (s *Server) checkpointResumeFresh(ctx context.Context, sbx *sandbox.Sandbox
 	}
 
 	// Collect prefetch data immediately after resume while it's most accurate
-	prefetchData, prefetchErr := resumedSbx.MemoryPrefetchData(ctx)
+	prefetch, prefetchErr := checkpointPrefetch(ctx, inheritedPrefetch, resumedSbx.MemoryPrefetchData)
 	if prefetchErr != nil {
 		sbxlogger.I(resumedSbx).Warn(ctx, "failed to get prefetch data for checkpoint", zap.Error(prefetchErr))
 	}
@@ -1452,16 +1450,11 @@ func (s *Server) checkpointResumeFresh(ctx context.Context, sbx *sandbox.Sandbox
 	s.markSandboxLive(ctx, resumedSbx)
 
 	// Embed prefetch data into the metadata so it's uploaded with the snapshot files in a single pass.
-	if prefetchErr == nil {
-		prefetchMapping := metadata.PrefetchEntriesToMapping(slices.Collect(maps.Values(prefetchData.BlockEntries)), prefetchData.BlockSize)
-		if prefetchMapping != nil {
-			res.meta = res.meta.WithPrefetch(&metadata.Prefetch{
-				Memory: prefetchMapping,
-			})
+	if prefetch != nil {
+		res.meta = res.meta.WithPrefetch(prefetch)
 
-			if err := s.templateCache.UpdateMetadata(in.GetBuildId(), res.meta); err != nil {
-				sbxlogger.I(resumedSbx).Warn(ctx, "failed to update local metadata with prefetch", zap.Error(err))
-			}
+		if err := s.templateCache.UpdateMetadata(in.GetBuildId(), res.meta); err != nil {
+			sbxlogger.I(resumedSbx).Warn(ctx, "failed to update local metadata with prefetch", zap.Error(err))
 		}
 	}
 
@@ -2526,23 +2519,42 @@ func pinUploadDiffs(buildID string) func() {
 	return build.PinUploads(build.GetDiffStoreKey(buildID, build.Memfile), build.GetDiffStoreKey(buildID, build.Rootfs))
 }
 
-// E2B_INHERIT_PREFETCH (checkpoint, pause or all) gives the snapshots of those operations the startup prefetch list
-// of the source template, which SameVersionTemplate drops; the memory layout is unchanged, so its offsets still apply.
-var inheritPrefetch = os.Getenv("E2B_INHERIT_PREFETCH")
-
-func inheritPrefetchFor(kind string) bool {
-	return inheritPrefetch == "all" || inheritPrefetch == kind
-}
-
-// inheritParentPrefetch overlays the prefetch list of sbx's template on buildID, whose snapshot is already cached.
-func (s *Server) inheritParentPrefetch(ctx context.Context, sbx *sandbox.Sandbox, buildID string) {
+// inheritParentPrefetch overlays the startup prefetch list of sbx's template, which SameVersionTemplate drops, on
+// buildID, whose snapshot is already cached; the memory layout is unchanged, so its offsets still apply. A list harvested
+// after a pause replaces it. Returns the list, or nil if there was none to inherit.
+func (s *Server) inheritParentPrefetch(ctx context.Context, sbx *sandbox.Sandbox, buildID string) *metadata.Prefetch {
 	meta, err := sbx.Template.Metadata()
 	if err != nil || meta.Prefetch == nil || meta.Prefetch.Memory == nil {
-		return
+		return nil
 	}
 	if err := s.templateCache.SetPrefetchOverlay(buildID, meta.Prefetch); err != nil {
 		logger.L().Warn(ctx, "failed to inherit parent prefetch", logger.WithBuildID(buildID), zap.Error(err))
+
+		return nil
 	}
+
+	return meta.Prefetch
+}
+
+// checkpointPrefetch returns the startup prefetch list the snapshot of a checkpoint keeps: the inherited one, or else what
+// collect recorded in the resume that followed. The trace of a resume also has every page its prefetch installed, so a
+// list collected on top of an inherited one would grow with each checkpoint in a row.
+func checkpointPrefetch(
+	ctx context.Context, inherited *metadata.Prefetch, collect func(context.Context) (block.PrefetchData, error),
+) (*metadata.Prefetch, error) {
+	if inherited != nil {
+		return inherited, nil
+	}
+	data, err := collect(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var collected *metadata.Prefetch
+	if mapping := metadata.PrefetchEntriesToMapping(slices.Collect(maps.Values(data.BlockEntries)), data.BlockSize); mapping != nil {
+		collected = &metadata.Prefetch{Memory: mapping}
+	}
+
+	return collected, nil
 }
 
 // E2B_INPLACE_CHECKPOINT=1 forces the in-place checkpoint (pause, synchronous export, resume the same FC). Without sync

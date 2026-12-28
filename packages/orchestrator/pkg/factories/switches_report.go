@@ -41,31 +41,21 @@ var switchSpecs = map[string]switchSpec{
 	// Start chain
 	"E2B_VMM_NETNS_EXEC_HELPER":   {kind: kindAny},
 	"E2B_VMM_SPAWNER":             {kind: kindInt},
-	"E2B_VMM_SETPGID":             {kind: kindBool},
-	"E2B_VMM_EXIT_NETPOLL":        {kind: kindBool},
 	"SOCKET_WAIT_TIMEOUT_SECONDS": {kind: kindInt},
 	// Network slots and firewall (the pool sizes are checked with the rest of the configuration)
 	"E2B_SLOT_DISABLE_IPV6":         {kind: kindBool},
 	"E2B_FW_KEEPER_CLOSE":           {kind: kindBool, needs: []string{"E2B_PAUSE_DEFER_VMM_EXIT"}},
 	"E2B_THROWAWAY_SLOT_RETURN_NOW": {kind: kindBool},
-	// NBD rootfs
-	"E2B_NBD_ASYNC_TEARDOWN":   {kind: kindBool},
-	"E2B_NBD_QUIET_DISCONNECT": {kind: kindBool},
-	"E2B_NBD_WRITE_BUF_POOL":   {kind: kindBool},
-	"E2B_NBD_FAIL_FAST":        {kind: kindBool},
 	// Guest memory and the memfd export
 	"E2B_UFFD_PREFETCH_COPIERS":     {kind: kindInt},
 	"E2B_NUMA_SPREAD_WORKERS":       {kind: kindBool},
-	"E2B_MEMFD_COPY_PWRITE":         {kind: kindBool},
 	"E2B_SKIP_UNCHANGED_MAX_BLOCKS": {kind: kindInt},
 	"E2B_CACHE_META_SKIP_FSYNC":     {kind: kindBool},
 	"E2B_FS_STORE_LINK":             {kind: kindBool},
 	// Pause, checkpoint and resume
-	"E2B_PAUSE_DEFER_VMM_EXIT":       {kind: kindBool, needs: []string{"E2B_NBD_ASYNC_TEARDOWN"}},
+	"E2B_PAUSE_DEFER_VMM_EXIT":       {kind: kindBool},
 	"E2B_INPLACE_CHECKPOINT":         {kind: kindBool},
 	"E2B_CHECKPOINT_EXPEDITE_EXPORT": {kind: kindBool, needs: []string{"E2B_SKIP_UNCHANGED_MAX_BLOCKS"}},
-	"E2B_INHERIT_PREFETCH":           {kind: kindEnum, values: []string{"checkpoint", "pause", "all"}},
-	"E2B_HARVEST_FAULT_ONLY":         {kind: kindBool},
 	// Read by Firecracker
 	"FC_PREGROW_STACK_KB": {kind: kindInt},
 	// Feature flags without LaunchDarkly
@@ -88,6 +78,15 @@ var removedSwitches = []string{
 	"E2B_VMM_PREPARE_VM", "E2B_FC_PREPARE_VM", "E2B_VMM_DIRECT_HELPER", "E2B_FC_DIRECT_HELPER",
 	"E2B_VMM_SLIM_MOUNT_NS", "E2B_FC_SLIM_MOUNT_NS", "E2B_FW_STICKY_CONN",
 	"E2B_UFFD_MINOR_MAX_STARTING",
+	"E2B_NBD_ASYNC_TEARDOWN",
+	"E2B_NBD_WRITE_BUF_POOL",
+	"E2B_NBD_FAIL_FAST",
+	"E2B_NBD_QUIET_DISCONNECT",
+	"E2B_VMM_EXIT_NETPOLL", "E2B_FC_EXIT_NETPOLL",
+	"E2B_VMM_SETPGID", "E2B_FC_SETPGID",
+	"E2B_MEMFD_COPY_PWRITE",
+	"E2B_INHERIT_PREFETCH",
+	"E2B_HARVEST_FAULT_ONLY",
 }
 
 // otherE2BVariables are the E2B_ variables that are no orchestrator switch: set by it for its helpers, or read by

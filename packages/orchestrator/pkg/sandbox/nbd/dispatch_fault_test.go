@@ -132,12 +132,9 @@ func TestDispatch_MmapFault(t *testing.T) {
 	}
 }
 
-func withWriteBufPool(t *testing.T, on bool) {
+func emptyWriteBufs(t *testing.T) {
 	t.Helper()
-	old := writeBufPool
-	writeBufPool = on
 	t.Cleanup(func() {
-		writeBufPool = old
 		for _, c := range writeBufFree {
 			for len(c) > 0 {
 				<-c
@@ -155,8 +152,8 @@ func TestWriteBufClass(t *testing.T) {
 	assert.Equal(t, writeBufMaxShift-writeBufMinShift, writeBufClass(1<<20))
 }
 
-func TestWriteBufPoolReuses(t *testing.T) { //nolint:paralleltest // sets writeBufPool
-	withWriteBufPool(t, true)
+func TestWriteBufPoolReuses(t *testing.T) { //nolint:paralleltest // empties the pool
+	emptyWriteBufs(t)
 	b := getWriteBuf(100 << 10)
 	require.Len(t, b, 100<<10)
 	assert.Equal(t, 128<<10, cap(b))
@@ -167,9 +164,9 @@ func TestWriteBufPoolReuses(t *testing.T) { //nolint:paralleltest // sets writeB
 	assert.Same(t, first, &c[:1][0])
 }
 
-// Only class-size buffers come back, at most writeBufClassBytes of them per class, and none with the switch off.
-func TestWriteBufPoolKeepsOnlyWhatItMay(t *testing.T) { //nolint:paralleltest // sets writeBufPool
-	withWriteBufPool(t, true)
+// Only class-size buffers come back, at most writeBufClassBytes of them per class.
+func TestWriteBufPoolKeepsOnlyWhatItMay(t *testing.T) { //nolint:paralleltest // empties the pool
+	emptyWriteBufs(t)
 	big := getWriteBuf(2 << 20)
 	assert.Equal(t, 2<<20, cap(big))
 	putWriteBuf(big)
@@ -187,8 +184,4 @@ func TestWriteBufPoolKeepsOnlyWhatItMay(t *testing.T) { //nolint:paralleltest //
 		putWriteBuf(b)
 	}
 	assert.Len(t, writeBufFree[c], n)
-	writeBufPool = false // restored by withWriteBufPool
-	assert.Equal(t, 100<<10, cap(getWriteBuf(100<<10)))
-	putWriteBuf(make([]byte, 128<<10))
-	assert.Empty(t, writeBufFree[writeBufClass(128<<10)])
 }

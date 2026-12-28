@@ -8,34 +8,12 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/e2b-dev/infra/packages/shared/pkg/fallback"
-
-	"github.com/e2b-dev/infra/packages/shared/pkg/env"
 )
 
-// exitNetpoll (E2B_VMM_EXIT_NETPOLL) parks the exit waiter in the network poller instead of a blocking waitid.
-var exitNetpoll = env.SwitchOn("E2B_VMM_EXIT_NETPOLL")
-
-// SetExitNetpollForTest overrides the exitNetpoll toggle for tests and returns
-// a restore function.
-func SetExitNetpollForTest(enabled bool) func() {
-	prev := exitNetpoll
-	exitNetpoll = enabled
-
-	return func() {
-		exitNetpoll = prev
-	}
-}
-
-// AwaitExitIfNetpoll parks in the network poller until pid exits when exitNetpoll is enabled.
-// It leaves the process unreaped so the caller's Wait still collects its status.
-func AwaitExitIfNetpoll(pid int) {
-	if exitNetpoll {
-		awaitExitNetpoll(pid)
-	}
-}
-
-// awaitExitNetpoll returns once the child pid has exited, leaving it unreaped, or at once if its pidfd cannot be polled.
-func awaitExitNetpoll(pid int) {
+// AwaitExit parks in the network poller until the child pid has exited, leaving it unreaped so that the caller's Wait
+// collects its status; a blocking waitid for the whole life of the VM would keep its P until sysmon takes it back, up to
+// 10 ms later. It returns at once if the pidfd cannot be polled.
+func AwaitExit(pid int) {
 	fd, err := unix.PidfdOpen(pid, unix.PIDFD_NONBLOCK)
 	if err != nil {
 		fallback.Note(nil, "vmm.exit_netpoll", fallback.Errno(err)) //nolint:staticcheck // no ctx here

@@ -18,8 +18,6 @@ import (
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/block"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
-
-	"github.com/e2b-dev/infra/packages/shared/pkg/env"
 )
 
 var (
@@ -178,9 +176,6 @@ func (d *Dispatch) Handle(ctx context.Context) error {
 	poolBuf := dispatchBufPool.Get().(*[]byte)
 	defer dispatchBufPool.Put(poolBuf)
 	buffer := *poolBuf
-	if writeBufPool {
-		prefault(buffer)
-	}
 	wp := 0
 
 	request := Request{}
@@ -540,9 +535,7 @@ func (d *Dispatch) cmdWriteZeroes(ctx context.Context, cmdHandle uint64, cmdFrom
 	return nil
 }
 
-// writeBufPool reuses resident NBD write payload buffers, so the socket copy into them does not fault in the kernel.
-var writeBufPool = env.SwitchOn("E2B_NBD_WRITE_BUF_POOL")
-
+// NBD write payload buffers are reused resident, so the socket copy into them does not fault in the kernel.
 const (
 	writeBufMinShift = 12 // 4 KiB
 	writeBufMaxShift = 20 // 1 MiB
@@ -580,7 +573,7 @@ func prefault(b []byte) {
 
 // getWriteBuf returns an n-byte payload buffer, not zeroed: the caller overwrites all n bytes before using them.
 func getWriteBuf(n int) []byte {
-	if !writeBufPool || n <= 0 || n > 1<<writeBufMaxShift {
+	if n <= 0 || n > 1<<writeBufMaxShift {
 		return make([]byte, n)
 	}
 	c := writeBufClass(n)
@@ -596,7 +589,7 @@ func getWriteBuf(n int) []byte {
 }
 
 func putWriteBuf(b []byte) {
-	if !writeBufPool || cap(b) < 1<<writeBufMinShift || cap(b) > 1<<writeBufMaxShift {
+	if cap(b) < 1<<writeBufMinShift || cap(b) > 1<<writeBufMaxShift {
 		return
 	}
 	c := writeBufClass(cap(b))
