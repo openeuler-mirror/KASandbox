@@ -129,10 +129,7 @@ class StepRunner:
         }
         if meta:
             fields.update(meta)
-        for owner in self.owners:
-            record = self.state.product(owner)
-            record.update(fields)
-        self.state.save()
+        self._set_records(**fields)
 
         for step in steps:
             self.run_step(step, step_ids)
@@ -149,7 +146,6 @@ class StepRunner:
                 self.progress.finish(step.id, ok=True, skipped=True)
             return
         self._set_step(step.id, "running")
-        self.state.save()
         log_name = self.log_prefix + step.id
         log_path = log_dir() / f"{log_name}.log"
         try:
@@ -164,7 +160,6 @@ class StepRunner:
             )
             raise
         self._set_step(step.id, "done")
-        self.state.save()
 
 
 def run_logged_step(
