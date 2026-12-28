@@ -8,6 +8,7 @@ import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
+from ..core import http
 from ..core.errors import CliError
 from ..core.exec import run
 from ..core.inventory import local_inventory
@@ -83,14 +84,6 @@ class SandboxSnapshot:
         return counts
 
     @property
-    def by_stack(self) -> dict[str, int]:
-        counts: dict[str, int] = {}
-        for row in self.rows:
-            key = (row.stack or self.stack or "unknown").upper()
-            counts[key] = counts.get(key, 0) + 1
-        return counts
-
-    @property
     def allocated_cpu(self) -> int:
         return sum(row.cpu for row in self.rows)
 
@@ -116,13 +109,18 @@ def _parse_row(item: dict, stack: str = "") -> SandboxRow | None:
     )
 
 
-def parse_sandboxes(payload: str, stack: str = "") -> tuple[SandboxRow, ...]:
+def parse_sandboxes(
+    payload: str | list | dict, stack: str = ""
+) -> tuple[SandboxRow, ...]:
     """Parse the ``/sandboxes`` response; tolerate wrapped payloads."""
 
-    try:
-        data = json.loads(payload) if payload.strip() else []
-    except json.JSONDecodeError as exc:
-        raise CliError(f"沙箱列表不是 JSON: {payload[:120]}") from exc
+    if isinstance(payload, str):
+        try:
+            data = json.loads(payload) if payload.strip() else []
+        except json.JSONDecodeError as exc:
+            raise CliError(f"沙箱列表不是 JSON: {payload[:120]}") from exc
+    else:
+        data = payload
     if isinstance(data, dict):
         for key in ("sandboxes", "data", "items"):
             if isinstance(data.get(key), list):
@@ -144,13 +142,12 @@ def list_sandboxes() -> tuple[SandboxRow, ...]:
         raise CliError(
             "缺少 E2B Team API Key（/root/.e2b/config.json 的 teamApiKey 或 .env 的 E2B_API_KEY）"
         )
-    result = run(
-        ["curl", "-sS", "-m", "15", "-H", f"X-API-Key: {key}", f"{base}/sandboxes"],
-        timeout=20,
+    data = http.get_json(
+        f"{base}/sandboxes",
+        headers={"X-API-Key": key},
+        timeout=15,
     )
-    if result.returncode != 0:
-        raise CliError(f"获取沙箱列表失败: {(result.stderr or '').strip()[:160]}")
-    return parse_sandboxes(result.stdout or "", "e2b")
+    return parse_sandboxes(data, "e2b")
 
 
 def _cube_base() -> str:
@@ -158,15 +155,11 @@ def _cube_base() -> str:
 
 
 def cube_template_names() -> dict[str, str]:
-    """Map ``templateID`` to a readable name; return an empty map on failure."""
+    """Map ``templateID`` to a readable name; HTTP failures raise CliError."""
 
-    result = run(["curl", "-sS", "-m", "10", f"{_cube_base()}/templates"], timeout=15)
-    if result.returncode != 0:
-        return {}
-    try:
-        data = json.loads(result.stdout or "[]")
-    except json.JSONDecodeError:
-        return {}
+    data = http.get_json(f"{_cube_base()}/templates", timeout=10)
+    if not isinstance(data, (list, dict)):
+        raise CliError("Cube 模板列表响应格式异常")
     if isinstance(data, dict):
         data = data.get("templates") or data.get("data") or []
     names: dict[str, str] = {}
@@ -184,10 +177,8 @@ def cube_template_names() -> dict[str, str]:
 def list_cube_sandboxes() -> tuple[SandboxRow, ...]:
     """Return Cube sandboxes; its ``GET /sandboxes`` needs no token."""
 
-    result = run(["curl", "-sS", "-m", "10", f"{_cube_base()}/sandboxes"], timeout=15)
-    if result.returncode != 0:
-        raise CliError(f"获取 Cube 沙箱列表失败: {(result.stderr or '').strip()[:160]}")
-    rows = parse_sandboxes(result.stdout or "", "cube")
+    data = http.get_json(f"{_cube_base()}/sandboxes", timeout=10)
+    rows = parse_sandboxes(data, "cube")
     if any(not row.alias for row in rows):
         names = cube_template_names()
         rows = tuple(
@@ -203,7 +194,11 @@ def list_agentenv_sandboxes() -> tuple[SandboxRow, ...]:
     """Return AgentENV sandboxes from ``aenv list --output json``."""
 
     try:
-        result = run(["aenv", "list", "--output", "json"], timeout=60)
+        result = run(
+            ["aenv", "list", "--output", "json"],
+            timeout=60,
+            merge_stderr=False,
+        )
     except OSError as exc:
         raise CliError(f"aenv 不可用: {exc}") from exc
     if result.returncode != 0:
@@ -214,7 +209,6 @@ def list_agentenv_sandboxes() -> tuple[SandboxRow, ...]:
 
 #: Previous samples for rate calculations without blocking.
 _cpu_sample: tuple[float, int, int] | None = None
-_disk_sample: tuple[float, int, int] | None = None
 _inventory_sample: tuple[float, dict] | None = None
 _INVENTORY_TTL = 10.0
 
@@ -243,54 +237,6 @@ def _cpu_percent() -> float:
     if total_delta <= 0:
         return 0.0
     return round(max(0.0, min(100.0, 100 * (1 - idle_delta / total_delta))), 1)
-
-
-def _read_disk_sectors() -> tuple[int, int]:
-    stats = Path("/proc/diskstats")
-    try:
-        whole = {entry.name for entry in Path("/sys/block").iterdir()}
-    except OSError:
-        whole = set()
-
-    read = write = 0
-    try:
-        lines = stats.read_text(encoding="utf-8").splitlines()
-    except OSError:
-        return 0, 0
-    for line in lines:
-        fields = line.split()
-        if len(fields) < 10:
-            continue
-        name = fields[2]
-        if whole and name not in whole:
-            continue
-        if name.startswith(("loop", "ram", "zram")):
-            continue
-        try:
-            read += int(fields[5])   # sectors read
-            write += int(fields[9])  # sectors written
-        except ValueError:
-            continue
-    return read, write
-
-
-def _disk_io() -> tuple[float, float]:
-    """Read/write throughput (MB/s) from the delta since the previous call."""
-
-    global _disk_sample
-    read_sectors, write_sectors = _read_disk_sectors()
-    now = time.monotonic()
-    prev, _disk_sample = _disk_sample, (now, read_sectors, write_sectors)
-    if prev is None:
-        return (0.0, 0.0)
-    elapsed = now - prev[0]
-    if elapsed <= 0:
-        return (0.0, 0.0)
-    scale = 512 / elapsed / 1_000_000
-    return (
-        max(0.0, (read_sectors - prev[1]) * scale),
-        max(0.0, (write_sectors - prev[2]) * scale),
-    )
 
 
 def _inventory(ttl: float = _INVENTORY_TTL) -> dict:
@@ -339,7 +285,7 @@ def node_load() -> LoadInfo:
         cores = int(inventory.get("cpu") or 0)
     except ValueError:
         cores = 0
-    # Do not sample disk throughput per frame; _disk_io takes ~0.2s and is unused by the UI.
+    # Disk throughput is intentionally not sampled per frame (not shown by the UI).
     return LoadInfo(
         load1=load1,
         load5=load5,

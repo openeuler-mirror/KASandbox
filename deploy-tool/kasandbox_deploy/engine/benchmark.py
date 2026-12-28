@@ -9,9 +9,11 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 
-from ..core.errors import CliError
-from ..core.exec import run
+from ..core import http
+from ..core.errors import CliError, CommandTimeout
+from ..core.exec import run, run_json
 from ..core.paths import CUBE_API_PORT, E2B_API_PORT, E2B_TEMPLATE_STORAGE
+from ..translations import tr
 from .sandbox_monitor import node_load
 from .template_e2b import team_api_key
 
@@ -65,9 +67,6 @@ def _sdk_kill(sandbox_id: str) -> bool:
     except Exception:  # noqa: BLE001 - fall back to HTTP
         return False
 
-STACK_LABELS = {"cube": "CUBE", "e2b": "E2B", "agentenv": "AGENTENV", "all": "ALL"}
-
-
 @dataclass
 class BenchItem:
     index: int
@@ -117,15 +116,6 @@ class BenchSnapshot:
 
         return self.creating + self.starting
 
-    @property
-    def by_stack(self) -> dict[str, int]:
-        counts: dict[str, int] = {}
-        for row in getattr(self, "rows", ()) or ():
-            key = (row.stack or self.stack or "unknown").upper()
-            counts[key] = counts.get(key, 0) + 1
-        return counts
-
-
 def _base(stack: str) -> str:
     return (
         f"http://127.0.0.1:{CUBE_API_PORT}"
@@ -134,13 +124,18 @@ def _base(stack: str) -> str:
     )
 
 
-def _headers(stack: str) -> list[str]:
+def _headers(stack: str) -> dict[str, str]:
     if stack == "e2b":
         key = team_api_key()
         if not key:
-            raise CliError("Missing E2B Team API key; cannot create sandboxes")
-        return ["-H", f"X-API-Key: {key}", "-H", "Content-Type: application/json"]
-    return ["-H", "Content-Type: application/json"]
+            raise CliError(
+                tr(
+                    "缺少 E2B Team API Key；无法访问沙箱 API",
+                    "Missing E2B Team API key; cannot call the sandbox API",
+                )
+            )
+        return {"X-API-Key": key}
+    return {}
 
 
 def cube_container_ids() -> list[str]:
@@ -158,47 +153,34 @@ def cube_container_ids() -> list[str]:
 
 
 def live_sandbox_ids_by_backend() -> dict[str, list[str]]:
-    """Return live sandbox IDs grouped by backend."""
+    """Return live sandbox IDs grouped by backend.
 
-    result: dict[str, list[str]] = {}
-    for name in ("e2b", "cube", "agentenv"):
-        try:
-            result[name] = live_sandbox_ids(name)
-        except CliError:
-            result[name] = []
-    return result
+    Query failures propagate instead of looking like an empty backend.
+    """
+
+    return {name: live_sandbox_ids(name) for name in ("e2b", "cube", "agentenv")}
 
 
 def live_sandbox_ids(stack: str) -> list[str]:
-    """Return live sandbox IDs; ``all`` merges backends and ignores failures."""
+    """Return live sandbox IDs; ``all`` merges every backend.
+
+    HTTP errors, invalid JSON and transport failures raise CliError so callers
+    cannot mistake an auth/500 failure for an empty sandbox list.
+    """
 
     if stack == "all":
         ids: list[str] = []
         for name in ("e2b", "cube", "agentenv"):
-            try:
-                ids.extend(live_sandbox_ids(name))
-            except CliError:
-                continue
+            ids.extend(live_sandbox_ids(name))
         return ids
     if stack == "agentenv":
-        try:
-            from .sandbox_monitor import list_agentenv_sandboxes
+        from .sandbox_monitor import list_agentenv_sandboxes
 
-            return [row.sandbox_id for row in list_agentenv_sandboxes()]
-        except CliError:
-            return []
+        return [row.sandbox_id for row in list_agentenv_sandboxes()]
 
-    path = f"{_base(stack)}/sandboxes"
-    args = ["curl", "-sS", "-m", "15"]
-    if stack == "e2b":
-        args += ["-H", f"X-API-Key: {team_api_key()}"]
-    result = run(args + [path], timeout=20)
-    if result.returncode != 0:
-        return []
-    try:
-        data = json.loads(result.stdout or "[]")
-    except json.JSONDecodeError:
-        return []
+    data = http.get_json(
+        f"{_base(stack)}/sandboxes", headers=_headers(stack), timeout=15
+    )
     if isinstance(data, dict):
         data = data.get("sandboxes") or data.get("data") or []
     ids: list[str] = []
@@ -221,34 +203,47 @@ def backend_sandbox_ids(stack: str) -> list[str]:
     return ids
 
 
-def existing_sandbox_ids(stack: str) -> list[str]:
-    """Return the API list plus Cube containers, for cleanup."""
+def _delete_sandbox(stack: str, sandbox_id: str) -> bool:
+    """Delete one sandbox; only HTTP 2xx and 404 count as removed."""
 
-    ids = set(live_sandbox_ids(stack))
-    if stack in ("cube", "all"):
-        ids.update(cube_container_ids())
-    return sorted(ids)
+    if stack == "agentenv":
+        return run(["aenv", "delete", sandbox_id], timeout=40).returncode == 0
+    if stack == "e2b" and _sdk_kill(sandbox_id):
+        return True
+    status, _body = http.request(
+        "DELETE",
+        f"{_base(stack)}/sandboxes/{sandbox_id}",
+        headers=_headers(stack),
+        timeout=20,
+    )
+    return 200 <= status < 300 or status == 404
 
 
 def destroy_sandboxes(stack: str, ids: list[str]) -> int:
-    """Delete sandboxes one by one and return the success count."""
+    """Delete sandboxes one by one and return the success count.
 
-    args = ["curl", "-sS", "-m", "20", "-X", "DELETE"]
-    if stack == "e2b":
-        args += ["-H", f"X-API-Key: {team_api_key()}"]
+    A timeout/failure on one sandbox must not abort the rest of the cleanup.
+    """
+
     removed = 0
     for sandbox_id in ids:
-        result = run(args + [f"{_base(stack)}/sandboxes/{sandbox_id}"], timeout=25)
-        if result.returncode == 0:
+        try:
+            ok = _delete_sandbox(stack, sandbox_id)
+        except (CliError, OSError):
+            ok = False
+        if ok:
             removed += 1
     return removed
 
 
-def _template_items(payload: str) -> list[dict]:
-    try:
-        data = json.loads(payload or "[]")
-    except json.JSONDecodeError as exc:
-        raise CliError("Template response is not valid JSON") from exc
+def _template_items(payload) -> list[dict]:
+    if isinstance(payload, (list, dict)):
+        data = payload
+    else:
+        try:
+            data = json.loads(payload or "[]")
+        except json.JSONDecodeError as exc:
+            raise CliError("Template response is not valid JSON") from exc
     if isinstance(data, dict):
         data = data.get("templates") or data.get("data") or []
     return [item for item in data if isinstance(item, dict)] if isinstance(data, list) else []
@@ -282,15 +277,24 @@ def _aenv_sandbox_id(text: str) -> str:
 
 
 def _pick_agentenv_template() -> str:
-    result = run(["aenv", "template", "list", "--output", "json"], timeout=60)
-    if result.returncode != 0:
-        raise CliError("aenv template list failed; verify that the AgentENV service is running")
     try:
-        data = json.loads(result.stdout or "[]")
-    except json.JSONDecodeError as exc:
-        raise CliError("AgentENV template list is not valid JSON") from exc
-    items = data if isinstance(data, list) else (
-        data.get("templates") or data.get("items") or []
+        data = run_json(
+            ["aenv", "template", "list", "--output", "json"],
+            timeout=60,
+            check=True,
+        )
+    except OSError as exc:
+        raise CliError(f"aenv 不可用: {exc}") from exc
+    except CliError as exc:
+        raise CliError(
+            f"aenv template list failed; verify that the AgentENV service is running: {exc}"
+        ) from exc
+    items = (
+        data
+        if isinstance(data, list)
+        else (data.get("templates") or data.get("items") or [])
+        if isinstance(data, dict)
+        else []
     )
     for item in items if isinstance(items, list) else []:
         if not isinstance(item, dict):
@@ -312,11 +316,11 @@ def pick_template(stack: str) -> str:
 
     if stack == "agentenv":
         return _pick_agentenv_template()
-    result = run(
-        ["curl", "-sS", "-m", "15", *_headers(stack), f"{_base(stack)}/templates"], timeout=20
+    data = http.get_json(
+        f"{_base(stack)}/templates",
+        headers=_headers(stack),
+        timeout=15,
     )
-    if result.returncode != 0:
-        raise CliError(f"Failed to fetch {stack} templates: {(result.stderr or '').strip()[:120]}")
 
     def fresh_key(item: dict) -> str:
         return str(
@@ -326,7 +330,7 @@ def pick_template(stack: str) -> str:
             or ""
         )
 
-    items = sorted(_template_items(result.stdout or ""), key=fresh_key, reverse=True)
+    items = sorted(_template_items(data), key=fresh_key, reverse=True)
     ready = [
         item
         for item in items
@@ -402,10 +406,15 @@ class BenchmarkRun:
         self._batch_finished: float | None = None
 
     # Events
-    def _log(self, text: str) -> None:
+    def log(self, text: str) -> None:
+        """Append one event line to the bounded event log."""
+
         with self._lock:
             self.events.append(f"{time.strftime('%H:%M:%S')}  {text}")
             self.events = self.events[-40:]
+
+    #: Compatibility alias for callers of the previous private method.
+    _log = log
 
     # Creation
     def start(self) -> None:
@@ -450,15 +459,32 @@ class BenchmarkRun:
         """Send one create request and return the sandbox ID."""
 
         if self.stack == "agentenv":
-            result = run(
-                [
-                    "aenv", "start", self.template_id, "-d",
-                    "--timeout", str(SANDBOX_TIMEOUT),
-                ],
-                timeout=120,
-            )
+            try:
+                result = run(
+                    [
+                        "aenv", "start", self.template_id, "-d",
+                        "--timeout", str(SANDBOX_TIMEOUT),
+                    ],
+                    timeout=120,
+                    merge_stderr=False,
+                )
+            except CommandTimeout as exc:
+                # A timed-out detached start may already have created a
+                # sandbox; remove it when its ID made it into partial output.
+                partial = _aenv_sandbox_id(str(exc.output or ""))
+                if partial:
+                    try:
+                        run(["aenv", "delete", partial], timeout=40, check=False)
+                    except (CliError, OSError):
+                        pass
+                raise
             sandbox_id = _aenv_sandbox_id(result.stdout or "")
             if result.returncode != 0 or not sandbox_id:
+                if sandbox_id:
+                    try:
+                        run(["aenv", "delete", sandbox_id], timeout=40, check=False)
+                    except (CliError, OSError):
+                        pass
                 detail = ((result.stdout or "") + (result.stderr or "")).strip()
                 raise CliError(detail[-120:] or "aenv start failed")
             return sandbox_id
@@ -477,19 +503,18 @@ class BenchmarkRun:
                 with _SDK_LOCK:
                     _SDK_SANDBOXES[sandbox_id] = sandbox
                 return sandbox_id
-        result = run(
-            [
-                "curl", "-sS", "-m", "60", "-X", "POST", *_headers(self.stack),
-                "-d", json.dumps(
-                    {"templateID": self.template_id, "timeout": SANDBOX_TIMEOUT}
-                ),
-                f"{_base(self.stack)}/sandboxes",
-            ],
-            timeout=70,
+        payload = http.request_json(
+            "POST",
+            f"{_base(self.stack)}/sandboxes",
+            headers=_headers(self.stack),
+            json_body={"templateID": self.template_id, "timeout": SANDBOX_TIMEOUT},
+            timeout=60,
+            expected=(200, 201, 202),
         )
-        payload = json.loads(result.stdout or "{}")
+        if not isinstance(payload, dict):
+            raise CliError("Create response is not a JSON object")
         sandbox_id = str(payload.get("sandboxID") or payload.get("sandboxId") or "")
-        if result.returncode != 0 or not sandbox_id:
+        if not sandbox_id:
             raise CliError(str(payload.get("message") or "Create failed"))
         return sandbox_id
 
@@ -528,6 +553,12 @@ class BenchmarkRun:
 
     # State
     def _live_ids(self) -> set[str]:
+        if self.stack == "all":
+            return {
+                sandbox_id
+                for ids in live_sandbox_ids_by_backend().values()
+                for sandbox_id in ids
+            }
         return set(live_sandbox_ids(self.stack))
 
     def refresh(self, *, resample_load: bool = True, load=None) -> BenchSnapshot:
@@ -538,7 +569,27 @@ class BenchmarkRun:
         elif self._load is None:
             # First refresh: reuse the caller's sample to avoid another 0.4s wait.
             self._load = load if load is not None else node_load()
-        live = self._live_ids()
+        try:
+            if self.stack == "all":
+                by_backend = live_sandbox_ids_by_backend()
+                live = {
+                    sandbox_id
+                    for ids in by_backend.values()
+                    for sandbox_id in ids
+                }
+            else:
+                ids = live_sandbox_ids(self.stack)
+                live = set(ids)
+                by_backend = {self.stack: sorted(live)}
+        except CliError as exc:
+            # Keep the previous items untouched: pruning based on an empty
+            # result caused by a failed query would hide live sandboxes.
+            message = tr(
+                f"刷新失败，保留当前状态: {exc}",
+                f"Refresh failed; keeping the current state: {exc}",
+            )
+            self._log(message)
+            return self.snapshot(message=message)
         now = time.monotonic()
         with self._lock:
             for item in list(self.items):
@@ -563,11 +614,6 @@ class BenchmarkRun:
             if not any(item.state == "creating" for item in self.items):
                 tracked = {item.sandbox_id for item in self.items if item.sandbox_id}
                 next_index = max((item.index for item in self.items), default=-1) + 1
-                by_backend = (
-                    live_sandbox_ids_by_backend()
-                    if self.stack == "all"
-                    else {self.stack: sorted(live)}
-                )
                 for name, ids in by_backend.items():
                     for sandbox_id in ids:
                         if sandbox_id in tracked or sandbox_id in self._vanished:
@@ -638,16 +684,6 @@ class BenchmarkRun:
     def pending(self) -> int:
         with self._lock:
             return sum(1 for item in self.items if item.state in ("creating", "starting"))
-
-    # Cleanup
-    def cleanup_orphans(self) -> str:
-        """Clean up leftover sandboxes from other sessions."""
-
-        ids = existing_sandbox_ids(self.stack)
-        if not ids:
-            return "No orphan sandboxes"
-        removed = destroy_sandboxes(self.stack, ids)
-        return f"Cleaned up {removed}/{len(ids)} orphan sandboxes"
 
     def destroy_async(self, on_progress=None, workers: int = DESTROY_WORKERS) -> bool:
         """Destroy in the background; refresh() removes squares as sandboxes disappear."""
@@ -722,17 +758,11 @@ class BenchmarkRun:
             # Report one frame immediately so the page shows "destroying" without waiting.
             if on_progress is not None:
                 on_progress(self.snapshot())
-        args = ["curl", "-sS", "-m", "20", "-X", "DELETE"]
-        if self.stack == "e2b":
-            args += ["-H", f"X-API-Key: {team_api_key()}"]
-
         def delete_one(sandbox_id: str) -> bool:
-            if self.stack == "agentenv":
-                return run(["aenv", "delete", sandbox_id], timeout=40).returncode == 0
-            if self.stack == "e2b" and _sdk_kill(sandbox_id):
-                return True
-            result = run(args + [f"{_base(self.stack)}/sandboxes/{sandbox_id}"], timeout=25)
-            return result.returncode == 0
+            try:
+                return _delete_sandbox(self.stack, sandbox_id)
+            except (CliError, OSError):
+                return False
 
         removed = 0
         with ThreadPoolExecutor(max_workers=max(1, min(workers, max(1, len(ids))))) as pool:
