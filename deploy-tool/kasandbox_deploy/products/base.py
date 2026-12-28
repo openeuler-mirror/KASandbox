@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import os
+import re
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,6 +22,7 @@ from ..core.env import (
 )
 from ..core.errors import CliError
 from ..core.exec import CommandRunner, run
+from ..core.fs import atomic_write
 from ..core.k8s import local_k8s_node
 from ..core.paths import E2B_DIR, E2B_ENV, E2B_IMAGE_ARCHIVE, backup_root, log_dir
 from ..translations import tr
@@ -117,6 +119,9 @@ class UninstallRequest:
     progress: StepProgress | None = None
     drained: bool = False
     verbose: bool = False
+    #: Harbor action selected by ``--harbor={stop,remove,keep}``.  ``None`` keeps
+    #: the legacy ``keep_harbor`` behaviour for callers built before this field.
+    harbor: str | None = None
 
 
 @runtime_checkable
@@ -244,6 +249,9 @@ def preflight_checks(
 class InstallRunBase:
     """Shared state and generic steps for product install runs."""
 
+    #: Step table for this run; subclasses set it to their product's table.
+    INSTALL_STEPS: tuple[tuple[str, str], ...] = ()
+
     def __init__(
         self,
         request: InstallRequest,
@@ -291,7 +299,14 @@ class InstallRunBase:
         return notes
 
     def backup(self) -> list[tuple[str, str]]:
-        """Back up current configuration before upgrading (backup only; nothing restores it)."""
+        """Back up current configuration before upgrading.
+
+        The backup is used both for manual rollback and by
+        :meth:`restore_backed_up_env` after a reinstall.  When this run did not
+        capture any configuration file (for example the retry of a failed
+        reinstall, where the RPMs are already gone) an earlier recorded
+        ``backup_dir`` is kept instead of being overwritten with an empty one.
+        """
         current = rpm_query("KASandbox")
         stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
         backup = backup_root() / stamp
@@ -306,6 +321,7 @@ class InstallRunBase:
         ).stdout.strip()
         (backup / "all-rpms.txt").write_text(rpm_list + "\n", encoding="utf-8")
 
+        copied: list[Path] = []
         if current != "missing":
             required_by = output(["rpm", "-q", "--whatrequires", "KASandbox"])
             (backup / "required-by.txt").write_text(required_by + "\n", encoding="utf-8")
@@ -323,17 +339,103 @@ class InstallRunBase:
                     destination = backup / "files" / source.relative_to("/")
                     destination.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(source, destination)
+                    copied.append(destination)
             for rpm_file in self.repo.glob("KASandbox-*.aarch64.rpm"):
                 if rpm_query_from_file(rpm_file) == current:
                     shutil.copy2(rpm_file, backup / rpm_file.name)
+                    copied.append(backup / rpm_file.name)
                     break
-        self.backup_dir = backup
+        previous = ""
         for product_id in self.scope:
-            self.state.product(product_id)["backup_dir"] = str(backup)
-        self.state.save()
-        return [("备份目录", str(backup)), ("备份版本", current)]
+            candidate = str(self.state.product(product_id).get("backup_dir") or "")
+            if candidate and Path(candidate).is_dir():
+                previous = candidate
+                break
+        if copied:
+            self.backup_dir = backup
+            for product_id in self.scope:
+                self.state.product(product_id)["backup_dir"] = str(backup)
+            self.state.save()
+        elif previous:
+            # Keep the backup that actually holds the configuration files.
+            self.backup_dir = Path(previous)
+        else:
+            self.backup_dir = backup
+        return [("备份目录", str(self.backup_dir)), ("备份版本", current)]
 
-# -- Generic install steps -----------------------------------------------------
+    # -- restoring configuration after reinstall ------------------------------
+
+    def _backup_file(self, path: Path) -> Path | None:
+        """Return the copy of *path* captured by :meth:`backup`, if any."""
+
+        if self.backup_dir is None:
+            return None
+        candidate = self.backup_dir / "files" / str(path).lstrip("/")
+        return candidate if candidate.is_file() else None
+
+    _ENV_KEY = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$")
+
+    @classmethod
+    def _merge_env_text(cls, current: str, backup: str) -> str:
+        """Overlay every key from *backup* onto the fresh default *.env* text."""
+
+        saved: dict[str, str] = {}
+        order: list[str] = []
+        for line in backup.splitlines():
+            match = cls._ENV_KEY.match(line)
+            if not match:
+                continue
+            key = match.group(1)
+            if key not in saved:
+                order.append(key)
+            saved[key] = line
+        if not saved:
+            return current
+        merged: list[str] = []
+        seen: set[str] = set()
+        for line in current.splitlines():
+            match = cls._ENV_KEY.match(line)
+            key = match.group(1) if match else ""
+            if key and key in saved:
+                merged.append(saved[key])
+                seen.add(key)
+            else:
+                merged.append(line)
+        for key in order:
+            if key not in seen:
+                merged.append(saved[key])
+        return "\n".join(merged) + ("\n" if merged else "")
+
+    def restore_backed_up_env(self) -> str | None:
+        """Merge user keys from the backed-up ``.env`` after a reinstall.
+
+        Returns the backup file used, or ``None`` when there was no ``.env``
+        backup (fresh install or backup did not capture it).
+        """
+
+        backup = self._backup_file(E2B_ENV)
+        if backup is None:
+            return None
+        try:
+            current = E2B_ENV.read_text(encoding="utf-8")
+        except OSError:
+            current = ""
+        merged = self._merge_env_text(current, backup.read_text(encoding="utf-8"))
+        atomic_write(E2B_ENV, merged, 0o600)
+        return str(backup)
+
+    # -- success checks shared by all product installers -----------------------
+
+    def deps_ok(self) -> bool:
+        return all(shutil.which(command) is not None for command, _ in self.SYSTEM_DEPENDENCIES)
+
+    def backup_ok(self) -> bool:
+        return self.backup_dir is not None and self.backup_dir.is_dir()
+
+    def steps(self) -> list:
+        return self.build_steps(self.INSTALL_STEPS, self.step_functions(), self.step_checks())
+
+    # -- Generic install steps -------------------------------------------------
 
     # System commands needed by deployment; websocat and the e2b SDK are client-side.
     SYSTEM_DEPENDENCIES: tuple[tuple[str, str], ...] = (

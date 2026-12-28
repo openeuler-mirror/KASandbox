@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import os
-import shutil
-import subprocess
 
 from ..core.bundle import repo_rpms
 from ..core.env import output, read_env_file, rpm_query
@@ -27,6 +25,7 @@ from .base import (
     finish_install,
     run_steps,
 )
+from .e2b_harbor import HarborDeployer
 
 # Step table for the TASK confirmation page; the display layer adds step numbers.
 # Preflight runs silently before the task starts and aborts on failure.
@@ -59,6 +58,8 @@ KASANDBOX_REMOVE_RPMS = ("KASandbox", "mooncake", "spdiag")
 
 
 class KasandboxInstallRun(InstallRunBase):
+    INSTALL_STEPS = INSTALL_STEPS
+
     def step_functions(self) -> dict:
         return {
             "deps": self.install_system_dependencies,
@@ -72,21 +73,20 @@ class KasandboxInstallRun(InstallRunBase):
             "webhook_tag": self.tag_webhook_image,
         }
 
-    def _harbor_boot(self):
+    def _harbor(self) -> HarborDeployer:
         """The Harbor installer lives in the e2b offline bundle."""
 
-        from .e2b import E2BInstallRun
-
-        e2b_bundle = self.bundle.parent / "e2b"
-        return E2BInstallRun.harbor_boot_for(self.runner, e2b_bundle)
+        return HarborDeployer(
+            self.runner, self.bundle.parent / "e2b", env_path=E2B_ENV
+        )
 
     def install_harbor(self) -> list[tuple[str, str]]:
         """Install Harbor in the KASandbox stage so E2B can reuse it."""
 
-        return self._harbor_boot().install_harbor_from_bundle()
+        return self._harbor().install_harbor_from_bundle()
 
     def start_harbor(self) -> list[tuple[str, str]]:
-        return self._harbor_boot().start_harbor()
+        return self._harbor().start_harbor()
 
     def tag_webhook_image(self) -> list[tuple[str, str]]:
         """Add the AgentENV chart's tag to the e2b-webhook image (skip dangling ``<none>`` images)."""
@@ -102,21 +102,12 @@ class KasandboxInstallRun(InstallRunBase):
                 repo_rpms(self.repo, "KASandbox")
             )
 
-        def backup_ok() -> bool:
-            return self.backup_dir is not None and self.backup_dir.is_dir()
-
         def rpms_ok() -> bool:
             return rpm_query("KASandbox") != "missing"
 
         def verify_ok() -> bool:
             binary = E2B_DIR / "bin" / "cri-multiplex"
             return binary.is_file() and os.access(binary, os.X_OK)
-
-        def deps_ok() -> bool:
-            return all(
-                shutil.which(command) is not None
-                for command, _ in self.SYSTEM_DEPENDENCIES
-            )
 
         def env_ok() -> bool:
             values = read_env_file(E2B_ENV)
@@ -125,8 +116,7 @@ class KasandboxInstallRun(InstallRunBase):
             )
 
         def harbor_ok() -> bool:
-            boot = self._harbor_boot()
-            return boot._harbor_reachable()
+            return self._harbor().reachable()
 
         def webhook_tag_ok() -> bool:
             target = webhook_image_tag(self.bundle) or WEBHOOK_IMAGE_TAG
@@ -135,9 +125,9 @@ class KasandboxInstallRun(InstallRunBase):
             return target in tags or not (tags + digests)
 
         return {
-            "deps": deps_ok,
+            "deps": self.deps_ok,
             "bundle": bundle_ok,
-            "backup": backup_ok,
+            "backup": self.backup_ok,
             "rpms": rpms_ok,
             "harbor_install": harbor_ok,
             "harbor_start": harbor_ok,
@@ -146,11 +136,14 @@ class KasandboxInstallRun(InstallRunBase):
             "webhook_tag": webhook_tag_ok,
         }
 
-    def steps(self) -> list:
-        return self.build_steps(INSTALL_STEPS, self.step_functions(), self.step_checks())
-
     def install_rpms(self) -> list[tuple[str, str]]:
-        """Install KASandbox from the offline repo; ``dnf remove`` deletes the RPM-owned ``.env``."""
+        """Install KASandbox from the offline repo; ``dnf remove`` deletes the RPM-owned ``.env``.
+
+        Before anything is removed the install transaction is replayed with
+        ``--setopt=tsflags=test`` so a missing/conflicting package aborts while
+        the old installation is still usable.  After the real install the
+        user's old ``.env`` keys are merged back from the backup.
+        """
 
         e2b_current = rpm_query("e2b-infra")
         reinstall_with_e2b = "e2b" in self.scope
@@ -169,6 +162,16 @@ class KasandboxInstallRun(InstallRunBase):
             # Remove old e2b-infra first: both RPMs own files under /opt/e2b-infra/bin.
             print(warning(f"重装前移除旧 E2B Runtime：{e2b_current}"))
             remove_packages.append("e2b-infra")
+        install_args = [
+            "install",
+            "--allowerasing",
+            "KASandbox",
+            *KASANDBOX_DEPENDENCY_RPMS,
+        ]
+        if remove_packages:
+            # Validate the install transaction before the destructive remove:
+            # if the package set cannot be installed, the node keeps its files.
+            self.dnf_local([*install_args, "--setopt=tsflags=test"])
         if remove_packages:
             self.runner.run(
                 [
@@ -181,13 +184,15 @@ class KasandboxInstallRun(InstallRunBase):
             )
 
         # One transaction for package and dependencies; --allowerasing drops conflicting old side packages.
-        self.dnf_local(
-            ["install", "--allowerasing", "KASandbox", *KASANDBOX_DEPENDENCY_RPMS]
-        )
+        self.dnf_local(install_args)
         installed = rpm_query("KASandbox")
         if installed == "missing":
             raise CliError("KASandbox RPM 安装后未找到")
-        return [("已安装", installed)]
+        notes: list[tuple[str, str]] = [("已安装", installed)]
+        restored = self.restore_backed_up_env()
+        if restored:
+            notes.append(("配置恢复", "已合并备份 .env 的用户配置"))
+        return notes
 
     def verify_install(self) -> list[tuple[str, str]]:
         """Verify KASandbox files, cri-multiplex executability and RPM integrity (ignoring .env)."""
@@ -214,7 +219,7 @@ class KasandboxInstallRun(InstallRunBase):
             result = run([str(E2B_DIR / "bin" / "cri-multiplex"), "--help"], timeout=5)
             if result.returncode != 0:
                 raise CliError(f"cri-multiplex 返回 {result.returncode}")
-        except (OSError, subprocess.TimeoutExpired) as exc:
+        except (OSError, CliError) as exc:
             raise CliError(f"cri-multiplex 无法执行: {exc}") from exc
         if (E2B_DIR / "bin" / "api").exists():
             # bin/api belongs to e2b-infra; its presence means an old leftover. Warn only.

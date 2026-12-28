@@ -12,6 +12,8 @@ from ..core.bundle_compat import DEFAULT_E2B_WEBHOOK_CHART_VERSION
 from ..core.errors import CliError
 from ..core.exec import run
 from ..core.paths import E2B_WEBHOOK_RELEASE
+from ..translations import tr
+from .e2b_credentials import E2B_SDK_CONFIG
 
 
 NAMESPACE = "e2b"
@@ -66,10 +68,35 @@ def install_e2b_webhook(chart: Path, runner, *, chart_version: str | None = None
     values_file = chart / "values.yaml"
     if not template_file.is_file() or not values_file.is_file():
         raise CliError(f"缺少 E2B Webhook 模板或已渲染的 values: {chart}，请从部署工作负载步骤继续")
+    # The Webhook release needs the same team API Key the installer synced;
+    # fail immediately instead of installing a release without credentials.
+    api_key = ""
+    if E2B_SDK_CONFIG.is_file():
+        try:
+            data = json.loads(E2B_SDK_CONFIG.read_text(encoding="utf-8") or "{}")
+        except (OSError, json.JSONDecodeError) as exc:
+            raise CliError(
+                tr(
+                    f"无法读取 E2B SDK 配置 {E2B_SDK_CONFIG}: {exc}",
+                    f"Cannot read the E2B SDK config {E2B_SDK_CONFIG}: {exc}",
+                )
+            ) from exc
+        if isinstance(data, dict):
+            api_key = str(data.get("teamApiKey") or "").strip()
+    if not api_key:
+        raise CliError(
+            tr(
+                f"E2B team API Key 为空：{E2B_SDK_CONFIG} 缺少 teamApiKey。"
+                "请先完成“同步 E2B SDK 凭据”步骤再安装 e2b-webhook",
+                f"E2B team API Key is empty: {E2B_SDK_CONFIG} has no teamApiKey. "
+                "Run the SDK credentials step before installing e2b-webhook",
+            )
+        )
     template = isolated_template(template_file.read_text(encoding="utf-8"))
     status = run(
         ["kubectl", "-n", NAMESPACE, "get", "secret", TLS_SECRET, "--ignore-not-found", "-o", "json"],
         timeout=15,
+        merge_stderr=False,
     )
     if status.returncode:
         raise CliError("无法查询独立 E2B Webhook 的 TLS Secret")
@@ -83,7 +110,10 @@ def install_e2b_webhook(chart: Path, runner, *, chart_version: str | None = None
         )
         (templates / "webhook.yaml").write_text(template, encoding="utf-8")
         if status.stdout.strip():
-            secret = json.loads(status.stdout)
+            try:
+                secret = json.loads(status.stdout)
+            except json.JSONDecodeError as exc:
+                raise CliError("无法解析独立 E2B Webhook 的 TLS Secret") from exc
             annotations = secret["metadata"].get("annotations", {})
             if (
                 annotations.get("meta.helm.sh/release-name") != E2B_WEBHOOK_RELEASE
@@ -113,16 +143,13 @@ def install_e2b_webhook(chart: Path, runner, *, chart_version: str | None = None
                 "data": {"tls.crt": cert, "tls.key": key},
             }],
         }
-        credentials = Path.home() / ".e2b" / "config.json"
-        api_key = json.loads(credentials.read_text(encoding="utf-8")).get("teamApiKey") if credentials.is_file() else None
-        if api_key:
-            secrets["items"].append({
-                "apiVersion": "v1",
-                "kind": "Secret",
-                "metadata": {"name": API_SECRET, "namespace": NAMESPACE},
-                "type": "Opaque",
-                "data": {"api-key": base64.b64encode(api_key.encode()).decode("ascii")},
-            })
+        secrets["items"].append({
+            "apiVersion": "v1",
+            "kind": "Secret",
+            "metadata": {"name": API_SECRET, "namespace": NAMESPACE},
+            "type": "Opaque",
+            "data": {"api-key": base64.b64encode(api_key.encode()).decode("ascii")},
+        })
         values = work / "installer-values.json"
         values.write_text(json.dumps({"installerWebhook": {"tlsCert": cert, "secrets": secrets["items"]}}), encoding="utf-8")
         (templates / "secrets.yaml").write_text(
