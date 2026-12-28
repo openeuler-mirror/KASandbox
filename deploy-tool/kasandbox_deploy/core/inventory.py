@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import os
-import subprocess
+import shlex
 import tempfile
 import threading
 from typing import Sequence
@@ -118,6 +118,9 @@ def kubekey_node_credentials() -> dict[str, dict[str, str]]:
 
 
 def ssh_inventory(address: str, user: str, password: str = "", packages: Sequence[str] = ()) -> dict[str, str]:
+    # ssh joins the trailing arguments into one command string for the remote
+    # shell; quote the whole script so pipes, semicolons and newlines survive.
+    remote_command = shlex.quote(inventory_script(packages))
     base = [
         "ssh",
         "-o",
@@ -127,8 +130,12 @@ def ssh_inventory(address: str, user: str, password: str = "", packages: Sequenc
         "-o",
         "NumberOfPasswordPrompts=1",
     ]
+    # The first attempt must never prompt for a password: inside the TUI that
+    # prompt is invisible and only times out.  BatchMode makes it fail fast so
+    # the explicit askpass password branch below can run.
     key_result = run(
-        [*base, f"{user}@{address}", "bash", "-lc", inventory_script(packages)], timeout=10
+        [*base, "-o", "BatchMode=yes", f"{user}@{address}", "bash", "-lc", remote_command],
+        timeout=10,
     )
     if key_result.returncode == 0:
         return parse_inventory(key_result.stdout)
@@ -155,7 +162,7 @@ def ssh_inventory(address: str, user: str, password: str = "", packages: Sequenc
                 "DISPLAY": "none",
             }
         )
-        result = subprocess.run(
+        result = run(
             [
                 *base,
                 "-o",
@@ -165,12 +172,8 @@ def ssh_inventory(address: str, user: str, password: str = "", packages: Sequenc
                 f"{user}@{address}",
                 "bash",
                 "-lc",
-                inventory_script(packages),
+                remote_command,
             ],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            stdin=subprocess.DEVNULL,
-            text=True,
             timeout=10,
             env=env,
         )

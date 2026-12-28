@@ -6,13 +6,11 @@ install steps add an alias, overridable via chart values or ``metadata/compat.js
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 from .bundle_compat import DEFAULT_WEBHOOK_IMAGE, resolve_webhook_image
-from .env import output
 from .errors import CliError
-from .exec import CommandRunner, run
+from .exec import CommandRunner, run, run_json
 
 #: Old-bundle default; newer bundles resolve from the chart or compat manifest.
 WEBHOOK_IMAGE_TAG = DEFAULT_WEBHOOK_IMAGE
@@ -50,12 +48,11 @@ def webhook_image_refs(payload: dict) -> tuple[list[str], list[str]]:
 
 
 def node_webhook_refs() -> tuple[list[str], list[str]]:
-    raw = output(["crictl", "images", "-o", "json"], timeout=30)
-    if not raw:
-        return [], []
+    # Keep stderr separate: one crictl warning must not turn the JSON payload
+    # into "no webhook image present".  A missing crictl is still non-fatal.
     try:
-        payload = json.loads(raw)
-    except json.JSONDecodeError:
+        payload = run_json(["crictl", "images", "-o", "json"], timeout=30)
+    except OSError:
         return [], []
     return webhook_image_refs(payload if isinstance(payload, dict) else {})
 

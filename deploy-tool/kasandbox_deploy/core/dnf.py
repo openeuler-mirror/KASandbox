@@ -40,7 +40,9 @@ def remove_packages(
     for args in attempts:
         try:
             runner.run(args, timeout=timeout, check=False)
-        except (CliError, OSError, TimeoutError) as exc:  # also try the next fallback on timeout
+        except (CliError, OSError) as exc:
+            # core.exec raises CommandTimeout (a CliError) on timeouts, so the
+            # next cache-only/offline fallback is still attempted.
             last_error = exc
         if all(rpm_query(name) == "missing" for name in packages):
             return

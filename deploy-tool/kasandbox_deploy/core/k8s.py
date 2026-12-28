@@ -2,29 +2,33 @@
 
 from __future__ import annotations
 
-import json
 import shutil
 import socket
 from typing import Sequence
 
 from .env import local_addresses
 from .errors import CliError
-from .exec import run
-from .exec import output
+from .exec import run_json
 from .paths import AGENTENV_WEBHOOK_NAME
 
 # False = not queried yet, None = cluster unavailable, tuple = cached snapshot.
 K8S_DATA_CACHE: tuple[list[dict[str, str]], list[dict[str, str]]] | None | bool = False
 
 
-def k8s_json(args: Sequence[str], timeout: float = 15) -> dict:
-    raw = output(["kubectl", *args, "-o", "json"], timeout=timeout)
-    if not raw:
-        return {}
+def k8s_json(args: Sequence[str], timeout: float = 15, *, check: bool = False) -> dict:
+    """Run ``kubectl ... -o json`` and return the decoded object.
+
+    stderr is kept separate so a warning line cannot corrupt the payload; an
+    unparsable payload raises :class:`CliError` (with the raw output) instead of
+    being silently treated as "not installed".  Callers that need a failed
+    status to be fatal pass ``check=True``; optional lookups keep treating an
+    empty response as ``{}``.
+    """
+
     try:
-        payload = json.loads(raw)
-    except json.JSONDecodeError:
-        return {}
+        payload = run_json(["kubectl", *args, "-o", "json"], timeout=timeout, check=check)
+    except OSError as exc:
+        raise CliError(f"无法运行 kubectl: {exc}") from exc
     return payload if isinstance(payload, dict) else {}
 
 
@@ -36,10 +40,11 @@ def foreign_e2b_webhook(name: str = "e2b-webhook") -> tuple[str, list[dict]]:
         args = ["kubectl", "get", kind, name, "--ignore-not-found", "-o", "json"]
         if kind != "mutatingwebhookconfiguration":
             args.extend(["-n", "e2b"])
-        result = run(args, timeout=15)
-        if result.returncode:
-            raise CliError(f"无法核对 {name} 的 {kind} 归属")
-        objects.append(json.loads(result.stdout) if result.stdout.strip() else {})
+        try:
+            payload = run_json(args, timeout=15, check=True)
+        except CliError as exc:
+            raise CliError(f"无法核对 {name} 的 {kind} 归属\n{exc}") from exc
+        objects.append(payload if isinstance(payload, dict) else {})
     annotations = [obj.get("metadata", {}).get("annotations", {}) for obj in objects]
     owners = [metadata.get("meta.helm.sh/release-name", "") for metadata in annotations]
     if name == AGENTENV_WEBHOOK_NAME:
@@ -72,7 +77,7 @@ def registers_e2b_admission(registration: dict) -> bool:
 
 
 def local_k8s_node() -> dict[str, str]:
-    payload = k8s_json(["get", "nodes"])
+    payload = k8s_json(["get", "nodes"], check=True)
     candidates: list[dict[str, str]] = []
     addresses = local_addresses()
     hostname = socket.gethostname()
@@ -109,13 +114,12 @@ def k8s_data() -> tuple[list[dict[str, str]], list[dict[str, str]]] | None:
     if not shutil.which("kubectl"):
         K8S_DATA_CACHE = None
         return None
-    raw = output(["kubectl", "get", "nodes", "-o", "json"], timeout=6)
-    if not raw:
+    try:
+        payload = k8s_json(["get", "nodes"], timeout=6, check=True)
+    except CliError:
         K8S_DATA_CACHE = None
         return None
-    try:
-        payload = json.loads(raw)
-    except json.JSONDecodeError:
+    if not payload:
         K8S_DATA_CACHE = None
         return None
 
@@ -148,12 +152,11 @@ def k8s_data() -> tuple[list[dict[str, str]], list[dict[str, str]]] | None:
         )
 
     pods: list[dict[str, str]] = []
-    raw_pods = output(["kubectl", "get", "pods", "-A", "-o", "json"], timeout=8)
-    if raw_pods:
-        try:
-            pod_payload = json.loads(raw_pods)
-        except json.JSONDecodeError:
-            pod_payload = {"items": []}
+    try:
+        pod_payload = k8s_json(["get", "pods", "-A"], timeout=8)
+    except CliError:
+        pod_payload = {"items": []}
+    if pod_payload:
         for item in pod_payload.get("items", []):
             metadata = item.get("metadata", {})
             spec = item.get("spec", {})

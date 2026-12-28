@@ -6,12 +6,12 @@ import datetime as dt
 import os
 import re
 import socket
-import subprocess
 import time
 from pathlib import Path
 
 from .errors import CliError
 from .exec import output, run
+from .fs import atomic_write
 from .paths import CUBE_REDIS_PORT, E2B_REDIS_PORT
 
 
@@ -99,8 +99,14 @@ def local_addresses() -> set[str]:
     except OSError:
         text = ""
     if text:
-        for match in re.finditer(r"\|--\s+([0-9]{1,3}(?:\.[0-9]{1,3}){3})", text):
-            addresses.add(match.group(1))
+        # fib_trie lists every route leaf, including remote /32 routes routed via
+        # another host.  Only entries whose following line says ``/32 host LOCAL``
+        # are addresses assigned to this machine.
+        lines = text.splitlines()
+        for index, line in enumerate(lines[:-1]):
+            match = re.search(r"\|--\s+([0-9]{1,3}(?:\.[0-9]{1,3}){3})\s*$", line)
+            if match and "/32 host LOCAL" in lines[index + 1]:
+                addresses.add(match.group(1))
     else:
         text = output(["ip", "-o", "-4", "addr", "show"], timeout=2)
         for match in re.finditer(r"inet\s+([0-9.]+)", text):
@@ -157,15 +163,17 @@ def update_env_file(path: Path, updates: dict[str, str]) -> None:
         raise CliError(f"缺少 E2B 配置文件: {path}") from exc
     for key, value in updates.items():
         pattern = re.compile(rf"^(\s*(?:export\s+)?{re.escape(key)}\s*=).*$", re.MULTILINE)
-        replacement = rf"\g<1>{value}"
         if pattern.search(content):
-            content = pattern.sub(replacement, content)
+            # A lambda (not a replacement template) keeps backslashes in the
+            # value literal, e.g. bcrypt hashes or regular expressions.
+            content = pattern.sub(lambda match: match.group(1) + value, content)
         else:
             if content and not content.endswith("\n"):
                 content += "\n"
             content += f"export {key}={value}\n"
-    path.write_text(content, encoding="utf-8")
-    os.chmod(path, 0o600)
+    # Credentials: replace atomically and never leave a brief window readable
+    # with the default umask.
+    atomic_write(path, content, 0o600)
 
 
 
@@ -215,7 +223,7 @@ def tcp_listener_rows(port: int, host: str) -> list[str]:
 
     try:
         result = run(["ss", "-Hltnp", "sport", "=", f":{port}"], timeout=5)
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    except (OSError, CliError) as exc:
         raise CliError(f"无法检查 TCP 监听端口 {port}") from exc
     if result.returncode:
         raise CliError(f"无法检查 TCP 监听端口 {port}")
@@ -234,24 +242,6 @@ def listener_pids(row: str) -> set[str]:
     """Extract process PIDs from an ss listening row."""
 
     return set(re.findall(r",pid=(\d+),fd=", row))
-
-
-def parse_listen_ports(text: str) -> set[int]:
-    """Extract listening ports from ``ss -ltn`` output.
-
-    Socket probes alone can fail when iptables rejects loopback (e.g. Harbor's 80).
-    """
-
-    ports: set[int] = set()
-    for line in text.splitlines():
-        fields = line.split()
-        if len(fields) < 4:
-            continue
-        local = fields[3]
-        _, _, port = local.rpartition(":")
-        if port.isdigit():
-            ports.add(int(port))
-    return ports
 
 
 def port_is_listening(port: int, host: str = "127.0.0.1") -> bool:
