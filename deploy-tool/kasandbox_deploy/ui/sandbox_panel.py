@@ -6,12 +6,14 @@ import shutil
 import sys
 from datetime import datetime, timezone
 
+from ..core.errors import CliError
 from ..core.prefs import MONITOR_STACKS, monitor_stack, set_monitor_stack
 from ..engine.sandbox_monitor import SandboxSnapshot, snapshot
 from ..translations import tr
 from ..style import box, brand_header, fit, paint, section_title, visible_width
-from .loop import draw_frame, read_single_key
+from .loop import alternate_screen, draw_frame, read_single_key
 from .meters import load_meters
+from .view import page_frame
 
 REFRESH_SECONDS = 3.0
 #: Visible rows in the SANDBOXES list; it scrolls beyond that.
@@ -149,33 +151,18 @@ def _sandbox_lines(snap: SandboxSnapshot, width: int, offset: int = 0, limit: in
     return lines
 
 
-def render_lines(snap: SandboxSnapshot, width: int = 100, offset: int = 0) -> list[str]:
-    """Build the page as plain lines (no TTY needed)."""
-
-    body: list[str] = []
-    for block in (
-        box(tr("概览", "SUMMARY"), _summary_lines(snap), width),
-        box(tr("环境", "ENVIRONMENT"), _host_lines(snap), width),
-        box(tr("沙箱", "SANDBOXES"), _sandbox_lines(snap, width, offset), width),
-    ):
-        body.extend(block.splitlines())
-    return body
-
-
 def _visible_rows(rows: int) -> int:
     return min(SANDBOX_VISIBLE_ROWS, max(1, rows - 13))
 
 
 def render(snap: SandboxSnapshot, stack: str, offset: int = 0) -> None:
     """Keep the sandbox table and navigation visible on short terminals."""
+
     columns, rows = shutil.get_terminal_size((100, 32))
     width = max(12, min(110, columns - 2))
-    indent = " " * max(0, (columns - width) // 2)
     head = [
         *brand_header(width, rows),
-        section_title(
-            tr("沙箱监控", "SANDBOX MONITOR"), stack_label(stack), width
-        ),
+        section_title(tr("沙箱监控", "SANDBOX MONITOR"), stack_label(stack), width),
     ]
     limit = _visible_rows(rows)
     summaries = _summary_lines(snap)
@@ -186,16 +173,22 @@ def render(snap: SandboxSnapshot, stack: str, offset: int = 0) -> None:
         body.extend(environment)
     body.extend(table)
 
-    clock = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    hints = tr("↑↓ 滚动  Tab 切换沙箱  R 刷新  Q 返回 ", "↑↓ Scroll  Tab Switch sandbox  R Refresh  Q Back ")
-    footer = (
-        paint(f" {clock}", 244)
-        + " " * max(1, width - visible_width(clock) - visible_width(hints) - 2)
-        + paint(hints, 51, bold=True)
+    hints = (
+        tr(
+            "↑↓ 滚动  Tab 切换沙箱  R 刷新  Q 返回 ",
+            "↑↓ Scroll  Tab Switch sandbox  R Refresh  Q Back ",
+        ),
+        tr("↑↓ 滚动  Tab 沙箱  R  Q", "↑↓ Scroll  Tab Sandbox  R  Q"),
     )
-    if visible_width(footer) > width:
-        footer = tr("↑↓ 滚动  Tab 沙箱  R  Q", "↑↓ Scroll  Tab Sandbox  R  Q")
-    lines = [indent + fit(line, width) for line in head + body + [footer]]
+    lines = page_frame(
+        f"{tr('沙箱监控', 'SANDBOX MONITOR')} / {stack_label(stack)}",
+        body,
+        hints,
+        width=width,
+        columns=columns,
+        rows=rows,
+        header=head,
+    )
     # Absolute-position repaint avoids flicker on the 3s refresh.
     draw_frame(lines, rows=rows, columns=columns, tag="sandbox-monitor")
 
@@ -204,7 +197,15 @@ def run_sandbox_monitor(stack: str | None = None) -> None:
     """Refresh loop for the monitor page; returns when the operator quits."""
 
     if not sys.stdout.isatty():
-        raise RuntimeError(tr("沙箱监控需要交互式终端", "Sandbox monitor requires an interactive terminal"))
+        raise CliError(
+            tr("沙箱监控需要交互式终端", "Sandbox monitor requires an interactive terminal")
+        )
+    # Reentrant when called from interactive_loop, which already holds the session.
+    with alternate_screen():
+        _run_monitor_loop(stack)
+
+
+def _run_monitor_loop(stack: str | None = None) -> None:
     stack = (stack or monitor_stack()).lower()
     if stack not in MONITOR_STACKS:
         stack = monitor_stack()

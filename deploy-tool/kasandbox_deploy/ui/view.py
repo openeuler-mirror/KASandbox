@@ -9,16 +9,30 @@ import shutil
 import socket
 import sys
 from collections.abc import Sequence
+from dataclasses import dataclass
 
 from ..core.env import local_addresses, os_release, platform_machine
 from ..core.inventory import node_health
+from ..core.state import StateStore
 from ..products import install_product_defs, manage_product_defs
 from ..style import (
-    HOST_LOGO, KASANDBOX_COLOR, KASANDBOX_LOGO, PRODUCT_LINE, box, center, fit, kv_line,
-    package_display, paint, terminal_heading, visible_width,
+    HOST_LOGO,
+    KASANDBOX_COLOR,
+    KASANDBOX_LOGO,
+    PRODUCT_LINE,
+    box,
+    brand_header,
+    center,
+    fit,
+    kv_line,
+    package_display,
+    paint,
+    section_title,
+    terminal_heading,
+    terminal_width,
+    visible_width,
     wrap_text,
 )
-from ..core.state import StateStore
 from ..translations import current_language, tr
 from .dashboard import DashboardService
 
@@ -110,45 +124,138 @@ def _terminal_size(default: tuple[int, int] = (100, 32)) -> tuple[int, int]:
     return fallback.columns, fallback.lines
 
 
+# ----------------------------------------------------------- page frame ----
+@dataclass
+class HomeState:
+    """Transient cursor/focus state for one home-page frame."""
+
+    selected_product: int = 0
+    selected_action: int = 0
+    selected_manage: int = 0
+    selected_node: int = 0
+    focus: str = "products"
+    detail_offset: int = 0
+    clear: bool = False
+
+
+def footer_line(
+    hints: Sequence[str] | str,
+    *,
+    width: int,
+    clock: str | None = None,
+) -> str:
+    """Build the footer: clock on the left, the first hint that fits on the right."""
+
+    if isinstance(hints, str):
+        hints = (hints,)
+    clock_text = f" {clock or dt.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"
+    for hint in hints:
+        if not hint:
+            continue
+        gap = max(1, width - visible_width(clock_text) - visible_width(hint))
+        candidate = paint(clock_text, 244) + " " * gap + paint(hint, 51, bold=True)
+        if visible_width(candidate) <= width:
+            return candidate
+    # Nothing fit: truncate the preferred hint rather than dropping a long
+    # error note entirely.
+    if hints:
+        available = max(0, width - visible_width(clock_text) - 1)
+        trimmed = fit(hints[0], available).rstrip() if available else ""
+        if trimmed:
+            gap = max(1, width - visible_width(clock_text) - visible_width(trimmed))
+            return paint(clock_text, 244) + " " * gap + paint(trimmed, 51, bold=True)
+    return fit(paint(clock_text, 244), width)
+
+
+def page_frame(
+    title: str,
+    body: Sequence[str],
+    hints: Sequence[str] | str,
+    *,
+    width: int | None = None,
+    columns: int | None = None,
+    rows: int = 32,
+    header: Sequence[str] | None = None,
+    clock: str | None = None,
+) -> list[str]:
+    """Assemble one horizontal-centered page: header, body, clock/hint footer.
+
+    ``width`` is the content width used for boxes; ``columns`` is the real
+    terminal width used for centering.  ``header`` lets the home page reuse its
+    own logo block while subpages use the shared brand header.
+    """
+
+    if width is None:
+        columns = columns if columns is not None else terminal_width()
+        width = max(12, min(110, columns - 2))
+    columns = columns if columns is not None else width + 4
+    indent = " " * max(0, (columns - width) // 2)
+    if header is None:
+        header = [*brand_header(width, rows), section_title(title, "", width)]
+    lines = [*header, *body, footer_line(hints, width=width, clock=clock)]
+    return [indent + fit(line, width) for line in lines]
+
+
+@dataclass
+class _HomeData:
+    """Data fetched once per home frame, before layout."""
+
+    products: list[dict]
+    selected_index: int
+    installed: dict[str, bool]
+    nodes: list[dict]
+    pods: list[dict]
+    selected_node: int
+    inventories: dict[str, dict[str, str]]
+    node: dict[str, str]
+    inventory: dict[str, str]
+    manage_defs: list[dict]
+
+
 class HomeView:
     def __init__(self, service: DashboardService) -> None:
         self.service = service
         self.detail_scroll_limit = 0
         self._last_terminal_size: tuple[int, int] | None = None
 
-    def render(
-        self,
-        state: StateStore,
-        selected_product: int = 0,
-        selected_action: int = 0,
-        *,
-        selected_node: int = 0,
-        selected_manage: int = 0,
-        focus: str = "products",
-        action_source: str = "products",
-        refresh_tail: int | None = None,
-        in_place: bool = False,
-        detail_offset: int = 0,
-        clear: bool = False,
-    ) -> int:
-        """Repaint a frame sized to the current terminal."""
-        columns, rows = _terminal_size()
-        size = (columns, rows)
-        size_changed = self._last_terminal_size is not None and size != self._last_terminal_size
-        self._last_terminal_size = size
-        # Clear once after a resize so old-frame residue is removed.
-        clear = clear or size_changed
-        width = min(110, max(8, columns - 2))
-        interactive = sys.stdout.isatty()
-        indent = " " * max(0, (columns - width) // 2)
+    # -- data ---------------------------------------------------------------
+    def _fetch(self, home: HomeState) -> _HomeData:
+        """Collect everything the home page displays (one backend pass)."""
+
         products = install_product_defs()
-        selected_index = selected_product % len(products)
-        product = products[selected_index]
-        installed = self.service.installed(str(product["id"]))
-        # Use the full host logo when width and height allow; otherwise a compact title.
-        host_logo_fits = (
-            width >= max(map(visible_width, HOST_LOGO)) + 2 and rows >= 24
+        selected_index = home.selected_product % len(products)
+        installed = {
+            str(product["id"]): self.service.installed(str(product["id"]))
+            for product in products
+        }
+        cluster = self.service.cluster()
+        nodes, pods = cluster if cluster else ([], [])
+        selected_node = home.selected_node % len(nodes) if nodes else 0
+        inventories = self.service.probe(nodes) if nodes else {}
+        node = nodes[selected_node] if nodes else {}
+        if nodes:
+            inventory = inventories.get(
+                node["name"],
+                {key: node.get(key, "unknown") for key in ("os", "kernel", "arch")},
+            )
+        else:
+            inventory = self.service.local_node_inventory()
+        return _HomeData(
+            products=products,
+            selected_index=selected_index,
+            installed=installed,
+            nodes=nodes,
+            pods=pods,
+            selected_node=selected_node,
+            inventories=inventories,
+            node=node,
+            inventory=inventory,
+            manage_defs=manage_product_defs(),
         )
+
+    # -- layout -------------------------------------------------------------
+    def _header_lines(self, width: int, rows: int) -> list[str]:
+        host_logo_fits = width >= max(map(visible_width, HOST_LOGO)) + 2 and rows >= 24
         if host_logo_fits:
             headers = [
                 paint(center(line, width), KASANDBOX_COLOR, bold=True)
@@ -172,35 +279,48 @@ class HomeView:
                 for line in KASANDBOX_LOGO
             )
         headers.append(paint(center(PRODUCT_LINE, width), KASANDBOX_COLOR))
+        return headers
 
-        cluster = self.service.cluster()
-        nodes, pods = cluster if cluster else ([], [])
-        selected_node = selected_node % len(nodes) if nodes else 0
-        inventories = self.service.probe(nodes) if nodes else {}
-        node = nodes[selected_node] if nodes else {}
-        if nodes:
-            inventory = inventories.get(node["name"], {
-                key: node.get(key, "unknown") for key in ("os", "kernel", "arch")
-            })
-        else:
-            inventory = self.service.local_node_inventory()
+    def _layout(
+        self,
+        state: StateStore,
+        home: HomeState,
+        data: _HomeData,
+        *,
+        columns: int,
+        rows: int,
+    ) -> tuple[list[str], bool]:
+        """Turn fetched data and cursor state into finished frame lines."""
 
-        buttons_active = focus in ("products", "actions") and action_source == "products"
+        width = min(110, max(8, columns - 2))
+        interactive = sys.stdout.isatty()
+        headers = self._header_lines(width, rows)
+        products = data.products
+        product = products[data.selected_index]
+        installed = data.installed.get(str(product["id"]), False)
+
+        buttons_active = home.focus in ("products", "actions")
         primary = tr("重装", "Reinstall") if installed else tr("安装", "Install")
         actions = [
-            paint(f"[ {primary} ]", 51 if buttons_active and selected_action == 0 else 250, bold=buttons_active and selected_action == 0),
+            paint(
+                f"[ {primary} ]",
+                51 if buttons_active and home.selected_action == 0 else 250,
+                bold=buttons_active and home.selected_action == 0,
+            ),
         ]
         if installed:
-            actions.append(paint(
-                tr("[ 卸载 ]", "[ Uninstall ]"),
-                51 if buttons_active and selected_action == 1 else 250,
-                bold=buttons_active and selected_action == 1,
-            ))
+            actions.append(
+                paint(
+                    tr("[ 卸载 ]", "[ Uninstall ]"),
+                    51 if buttons_active and home.selected_action == 1 else 250,
+                    bold=buttons_active and home.selected_action == 1,
+                )
+            )
         product_lines = self._product_lines(
-            state, products, selected_index, focus, width - 4, inventory, actions=actions
+            state, home, data, width - 4, actions=actions
         )
 
-        manage_defs = manage_product_defs()
+        manage_defs = data.manage_defs
         manage_labels = {
             "templates": tr("模板 / Harbor", "Templates"),
             "monitor": tr("沙箱监控", "Sandbox Monitor"),
@@ -211,15 +331,22 @@ class HomeView:
         manage_lines = []
         if manage_defs:
             for index, label in enumerate(labels):
-                selected = focus == "manage" and index == selected_manage
+                selected = home.focus == "manage" and index == home.selected_manage
                 if selected:
                     manage_lines.append(
                         "›" + paint(f" [{index + 1}]  {label}", 231, bold=True)
                     )
                 else:
                     manage_lines.append(paint(f"  [{index + 1}]  {label}", 250))
-        cluster_lines = self._node_lines(nodes, pods, inventories, selected_node, focus, width - 4)
-        environment_lines = self._environment_lines(node, inventory, width - 4)
+        cluster_lines = self._node_lines(
+            data.nodes,
+            data.pods,
+            data.inventories,
+            data.selected_node,
+            home.focus,
+            width - 4,
+        )
+        environment_lines = self._environment_lines(data.node, data.inventory, width - 4)
 
         hints = {
             "products": (tr("↑↓ 移动  ←→ 切换按钮  Enter 选择", "↑↓ Move  ←→ Switch button  Enter Select"), tr("I 安装  U 卸载", "I Install  U Uninstall")),
@@ -228,31 +355,15 @@ class HomeView:
             "nodes": (tr("↑↓ 切换节点", "↑↓ Switch node"), ""),
             "environment": (tr("↑↓ 浏览单机信息", "↑↓ Scroll node info"), ""),
         }
-        main_hint, extra_hint = hints.get(focus, hints["products"])
+        main_hint, extra_hint = hints.get(home.focus, hints["products"])
         shortcuts = tr("Tab 切换  L 中/EN  R 刷新  Q 退出", "Tab Switch  L 中/EN  R Refresh  Q Quit")
         footer_hints = "  ".join(part for part in (main_hint, extra_hint, shortcuts) if part)
-        # Footer: clock left, hints right; fall back to shorter hints to fit the width.
-        clock = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        clock_text = f" {clock}"
         hint_candidates = (
             footer_hints,
             f"{main_hint}  {shortcuts}",
             "↑↓  Enter  Tab  L  R  Q",
             "Tab L R Q",
         )
-
-        def _footer_line(hint: str) -> str:
-            gap = max(1, width - visible_width(clock_text) - visible_width(hint))
-            return paint(clock_text, 244) + " " * gap + paint(hint, 51, bold=True)
-
-        footer = ""
-        for hint in hint_candidates:
-            candidate = _footer_line(hint)
-            if visible_width(candidate) <= width:
-                footer = candidate
-                break
-        if not footer:
-            footer = fit(paint(clock_text, 244), width)
 
         panels = {
             "nodes": ("KUBERNETES", cluster_lines),
@@ -261,25 +372,31 @@ class HomeView:
         }
         if manage_lines:
             panels["manage"] = (tr("功能", "FUNCTIONS"), manage_lines)
-        shown = {key: box(title, body, width).splitlines() for key, (title, body) in panels.items()}
+        shown = {
+            key: box(title, body, width).splitlines()
+            for key, (title, body) in panels.items()
+        }
         self.detail_scroll_limit = 0
         if interactive:
             budget = max(1, rows - len(headers) - 2)
             if sum(map(len, shown.values())) > budget:
-                active_panel = focus if focus in panels else "products"
+                active_panel = home.focus if home.focus in panels else "products"
                 title, body = panels[active_panel]
                 anchor = {
-                    "nodes": selected_node, "manage": selected_manage,
-                    "actions": selected_index,
-                    "environment": detail_offset,
-                }.get(focus, selected_product)
+                    "nodes": data.selected_node,
+                    "manage": home.selected_manage,
+                    "actions": data.selected_index,
+                    "environment": home.detail_offset,
+                }.get(home.focus, data.selected_product)
                 room = max(1, budget - 2)
                 max_start = max(0, len(body) - room)
-                if focus == "environment":
+                if home.focus == "environment":
                     self.detail_scroll_limit = max_start
                 start = min(anchor, max_start)
                 visible = body[start:start + room]
-                active_lines = box(title, visible, width).splitlines() if budget >= 3 else visible
+                active_lines = (
+                    box(title, visible, width).splitlines() if budget >= 3 else visible
+                )
                 remaining = budget - len(active_lines)
                 visible_panels = {}
                 for key, block in shown.items():
@@ -289,53 +406,89 @@ class HomeView:
                         visible_panels[key] = block
                         remaining -= len(block)
                 shown = visible_panels
-        lines = [*headers, *(line for block in shown.values() for line in block)]
+
+        body = [line for block in shown.values() for line in block]
+        lines = page_frame(
+            "",
+            body,
+            hint_candidates,
+            width=width,
+            columns=columns,
+            rows=rows,
+            header=headers,
+        )
+        if interactive and len(lines) > max(1, rows - 1):
+            # Keep the footer on the last usable row.
+            lines = [*lines[: max(0, rows - 2)], lines[-1]]
+        return lines, interactive
+
+    # -- output -------------------------------------------------------------
+    def _write(
+        self,
+        lines: list[str],
+        *,
+        rows: int,
+        interactive: bool,
+        clear: bool,
+    ) -> None:
         if interactive:
-            lines = lines[:max(0, rows - 2)]
-            lines.append(fit(footer, width))
-        frame = "\n".join(indent + fit(line, width).rstrip() for line in lines)
-        if interactive:
-            # Vertically center the page, leaving one spare row so the last line cannot scroll.
             semantic_height = len(lines)
             calculated = max(0, (rows - semantic_height) // 2)
             top_padding = min(calculated, max(0, rows - semantic_height - 1))
             # Clear each line to its end; on resize, clear the whole screen to drop reflow residue.
             prefix = "\033[2J\033[H" if clear else "\033[H"
             padding = "\033[K\n" * top_padding
-            body = "\n".join(
-                indent + fit(line, width).rstrip() + "\033[K" for line in lines
-            )
+            body = "\n".join(line.rstrip() + "\033[K" for line in lines)
             sys.stdout.write(prefix + padding + body + "\033[J")
         else:
-            print(frame)
+            print("\n".join(line.rstrip() for line in lines))
         sys.stdout.flush()
+
+    def render(self, state: StateStore, home: HomeState | None = None) -> int:
+        """Fetch, lay out, then paint one home-page frame."""
+
+        home = home or HomeState()
+        columns, rows = _terminal_size()
+        size = (columns, rows)
+        size_changed = (
+            self._last_terminal_size is not None and size != self._last_terminal_size
+        )
+        self._last_terminal_size = size
+        # Clear once after a resize so old-frame residue is removed.
+        clear = home.clear or size_changed
+        data = self._fetch(home)
+        lines, interactive = self._layout(
+            state, home, data, columns=columns, rows=rows
+        )
+        self._write(lines, rows=rows, interactive=interactive, clear=clear)
         return len(lines)
 
     def _product_lines(
         self,
-        state,
-        products,
-        selected,
-        focus,
+        state: StateStore,
+        home: HomeState,
+        data: _HomeData,
         width: int,
-        inventory: dict[str, str],
         *,
         actions: Sequence[str] = (),
     ) -> list[str]:
         rows: list[tuple[str, str, bool]] = []
-        for index, product in enumerate(products):
+        for index, product in enumerate(data.products):
             product_id = str(product["id"])
-            installed = self.service.installed(product_id)
-            active = index == selected and focus in ("products", "actions")
+            installed = data.installed.get(product_id, False)
+            active = index == data.selected_index and home.focus in ("products", "actions")
             run_status = state.run_status(product_id)
             label, color = product_install_label(installed, run_status)
             prefix = f"{'›' if active else ' '} [{index + 1}]  {product['label']}"
             package = str(product.get("package") or "")
-            raw_version = inventory.get(f"package_{package}", "unknown")
+            raw_version = data.inventory.get(f"package_{package}", "unknown")
             version = package_display(str(product["label"]), raw_version)
             # Middle column: installed shows the version; abnormal or missing installs show status.
             abnormal = run_status in (
-                "running", "rollback-required", "interrupted", "failed",
+                "running",
+                "rollback-required",
+                "interrupted",
+                "failed",
             )
             if installed and not abnormal:
                 # Installed shows the version; unprobeable version shows "Unknown version".
@@ -369,7 +522,7 @@ class HomeView:
                 option = fit(prefix[0] + paint(prefix[1:], 231, bold=True), prefix_width)
             else:
                 option = fit(paint(prefix, 250), prefix_width)
-            if index == selected and buttons:
+            if index == data.selected_index and buttons:
                 available = target - prefix_width - 2 - visible_width(buttons)
                 if available >= 1:
                     left = option + "  " + fit(middle, available) + buttons
