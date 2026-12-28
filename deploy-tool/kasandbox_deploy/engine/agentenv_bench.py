@@ -7,16 +7,16 @@ import os
 import shutil
 import threading
 import time
-import urllib.error
-import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from ..core import http
 from ..core.errors import CliError
-from ..core.exec import run
+from ..core.exec import run, run_json
 from ..core.paths import AGENTENV_HTTP_PORT
 from .benchmark import _aenv_sandbox_id
+from .bench_jobs import BenchJob, SandboxBackend
 from .latency import latency_stats
 
 #: Concurrency cap matching the reference script; higher only measures queueing.
@@ -75,7 +75,8 @@ class Sample:
     path: str
     concurrency: int
     index: int
-    create_ms: float
+    #: ``None`` for a failed create (or barrier timeout): no latency was measured.
+    create_ms: float | None
     delete_ms: float | None = None
     error: str = ""
 
@@ -138,7 +139,64 @@ def ensure_local_snapshot_backend() -> str:
     return "已禁用快照 P2P（单机无 P2P 集群）"
 
 
-class AgentEnvBenchJob:
+class _AgentEnvBackend:
+    """``SandboxBackend`` over one AgentENV transport path (http or cli)."""
+
+    def __init__(self, job: "AgentEnvBenchJob", path: str) -> None:
+        self._job = job
+        self.path = path
+
+    def create(self, template_id: str, *, timeout: int) -> str:
+        return self._job._create(self.path)
+
+    def delete(self, sandbox_id: str) -> bool:
+        try:
+            self._job._delete(self.path, sandbox_id)
+            return True
+        except (CliError, OSError, ValueError):
+            return False
+
+    def list(self) -> list[str]:
+        if self.path == "http":
+            try:
+                payload = http.get_json(
+                    f"http://127.0.0.1:{AGENTENV_HTTP_PORT}/sandboxes",
+                    headers={"X-API-Key": api_key()},
+                    timeout=REQUEST_TIMEOUT,
+                )
+            except (CliError, OSError, ValueError):
+                return []
+            if isinstance(payload, dict):
+                payload = payload.get("sandboxes") or payload.get("items") or []
+        else:
+            try:
+                payload = run_json(
+                    ["aenv", "list", "--output", "json"],
+                    timeout=CLI_TIMEOUT,
+                    check=True,
+                )
+            except (CliError, OSError, ValueError):
+                return []
+            if isinstance(payload, dict):
+                payload = payload.get("sandboxes") or payload.get("items") or []
+        ids: list[str] = []
+        for item in payload if isinstance(payload, list) else []:
+            if isinstance(item, str):
+                ids.append(item)
+            elif isinstance(item, dict):
+                sandbox_id = str(
+                    item.get("sandboxID")
+                    or item.get("sandboxId")
+                    or item.get("id")
+                    or item.get("name")
+                    or ""
+                )
+                if sandbox_id:
+                    ids.append(sandbox_id)
+        return ids
+
+
+class AgentEnvBenchJob(BenchJob):
     """Run HTTP and CLI latency tests in the background."""
 
     def __init__(
@@ -149,6 +207,7 @@ class AgentEnvBenchJob:
         rounds: int = ROUNDS,
         timeout: int = SANDBOX_TIMEOUT,
     ) -> None:
+        super().__init__(initial_phase="warmup")
         self.template_id = template_id
         concurrencies = tuple(int(item) for item in concurrencies) or DEFAULT_CONCURRENCIES
         for value in concurrencies:
@@ -173,52 +232,26 @@ class AgentEnvBenchJob:
         self.note = ensure_local_snapshot_backend()
         self.scenarios = {path: PathResult(path) for path in self.paths}
         self.samples: list[Sample] = []
-        self.phase = "warmup"  # warmup / running / done / cancelled
-        self.phase_done = 0
-        self.phase_total = 0
-        self.error = ""
-        self._abort = False
-        self._cancel = threading.Event()
-        self._lock = threading.Lock()
-        self._progress_cb = None
-
-    # Control
-    def cancel(self) -> None:
-        self._cancel.set()
-
-    @property
-    def cancelled(self) -> bool:
-        return self._cancel.is_set()
-
-    def _stop(self) -> bool:
-        return self._abort or self.cancelled
+        self.backends: dict[str, SandboxBackend] = {
+            path: _AgentEnvBackend(self, path) for path in self.paths
+        }
 
     def scenario(self, name: str) -> PathResult:
         """Return the result for a test item name."""
 
         return self.scenarios.get(name) or PathResult(name)
 
-    def _notify(self, sample: float | None = None) -> None:
-        if self._progress_cb is not None:
-            self._progress_cb(self.phase, self.phase_done, self.phase_total, sample)
-
     # Transports
     def _http(self, method: str, path: str, body: dict | None = None) -> dict:
-        data = json.dumps(body).encode("utf-8") if body is not None else None
-        request = urllib.request.Request(
+        status, raw = http.request(
+            method,
             f"http://127.0.0.1:{AGENTENV_HTTP_PORT}{path}",
-            data=data,
             headers={"X-API-Key": api_key(), "Content-Type": "application/json"},
-            method=method,
+            json_body=body,
+            timeout=REQUEST_TIMEOUT,
         )
-        try:
-            with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT) as response:
-                status = response.status
-                raw = response.read()
-        except urllib.error.HTTPError as exc:  # 4xx/5xx also count as a failed sample.
-            status, raw = exc.code, exc.read()
         if status not in (200, 201, 204):
-            raise CliError(f"{method} {path}: HTTP {status} {(raw or b'')[:120]!r}")
+            raise CliError(f"{method} {path}: HTTP {status} {(raw or '')[:120]!r}")
         if not raw:
             return {}
         try:
@@ -239,6 +272,12 @@ class AgentEnvBenchJob:
     CREATE_RETRY_SECONDS = 5.0
 
     def _create_with_retry(self, path: str) -> str:
+        """Warm-up only: retry transient snapshot errors, restarting aenv if needed.
+
+        The waits and ``systemctl restart aenv`` calls are deliberately kept
+        out of the measured phases; measured samples call ``_create`` once.
+        """
+
         last = ""
         for attempt in range(self.CREATE_ATTEMPTS):
             try:
@@ -289,7 +328,7 @@ class AgentEnvBenchJob:
     def _record(
         self,
         path: str,
-        create_ms: float,
+        create_ms: float | None,
         delete_ms: float | None,
         error: str,
         *,
@@ -300,9 +339,12 @@ class AgentEnvBenchJob:
         with self._lock:
             if not warmup:
                 result = self.scenarios[path]
-                result.create_ms.append(create_ms)
-                result.create_by_level.setdefault(concurrency, []).append(create_ms)
-                if delete_ms is not None:
+                # Failed creates have no create latency to report; a failed
+                # delete still leaves a valid create sample behind.
+                if create_ms is not None:
+                    result.create_ms.append(create_ms)
+                    result.create_by_level.setdefault(concurrency, []).append(create_ms)
+                if delete_ms is not None and not error:
                     result.delete_ms.append(delete_ms)
                     result.delete_by_level.setdefault(concurrency, []).append(delete_ms)
                 if error:
@@ -311,10 +353,10 @@ class AgentEnvBenchJob:
                     Sample(path, concurrency, index, create_ms, delete_ms, error)
                 )
                 self.phase_done += 1
-        if error and not self._abort:
-            # Stop scaling on the first failure, but keep samples already collected.
-            self._abort = True
-            self.error = error
+            if error and not self._abort:
+                # Stop scaling on the first failure, but keep samples already collected.
+                self._abort = True
+                self.error = error
         self._notify(create_ms)
 
     def _one(
@@ -331,27 +373,34 @@ class AgentEnvBenchJob:
             return None
         started = time.perf_counter()
         try:
-            sandbox_id = self._create_with_retry(path)
-        except (CliError, OSError, urllib.error.URLError, ValueError) as exc:
-            create_ms = (time.perf_counter() - started) * 1000
+            if warmup:
+                # Retries/restarts are recovery actions for the single-threaded
+                # warm-up phase only.
+                sandbox_id = self._create_with_retry(path)
+            else:
+                # A measured sample is attempted exactly once so retry sleeps
+                # and concurrent restarts cannot pollute create latency.
+                sandbox_id = self._create(path)
+        except (CliError, OSError, ValueError) as exc:
             self._record(
                 path,
-                create_ms,
+                None,
                 None,
                 f"{'warmup ' if warmup else ''}create: {exc}",
                 concurrency=concurrency,
                 index=index,
                 warmup=warmup,
             )
-            return create_ms
+            return None
         create_ms = (time.perf_counter() - started) * 1000
         started = time.perf_counter()
         error = ""
+        delete_ms: float | None = None
         try:
             self._delete(path, sandbox_id)
-        except (CliError, OSError, urllib.error.URLError, ValueError) as exc:
+            delete_ms = (time.perf_counter() - started) * 1000
+        except (CliError, OSError, ValueError) as exc:
             error = f"{'warmup ' if warmup else ''}delete: {exc}"
-        delete_ms = (time.perf_counter() - started) * 1000
         self._record(
             path,
             create_ms,
@@ -374,7 +423,7 @@ class AgentEnvBenchJob:
             except threading.BrokenBarrierError:
                 self._record(
                     path,
-                    0.0,
+                    None,
                     None,
                     "barrier timeout",
                     concurrency=concurrency,
@@ -443,9 +492,7 @@ class AgentEnvBenchJob:
             with self._lock:
                 for result in self.scenarios.values():
                     result.wall_ms = wall_ms
-            self.phase = "cancelled" if self.cancelled else "done"
-            self.phase_done = self.phase_total
-            self._notify()
+            self._finish()
         return self.scenarios
 
     # Reporting
@@ -459,7 +506,9 @@ class AgentEnvBenchJob:
                 "path": PATH_LABELS.get(sample.path, sample.path),
                 "concurrency": sample.concurrency,
                 "index": sample.index,
-                "create_ms": round(sample.create_ms, 1),
+                "create_ms": round(sample.create_ms, 1)
+                if sample.create_ms is not None
+                else None,
                 "delete_ms": round(sample.delete_ms, 1)
                 if sample.delete_ms is not None
                 else None,

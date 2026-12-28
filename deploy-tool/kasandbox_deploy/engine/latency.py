@@ -3,19 +3,18 @@
 from __future__ import annotations
 
 import importlib.util
-import json
 import os
 import re
 import threading
 import time
-import urllib.error
-import urllib.request
 from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
+from ..core import http
 from ..core.errors import CliError
 from ..core.paths import E2B_API_PORT
+from .bench_jobs import BenchJob, SandboxBackend
 from .template_e2b import team_api_key
 
 def _bench_int(name: str, default: int) -> int:
@@ -38,6 +37,8 @@ CONCURRENT_WORKERS = 100
 CONCURRENT_ROUNDS = 5
 #: Timeout for a single create/delete request (seconds).
 REQUEST_TIMEOUT = 180
+#: Upper bound on parallel sandbox deletions during cleanup.
+DELETE_WORKERS = 16
 
 
 _ISO_RE = re.compile(
@@ -73,16 +74,11 @@ def sdk_available() -> bool:
 def _template_items() -> list[dict]:
     """Return template records with cpuCount and memoryMB."""
 
-    request = urllib.request.Request(
+    payload = http.get_json(
         f"{_base_url()}/templates",
         headers={"X-API-Key": team_api_key()},
-        method="GET",
+        timeout=REQUEST_TIMEOUT,
     )
-    try:
-        with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT) as response:
-            payload = json.loads(response.read() or b"[]")
-    except (urllib.error.URLError, OSError, ValueError) as exc:
-        raise CliError(f"Cannot list E2B templates: {exc}") from exc
     items = payload if isinstance(payload, list) else (
         payload.get("templates") or payload.get("items") or []
     )
@@ -191,6 +187,8 @@ class LatencyScenario:
     destroy_ms: list[float] = field(default_factory=list)
     errors: int = 0
     wall_ms: float = 0.0
+    #: Sandbox ids whose deletion failed; kept so the caller can report/retry them.
+    failed_ids: list[str] = field(default_factory=list)
 
     def stats(self) -> dict[str, float | None]:
         return latency_stats(self.samples_ms)
@@ -202,90 +200,197 @@ class LatencyScenario:
         return latency_stats(self.destroy_ms)
 
 
-class LatencyJob:
+@dataclass(frozen=True)
+class LatencyConfig:
+    """All configuration for one latency benchmark run."""
+
+    template_id: str = ""
+    serial_rounds: int = SERIAL_ROUNDS
+    concurrent_workers: int = CONCURRENT_WORKERS
+    concurrent_rounds: int = CONCURRENT_ROUNDS
+    timeout: int = 3600
+    use_sdk: bool | None = None
+    cpu: float | None = None
+    mem: float | None = None
+    spec_note: str = ""
+
+
+class _LatencyBackend:
+    """``SandboxBackend`` adapter for the e2b SDK or the local HTTP API."""
+
+    def __init__(self, job: "LatencyJob") -> None:
+        self._job = job
+
+    def create(self, template_id: str, *, timeout: int) -> str:
+        job = self._job
+        if job.use_sdk:
+            try:
+                sandbox = job._sdk_create()
+            except CliError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - SDK exception types vary
+                raise CliError(f"Sandbox.create failed: {exc}") from exc
+            sandbox_id = str(getattr(sandbox, "sandbox_id", "") or "")
+            if not sandbox_id:
+                raise CliError("Sandbox.create returned no sandbox_id")
+            job._handles[sandbox_id] = sandbox
+            return sandbox_id
+        body = http.request_json(
+            "POST",
+            f"{_base_url()}/sandboxes",
+            headers={"X-API-Key": job._load_key(), "Content-Type": "application/json"},
+            json_body={"templateID": template_id, "timeout": timeout},
+            timeout=REQUEST_TIMEOUT,
+            expected=tuple(range(200, 300)),
+        )
+        if not isinstance(body, dict):
+            raise CliError("create returned an invalid response")
+        sandbox_id = str(body.get("sandboxID") or body.get("sandboxId") or "")
+        if not sandbox_id:
+            raise CliError(str(body.get("message") or "create returned no sandboxID"))
+        return sandbox_id
+
+    def delete(self, sandbox_id: str) -> bool:
+        job = self._job
+        sandbox = job._handles.pop(sandbox_id, None)
+        if sandbox is not None:
+            try:
+                sandbox.kill()
+                return True
+            except Exception:  # noqa: BLE001 - fall back to the HTTP API
+                pass
+        try:
+            status, _body = http.request(
+                "DELETE",
+                f"{_base_url()}/sandboxes/{sandbox_id}",
+                headers={"X-API-Key": job._load_key()},
+                timeout=REQUEST_TIMEOUT,
+            )
+            return 200 <= status < 300
+        except (CliError, OSError):
+            return False
+
+    def list(self) -> list[str]:
+        job = self._job
+        try:
+            payload = http.get_json(
+                f"{_base_url()}/sandboxes",
+                headers={"X-API-Key": job._load_key()},
+                timeout=REQUEST_TIMEOUT,
+            )
+        except (CliError, OSError, ValueError):
+            return []
+        if isinstance(payload, dict):
+            payload = payload.get("sandboxes") or payload.get("items") or []
+        ids: list[str] = []
+        for item in payload if isinstance(payload, list) else []:
+            if not isinstance(item, dict):
+                continue
+            sandbox_id = str(
+                item.get("sandboxID") or item.get("sandboxId") or item.get("id") or ""
+            )
+            if sandbox_id:
+                ids.append(sandbox_id)
+        return ids
+
+
+class LatencyJob(BenchJob):
     """Run serial and concurrent latency tests in the background."""
 
     def __init__(
         self,
-        template_id: str,
-        *,
-        serial_rounds: int = SERIAL_ROUNDS,
-        concurrent_workers: int = CONCURRENT_WORKERS,
-        concurrent_rounds: int = CONCURRENT_ROUNDS,
-        timeout: int = 3600,
-        use_sdk: bool | None = None,
-        cpu: float | None = None,
-        mem: float | None = None,
-        spec_note: str = "",
+        template_id: str | LatencyConfig = "",
+        **legacy: object,
     ) -> None:
-        self.template_id = template_id
+        if isinstance(template_id, LatencyConfig):
+            if legacy:
+                raise TypeError(
+                    "LatencyJob(config) does not accept extra keyword arguments: "
+                    + ", ".join(sorted(legacy))
+                )
+            config = template_id
+        else:
+            try:
+                config = LatencyConfig(template_id=str(template_id), **legacy)  # type: ignore[arg-type]
+            except TypeError as exc:
+                raise TypeError(f"LatencyJob: {exc}") from exc
+        super().__init__(initial_phase="serial")
+        self.config = config
+        self.template_id = config.template_id
         #: Use the SDK when available; otherwise fall back to HTTP.
-        self.use_sdk = sdk_available() if use_sdk is None else bool(use_sdk) and sdk_available()
-        self.cpu = cpu
-        self.mem = mem
-        self.spec_note = spec_note
+        self.use_sdk = (
+            sdk_available()
+            if config.use_sdk is None
+            else bool(config.use_sdk) and sdk_available()
+        )
+        self.cpu = config.cpu
+        self.mem = config.mem
+        self.spec_note = config.spec_note
         self._handles: dict[str, object] = {}
         #: Request send time per sample, used to read back startedAt.
         self._request_walls: dict[str, float] = {}
         self._sdk_ready = False
-        self.serial_rounds = max(1, serial_rounds)
-        self.concurrent_workers = max(1, concurrent_workers)
-        self.concurrent_rounds = max(1, concurrent_rounds)
-        self.timeout = timeout
+        self._api_key: str | None = None
+        #: First sample exception; promoted to ``self.error`` only when every sample failed.
+        self._first_error = ""
+        self.serial_rounds = max(1, config.serial_rounds)
+        self.concurrent_workers = max(1, config.concurrent_workers)
+        self.concurrent_rounds = max(1, config.concurrent_rounds)
+        self.timeout = config.timeout
         self.serial = LatencyScenario("SERIAL")
         self.concurrent = LatencyScenario("CONCURRENT")
-        self.phase = "serial"          # serial / concurrent / destroy / done / cancelled
-        self.phase_done = 0
         self.phase_total = self.serial_rounds
-        self.error = ""
-        self._cancel = threading.Event()
-        self._lock = threading.Lock()
+        #: Sandbox ids whose deletion failed during this run.
+        self.failed_delete_ids: list[str] = []
+        self.backend: SandboxBackend = _LatencyBackend(self)
+
+    # Preparation
+    def _load_key(self) -> str:
+        """Read the team API key once (before any sample is timed)."""
+
+        if self._api_key is None:
+            self._api_key = team_api_key()
+        return self._api_key
+
+    def _load_sdk(self) -> None:
+        """Import the optional e2b SDK and seed its environment before timing."""
+
+        key = self._load_key()
+        if self._sdk_ready:
+            return
+        os.environ.setdefault("E2B_API_URL", _base_url())
+        os.environ.setdefault("E2B_HTTP_SSL", "false")
+        os.environ.setdefault("E2B_DOMAIN", "e2b.app")
+        os.environ.setdefault("E2B_API_KEY", key)
+        try:
+            from e2b import Sandbox  # noqa: PLC0415 - optional dependency
+        except Exception as exc:  # noqa: BLE001 - import errors vary by install
+            raise CliError(f"无法导入 e2b SDK: {exc}") from exc
+        self._Sandbox = Sandbox
+        self._sdk_ready = True
+
+    def _prepare(self) -> None:
+        """Finish slow one-time work (key read, SDK import) outside the measure window."""
+
+        self._load_key()
+        if self.use_sdk:
+            self._load_sdk()
 
     # SDK
     def _sdk_create(self) -> object:
         """Create a sandbox with the e2b SDK."""
 
-        os.environ.setdefault("E2B_API_URL", _base_url())
-        os.environ.setdefault("E2B_HTTP_SSL", "false")
-        os.environ.setdefault("E2B_DOMAIN", "e2b.app")
-        os.environ.setdefault("E2B_API_KEY", team_api_key())
-        if not self._sdk_ready:
-            from e2b import Sandbox  # noqa: PLC0415 - optional dependency
-
-            self._Sandbox = Sandbox
-            self._sdk_ready = True
+        self._load_sdk()
         return self._Sandbox.create(self.template_id, timeout=self.timeout)
 
     # HTTP
     def _create_once(self) -> tuple[float, float | None, str]:
         """Create one sandbox; return (client ms, server ms, sandbox_id)."""
 
-        payload = json.dumps({"templateID": self.template_id, "timeout": self.timeout})
-        request = urllib.request.Request(
-            f"{_base_url()}/sandboxes",
-            data=payload.encode("utf-8"),
-            headers={"X-API-Key": team_api_key(), "Content-Type": "application/json"},
-            method="POST",
-        )
         request_wall = time.time()
         started = time.perf_counter()
-        if self.use_sdk:
-            try:
-                sandbox = self._sdk_create()
-            except Exception as exc:  # noqa: BLE001 - SDK exception types vary
-                raise CliError(f"Sandbox.create failed: {exc}") from exc
-            elapsed_ms = (time.perf_counter() - started) * 1000
-            sandbox_id = str(getattr(sandbox, "sandbox_id", "") or "")
-            if not sandbox_id:
-                raise CliError("Sandbox.create returned no sandbox_id")
-            self._handles[sandbox_id] = sandbox
-        else:
-            with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT) as response:
-                body = json.loads(response.read() or b"{}")
-            elapsed_ms = (time.perf_counter() - started) * 1000
-            sandbox_id = str(body.get("sandboxID") or body.get("sandboxId") or "")
-            if not sandbox_id:
-                raise CliError(str(body.get("message") or "create returned no sandboxID"))
+        sandbox_id = self.backend.create(self.template_id, timeout=self.timeout)
+        elapsed_ms = (time.perf_counter() - started) * 1000
         # Read back server timing after the batch to avoid an extra GET per creation.
         self._request_walls[sandbox_id] = request_wall
         return elapsed_ms, None, sandbox_id
@@ -305,15 +410,15 @@ class LatencyJob:
     def _server_ms(self, sandbox_id: str, request_wall: float) -> float | None:
         """Return server-side latency in ms from the sandbox's ``startedAt``."""
 
-        request = urllib.request.Request(
-            f"{_base_url()}/sandboxes/{sandbox_id}",
-            headers={"X-API-Key": team_api_key()},
-            method="GET",
-        )
         try:
-            with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT) as response:
-                detail = json.loads(response.read() or b"{}")
-        except (urllib.error.URLError, OSError, ValueError):
+            detail = http.get_json(
+                f"{_base_url()}/sandboxes/{sandbox_id}",
+                headers={"X-API-Key": self._load_key()},
+                timeout=REQUEST_TIMEOUT,
+            )
+        except (CliError, OSError, ValueError):
+            return None
+        if not isinstance(detail, dict):
             return None
         started_at = _parse_epoch(str(detail.get("startedAt") or ""))
         if started_at is None:
@@ -322,62 +427,73 @@ class LatencyJob:
         return server_ms if server_ms >= 0 else None
 
     def _destroy(self, ids: list[str], scenario: LatencyScenario) -> None:
-        """Destroy the batch together and record each deletion time."""
+        """Destroy a batch with bounded concurrency; record timings and failed ids.
+
+        Runs in the ``finally`` block of every creation phase so a crash or a
+        cancellation cannot leave the sandboxes behind for a full hour.
+        """
 
         if not ids:
             return
-        for sandbox_id in ids:
+
+        def delete_one(sandbox_id: str) -> tuple[str, bool]:
             started = time.perf_counter()
-            if self._kill_one(sandbox_id):
+            try:
+                ok = bool(self._kill_one(sandbox_id))
+            except Exception:  # noqa: BLE001 - one failed delete must not stop the batch
+                ok = False
+            if ok:
+                elapsed = (time.perf_counter() - started) * 1000
                 with self._lock:
-                    scenario.destroy_ms.append((time.perf_counter() - started) * 1000)
+                    scenario.destroy_ms.append(elapsed)
+            return sandbox_id, ok
+
+        with ThreadPoolExecutor(max_workers=min(DELETE_WORKERS, len(ids))) as pool:
+            outcomes = list(pool.map(delete_one, ids))
+        failed = [sandbox_id for sandbox_id, ok in outcomes if not ok]
+        if failed:
+            self._remember_failed(scenario, failed)
+
+    def _remember_failed(
+        self, scenario: LatencyScenario | None, ids: list[str]
+    ) -> None:
+        """Keep ids whose deletion failed so they can be reported and retried."""
+
+        if not ids:
+            return
+        with self._lock:
+            for sandbox_id in ids:
+                if sandbox_id not in self.failed_delete_ids:
+                    self.failed_delete_ids.append(sandbox_id)
+                if scenario is not None and sandbox_id not in scenario.failed_ids:
+                    scenario.failed_ids.append(sandbox_id)
+
+    def _note_error(self, error: BaseException | str) -> None:
+        """Remember the first sample failure (thread-safe); promoted when all fail."""
+
+        message = str(error) or type(error).__name__
+        with self._lock:
+            if not self._first_error:
+                self._first_error = message
 
     def _kill_one(self, sandbox_id: str) -> bool:
-        sandbox = self._handles.pop(sandbox_id, None)
-        if sandbox is not None:
-            try:
-                sandbox.kill()
-                return True
-            except Exception:  # noqa: BLE001 - do not abort the batch
-                pass
-        request = urllib.request.Request(
-            f"{_base_url()}/sandboxes/{sandbox_id}",
-            headers={"X-API-Key": team_api_key()},
-            method="DELETE",
-        )
-        try:
-            urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT).read()
-            return True
-        except (urllib.error.URLError, OSError):
-            return False
+        return bool(self.backend.delete(sandbox_id))
 
-    def _delete_ids(self, ids: list[str]) -> None:
-        """Delete sandboxes directly without timing."""
+    def _delete_ids(self, ids: list[str]) -> list[str]:
+        """Best-effort concurrent delete without timing; return ids still alive."""
 
         if not ids:
-            return
+            return []
 
-        def delete_one(sandbox_id: str) -> None:
-            request = urllib.request.Request(
-                f"{_base_url()}/sandboxes/{sandbox_id}",
-                headers={"X-API-Key": team_api_key()},
-                method="DELETE",
-            )
+        def delete_one(sandbox_id: str) -> tuple[str, bool]:
             try:
-                urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT).read()
-            except (urllib.error.URLError, OSError):
-                pass
+                return sandbox_id, bool(self._kill_one(sandbox_id))
+            except Exception:  # noqa: BLE001 - cleanup must not abort the batch
+                return sandbox_id, False
 
-        with ThreadPoolExecutor(max_workers=min(16, len(ids))) as pool:
-            list(pool.map(delete_one, ids))
-
-    # Control
-    def cancel(self) -> None:
-        self._cancel.set()
-
-    @property
-    def cancelled(self) -> bool:
-        return self._cancel.is_set()
+        with ThreadPoolExecutor(max_workers=min(DELETE_WORKERS, len(ids))) as pool:
+            outcomes = list(pool.map(delete_one, ids))
+        return [sandbox_id for sandbox_id, ok in outcomes if not ok]
 
     def scenario(self, name: str) -> LatencyScenario:
         """Return the scenario for a test item name."""
@@ -387,41 +503,40 @@ class LatencyJob:
             "concurrent": self.concurrent,
         }.get(name, LatencyScenario(name))
 
-
-    def _progress(self, on_progress, sample: float | None = None) -> None:
-        if on_progress is not None:
-            on_progress(self.phase, self.phase_done, self.phase_total, sample)
-
     # Scenarios
-    def _run_serial(self, on_progress) -> None:
+    def _run_serial(self) -> None:
         self.phase = "serial"
         self.phase_done = 0
         self.phase_total = self.serial_rounds
         started = time.perf_counter()
         created: list[str] = []
-        for _ in range(self.serial_rounds):
-            if self.cancelled:
-                break
-            sample: float | None = None
-            try:
-                elapsed_ms, server_ms, sandbox_id = self._create_once()
-                sample = elapsed_ms
-                with self._lock:
-                    self.serial.samples_ms.append(elapsed_ms)
-                    if server_ms is not None:      # Server sample supplied by the stub/compat path.
-                        self.serial.server_samples_ms.append(server_ms)
-                created.append(sandbox_id)
-            except (CliError, urllib.error.URLError, OSError, ValueError):
-                with self._lock:
-                    self.serial.errors += 1
-            self.phase_done += 1
-            self._progress(on_progress, sample)
-        self._collect_server(created, self.serial)
-        # Destroy after creation, matching the reference create-kill metric.
-        self.phase = "destroy"
-        self._progress(on_progress, None)
-        self._destroy(created, self.serial)
-        self.serial.wall_ms = (time.perf_counter() - started) * 1000
+        try:
+            for _ in range(self.serial_rounds):
+                if self.cancelled:
+                    break
+                sample: float | None = None
+                try:
+                    elapsed_ms, server_ms, sandbox_id = self._create_once()
+                    sample = elapsed_ms
+                    with self._lock:
+                        self.serial.samples_ms.append(elapsed_ms)
+                        if server_ms is not None:      # Server sample supplied by the stub/compat path.
+                            self.serial.server_samples_ms.append(server_ms)
+                    created.append(sandbox_id)
+                except (CliError, OSError, ValueError) as exc:
+                    self._note_error(exc)
+                    with self._lock:
+                        self.serial.errors += 1
+                self.phase_done += 1
+                self._notify(sample)
+            self._collect_server(created, self.serial)
+        finally:
+            # Destroy after creation, matching the reference create-kill metric.
+            # The finally block also covers cancellation and unexpected errors.
+            self.phase = "destroy"
+            self._notify()
+            self._destroy(created, self.serial)
+            self.serial.wall_ms = (time.perf_counter() - started) * 1000
 
     def _run_concurrent_round(
         self, workers: int
@@ -431,30 +546,41 @@ class LatencyJob:
         barrier = threading.Barrier(workers)
         results: list[tuple[float, float | None, str]] = []
         errors = 0
+        round_lock = threading.Lock()
 
         def task() -> None:
             nonlocal errors
             try:
                 barrier.wait(timeout=30)
             except threading.BrokenBarrierError:
-                errors += 1
+                with round_lock:
+                    errors += 1
+                self._note_error("barrier timeout")
                 return
             try:
-                results.append(self._create_once())
-            except (CliError, urllib.error.URLError, OSError, ValueError):
-                errors += 1
+                outcome = self._create_once()
+            except (CliError, OSError, ValueError) as exc:
+                with round_lock:
+                    errors += 1
+                self._note_error(exc)
+                return
+            with round_lock:
+                results.append(outcome)
 
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            list(pool.map(lambda _: task(), range(workers)))
-        completed = [sandbox_id for _, _, sandbox_id in results]
-        self._collect_server(completed, self.concurrent)
-        # Destroy the round's batch and attribute its timing to this round.
-        self._destroy(completed, self.concurrent)
-        client = [elapsed for elapsed, _, _ in results]
-        server = [srv for _, srv, _ in results if srv is not None]
-        return client, server, errors
+        try:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                list(pool.map(lambda _: task(), range(workers)))
+            completed = [sandbox_id for _, _, sandbox_id in results]
+            self._collect_server(completed, self.concurrent)
+            client = [elapsed for elapsed, _, _ in results]
+            server = [srv for _, srv, _ in results if srv is not None]
+            return client, server, errors
+        finally:
+            # Destroy the round's batch even when collection raised or was cancelled.
+            completed = [sandbox_id for _, _, sandbox_id in results]
+            self._destroy(completed, self.concurrent)
 
-    def _run_concurrent(self, on_progress) -> None:
+    def _run_concurrent(self) -> None:
         self.phase = "concurrent"
         self.phase_done = 0
         self.phase_total = self.concurrent_rounds
@@ -470,7 +596,7 @@ class LatencyJob:
                 self.concurrent.server_samples_ms.extend(server_samples)
                 self.concurrent.errors += errors
             self.phase_done += 1
-            self._progress(on_progress, samples[0] if samples else None)
+            self._notify(samples[0] if samples else None)
         self.concurrent.wall_ms = (time.perf_counter() - started) * 1000
 
     # Entry
@@ -479,19 +605,35 @@ class LatencyJob:
     ) -> dict[str, LatencyScenario]:
         """Run the scenarios; ``only`` can run just ``serial`` or ``concurrent``."""
 
+        self._progress_cb = on_progress
         try:
             if not self.template_id:
                 raise CliError("templateID is empty")
+            # Read the key and import the optional SDK before any timing starts.
+            self._prepare()
             if only in (None, "serial"):
-                self._run_serial(on_progress)
+                self._run_serial()
             if only in (None, "concurrent") and not self.cancelled:
-                self._run_concurrent(on_progress)
-        except (CliError, OSError) as exc:
+                self._run_concurrent()
+        except (CliError, OSError, ValueError, ImportError) as exc:
             self.error = str(exc)
         finally:
-            self.phase = "cancelled" if self.cancelled else "done"
-            self.phase_done = self.phase_total
-            self._progress(on_progress)
+            # Last-resort cleanup for SDK handles that escaped a failed create path.
+            leftovers = list(self._handles)
+            if leftovers:
+                remaining = self._delete_ids(leftovers)
+                if remaining is None:  # stubs may not return the failed list
+                    remaining = leftovers
+                self._remember_failed(None, list(remaining))
+            # All create samples failing must surface the first real exception.
+            if (
+                not self.error
+                and not self.serial.samples_ms
+                and not self.concurrent.samples_ms
+                and self._first_error
+            ):
+                self.error = self._first_error
+            self._finish()
         return {"serial": self.serial, "concurrent": self.concurrent}
 
     def spec_stats(self) -> dict[str, float]:

@@ -9,27 +9,25 @@ import re
 import shutil
 import subprocess
 import tempfile
-import threading
 import time
-import urllib.error
-import urllib.request
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 
+from ..core import http
 from ..core.errors import CliError
 from ..core.exec import run
 from ..core.paths import CUBE_API_PORT
 from .benchmark import backend_sandbox_ids, destroy_sandboxes
+from .bench_jobs import BenchJob, SandboxBackend
+from .latency import latency_stats
 
 #: Small tiers as (concurrency, total), matching the reference defaults.
 SMALL_PAIRS = ((1, 20), (10, 20), (20, 20))
 #: Primary evidence tier and round count.
 C50_PAIR = (50, 50)
 C50_ROUNDS = 8
-#: Pass threshold: maximum allowed CRI P95 increase over native (percent).
-PASS_DELTA_PCT = 5.0
 REQUEST_TIMEOUT = 180.0
 CRI_TIMEOUT = 900.0
 #: Default cube-e2e locations; PATH and env vars can override.
@@ -167,17 +165,25 @@ class MuxHandle:
         if not self.started:
             return
         proc = self.proc
-        if proc is not None:
-            try:
-                proc.terminate()
-                proc.wait(timeout=10)
-            except (OSError, TimeoutError, ValueError):
+        try:
+            if proc is not None:
                 try:
-                    proc.kill()
-                except (OSError, ValueError):
-                    pass
-        if self.workdir is not None:
-            shutil.rmtree(self.workdir, ignore_errors=True)
+                    proc.terminate()
+                    proc.wait(timeout=10)
+                except (OSError, subprocess.TimeoutExpired, TimeoutError, ValueError):
+                    # ``subprocess.TimeoutExpired`` is not an OSError; catch it
+                    # explicitly so kill() and the workdir cleanup still run.
+                    try:
+                        proc.kill()
+                    except (OSError, ValueError):
+                        pass
+                    try:
+                        proc.wait(timeout=5)
+                    except (OSError, subprocess.TimeoutExpired, ValueError):
+                        pass
+        finally:
+            if self.workdir is not None:
+                shutil.rmtree(self.workdir, ignore_errors=True)
 
 
 @contextmanager
@@ -215,18 +221,23 @@ def resolve_mux() -> Iterator[MuxHandle]:
     cri_socket = str(workdir / "cri.sock")
     admin_socket = str(workdir / "admin.sock")
     handle = MuxHandle(cri_socket, admin_socket, started=True, workdir=workdir)
-    proc = subprocess.Popen(
-        [
-            binary,
-            "-cube-enabled=true",
-            f"-cubelet-address={CUBELET_ADDRESS}",
-            f"-socket={cri_socket}",
-            f"-admin-socket={admin_socket}",
-            f"-state-dir={workdir / 'state'}",
-        ],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.STDOUT,
-    )
+    try:
+        proc = subprocess.Popen(
+            [
+                binary,
+                "-cube-enabled=true",
+                f"-cubelet-address={CUBELET_ADDRESS}",
+                f"-socket={cri_socket}",
+                f"-admin-socket={admin_socket}",
+                f"-state-dir={workdir / 'state'}",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.STDOUT,
+        )
+    except (OSError, ValueError):
+        # Popen failed before the context manager yielded: still remove the tmpdir.
+        handle.stop()
+        raise
     handle.proc = proc
     handle.note = f"started cube-enabled mux ({binary}) on {cri_socket}"
     try:
@@ -263,7 +274,7 @@ class TierResult:
 
 @dataclass
 class TierSummary:
-    """Summary for one tier; delta and pass need both paths."""
+    """Summary for one tier (one row per concurrency/total pair)."""
 
     concurrency: int
     total: int
@@ -276,24 +287,7 @@ class TierSummary:
     native_avg: float = 0.0
     native_p50: float = 0.0
     native_p95: float = 0.0
-    passes: int = 0
     samples: list[TierResult] = field(default_factory=list)
-
-    @property
-    def comparable(self) -> bool:
-        return self.cri_runs > 0 and self.native_runs > 0
-
-    @property
-    def delta(self) -> float:
-        if self.native_p95 <= 0:
-            return 0.0
-        return (self.cri_p95 - self.native_p95) / self.native_p95 * 100
-
-    @property
-    def passed(self) -> bool:
-        """Return whether every round meets the +5% threshold."""
-
-        return self.comparable and self.rounds > 0 and self.passes >= self.rounds
 
     def _mean(self, path: str, attr: str, runs: int) -> float:
         if not runs:
@@ -301,7 +295,65 @@ class TierSummary:
         return sum(getattr(item, attr) for item in self.samples if item.path == path and item.ok) / runs
 
 
-class CubeBenchJob:
+@dataclass
+class CubeScenario:
+    """A single-path view over Cube results, for the generic job polling helpers."""
+
+    path: str
+    result: TierResult | None = None
+
+    def stats(self) -> dict[str, float | None]:
+        if self.result is None or not self.result.ok:
+            return latency_stats([])
+        return {
+            "n": self.result.ok,
+            "avg": round(self.result.avg, 1),
+            "p50": round(self.result.p50, 1),
+            "p95": round(self.result.p95, 1),
+            "max": round(self.result.max, 1),
+        }
+
+
+class _CubeBackend:
+    """``SandboxBackend`` for Cube's native HTTP API."""
+
+    def __init__(self, job: "CubeBenchJob") -> None:
+        self._job = job
+
+    def create(self, template_id: str, *, timeout: int) -> str:
+        body = self._job._post_json(
+            "POST",
+            "/sandboxes",
+            {"templateID": template_id, "timeout": timeout},
+        )
+        sandbox_id = str(body.get("sandboxID") or body.get("sandboxId") or "")
+        if not sandbox_id:
+            raise CliError("create returned no sandboxID")
+        return sandbox_id
+
+    def delete(self, sandbox_id: str) -> bool:
+        try:
+            self._job._post_json("DELETE", f"/sandboxes/{sandbox_id}")
+            return True
+        except (CliError, OSError, ValueError):
+            return False
+
+    def list(self) -> list[str]:
+        try:
+            payload = self._job._post_json("GET", "/sandboxes")
+        except (CliError, OSError, ValueError):
+            return []
+        items = payload.get("sandboxes") or payload.get("items") or payload.get("data") or []
+        ids: list[str] = []
+        for item in items if isinstance(items, list) else []:
+            if isinstance(item, dict):
+                sandbox_id = str(item.get("sandboxID") or item.get("sandboxId") or "")
+                if sandbox_id:
+                    ids.append(sandbox_id)
+        return ids
+
+
+class CubeBenchJob(BenchJob):
     """Run Cube benchmarks in the background."""
 
     def __init__(
@@ -314,6 +366,7 @@ class CubeBenchJob:
         timeout: int = 600,
         paths: tuple[str, ...] | None = None,
     ) -> None:
+        super().__init__(initial_phase="running")
         self.template_id = template_id
         self.mode = "c50" if mode == "c50" else "small"
         if self.mode == "c50":
@@ -324,9 +377,10 @@ class CubeBenchJob:
             self.rounds = 1
         self.timeout = timeout
         wanted = tuple(paths) if paths else PATHS
+        cri_usable = "cri" in wanted and cri_available()
         self.paths = tuple(
             path
-            for path, usable in (("cri", cri_available()), ("native", True))
+            for path, usable in (("cri", cri_usable), ("native", True))
             if usable and path in wanted
         )
         if "cri" in wanted and "cri" not in self.paths:
@@ -336,36 +390,17 @@ class CubeBenchJob:
                 "（可用 CUBE_E2E_BIN / CUBE_CRI_SOCKET / CUBE_MUX_BIN 指定）"
             )
         self.results: list[TierResult] = []
-        self.phase = "running"  # running / done / cancelled
-        self.phase_done = 0
         self.phase_total = len(self.pairs) * self.rounds * len(self.paths)
-        self.error = ""
-        self._abort = False
-        self._cancel = threading.Event()
-        self._lock = threading.Lock()
-        self._progress_cb = None
         #: Where this run's multiplexer came from (started or reused).
         self.mux_note = ""
+        self.backend: SandboxBackend = _CubeBackend(self)
 
-    # Control
-    def cancel(self) -> None:
-        self._cancel.set()
+    def scenario(self, name: str) -> CubeScenario:
+        """Return the first recorded tier for ``name`` (``cri``/``native``)."""
 
-    @property
-    def cancelled(self) -> bool:
-        return self._cancel.is_set()
-
-    def _stop(self) -> bool:
-        return self._abort or self.cancelled
-
-    def _notify(self) -> None:
-        if self._progress_cb is not None:
-            self._progress_cb(self.phase, self.phase_done, self.phase_total, None)
-
-    def scenario(self, name: str) -> object:
-        """Raise; Cube results are reported through ``stats()``."""
-
-        raise CliError("Cube 压测请使用 stats()（按档位汇总）")
+        path = (name or "").split("-", 1)[0]
+        result = next((item for item in self.results if item.path == path), None)
+        return CubeScenario(path, result)
 
     # Transports
     def _cleanup(self) -> None:
@@ -379,19 +414,21 @@ class CubeBenchJob:
             destroy_sandboxes("cube", ids)
 
     def _post_json(self, method: str, path: str, body: dict | None = None) -> dict:
-        data = json.dumps(body).encode("utf-8") if body is not None else None
-        request = urllib.request.Request(
+        status, raw = http.request(
+            method,
             f"http://127.0.0.1:{CUBE_API_PORT}{path}",
-            data=data,
             headers={"Content-Type": "application/json"},
-            method=method,
+            json_body=body,
+            timeout=REQUEST_TIMEOUT,
         )
+        if not 200 <= status < 300:
+            raise CliError(f"{method} {path}: HTTP {status} {raw[:200]}")
+        if not raw.strip():
+            return {}
         try:
-            with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT) as response:
-                raw = response.read()
-        except urllib.error.HTTPError as exc:
-            raise CliError(f"{method} {path}: HTTP {exc.code}") from exc
-        return json.loads(raw or b"{}") if raw else {}
+            return json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise CliError(f"{method} {path}: invalid JSON response") from exc
 
     def _native_tier(self, concurrency: int, total: int) -> TierResult:
         """Run native concurrent POSTs, then delete the batch."""
@@ -400,15 +437,10 @@ class CubeBenchJob:
 
         def create_one() -> tuple[float, str]:
             started = time.perf_counter()
-            body = self._post_json(
-                "POST",
-                "/sandboxes",
-                {"templateID": self.template_id, "timeout": self.timeout},
+            sandbox_id = self.backend.create(
+                self.template_id, timeout=self.timeout
             )
             elapsed = (time.perf_counter() - started) * 1000
-            sandbox_id = str(body.get("sandboxID") or body.get("sandboxId") or "")
-            if not sandbox_id:
-                raise CliError("create returned no sandboxID")
             return elapsed, sandbox_id
 
         samples: list[float] = []
@@ -456,7 +488,12 @@ class CubeBenchJob:
         started = time.perf_counter()
         try:
             completed = run(command, timeout=CRI_TIMEOUT)
-        except (OSError, TimeoutError) as exc:
+        except CliError as exc:
+            # CommandTimeout (and non-zero cube-e2e exits) are CliErrors.
+            result.error = f"cube-e2e 执行失败: {exc}"[:160]
+            result.wall = (time.perf_counter() - started) * 1000
+            return result
+        except OSError as exc:
             result.error = f"cube-e2e 无法执行: {exc}"[:160]
             result.wall = (time.perf_counter() - started) * 1000
             return result
@@ -512,8 +549,6 @@ class CubeBenchJob:
         except (CliError, OSError) as exc:
             self.error = str(exc)
         finally:
-            self.phase = "cancelled" if self.cancelled else "done"
-            self.phase_done = self.phase_total
             if not self.error and not self.cancelled and not any(
                 item.ok for item in self.results
             ):
@@ -526,12 +561,12 @@ class CubeBenchJob:
                     f"没有任何成功样本（失败 {failures} 次）"
                     + (f"：{detail}" if detail else "；检查 Cube 配额与 multiplexer 状态")
                 )
-            self._notify()
+            self._finish()
         return self.results
 
     # Reporting
     def summaries(self) -> list[TierSummary]:
-        """Summarize by tier; compute delta and passes when both paths ran."""
+        """Summarize per tier and path; each path is reported independently."""
 
         buckets: dict[tuple[int, int], list[TierResult]] = {}
         for result in self.results:
@@ -555,15 +590,6 @@ class CubeBenchJob:
                 setattr(summary, f"{path}_avg", summary._mean(path, "avg", runs))
                 setattr(summary, f"{path}_p50", summary._mean(path, "p50", runs))
                 setattr(summary, f"{path}_p95", summary._mean(path, "p95", runs))
-            if summary.comparable:
-                pairs = list(zip([item.p95 for item in cri], [item.p95 for item in native]))
-                summary.rounds = len(pairs)
-                summary.passes = sum(
-                    1
-                    for cri_p95, native_p95 in pairs
-                    if native_p95 > 0
-                    and (cri_p95 - native_p95) / native_p95 * 100 <= PASS_DELTA_PCT
-                )
             summaries.append(summary)
         return summaries
 
@@ -585,8 +611,4 @@ class CubeBenchJob:
                 for stat in ("avg", "p50", "p95"):
                     stats[f"t{index}_{path}_{stat}"] = getattr(summary, f"{path}_{stat}")
                 stats[f"t{index}_{path}_runs"] = float(runs)
-            if summary.comparable:
-                stats[f"t{index}_delta"] = summary.delta
-                stats[f"t{index}_pass"] = 1.0 if summary.delta <= PASS_DELTA_PCT else 0.0
-                stats[f"t{index}_passes"] = float(summary.passes)
         return stats
