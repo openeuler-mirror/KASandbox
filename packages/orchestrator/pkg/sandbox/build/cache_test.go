@@ -15,8 +15,10 @@ package build
 // causing a race when closing the cancel channel.
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"sync"
 	"testing"
@@ -26,6 +28,7 @@ import (
 	"github.com/launchdarkly/go-sdk-common/v3/ldvalue"
 	"github.com/launchdarkly/go-server-sdk/v7/testhelpers/ldtestdata"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/metric/noop"
 
@@ -33,6 +36,7 @@ import (
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/block"
 	blockmetrics "github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/block/metrics"
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
+	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage/header"
 	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
 )
@@ -842,4 +846,130 @@ func TestScheduledDeleteSparesAnUploadPinnedDiff(t *testing.T) {
 	time.Sleep(300 * time.Millisecond)
 	require.True(t, store.Has(diff), "kept while the upload reads it")
 	require.False(t, store.isBeingDeleted(diff.CacheKey()), "eligible again once unpinned")
+}
+
+func TestFileBuildCache_CancelsScheduledDeleteAndRecoversAfterEviction(t *testing.T) {
+	t.Parallel()
+
+	const size = int64(4 << 10)
+	ctx := t.Context()
+	buildID := uuid.New()
+	payload := bytes.Repeat([]byte("cached-build-read-"), int(size)/len("cached-build-read-")+1)[:size]
+
+	hdr := buildHeader(t, buildID, size, buildID)
+	hdr.SetBuild(buildID, header.BuildData{Size: size})
+
+	paths := storage.Paths{BuildID: buildID.String()}
+	provider := storage.NewMockStorageProvider(t)
+	seekable := storage.NewMockSeekable(t)
+	seekable.EXPECT().
+		OpenRangeReader(mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+		RunAndReturn(func(_ context.Context, off, length int64, _ *storage.FrameTable) (storage.RangeReader, storage.Source, error) {
+			end := min(off+length, int64(len(payload)))
+
+			return storage.NewRangeReader(io.NopCloser(bytes.NewReader(payload[off:end]))), storage.SourceFS, nil
+		})
+	provider.EXPECT().
+		OpenSeekable(mock.Anything, paths.DataFile(storage.MemfileName, storage.CompressionNone)).
+		Return(seekable, nil)
+
+	store, err := NewDiffStore(mustParseCfg(t), flagsWithMaxBuildCachePercentage(t, 100), t.TempDir(), time.Hour, 5*time.Second)
+	require.NoError(t, err)
+
+	m, err := blockmetrics.NewMetrics(noop.NewMeterProvider())
+	require.NoError(t, err)
+	f := NewFile(hdr, store, Memfile, provider, m)
+
+	buf := make([]byte, size)
+	for range 2 { // the first read creates the diff, the second leaves it open in the File
+		_, err = f.ReadAt(ctx, buf, 0)
+		require.NoError(t, err)
+		require.Equal(t, payload, buf)
+	}
+
+	key := GetDiffStoreKey(buildID.String(), Memfile)
+	scheduled, err := store.deleteOldestFromCache(ctx)
+	require.NoError(t, err)
+	require.True(t, scheduled)
+	require.True(t, store.isBeingDeleted(key))
+
+	// A read through the open diff cancels the deletion, also within openDiffRecheck.
+	_, err = f.ReadAt(ctx, buf, 0)
+	require.NoError(t, err)
+	assert.False(t, store.isBeingDeleted(key), "a read must cancel the pending deletion")
+
+	// An evicted diff is closed under the File. The next read opens it again at
+	// once instead of retrying the closed one until openDiffRecheck is over.
+	evicted, ok := f.lookupBuild(buildID)
+	require.True(t, ok)
+	path, err := evicted.CachePath(ctx)
+	require.NoError(t, err)
+	store.cache.Delete(key)
+	require.Eventually(t, func() bool {
+		_, err := os.Stat(path) // removed at the end of Close
+
+		return os.IsNotExist(err)
+	}, 5*time.Second, time.Millisecond)
+	start := time.Now()
+	_, err = f.ReadAt(ctx, buf, 0)
+	require.NoError(t, err)
+	assert.Equal(t, payload, buf)
+	assert.Less(t, time.Since(start), openDiffRecheck/2)
+
+	store.RemoveCache()
+	sliced, err := f.Slice(ctx, 0, size)
+	require.NoError(t, err)
+	assert.Equal(t, payload, sliced)
+}
+
+func TestFileBuildCache_AddReplacementInvalidatesImmediately(t *testing.T) {
+	t.Parallel()
+
+	const size = int64(4 << 10)
+	ctx := t.Context()
+	buildID := uuid.New()
+	key := GetDiffStoreKey(buildID.String(), Memfile)
+
+	cacheDir := t.TempDir()
+	store, err := NewDiffStore(mustParseCfg(t), flagsWithMaxBuildCachePercentage(t, 100), cacheDir, time.Hour, 5*time.Second)
+	require.NoError(t, err)
+
+	makeDiff := func(name string, fill byte) Diff {
+		c, err := block.NewCache(size, size, cacheDir+"/"+name, true)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = c.Close() })
+		_, err = c.WriteAt(bytes.Repeat([]byte{fill}, int(size)), 0)
+		require.NoError(t, err)
+		d, err := NewLocalDiffFromCache(key, c)
+		require.NoError(t, err)
+
+		return d
+	}
+
+	diffA := makeDiff("diff-a", 0xAA)
+	diffB := makeDiff("diff-b", 0xBB)
+
+	hdr := buildHeader(t, buildID, size, buildID)
+	hdr.SetBuild(buildID, header.BuildData{Size: size})
+	m, err := blockmetrics.NewMetrics(noop.NewMeterProvider())
+	require.NoError(t, err)
+	f := NewFile(hdr, store, Memfile, nil, m)
+
+	store.Add(diffA)
+	sliced, err := f.Slice(ctx, 0, size)
+	require.NoError(t, err)
+	assert.Equal(t, byte(0xAA), sliced[0])
+
+	// The File sees the replacement on its next read, also within openDiffRecheck.
+	store.Add(diffB)
+
+	sliced, err = f.Slice(ctx, 0, size)
+	require.NoError(t, err)
+	assert.Equal(t, byte(0xBB), sliced[0], "Slice must return replaced diffB immediately")
+
+	buf := make([]byte, size)
+	n, err := f.ReadAt(ctx, buf, 0)
+	require.NoError(t, err)
+	require.Equal(t, int(size), n)
+	assert.Equal(t, byte(0xBB), buf[0], "ReadAt must return replaced diffB immediately")
 }
