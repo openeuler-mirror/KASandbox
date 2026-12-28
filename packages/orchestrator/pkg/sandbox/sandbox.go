@@ -1333,12 +1333,11 @@ func (o *resumeOptions) describesCustomerStart() bool {
 	return !o.skipLiveRegistration
 }
 
-// E2B_HARVEST_FAULT_ONLY=1 resumes the harvest's throwaway without copying the init trace into its memory: a uffd
-// handler sees no access to a page the prefetch installed, so the trace would keep every block of the previous one.
-var harvestFaultOnly = env.SwitchOn("E2B_HARVEST_FAULT_ONLY")
-
+// copiesPrefetchLists reports whether the resume copies the init trace into guest memory. The harvest's throwaway does
+// not: a uffd handler sees no access to a page the prefetch installed, so its trace would keep every block of the
+// previous one.
 func (o *resumeOptions) copiesPrefetchLists() bool {
-	return !harvestFaultOnly || !o.skipLiveRegistration
+	return !o.skipLiveRegistration
 }
 
 // ResumeOption customizes a ResumeSandbox call.

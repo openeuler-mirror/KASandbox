@@ -56,7 +56,6 @@ var switchSpecs = map[string]switchSpec{
 	"E2B_PAUSE_DEFER_VMM_EXIT":       {kind: kindBool},
 	"E2B_INPLACE_CHECKPOINT":         {kind: kindBool},
 	"E2B_CHECKPOINT_EXPEDITE_EXPORT": {kind: kindBool, needs: []string{"E2B_SKIP_UNCHANGED_MAX_BLOCKS"}},
-	"E2B_HARVEST_FAULT_ONLY":         {kind: kindBool},
 	// Read by Firecracker
 	"FC_PREGROW_STACK_KB": {kind: kindInt},
 	// Feature flags without LaunchDarkly
@@ -87,6 +86,7 @@ var removedSwitches = []string{
 	"E2B_VMM_SETPGID", "E2B_FC_SETPGID",
 	"E2B_MEMFD_COPY_PWRITE",
 	"E2B_INHERIT_PREFETCH",
+	"E2B_HARVEST_FAULT_ONLY",
 }
 
 // otherE2BVariables are the E2B_ variables that are no orchestrator switch: set by it for its helpers, or read by
