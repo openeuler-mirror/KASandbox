@@ -2,32 +2,30 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import concurrent.futures
-import datetime as dt
-import threading
 import json
 import shutil
 import sys
+import threading
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from ..core.errors import CliError
 from ..core.paths import E2B_TEMPLATE_STORAGE
-from ..translations import tr
 from ..engine import harbor_registry, template_agentenv, template_cube, template_e2b
-from .create_panel import _flow_for
 from ..style import (
     box,
     brand_header,
     fit,
     paint,
     section_title,
-    visible_width,
     wrap_text,
 )
-from .loop import draw_frame, read_single_key
+from ..translations import tr
+from .create_panel import CreateFlow, flow_for
+from .loop import alternate_screen, draw_frame, read_single_key
+from .view import page_frame
 
 REFRESH_SECONDS = 5.0
 #: Gap between columns.
@@ -53,9 +51,20 @@ class ListRow:
     key: str
     title: str
     status: str = ""
-    detail: str = ""  # template image (Harbor: artifact digest)
+    detail: str = ""  # template image (Harbor: artifact tags)
     meta: str = ""  # template ID (empty for Harbor)
     path: str = ""  # persistent template path (E2B build dir / Cube template dir)
+    artifact_count: int = 0  # Harbor repositories only
+    tags_loaded: bool = True  # Harbor tags are fetched lazily for visible rows
+
+
+@dataclass
+class PendingAction:
+    """A build/push running in a background thread."""
+
+    thread: threading.Thread
+    box: dict
+    stack: str
 
 
 @dataclass
@@ -63,17 +72,17 @@ class PanelState:
     stack: str = "cube"
     cursor: int = 0
     rows: list[ListRow] = field(default_factory=list)
+    row_error: str = ""
     availability: dict[str, bool] = field(default_factory=dict)
     message: str = ""
     message_color: int = 244
-    busy: bool = False
     confirm_delete: bool = False
     last_fetch: float = 0.0
     last_stack: str = ""
-    flow: object | None = None          # create/push/pull flow shown in ACTIONS
+    flow: CreateFlow | None = None  # create/push/pull flow shown in ACTIONS
     field_index: int = 0
     input_text: str = ""
-    pending: dict | None = None         # background action; builds must not block the TUI
+    pending: PendingAction | None = None  # background action; builds must not block the TUI
     pending_started: float = 0.0
 
 
@@ -81,7 +90,7 @@ class PanelState:
 _AVAIL_TTL = 30.0
 _ROWS_TTL = 5.0
 _availability_cache: dict[str, tuple[float, dict[str, bool]]] = {}
-_rows_cache: dict[str, tuple[float, list["ListRow"]]] = {}
+_rows_cache: dict[str, tuple[float, list[ListRow], str]] = {}
 
 
 def _probe_availability(force: bool = False) -> dict[str, bool]:
@@ -108,142 +117,195 @@ def _probe_availability(force: bool = False) -> dict[str, bool]:
     return result
 
 
-def _fetch_rows(stack: str) -> list[ListRow]:
-    if stack == "harbor":
-        if not harbor_registry.harbor_available():
-            return [ListRow(key="", title=tr("Harbor 不可用（缺少 .env）", "Harbor unavailable (missing .env)"), status="UNAVAILABLE")]
+# ------------------------------------------------------- backend rows ----
+def _load_harbor_tags(rows: list[ListRow]) -> None:
+    """Fetch artifact tags only for the Harbor rows that are visible now."""
+
+    pending = [row for row in rows if not row.tags_loaded]
+    if not pending:
+        return
+
+    def fetch(row: ListRow) -> tuple[ListRow, list[str] | None]:
         try:
-            repos = harbor_registry.list_repositories_with_counts()
-        except CliError as exc:
-            return [ListRow(key="", title=str(exc), status="ERROR")]
-        if not repos:
-            return [ListRow(key="", title="(no repositories)", status="")]
-        selected = repos[:40]
+            return row, harbor_registry.list_artifact_tags(row.key)
+        except Exception:  # noqa: BLE001 - tags are best effort; keep the list usable
+            return row, None
 
-        def artifacts(item: tuple[str, int]) -> tuple[str, int, list[str]]:
-            name, count = item
-            try:
-                return name, count, harbor_registry.list_artifact_tags(name)
-            except CliError:
-                return name, count, []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(pending))) as pool:
+        for row, tags in pool.map(fetch, pending):
+            row.tags_loaded = True
+            if tags is None:
+                row.detail = tr("标签读取失败", "tags unavailable")
+            elif tags:
+                row.detail = ", ".join(tags)
+            elif row.artifact_count:
+                row.detail = tr(f"{row.artifact_count} 个制品", f"{row.artifact_count} artifacts")
+            else:
+                row.detail = "—"
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-            results = list(pool.map(artifacts, selected))
-        rows: list[ListRow] = []
-        for name, count, ids in results:
-            # Show tags (digests are unreadable); fall back to the artifact count.
-            detail = ", ".join(ids) if ids else (f"{count} artifacts" if count else "—")
-            # Harbor repositories have no template ID, so meta stays empty.
-            rows.append(ListRow(key=name, title=name, status="REPO", detail=detail))
-        return rows
 
-    if stack == "cube":
-        if not template_cube.cube_available():
-            return [ListRow(key="", title=tr("Cube 不可用（:3000）", "Cube unavailable (:3000)"), status="UNAVAILABLE")]
-        try:
-            parsed = template_cube.list_template_rows_fast()
-            if parsed is None:
-                # Fall back to the CLI when the API is unavailable (slower).
-                text = template_cube.list_templates()
-                parsed = template_cube.parse_template_rows(text)
-        except CliError as exc:
-            return [ListRow(key="", title=str(exc), status="ERROR")]
-        if not parsed:
-            return [ListRow(key="", title=tr("（无模板）", "(no templates)"), status="")]
-        rows: list[ListRow] = []
-        for item in parsed:
-            alias = item.alias if item.alias and item.alias != "-" else "(unnamed)"
-            # Image reference for the detail row; shorten the digest so the name still fits.
-            detail = _short_digest((item.image or "").strip())
-            rows.append(
-                ListRow(
-                    key=item.template_id,
-                    title=alias,
-                    status=item.status,
-                    meta=item.template_id,
-                    detail=detail,
-                    path=_cube_template_path(item.template_id),
-                )
+def _fetch_harbor_rows() -> tuple[list[ListRow], str]:
+    if not harbor_registry.harbor_available():
+        return [
+            ListRow(
+                key="",
+                title=tr("Harbor 不可用（缺少 .env）", "Harbor unavailable (missing .env)"),
+                status="UNAVAILABLE",
             )
-        return rows
+        ], ""
+    repos = harbor_registry.list_repositories_with_counts()
+    if not repos:
+        return [ListRow(key="", title=tr("（无仓库）", "(no repositories)"), status="")], ""
+    # Show every repository (the list scrolls); tags are fetched lazily per
+    # visible row in _list_lines instead of eagerly truncating at 40.
+    rows = [
+        ListRow(
+            key=name,
+            title=name,
+            status="REPO",
+            artifact_count=count,
+            tags_loaded=False,
+        )
+        for name, count in repos
+    ]
+    return rows, ""
 
-    if stack == "e2b":
-        if not template_e2b.e2b_available():
-            return [ListRow(key="", title=tr("E2B 不可用", "E2B unavailable"), status="UNAVAILABLE")]
-        try:
-            records = template_e2b.list_template_records()
-        except CliError as exc:
-            return [ListRow(key="", title=str(exc), status="ERROR")]
-        if not records:
-            return [ListRow(key="", title=tr("（无模板）", "(no templates)"), status="")]
-        rows: list[ListRow] = []
-        for record in records:
-            status = record["status"].upper()
-            # Mark ready metadata whose local build files are gone (e.g. cleared from /tmp).
-            build_id = record.get("build_id") or ""
-            if status in ("READY", "RUNNING") and build_id:
-                if not (E2B_TEMPLATE_STORAGE / build_id).is_dir():
-                    status = "FILES MISSING"
-            local = str(E2B_TEMPLATE_STORAGE / build_id) if build_id else ""
-            if local and not (E2B_TEMPLATE_STORAGE / build_id).is_dir():
-                local = f"{local} (missing)"
-            rows.append(
-                ListRow(
-                    key=record["template_id"] or record["alias"],
-                    title=record["alias"] or "(unnamed)",
-                    status=status,
-                    # Template ID; the build image comes from metadata.json in the build dir.
-                    meta=record["template_id"],
-                    detail=_e2b_from_image(build_id),
-                    path=local,
-                )
+
+def _fetch_cube_rows() -> tuple[list[ListRow], str]:
+    if not template_cube.cube_available():
+        return [
+            ListRow(
+                key="",
+                title=tr("Cube 不可用（:3000）", "Cube unavailable (:3000)"),
+                status="UNAVAILABLE",
             )
-        return rows
+        ], ""
+    parsed = template_cube.list_template_rows_fast()
+    if parsed is None:
+        # Fall back to the CLI when the API is unavailable (slower).
+        text = template_cube.list_templates()
+        parsed = template_cube.parse_template_rows(text)
+    if not parsed:
+        return [ListRow(key="", title=tr("（无模板）", "(no templates)"), status="")], ""
+    rows: list[ListRow] = []
+    for item in parsed:
+        alias = item.alias if item.alias and item.alias != "-" else tr("（未命名）", "(unnamed)")
+        # Image reference for the detail row; shorten the digest so the name still fits.
+        detail = _short_digest((item.image or "").strip())
+        rows.append(
+            ListRow(
+                key=item.template_id,
+                title=alias,
+                status=item.status,
+                meta=item.template_id,
+                detail=detail,
+                path=_cube_template_path(item.template_id),
+            )
+        )
+    return rows, ""
 
-    if stack == "agentenv":
-        if not template_agentenv.agentenv_available():
-            return [ListRow(key="", title=tr("AgentENV 不可用（:8000 / aenv）", "AgentENV unavailable (:8000 / aenv)"), status="UNAVAILABLE")]
+
+def _fetch_e2b_rows() -> tuple[list[ListRow], str]:
+    if not template_e2b.e2b_available():
+        return [ListRow(key="", title=tr("E2B 不可用", "E2B unavailable"), status="UNAVAILABLE")], ""
+    records = template_e2b.list_template_records()
+    if not records:
+        return [ListRow(key="", title=tr("（无模板）", "(no templates)"), status="")], ""
+    rows: list[ListRow] = []
+    for record in records:
+        status = record["status"].upper()
+        # Mark ready metadata whose local build files are gone (e.g. cleared from /tmp).
+        build_id = record.get("build_id") or ""
+        local_exists = bool(build_id) and (E2B_TEMPLATE_STORAGE / build_id).is_dir()
+        if status in ("READY", "RUNNING") and build_id and not local_exists:
+            status = "FILES MISSING"
+        local = str(E2B_TEMPLATE_STORAGE / build_id) if build_id else ""
+        if local and not local_exists:
+            local = tr(f"{local}（缺失）", f"{local} (missing)")
+        rows.append(
+            ListRow(
+                key=record["template_id"] or record["alias"],
+                title=record["alias"] or tr("（未命名）", "(unnamed)"),
+                status=status,
+                # Template ID; the build image comes from metadata.json in the build dir.
+                meta=record["template_id"],
+                detail=_e2b_from_image(build_id),
+                path=local,
+            )
+        )
+    return rows, ""
+
+
+def _fetch_agentenv_rows() -> tuple[list[ListRow], str]:
+    if not template_agentenv.agentenv_available():
+        return [
+            ListRow(
+                key="",
+                title=tr("AgentENV 不可用（:8000 / aenv）", "AgentENV unavailable (:8000 / aenv)"),
+                status="UNAVAILABLE",
+            )
+        ], ""
+    text = template_agentenv.list_templates()
+    rows: list[ListRow] = []
+    stripped = text.strip()
+    if stripped.startswith("["):
         try:
-            text = template_agentenv.list_templates()
-        except CliError as exc:
-            return [ListRow(key="", title=str(exc), status="ERROR")]
-        rows = []
-        stripped = text.strip()
-        if stripped.startswith("["):
-            try:
-                payload = json.loads(stripped)
-            except json.JSONDecodeError:
-                payload = None
-            if isinstance(payload, list):
-                for item in payload:
-                    if not isinstance(item, dict):
-                        continue
-                    names = item.get("names") or item.get("aliases") or []
-                    if isinstance(names, list):
-                        title = ",".join(str(n) for n in names) or "(unnamed)"
-                    else:
-                        title = str(names or "(unnamed)")
-                    tid = str(item.get("templateID") or item.get("templateId") or item.get("id") or "")
-                    status = str(item.get("buildStatus") or item.get("status") or "").upper()
-                    rows.append(
-                        ListRow(
-                            key=tid or title,
-                            title=title,
-                            status=status,
-                            meta=tid,
-                            # aenv's list has no image field; leaving it empty skips the image row.
-                        )
+            payload = json.loads(stripped)
+        except json.JSONDecodeError:
+            payload = None
+        if isinstance(payload, list):
+            for item in payload:
+                if not isinstance(item, dict):
+                    continue
+                names = item.get("names") or item.get("aliases") or []
+                if isinstance(names, list):
+                    title = ",".join(str(n) for n in names) or tr("（未命名）", "(unnamed)")
+                else:
+                    title = str(names or tr("（未命名）", "(unnamed)"))
+                tid = str(item.get("templateID") or item.get("templateId") or item.get("id") or "")
+                status = str(item.get("buildStatus") or item.get("status") or "").upper()
+                rows.append(
+                    ListRow(
+                        key=tid or title,
+                        title=title,
+                        status=status,
+                        meta=tid,
+                        # aenv's list has no image field; leaving it empty skips the image row.
                     )
-                return rows or [ListRow(key="", title=tr("（无模板）", "(no templates)"), status="")]
-        for line in text.splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            key = line.split()[0]
-            rows.append(ListRow(key=key, title=line[:64], status="", meta=key))
-        return rows or [ListRow(key="", title=tr("（无模板）", "(no templates)"), status="")]
+                )
+            return rows or [
+                ListRow(key="", title=tr("（无模板）", "(no templates)"), status="")
+            ], ""
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        key = line.split()[0]
+        rows.append(ListRow(key=key, title=line[:64], status="", meta=key))
+    return rows or [ListRow(key="", title=tr("（无模板）", "(no templates)"), status="")], ""
 
-    return []
+
+#: Per-backend row fetchers, keyed by stack id.
+_FETCHERS = {
+    "harbor": _fetch_harbor_rows,
+    "cube": _fetch_cube_rows,
+    "e2b": _fetch_e2b_rows,
+    "agentenv": _fetch_agentenv_rows,
+}
+
+
+def _fetch_rows(stack: str) -> tuple[list[ListRow], str]:
+    """Return ``(rows, error)`` for *stack*; errors are shown separately."""
+
+    fetcher = _FETCHERS.get(stack)
+    if fetcher is None:
+        return [], ""
+    try:
+        return fetcher()
+    except (CliError, OSError) as exc:
+        return [], str(exc)
+    except Exception as exc:  # noqa: BLE001 - a malformed reply must not kill the TUI
+        return [], f"{type(exc).__name__}: {exc}"
 
 
 def _status_cell(status: str) -> str:
@@ -276,24 +338,25 @@ def _flow_key(stack: str) -> str:
 def _action_lines(stack: str) -> list[str]:
     """Visible action entries below the list."""
 
-    verb = "Push" if stack == "harbor" else "Build"
-    zh_verb = {"Push": "推送", "Pull": "拉取", "Build": "构建"}[verb]
-    return [tr(
-        f"  [B] {zh_verb}    [D] 删除   [R] 刷新" if stack != "harbor" else f"  [P] {zh_verb}    [D] 删除   [R] 刷新",
-        f"  [B] {verb}    [D] Delete   [R] Refresh" if stack != "harbor" else f"  [P] {verb}    [D] Delete   [R] Refresh",
-    )]
+    key = "P" if stack == "harbor" else "B"
+    verb_zh = "推送" if stack == "harbor" else "构建"
+    verb_en = "Push" if stack == "harbor" else "Build"
+    return [
+        tr(
+            f"  [{key}] {verb_zh}    [D] 删除   [R] 刷新",
+            f"  [{key}] {verb_en}    [D] Delete   [R] Refresh",
+        )
+    ]
 
 
 def _help_for(stack: str) -> str:
-    verb_en = "Push" if stack == "harbor" else "Build"
-    verb_zh = {"Push": "推送", "Pull": "拉取", "Build": "构建"}[verb_en]
     key = "P" if stack == "harbor" else "B"
+    verb_zh = "推送" if stack == "harbor" else "构建"
+    verb_en = "Push" if stack == "harbor" else "Build"
     return tr(
         f"↑↓ 移动  Tab 切换沙箱  {key} {verb_zh}  D 删除  R 刷新  Q 返回 ",
         f"↑↓ Move  Tab Switch sandbox  {key} {verb_en}  D Delete  R Refresh  Q Back ",
     )
-
-
 
 
 def _one_line(text: str, limit: int = 160) -> str:
@@ -301,10 +364,6 @@ def _one_line(text: str, limit: int = 160) -> str:
 
     compact = " ".join(str(text or "").split())
     return compact if len(compact) <= limit else compact[: max(0, limit - 1)] + "…"
-
-
-
-
 
 
 def _stack_lines(state: PanelState, content_width: int) -> list[str]:
@@ -337,7 +396,8 @@ def _cube_template_path(template_id: str) -> str:
         return str(candidates[-1])
     if (base / template_id).is_dir():
         return str(base / template_id)
-    return f"{base / template_id} (not found)"
+    missing = base / template_id
+    return tr(f"{missing}（未找到）", f"{missing} (not found)")
 
 
 def _short_digest(reference: str) -> str:
@@ -368,11 +428,17 @@ def _e2b_from_image(build_id: str) -> str:
 
 
 def _list_columns(content_width: int) -> tuple[int, int, int]:
-    """Return (title, detail, status) widths; the detail column flexes."""
+    """Return (title, detail, status) widths that add up to *content_width*."""
 
-    status_w = 14
-    title_w = max(18, int(content_width * 0.34))
-    detail_w = max(16, content_width - title_w - status_w - COLUMN_GAP)
+    status_w = min(14, max(6, content_width // 5))
+    title_w = max(8, int(content_width * 0.34))
+    detail_w = max(6, content_width - title_w - status_w - COLUMN_GAP)
+    overflow = title_w + detail_w + status_w + COLUMN_GAP - content_width
+    if overflow > 0:
+        detail_w = max(6, detail_w - overflow)
+        overflow = title_w + detail_w + status_w + COLUMN_GAP - content_width
+    if overflow > 0:
+        title_w = max(8, title_w - overflow)
     return title_w, detail_w, status_w
 
 
@@ -382,7 +448,7 @@ def _list_header(stack: str, content_width: int) -> str:
     detail_header = tr("标签", "TAGS") if stack == "harbor" else tr("模板 ID", "TEMPLATE ID")
     title_w, detail_w, status_w = _list_columns(content_width)
     return (
-        "   " + paint(fit(left, max(8, title_w - 3)), 244)
+        "   " + paint(fit(left, max(4, title_w - 3)), 244)
         + " " * COLUMN_GAP
         + paint(fit(detail_header, detail_w), 244)
         + paint(fit(tr("状态", "STATUS"), status_w), 244)
@@ -393,13 +459,14 @@ def _flow_lines(state: PanelState, content_width: int) -> list[str]:
     """Hint, input field, and shortcut help for the current step."""
 
     flow = state.flow
+    assert flow is not None
     field = flow.fields[min(state.field_index, len(flow.fields) - 1)]
     inner = content_width - 4
     lines: list[str] = []
     prompt = f"{state.field_index + 1}/{len(flow.fields)} · {field.label}"
     lines.extend(paint(chunk, 231, bold=True) for chunk in wrap_text(prompt, inner, indent="  "))
 
-    hint = field.hint or f"Enter {field.label}"
+    hint = field.hint or tr(f"按 Enter 确认 {field.label}", f"Enter {field.label}")
     lines.extend(paint(chunk, 244) for chunk in wrap_text(tr(f"提示：{hint}", f"Hint: {hint}"), inner, indent="  "))
 
     typed = state.input_text
@@ -419,7 +486,7 @@ def _input_lines(text: str, inner: int) -> list[str]:
     return lines
 
 
-def _submit_hint(flow, state: PanelState) -> str:
+def _submit_hint(flow: CreateFlow, state: PanelState) -> str:
     """Last step says build/push; earlier steps say next."""
 
     if state.field_index < len(flow.fields) - 1:
@@ -444,6 +511,19 @@ def _handle_stack_key(state: PanelState, key: str) -> bool:
     return True
 
 
+def _message_lines(state: PanelState, content_width: int) -> list[str]:
+    """Validation and status messages, wrapped so they cannot be swallowed."""
+
+    if not state.message:
+        return []
+    lines = [paint("─" * max(8, content_width - 2), 238)]
+    lines.extend(
+        paint(chunk, state.message_color)
+        for chunk in wrap_text(state.message, content_width - 4, indent="  ")
+    )
+    return lines
+
+
 def _actions_lines(state: PanelState, content_width: int) -> list[str]:
     """Action buttons stay visible; the active step or delete prompt appears below a separator."""
 
@@ -451,6 +531,8 @@ def _actions_lines(state: PanelState, content_width: int) -> list[str]:
     if state.flow is not None:
         lines.append(paint("─" * max(8, content_width - 2), 238))
         lines.extend(_flow_lines(state, content_width))
+        # Validation errors must stay visible while the form is still active.
+        lines.extend(_message_lines(state, content_width))
         return lines
     if state.confirm_delete:
         row = _selected(state)
@@ -465,13 +547,9 @@ def _actions_lines(state: PanelState, content_width: int) -> list[str]:
         typed = state.input_text
         entry = f"{'[n] ' if not typed else ''}{typed}_"
         lines.extend(_input_lines(entry, inner))
+        lines.extend(_message_lines(state, content_width))
         return lines
-    if state.message:
-        lines.append(paint("─" * max(8, content_width - 2), 238))
-        lines.extend(
-            paint(chunk, state.message_color)
-            for chunk in wrap_text(state.message, content_width - 4, indent="  ")
-        )
+    lines.extend(_message_lines(state, content_width))
     return lines
 
 
@@ -480,27 +558,17 @@ def _confirm_input(state: PanelState) -> None:
 
     answer = state.input_text.strip().lower()
     state.input_text = ""
-    if answer in ("y", "yes", "是"):
+    if answer in ("y", "yes"):
         state.confirm_delete = False
         _do_delete(state)
         return
-    if answer in ("", "n", "no", "否"):
+    if answer in ("", "n", "no"):
         state.confirm_delete = False
         _set_msg(state, tr("已取消删除", "Delete cancelled"), 244)
         return
     # Set the message directly; _set_msg would clear confirm_delete.
     state.message = tr("请输入 y 或 n", "Enter y or n")
     state.message_color = 226
-
-
-def _safe_refresh(state: PanelState) -> None:
-    """Refresh the list without disrupting the page on backend failure."""
-
-    try:
-        state.rows = _fetch_rows(state.stack)
-        state.cursor = min(state.cursor, max(0, len(state.rows) - 1))
-    except Exception:  # noqa: BLE001 - keep the displayed list on refresh failure
-        pass
 
 
 def _pending_progress_text(stack: str, elapsed: int) -> str:
@@ -523,8 +591,16 @@ def _pending_progress_text(stack: str, elapsed: int) -> str:
     return tr(f"运行中 · {elapsed}s", f"Running · {elapsed}s")
 
 
-def _start_action(state: PanelState, flow) -> None:
+def _start_action(state: PanelState, flow: CreateFlow) -> None:
     """Run build/push in a background thread; _poll_pending collects the result."""
+
+    if state.pending is not None:
+        _set_msg(
+            state,
+            tr("已有构建/推送任务进行中，请等待完成", "A build/push is already in progress; please wait"),
+            226,
+        )
+        return
 
     box: dict = {}
 
@@ -535,9 +611,11 @@ def _start_action(state: PanelState, flow) -> None:
             box["error"] = exc
 
     thread = threading.Thread(target=run, daemon=True)
-    state.pending = {"thread": thread, "box": box, "stack": getattr(flow, "stack", state.stack)}
+    state.pending = PendingAction(
+        thread=thread, box=box, stack=getattr(flow, "stack", state.stack)
+    )
     state.pending_started = time.time()
-    state.message = _pending_progress_text(state.pending["stack"], 0)
+    state.message = _pending_progress_text(state.pending.stack, 0)
     state.message_color = 226
     thread.start()
 
@@ -546,21 +624,22 @@ def _poll_pending(state: PanelState) -> None:
     """Update the message and list after the background action finishes."""
 
     pending = state.pending
-    if not pending:
+    if pending is None:
         return
-    if pending["thread"].is_alive():
+    if pending.thread.is_alive():
         elapsed = int(time.time() - state.pending_started)
-        state.message = _pending_progress_text(str(pending.get("stack") or state.stack), elapsed)
+        state.message = _pending_progress_text(pending.stack or state.stack, elapsed)
         state.message_color = 226
         return
-    box = pending["box"]
+    box = pending.box
     state.pending = None
     if "error" in box:
         _set_msg(state, tr(f"失败：{box['error']}", f"Failed: {box['error']}"), 196)
         return
     first = str(box.get("result") or tr("完成", "Done")).splitlines()[0]
     _set_msg(state, tr(f"完成：{first}", f"Done: {first}"), 46)
-    _safe_refresh(state)
+    # A finished build/push changes the list; force a fresh fetch.
+    _safe_refresh(state, force=True)
 
 
 def _flow_advance(state: PanelState) -> None:
@@ -576,6 +655,7 @@ def _flow_advance(state: PanelState) -> None:
         return
     flow.values[field.key] = value
     state.input_text = ""
+    state.message = ""
     state.field_index += 1
     if state.field_index < len(flow.fields):
         return
@@ -603,8 +683,18 @@ def _detail_lines(state: PanelState, content_width: int) -> list[str]:
 def _list_lines(state: PanelState, content_width: int, max_rows: int) -> list[str]:
     lines: list[str] = [_list_header(state.stack, content_width)]
     lines.append(paint("─" * max(8, content_width), 240))
+    if state.row_error:
+        # Error text gets its own wrapped rows instead of being squeezed into
+        # the narrow title column (where HTTP status codes were cut off).
+        lines.extend(
+            paint(chunk, 196)
+            for chunk in wrap_text(state.row_error, max(8, content_width - 4), indent="  ")
+        )
+        while len(lines) < min(6, max_rows):
+            lines.append("")
+        return lines
     if not state.rows:
-        lines.append(paint("  (empty)", 244))
+        lines.append(paint("  " + tr("（空）", "(empty)"), 244))
         # Placeholder rows keep the list box from jumping in height.
         while len(lines) < min(6, max_rows):
             lines.append("")
@@ -616,6 +706,9 @@ def _list_lines(state: PanelState, content_width: int, max_rows: int) -> list[st
     if state.cursor >= body_rows:
         start = state.cursor - body_rows + 1
     window = state.rows[start : start + body_rows]
+    if state.stack == "harbor":
+        # Only the rows visible in this window pay for artifact tag lookups.
+        _load_harbor_tags(window)
 
     title_w, detail_w, status_w = _list_columns(content_width)
 
@@ -623,11 +716,10 @@ def _list_lines(state: PanelState, content_width: int, max_rows: int) -> list[st
         index = start + offset
         selected = index == state.cursor
         marker = "›" if selected else " "
-        marker_p = marker
-        title = paint(fit(row.title, max(8, title_w - 3)), 231, bold=selected)
+        title = paint(fit(row.title, max(4, title_w - 3)), 231, bold=selected)
         cell = row.detail if state.stack == "harbor" else (row.meta or "—")
         id_cell = paint(fit(cell, detail_w), 244)
-        row_text = f" {marker_p} " + title + " " * COLUMN_GAP + id_cell
+        row_text = f" {marker} " + title + " " * COLUMN_GAP + id_cell
         lines.append(
             fit(row_text, content_width - status_w)
             + fit(_status_cell(row.status), status_w)
@@ -642,58 +734,59 @@ def _list_lines(state: PanelState, content_width: int, max_rows: int) -> list[st
         lines.append("")
     total = len(state.rows)
     if total:
-        shown = f"{start + 1}-{min(start + len(window), total)} / {total}"
-        lines.append(paint(fit(shown, content_width), 240))
+        range_text = f"{start + 1}-{min(start + len(window), total)} / {total}"
+        if state.stack == "harbor":
+            range_text += "  ·  " + tr(
+                f"共 {total} 个仓库（↑↓ 滚动，标签按可见行加载）",
+                f"{total} repositories (↑↓ scroll; tags load per visible row)",
+            )
+        lines.append(paint(fit(range_text, content_width), 240))
     return lines
 
 
 def render(state: PanelState) -> None:
-    """Draw the page with the sandbox monitor's frame."""
+    """Draw the page with the shared page frame."""
 
     terminal = shutil.get_terminal_size((100, 32))
     columns, rows = terminal.columns, terminal.lines
     width = max(12, min(110, columns - 2))
-    indent = " " * max(0, (columns - width) // 2)
     content_width = width - 4
 
     current_stack = dict(STACKS).get(state.stack, state.stack)
-    head = brand_header(width, rows)
-    head.append(section_title(tr("模板", "TEMPLATES"), current_stack, width))
-    head.extend(box(tr("分类", "CATEGORIES"), _stack_lines(state, content_width), width).splitlines())
+    title = f"{tr('模板', 'TEMPLATES')} / {current_stack}"
+    head = [*brand_header(width, rows), section_title(tr("模板", "TEMPLATES"), current_stack, width)]
 
+    category = box(tr("分类", "CATEGORIES"), _stack_lines(state, content_width), width).splitlines()
     action_lines = box(tr("操作", "ACTIONS"), _actions_lines(state, content_width), width).splitlines()
-    list_budget = max(4, rows - len(head) - len(action_lines) - 4)
+    list_budget = max(4, rows - len(head) - len(category) - len(action_lines) - 4)
     list_body = _list_lines(state, content_width, list_budget)
     stack_titles_zh = {
         "harbor": "Harbor 镜像仓库", "cube": "Cube 模板",
         "e2b": "E2B 模板", "agentenv": "AgentENV 模板",
     }
-    head.extend(box(
+    list_box = box(
         tr(stack_titles_zh.get(state.stack, "模板"), STACK_TITLES.get(state.stack, "TEMPLATES")),
         list_body,
         width,
-    ).splitlines())
-    head.extend(action_lines)
+    ).splitlines()
+    body = [*category, *list_box, *action_lines]
 
-    now = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    left = f" {now}"
-    # The delete prompt lives in ACTIONS; the footer always shows navigation hints.
-    right = _help_for(state.stack)
-    right_painted = paint(right, 51, bold=True)
-    if visible_width(left) + visible_width(right) > width:
-        right = "Tab  B/D/R  Q "
-        right_painted = paint(right, 51, bold=True)
-    footer = fit(
-        paint(left, 244)
-        + " " * max(0, width - visible_width(left) - visible_width(right))
-        + right_painted,
-        width,
+    # The delete prompt and form live in ACTIONS; the footer always shows navigation hints.
+    hints = (
+        _help_for(state.stack),
+        tr("↑↓ Tab  B/D/R  Q ", "↑↓ Tab  B/D/R  Q "),
     )
-    frame = [indent + fit(line, width) for line in head]
-    frame.append(indent + footer)
-
+    lines = page_frame(
+        title,
+        body,
+        hints,
+        width=width,
+        columns=columns,
+        rows=rows,
+        header=head,
+    )
     # Absolute-position repaint avoids flicker on the 5s refresh.
-    draw_frame(frame, rows=rows, columns=columns, tag="templates")
+    draw_frame(lines, rows=rows, columns=columns, tag="templates")
 
 
 def _delete_selected(state: PanelState, row: ListRow) -> str:
@@ -717,11 +810,14 @@ def _do_delete(state: PanelState) -> None:
         return
     try:
         detail = _delete_selected(state, row)
-    except CliError as exc:
+    except (CliError, OSError) as exc:
+        _set_msg(state, tr(f"删除失败：{exc}", f"Delete failed: {exc}"), 196)
+        return
+    except Exception as exc:  # noqa: BLE001 - a delete failure must not kill the TUI
         _set_msg(state, tr(f"删除失败：{exc}", f"Delete failed: {exc}"), 196)
         return
     _set_msg(state, tr(f"已删除：{_one_line(detail, 120)}", f"Deleted: {_one_line(detail, 120)}"), 46)
-    _safe_refresh(state)
+    _safe_refresh(state, force=True)
 
 
 def _set_msg(state: PanelState, text: str, color: int = 244) -> None:
@@ -731,17 +827,17 @@ def _set_msg(state: PanelState, text: str, color: int = 244) -> None:
     state.confirm_delete = False
 
 
-def _rows_for(stack: str, *, force: bool = False) -> list[ListRow]:
-    """Prefer the cache; fetch only when expired, then cache the result."""
+def _rows_for(stack: str, *, force: bool = False) -> tuple[list[ListRow], str]:
+    """Prefer the cache; fetch only when expired, then cache rows and error."""
 
     now = time.monotonic()
     cached = _rows_cache.get(stack)
     if cached and not force and now - cached[0] < _ROWS_TTL:
-        return cached[1]
-    rows = _fetch_rows(stack)
+        return cached[1], cached[2]
+    rows, error = _fetch_rows(stack)
     # Stamp after the fetch so a slow request is not already expired.
-    _rows_cache[stack] = (time.monotonic(), rows)
-    return rows
+    _rows_cache[stack] = (time.monotonic(), rows, error)
+    return rows, error
 
 
 def _prefetch_rows() -> None:
@@ -757,7 +853,7 @@ def _prefetch_rows() -> None:
 
 def _safe_prefetch(name: str) -> None:
     try:
-        _rows_for(name, force=True)
+        _rows_for(name)
     except Exception:  # noqa: BLE001
         pass
 
@@ -774,7 +870,7 @@ def _refresh(state: PanelState, *, force: bool = False) -> None:
         return
     state.last_stack = state.stack
     state.availability = _probe_availability(force=force)
-    state.rows = _rows_for(state.stack, force=force)
+    state.rows, state.row_error = _rows_for(state.stack, force=force)
     if state.rows:
         state.cursor = min(state.cursor, len(state.rows) - 1)
     else:
@@ -782,21 +878,27 @@ def _refresh(state: PanelState, *, force: bool = False) -> None:
     state.last_fetch = now
 
 
+def _safe_refresh(state: PanelState, *, force: bool = False) -> None:
+    """Refresh after an action without disrupting the page on unexpected failure."""
+
+    try:
+        _refresh(state, force=force)
+    except Exception:  # noqa: BLE001 - keep the displayed list on refresh failure
+        pass
+
+
 def _selected(state: PanelState) -> ListRow | None:
     if not state.rows:
+        return None
+    if not 0 <= state.cursor < len(state.rows):
         return None
     return state.rows[state.cursor]
 
 
-def run_templates_tui() -> None:
-    """Live management loop on the alternate screen."""
-
-    if not sys.stdin.isatty() or not sys.stdout.isatty():
-        raise CliError("Template / Harbor management requires an interactive terminal")
-
+def _run_templates_loop() -> None:
     state = PanelState()
     _prefetch_rows()
-    _refresh(state, force=True)
+    _refresh(state)
     render(state)
 
     while True:
@@ -807,6 +909,9 @@ def run_templates_tui() -> None:
             continue
         _poll_pending(state)
         if state.flow is not None or state.confirm_delete:
+            if key == "timeout":
+                render(state)
+                continue
             if key is None:
                 render(state)
                 continue
@@ -817,6 +922,7 @@ def run_templates_tui() -> None:
                 _set_msg(state, tr("已取消", "Cancelled"), 244)
             elif key in ("\x7f", "\x08"):
                 state.input_text = state.input_text[:-1]
+                state.message = ""
             elif key in ("", "\r", "\n"):
                 if state.flow is not None:
                     _flow_advance(state)
@@ -824,17 +930,19 @@ def run_templates_tui() -> None:
                     _confirm_input(state)
             elif isinstance(key, str) and len(key) == 1 and key.isprintable():
                 state.input_text += key
+                state.message = ""
             render(state)
             continue
         if key is None or key in ("q", "Q", "esc"):
             return
         if key == "timeout":
-            _refresh(state, force=True)
+            _refresh(state)
             render(state)
             continue
 
         if _handle_stack_key(state, key):
-            _refresh(state, force=True)
+            # Tab / number switches use the cached list unless it expired.
+            _refresh(state)
         elif key in ("up", "k", "K"):
             if state.rows:
                 state.cursor = (state.cursor - 1) % len(state.rows)
@@ -845,10 +953,17 @@ def run_templates_tui() -> None:
             _refresh(state, force=True)
             _set_msg(state, tr("已刷新", "Refreshed"), 46)
         elif key in (_flow_key(state.stack), _flow_key(state.stack).upper()):
-            state.flow = _flow_for(state.stack)
-            state.field_index = 0
-            state.input_text = ""
-            state.message = ""
+            if state.pending is not None:
+                _set_msg(
+                    state,
+                    tr("已有构建/推送任务进行中，请等待完成", "A build/push is already in progress; please wait"),
+                    226,
+                )
+            else:
+                state.flow = flow_for(state.stack)
+                state.field_index = 0
+                state.input_text = ""
+                state.message = ""
         elif key in ("d", "D", "\x7f", "\x08"):
             row = _selected(state)
             if row is None or not row.key:
@@ -861,3 +976,18 @@ def run_templates_tui() -> None:
             render(state)
             continue
         render(state)
+
+
+def run_templates_tui() -> None:
+    """Live management loop on the alternate screen."""
+
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        raise CliError(
+            tr(
+                "模板 / Harbor 管理需要交互式终端",
+                "Template / Harbor management requires an interactive terminal",
+            )
+        )
+    # Reentrant when called from interactive_loop, which already holds the session.
+    with alternate_screen():
+        _run_templates_loop()
