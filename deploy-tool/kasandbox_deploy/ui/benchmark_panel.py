@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import json
 import shutil
-import sys  # Tests patch this module’s terminal streams.
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from ..core.errors import CliError
+from ..core.fs import atomic_write
 from ..core.paths import state_dir
 from ..engine.benchmark import (
     BenchmarkRun,
@@ -19,12 +19,12 @@ from ..engine.benchmark import (
     pick_template,
 )
 from ..engine.latency import LatencyJob, latency_stats
-from ..engine.sandbox_monitor import node_load
-from ..translations import tr
 from ..style import box, brand_header, fit, paint, pad as style_pad, section_title, visible_width
-from .loop import draw_frame, read_single_key
+from ..translations import tr
+from .loop import alternate_screen, draw_frame, read_single_key
 from .meters import load_meters
 from .sandbox_panel import MONITOR_STACKS
+from .view import page_frame
 
 POLL_SECONDS = 1.0
 #: Page width cap (columns), matching the home page.
@@ -36,7 +36,6 @@ ROW_GROUP = 4
 COLUMN_GAP = 2
 ROW_GAP_LINES = 2
 LABEL_WIDTH = 9
-SQUARE_CELL = 1
 
 COUNT_PRESETS = (128, 256, 512)
 #: Cube offers one batch size; larger batches usually hit quota.
@@ -182,18 +181,6 @@ def grid_squares(snap: BenchSnapshot, width: int = 100) -> list[str]:
     return lines
 
 
-def squares(snap: BenchSnapshot, per_row: int) -> list[str]:
-    """Simple row-per-line helper for callers that just want cells."""
-
-    cells = _painted_cells(snap)
-    return [
-        " ".join(cells[index : index + per_row])
-        for index in range(0, len(cells), per_row)
-    ]
-
-
-
-
 # ------------------------------------------------------------ test items ----
 LATENCY_SERIAL_ROUNDS = 100
 LATENCY_CONCURRENT_WORKERS = 100
@@ -217,7 +204,7 @@ DASH = "\u2014"
 LABEL_COLUMN = 24
 VALUE_COLUMN = 11
 
-#: Per-backend test results: stack → item key → {avg, p50, p95, n, max}
+#: Per-backend test results: stack → item key → {avg, p50, p95, n, max, errors}
 #: Persisted to disk so results survive a TUI restart.
 _RESULTS: dict[str, dict[str, dict[str, float]]] = {}
 _RESULTS_LOADED = False
@@ -249,13 +236,14 @@ def _load_results() -> None:
             }
 
 
-def _save_results() -> None:
+def _save_results() -> str:
+    """Persist results atomically; return a translated error message on failure."""
+
     try:
-        path = _results_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(_RESULTS, ensure_ascii=False), encoding="utf-8")
-    except OSError:
-        pass
+        atomic_write(_results_path(), json.dumps(_RESULTS, ensure_ascii=False))
+    except OSError as exc:
+        return tr(f"结果写入失败：{exc}", f"Could not save results: {exc}")
+    return ""
 
 
 def _results_for(stack: str) -> dict[str, dict[str, float]]:
@@ -263,9 +251,16 @@ def _results_for(stack: str) -> dict[str, dict[str, float]]:
     return _RESULTS.setdefault(stack, {})
 
 
-def _store_results(stack: str, key: str, stats: dict[str, float | None]) -> None:
+def _store_results(stack: str, key: str, stats: dict[str, float | None]) -> str:
     _results_for(stack)[key] = {k: v for k, v in stats.items() if v is not None}
-    _save_results()
+    return _save_results()
+
+
+def _clear_result(stack: str, key: str) -> str:
+    """Drop a stale result before a rerun and persist the cleared table."""
+
+    _results_for(stack).pop(key, None)
+    return _save_results()
 
 
 def _items_for(stack: str, leftovers: list[str] | None = None) -> list[TestItem]:
@@ -304,7 +299,12 @@ def _items_for(stack: str, leftovers: list[str] | None = None) -> list[TestItem]
         items.append(TestItem("native", tr("延迟 NATIVE", "LATENCY NATIVE"), "latency", scenario="native"))
         items.append(TestItem("cri-c50", tr("延迟 CRI 50/50 x8", "LATENCY CRI 50/50 x8"), "latency", scenario="cri-c50"))
         items.append(
-            TestItem("native-c50", "LATENCY NATIVE 50/50 x8", "latency", scenario="native-c50")
+            TestItem(
+                "native-c50",
+                tr("延迟 NATIVE 50/50 x8", "LATENCY NATIVE 50/50 x8"),
+                "latency",
+                scenario="native-c50",
+            )
         )
     if stack in ("cube", "e2b", "agentenv"):
         presets = {
@@ -326,32 +326,6 @@ def _selector_line(items: list[TestItem], index: int, progress: str = "") -> str
     return line
 
 
-def _frozen_selection(stack: str, index: int) -> tuple[list[TestItem], int]:
-    """Test items and selection to display right now; frozen during a latency run."""
-
-    job = _ACTIVE_JOB.get("job")
-    frozen = _ACTIVE_JOB.get("items")
-    if job is not None and frozen:
-        return list(frozen), int(_ACTIVE_JOB.get("index") or 0)
-    items = _items_for(stack)
-    return items, index % len(items)
-
-
-def _grid_visible(items: list[TestItem], index: int) -> bool:
-    """Latency tests hide the SANDBOX grid (their sandboxes are not tracked there)."""
-
-    if _active_progress():
-        return False
-    item = items[index % len(items)]
-    return item.kind != "latency"
-
-
-def _sel(items: list[TestItem], index: int) -> str:
-    """Selection line, including RUNNING progress of the active latency job."""
-
-    return _selector_line(items, index, _active_progress())
-
-
 #: Indent for level results below path names.
 LEVEL_INDENT = "  "
 
@@ -370,7 +344,7 @@ def _cube_tiers(stats: dict[str, float]) -> list[int]:
 
 
 def _cube_rows(stats: dict[str, float]) -> list[str]:
-    """One row per Cube tier, plus a delta row when both paths ran."""
+    """One row per measured Cube tier (single-path CRI or NATIVE)."""
 
     rows: list[str] = []
     for index in _cube_tiers(stats):
@@ -409,20 +383,15 @@ def _cube_rows(stats: dict[str, float]) -> list[str]:
                     + tr(f"全部失败（{failures} 次）", f"all failed ({failures}x)")
                 )
                 continue
-        if stats.get(f"t{index}_delta") is not None:
-            delta = stats[f"t{index}_delta"]
-            verdict = (
-                f"{int(stats.get(f't{index}_passes') or 0)}/{rounds}"
-                if rounds > 1
-                else ("YES" if (stats.get(f"t{index}_pass") or 0) > 0 else "NO")
+        else:
+            partial = sum(
+                int(stats.get(f"t{index}_{path}_err") or 0) for path in present
             )
-            rows.append(
-                f"{label + ' delta':<24}"
-                f"{'':>11}"
-                f"{'':>11}"
-                f"{delta:>+8.1f}%"
-                f"{verdict:>6}"
-            )
+            if partial:
+                rows.append(
+                    fit(label, LABEL_COLUMN)
+                    + tr(f"部分失败（{partial} 次）", f"partial failures ({partial}x)")
+                )
     return rows
 
 
@@ -461,6 +430,12 @@ def _value(stats: dict[str, float], key: str) -> str:
     return DASH
 
 
+def _failure_row(errors: int) -> str:
+    return fit(f"{LEVEL_INDENT}{tr('失败', 'FAILED')}", LABEL_COLUMN) + tr(
+        f"{errors} 次", f"{errors}x"
+    )
+
+
 def _result_table(
     items: list[TestItem], results: dict[str, dict[str, float]]
 ) -> list[str]:
@@ -475,9 +450,21 @@ def _result_table(
             rows.extend(_cube_rows(stats))
             continue
 
-
+        errors = int(stats.get("errors") or 0)
         levels = _levels_in(stats)
         if levels:
+            level_samples = any(
+                stats.get(f"c{level}_{prefix}{stat}") is not None
+                for level in levels
+                for prefix in ("", "del_")
+                for stat in ("avg", "p50", "p95")
+            )
+            if errors and not level_samples:
+                rows.append(
+                    fit(item.label, LABEL_COLUMN)
+                    + tr(f"失败（{errors} 次）", f"failed ({errors}x)")
+                )
+                continue
             # Group by concurrency level: create and delete rows for comparison.
             rows.append(item.label)
             for level in levels:
@@ -485,41 +472,84 @@ def _result_table(
                     keys = [f"c{level}_{prefix}{stat}" for stat in ("avg", "p50", "p95")]
                     if all(stats.get(key) is None for key in keys):
                         continue
+                    kind_label = tr("创建", "create") if kind == "create" else tr("删除", "delete")
                     rows.append(
                         _result_row(
-                            f"{LEVEL_INDENT}c={level:<2} {kind}",
+                            f"{LEVEL_INDENT}c={level:<2} {kind_label}",
                             [_value(stats, key) for key in keys],
                         )
                     )
+            if errors:
+                rows.append(_failure_row(errors))
+            continue
+
+        has_samples = any(stats.get(key) is not None for key in ("avg", "p50", "p95"))
+        if errors and not has_samples:
+            # Zero successful samples plus errors is a failure, not "finished".
+            rows.append(
+                fit(item.label, LABEL_COLUMN)
+                + tr(f"失败（{errors} 次）", f"failed ({errors}x)")
+            )
             continue
         rows.append(
             _result_row(item.label, [_value(stats, key) for key in ("avg", "p50", "p95")])
         )
+        if errors:
+            rows.append(_failure_row(errors))
         # Server/destroy stats are collected but not shown as extra rows.
         if item.kind == "latency":
             keys = [f"delete_{stat}" for stat in ("avg", "p50", "p95")]
             if any(stats.get(key) is not None for key in keys):
                 rows.append(
                     _result_row(
-                        f"{LEVEL_INDENT}delete",
+                        f"{LEVEL_INDENT}{tr('删除', 'delete')}",
                         [_value(stats, key) for key in keys],
                     )
                 )
     return rows
 
 
-def _snapshot_stats(snap: BenchSnapshot) -> dict[str, float | None]:
-    """Samples for batch creation: ``created_at - started_at`` in ms."""
+def _snapshot_stats(snap: BenchSnapshot, batch_start: int = 0) -> dict[str, float | None]:
+    """Samples for one batch: only items whose index is at/after ``batch_start``."""
 
+    batch = [item for item in snap.items if item.index >= batch_start]
     durations = [
         (item.created_at - item.started_at) * 1000
-        for item in snap.items
+        for item in batch
         if item.created_at and item.started_at and item.created_at >= item.started_at
     ]
-    return latency_stats(durations)
+    stats: dict[str, float | None] = dict(latency_stats(durations))
+    errors = sum(1 for item in batch if item.state == "failed")
+    if errors:
+        stats["errors"] = float(errors)
+    return stats
 
 
 # ------------------------------------------------------------- render ----
+def _trim_optional(
+    optional: list[tuple[str, str]],
+    head_blocks: list[tuple[str, str]],
+    max_lines: int | None,
+) -> list[tuple[str, str]]:
+    """Drop optional blocks by stable keys (never translated titles)."""
+
+    included = list(optional)
+    if max_lines is None:
+        return included
+    # On short terminals drop EVENTS, then ENVIRONMENT, then the GRID.
+    drop_order = ("events", "environment", "grid")
+    total = sum(len(block.splitlines()) for _, block in head_blocks + included)
+    for key in drop_order:
+        if total <= max_lines:
+            break
+        for entry in list(included):
+            if entry[0] == key:
+                total -= len(entry[1].splitlines())
+                included.remove(entry)
+                break
+    return included
+
+
 def render_lines(
     snap: BenchSnapshot,
     width: int = 100,
@@ -568,29 +598,20 @@ def render_lines(
     body = [""] + tiles + ["", pad + legend]
 
     event_lines = list(snap.events[-6:]) or [paint(tr("（无事件）", "(no events)"), 244)]
-    # Fixed page order; latency tests hide the grid so unrelated squares do not mislead.
-    optional = [(tr("环境", "ENVIRONMENT"), box(tr("环境", "ENVIRONMENT"), env, width))]
+    # Fixed keys (not translated titles) so short-terminal trimming works in
+    # both Chinese and English.
+    optional: list[tuple[str, str]] = [
+        ("environment", box(tr("环境", "ENVIRONMENT"), env, width))
+    ]
     if show_grid:
-        optional.append((tr("沙箱网格", "SANDBOX GRID"), box(tr("沙箱网格", "SANDBOX GRID"), body, width)))
-    optional.append((tr("事件", "EVENTS"), box(tr("事件", "EVENTS"), event_lines, width)))
-    head_blocks: list[tuple[str, list[str]]] = []
+        optional.append(("grid", box(tr("沙箱网格", "SANDBOX GRID"), body, width)))
+    optional.append(("events", box(tr("事件", "EVENTS"), event_lines, width)))
+    head_blocks: list[tuple[str, str]] = []
     if selector_line is not None:
         head_blocks.append((tr("测试项", "TEST ITEM"), box(tr("测试项", "TEST ITEM"), [selector_line], width)))
     head_blocks.append((tr("概览", "SUMMARY"), box(tr("概览", "SUMMARY"), summary_lines, width)))
 
-    included = list(optional)
-    if max_lines is not None:
-        # On short terminals drop EVENTS, then ENVIRONMENT, then GRID.
-        drop_order = ("EVENTS", "ENVIRONMENT", "SANDBOX GRID")
-        total = sum(len(b.splitlines()) for _, b in head_blocks + included)
-        for name in drop_order:
-            if total <= max_lines:
-                break
-            for item in list(included):
-                if item[0] == name:
-                    total -= len(item[1].splitlines())
-                    included.remove(item)
-                    break
+    included = _trim_optional(optional, head_blocks, max_lines)
 
     lines: list[str] = []
     for _, block in head_blocks + included:
@@ -612,18 +633,14 @@ def _frame_lines(
     note: str = "",
     clock: str | None = None,
 ) -> list[str]:
-    """Assemble a full frame as lines; pad to a fixed height so centering stays stable."""
+    """Assemble a full frame as lines through the shared page frame."""
 
-    # Center using the real terminal width, not the page width.
-    columns = columns if columns is not None else width + 4
-    indent = " " * max(0, (columns - width) // 2)
-    frame = [
-        *(indent + fit(line, width) for line in brand_header(width, rows)),
-        indent + section_title(
-            tr("基准测试", "BENCHMARK"), stack.upper(), width
-        ),
+    title = f"{tr('基准测试', 'BENCHMARK')} / {stack.upper()}"
+    header = [
+        *brand_header(width, rows),
+        section_title(tr("基准测试", "BENCHMARK"), stack.upper(), width),
     ]
-    budget = max(6, rows - len(frame) - 2)   # Reserve the footer and one spare line
+    budget = max(6, rows - len(header) - 2)   # Reserve the footer and one spare line
     body = list(
         render_lines(
             snap,
@@ -635,21 +652,24 @@ def _frame_lines(
             show_grid=show_grid,
         )
     )
-    frame.extend(indent + line for line in body)
-    hint = note or tr(
+    default_hint = tr(
         "\u2190\u2192 选择项  Tab 切换沙箱  Enter 运行  D 清理  Q 返回 ",
         "\u2190\u2192 Item  Tab Switch sandbox  Enter Run  D Destroy  Q Back ",
     )
-    stamp = clock or time.strftime("%Y-%m-%d %H:%M:%S")
-    footer = (
-        paint(f" {stamp}", 244)
-        + " " * max(1, width - visible_width(stamp) - visible_width(hint) - 1)
-        + paint(hint, 51, bold=True)
+    short_hint = "\u2190\u2192  Enter  Tab  D  Q "
+    # A caller note (error/confirmation) is the only footer hint so a long
+    # message is truncated, never replaced by the generic shortcuts.
+    hints = (note,) if note else (default_hint, short_hint)
+    return page_frame(
+        title,
+        body,
+        hints,
+        width=width,
+        columns=columns,
+        rows=rows,
+        header=header,
+        clock=clock,
     )
-    if visible_width(footer) > width:
-        footer = note or "←→  Enter  Tab  D  Q"
-    frame.append(indent + fit(footer, width))
-    return frame
 
 
 def _draw(
@@ -681,433 +701,747 @@ def _draw(
     draw_frame(frame, rows=rows, columns=columns, tag="benchmark")
 
 
-# --------------------------------------------------------------- setup ----
-def _pick_setup(default_stack: str) -> tuple[str, TestItem] | None:
-    """Pick a test item in-page: ←→ item, Tab backend, Enter run, q back."""
+# ------------------------------------------------------------- session ----
+@dataclass
+class BatchInfo:
+    """The burst batch currently owning a stack's result row.
 
-    stack = default_stack if default_stack in STACKS else "cube"
-    index = 0
-    notice = ""
-    while True:
-        items, index = _frozen_selection(stack, index)
-        _poll_latency()                      # Persist immediately on completion
-        progress = _active_progress()
-        snap = BenchmarkRun(stack, 0, "", existing=live_sandbox_ids(stack)).snapshot()
+    ``batch_id`` is the first ``BenchItem.index`` of this batch.  The engine's
+    ``BenchItem`` lives outside the UI scope, so the UI records the batch id
+    itself and filters snapshot items by index instead of mixing in samples
+    from earlier batches.
+    """
+
+    item: TestItem
+    batch_id: int
+    recorded: bool = False
+
+
+@dataclass
+class LatencyState:
+    """A background latency job; kept until its worker actually stops."""
+
+    job: object
+    item: TestItem
+    stack: str
+    thread: threading.Thread
+    previous: dict[str, float] | None = None
+    frozen_items: list[TestItem] = field(default_factory=list)
+    frozen_index: int = 0
+    cancelled: bool = False
+
+
+class BenchmarkSession:
+    """Own one benchmark page: snapshots, runs, latency job and key dispatch."""
+
+    _SELECT_KEYS = {
+        "left": "_move_prev",
+        "h": "_move_prev",
+        "H": "_move_prev",
+        "right": "_move_next",
+        "l": "_move_next",
+        "L": "_move_next",
+        "\t": "_select_next_stack",
+        "": "_select_activate",
+        "\r": "_select_activate",
+        "\n": "_select_activate",
+        "q": "_select_quit",
+        "Q": "_select_quit",
+        "esc": "_select_quit",
+    }
+    _MAIN_KEYS = {
+        "left": "_move_prev",
+        "h": "_move_prev",
+        "H": "_move_prev",
+        "right": "_move_next",
+        "l": "_move_next",
+        "L": "_move_next",
+        "\t": "_main_next_stack",
+        "": "_main_activate",
+        "\r": "_main_activate",
+        "\n": "_main_activate",
+        "d": "_ask_destroy",
+        "D": "_ask_destroy",
+        "x": "_ask_destroy",
+        "X": "_ask_destroy",
+        "q": "_main_quit",
+        "Q": "_main_quit",
+        "esc": "_main_quit",
+    }
+
+    def __init__(self, default_stack: str = "cube") -> None:
+        self.stack = default_stack if default_stack in STACKS else "cube"
+        self.index = 0
+        self.items: list[TestItem] = []
+        self.snap: BenchSnapshot | None = None
+        self.runs: dict[str, BenchmarkRun] = {}
+        self.run_obj: BenchmarkRun | None = None
+        self.latency: LatencyState | None = None
+        self.batches: dict[str, BatchInfo] = {}
+        self.pending_destroy = 0
+        self.notice = ""
+        self.exit_after_cleanup = False
+        self.phase = "select"
+
+    # -- logging / drawing --------------------------------------------------
+    def log(self, text: str) -> None:
+        """Append an event to the active run through its public logger."""
+
+        if self.run_obj is None:
+            return
+        logger = getattr(self.run_obj, "log", None)
+        if callable(logger):
+            logger(text)
+        else:
+            # Fallback for older engine builds; never touch the private helper.
+            events = getattr(self.run_obj, "events", None)
+            if isinstance(events, list):
+                events.append(f"{time.strftime('%H:%M:%S')}  {text}")
+
+    def _selection(self) -> tuple[list[TestItem], int]:
+        if (
+            self.phase == "select"
+            and self.latency is not None
+            and self.latency.frozen_items
+        ):
+            return list(self.latency.frozen_items), self.latency.frozen_index
+        if not self.items:
+            return [], 0
+        return self.items, self.index % len(self.items)
+
+    def _grid_visible(self, items: list[TestItem], index: int) -> bool:
+        """Latency tests hide the SANDBOX grid (their sandboxes are not tracked there)."""
+
+        if self.latency is not None:
+            return False
+        if not items:
+            return True
+        return items[index % len(items)].kind != "latency"
+
+    def _destroy_note(self) -> str:
+        count = self.pending_destroy
+        return tr(
+            f"将删除 {count} 个沙箱，按 Y 确认，其他键取消",
+            f"Destroy {count} sandbox(es)? Press Y to confirm, any other key cancels",
+        )
+
+    def draw(self, note: str = "") -> None:
+        """Repaint the page from the current snapshot and session state."""
+
+        items, index = self._selection()
+        if not items:
+            return
+        snap = self.snap or BenchSnapshot(stack=self.stack)
+        if not note:
+            note = self._destroy_note() if self.pending_destroy else self.notice
+        if self.notice and not self.pending_destroy:
+            self.notice = ""
         _draw(
             snap,
-            stack,
-            note=notice
-            or tr(
-                "\u2190\u2192 选择项  Tab 切换沙箱  Enter 运行  Q 返回",
-                "\u2190\u2192 Item  Tab Switch sandbox  Enter Run  Q Back",
-            ),
+            self.stack,
+            note=note,
             items=items,
-            selector_line=_selector_line(items, index, progress),
-            results=_results_for(stack),
-            show_grid=_grid_visible(items, index),
+            selector_line=_selector_line(items, index, self._progress_text()),
+            results=_results_for(self.stack),
+            show_grid=self._grid_visible(items, index),
         )
-        notice = ""
-        key = read_single_key(0.4 if progress else None)
-        if key == "resize":
-            continue          # Repaint at the new size
-        finished_label, finished_error = _poll_latency()
-        if finished_label:                   # Just finished: repaint with results
-            if finished_error:
-                notice = tr(f"{finished_label} 失败: {finished_error}", f"{finished_label} failed: {finished_error}")
-            continue
-        if key in (None, "q", "Q", "esc"):
+
+    # -- setup page ---------------------------------------------------------
+    def _load_setup(self, stack: str, *, index: int = 0) -> None:
+        leftovers = live_sandbox_ids(stack)
+        self.stack = stack
+        self.items = _items_for(stack, leftovers)
+        self.index = index % len(self.items) if self.items else 0
+        self.snap = BenchmarkRun(stack, 0, "", existing=leftovers).snapshot()
+
+    def _move_prev(self) -> None:
+        if self.latency is not None or not self.items:
+            return
+        self.index = (self.index - 1) % len(self.items)
+
+    def _move_next(self) -> None:
+        if self.latency is not None or not self.items:
+            return
+        self.index = (self.index + 1) % len(self.items)
+
+    def _select_next_stack(self) -> None:
+        if self.latency is not None:
+            return
+        next_stack = STACKS[(STACKS.index(self.stack) + 1) % len(STACKS)]
+        self._load_setup(next_stack)
+
+    def _select_activate(self) -> TestItem | None:
+        items, index = self._selection()
+        if not items:
+            return None
+        item = items[index % len(items)]
+        if item.kind == "latency":
+            error = self._start_latency(self.stack, item, items, index)
+            if error:
+                self.notice = error
+            return None
+        return item
+
+    def _select_quit(self) -> None:
+        if self.latency is not None:
+            self.cancel_latency(exit_after=True)
+        else:
+            self.exit_after_cleanup = True
+
+    def select(self) -> TestItem | None:
+        """Pick a burst/view item; latency items run in the background here."""
+
+        self.phase = "select"
+        self._load_setup(self.stack)
+        while True:
+            finished, error = self._poll_latency()
+            if finished:
+                if not self.exit_after_cleanup:
+                    self._load_setup(self.stack, index=self.index)
+                self.notice = error or ""
+            if self.exit_after_cleanup and self.latency is None:
+                return None
+            self.draw()
+            progress = self._progress_text()
+            key = read_single_key(0.4 if progress else None)
+            if key == "resize" or key == "timeout":
+                continue
+            if self.latency is not None and self.latency.cancelled:
+                # Cleaning up: keep polling until the worker thread stops.
+                continue
             if key is None:
-                if _active_progress():
+                if self.latency is not None:
                     continue
                 return None
-            _cancel_latency()
-            return None
-        if key in ("left", "h", "H"):
-            index = (index - 1) % len(items)
-        elif key in ("right", "l", "L"):
-            index = (index + 1) % len(items)
-        elif key == "\t":
-            stack = STACKS[(STACKS.index(stack) + 1) % len(STACKS)]
-            index = 0
-        elif key in ("", "\r", "\n"):
-            item = items[index % len(items)]
-            if item.kind == "latency":
-                error = _start_latency(stack, item)
-                if error:
-                    notice = error
-                else:
-                    # Freeze the list and cursor for this run so the selection does not jump.
-                    _ACTIVE_JOB.update(items=items, index=index)
+            action = self._SELECT_KEYS.get(key)
+            if action is None:
                 continue
-            return stack, item
+            result = getattr(self, action)()
+            if result is not None:
+                return result
 
+    # -- run page -----------------------------------------------------------
+    def begin(self, item: TestItem) -> bool:
+        """Create the first BenchmarkRun for the selected item."""
 
-# ------------------------------------------------- latency benchmark ----
-#: Current latency job; runs in a background thread and fills SUMMARY when done.
-_ACTIVE_JOB: dict[str, object] = {
-    "job": None,
-    "item": None,
-    "stack": "",
-    "thread": None,
-    #: Test items and cursor frozen during a run (see _frozen_selection).
-    "items": None,
-    "index": None,
-}
-
-
-def _active_progress() -> str:
-    job = _ACTIVE_JOB.get("job")
-    if job is None:
-        return ""
-    phase_en = {
-        "serial": "SERIAL",
-        "concurrent": "CONCURRENT",
-        "warmup": "WARMUP",
-        "running": "SAMPLING",
-    }.get(job.phase, job.phase.upper())
-    phase_zh = {
-        "serial": "串行",
-        "concurrent": "并发",
-        "warmup": "预热",
-        "running": "采样",
-    }.get(job.phase, phase_en)
-    return tr(
-        f"运行中 {phase_zh} {job.phase_done}/{job.phase_total}",
-        f"RUNNING {phase_en} {job.phase_done}/{job.phase_total}",
-    )
-
-
-def _start_latency(stack: str, item: TestItem) -> str:
-    """Start a latency test in the background; return an error (empty means started)."""
-
-    if stack not in ("e2b", "agentenv", "cube"):
-        return "Latency benchmark supports E2B, AgentENV and Cube"
-    if _ACTIVE_JOB.get("job") is not None:
-        return "A latency test is already running"
-    try:
-        template = pick_template(stack)
-        if stack == "agentenv":
-            from ..engine.agentenv_bench import AgentEnvBenchJob
-
-            job = AgentEnvBenchJob(template)
-        elif stack == "cube":
-            from ..engine.cube_bench import CubeBenchJob
-
-            scenario = item.scenario or "cri"
-            mode = "c50" if scenario.endswith("-c50") else "small"
-            path = scenario.split("-", 1)[0]
-            job = CubeBenchJob(template, mode=mode, paths=(path,))
-        else:
-            from ..engine.latency import pick_bench_template
-
-            bench_id, cpu, mem, spec_note = pick_bench_template()
-            job = LatencyJob(bench_id, cpu=cpu, mem=mem, spec_note=spec_note)
-    except CliError as exc:
-        return str(exc)
-    # Cube paths are already filtered by paths=; passing only= would stop the run immediately.
-    kwargs = {} if stack == "cube" else {"only": item.scenario}
-    # Drop old numbers when re-running so a failed run does not show stale results.
-    _ACTIVE_JOB.update(previous=_results_for(stack).pop(item.key, None))
-    thread = threading.Thread(target=job.run, kwargs=kwargs, daemon=True)
-    _ACTIVE_JOB.update(job=job, item=item, stack=stack, thread=thread)
-    thread.start()
-    return ""
-
-
-def _poll_latency() -> tuple[str, str]:
-    """Store stats when the job ends; return (item label, error message)."""
-
-    job = _ACTIVE_JOB.get("job")
-    thread = _ACTIVE_JOB.get("thread")
-    item = _ACTIVE_JOB.get("item")
-    if job is None or item is None:
-        return "", ""
-    if isinstance(thread, threading.Thread) and thread.is_alive():
-        return "", ""
-    cube_stats = getattr(job, "stats", None)
-    if cube_stats is not None:
-        # Cube results are a flattened tier × path dict.
-        collected = cube_stats()
-        if collected:
-            _store_results(str(_ACTIVE_JOB.get("stack") or "cube"), item.key, collected)
-        error = job.error
-        _ACTIVE_JOB.update(
-            job=None, item=None, stack="", thread=None, items=None, index=None
+        self.phase = "run"
+        self.notice = ""
+        self.index = next(
+            (i for i, candidate in enumerate(self.items) if candidate.key == item.key),
+            self.index,
         )
-        return item.label, error
-    scenario = job.scenario(item.scenario)
-    stats = dict(scenario.stats())
-    spec_stats = getattr(job, "spec_stats", None)
-    if spec_stats is not None:
-        stats.update(spec_stats())
-    server_stats = getattr(scenario, "server_stats", None)
-    if server_stats is not None:
-        server = server_stats()
-        for key in ("avg", "p50", "p95"):
-            if server.get(key) is not None:
-                stats[f"server_{key}"] = server[key]
-    # AgentENV measures both create and delete.
-    destroy_stats = getattr(scenario, "destroy_stats", None)
-    if destroy_stats is not None:
-        destroyed = destroy_stats()
-        for key in ("avg", "p50", "p95"):
-            if destroyed.get(key) is not None:
-                stats[f"destroy_{key}"] = destroyed[key]
-    delete_stats = getattr(scenario, "delete_stats", None)
-    if delete_stats is not None:
-        deleted = delete_stats()
-        for key in ("avg", "p50", "p95"):
-            if deleted.get(key) is not None:
-                stats[f"delete_{key}"] = deleted[key]
-    # Store each concurrency level separately, one SUMMARY row per level.
-    levels_of = getattr(scenario, "levels", None)
-    if levels_of is not None:
-        for level in levels_of():
-            created = scenario.level_stats(level)
-            removed = scenario.level_stats(level, delete=True)
-            stats[f"c{level}_n"] = created.get("n") or 0
-            for key in ("avg", "p50", "p95"):
-                if created.get(key) is not None:
-                    stats[f"c{level}_{key}"] = created[key]
-                if removed.get(key) is not None:
-                    stats[f"c{level}_del_{key}"] = removed[key]
-    stack_name = str(_ACTIVE_JOB.get("stack") or "e2b")
-    if stats.get("n"):
-        _store_results(stack_name, item.key, stats)
-    else:
-        # No samples: store an empty result so the table shows "—".
-        _store_results(stack_name, item.key, {})
-    error = job.error
-    _ACTIVE_JOB.update(job=None, item=None, stack="", thread=None, items=None, index=None)
-    return item.label, error
-
-
-def _cancel_latency() -> None:
-    job = _ACTIVE_JOB.get("job")
-    thread = _ACTIVE_JOB.get("thread")
-    if job is not None:
-        job.cancel()
-    if isinstance(thread, threading.Thread):
-        thread.join(timeout=5)
-    _ACTIVE_JOB.update(job=None, item=None, stack="", thread=None, items=None, index=None)
-
-
-def _ensure_run(
-    runs: dict[str, BenchmarkRun],
-    stack: str,
-    *,
-    count: int = 0,
-    template_id: str = "",
-    existing: list[str] | None = None,
-) -> BenchmarkRun:
-    """One benchmark session per backend; switching keeps each one's state."""
-
-    if stack not in runs:
-        runs[stack] = BenchmarkRun(
-            stack,
-            count,
-            template_id,
-            existing=existing if existing is not None else live_sandbox_ids(stack),
-        )
+        stack = self.stack
+        count = item.count
+        template_id = ""
+        try:
+            if count:
+                template_id = pick_template(stack)
+            existing = live_sandbox_ids(stack)
+        except (CliError, OSError) as exc:
+            self._abort_with_error(str(exc))
+            return False
+        run_obj = BenchmarkRun(stack, count, template_id, existing=existing)
+        self.runs = {stack: run_obj}
+        self.run_obj = run_obj
         if count:
-            runs[stack].start()
-    return runs[stack]
+            save_error = _clear_result(stack, item.key)
+            if save_error:
+                self.notice = save_error
+            # New batch items get indices starting at len(existing); that first
+            # index is this batch's id.
+            self.batches[stack] = BatchInfo(item=item, batch_id=len(existing))
+            run_obj.start()
+        try:
+            self.snap = run_obj.snapshot(
+                tr("并发创建中…", "Creating concurrently…") if count else ""
+            )
+        except (CliError, OSError) as exc:
+            self.notice = str(exc)
+        return True
+
+    def _abort_with_error(self, message: str) -> None:
+        self.snap = BenchSnapshot(stack=self.stack, message=message)
+        self.draw(note=tr("按任意键返回", "Press any key to return"))
+        read_single_key(None)
+
+    def _ensure_run(
+        self, stack: str, existing: list[str] | None = None
+    ) -> BenchmarkRun:
+        if stack not in self.runs:
+            self.runs[stack] = BenchmarkRun(
+                stack,
+                0,
+                "",
+                existing=existing if existing is not None else live_sandbox_ids(stack),
+            )
+        return self.runs[stack]
+
+    def _next_batch_id(self) -> int:
+        items = self.snap.items if self.snap is not None else []
+        return max((item.index for item in items), default=-1) + 1
+
+    def _refresh_run(self) -> None:
+        run_obj = self.run_obj
+        if run_obj is None:
+            return
+        try:
+            self.snap = run_obj.refresh()
+        except (CliError, OSError) as exc:
+            message = tr(f"刷新失败：{exc}", f"Refresh failed: {exc}")
+            self.log(message)
+            self.notice = message
+            return
+        if self.snap.message and self.snap.message not in self.notice:
+            # Engine-side refresh failures come back as snapshot.message.
+            self.notice = self.snap.message
+        self._maybe_record_batch()
+
+    def _maybe_record_batch(self) -> None:
+        """Store stats only for the batch started by this session, once finished."""
+
+        info = self.batches.get(self.stack)
+        run_obj = self.run_obj
+        if info is None or info.recorded or run_obj is None:
+            return
+        if run_obj.pending() != 0:
+            return
+        snap = self.snap if self.snap is not None else run_obj.snapshot()
+        stats = _snapshot_stats(snap, batch_start=info.batch_id)
+        info.recorded = True
+        save_error = _store_results(self.stack, info.item.key, stats)
+        if save_error:
+            self.log(save_error)
+            self.notice = save_error
+
+    def _main_quit(self) -> bool:
+        if self.latency is not None:
+            self.cancel_latency(exit_after=True)
+            return self.latency is not None
+        return False
+
+    def _main_next_stack(self) -> bool:
+        next_stack = STACKS[(STACKS.index(self.stack) + 1) % len(STACKS)]
+        try:
+            leftovers = live_sandbox_ids(next_stack)
+        except (CliError, OSError) as exc:
+            self.notice = str(exc)
+            return True
+        run_obj = self._ensure_run(next_stack, leftovers)
+        self.stack = next_stack
+        self.run_obj = run_obj
+        self.items = _items_for(next_stack, leftovers)
+        self.index = 0
+        try:
+            self.snap = run_obj.refresh(
+                resample_load=False, load=self.snap.load if self.snap else None
+            )
+        except (CliError, OSError) as exc:
+            self.notice = str(exc)
+            return True
+        self._maybe_record_batch()
+        return True
+
+    def _main_activate(self) -> bool:
+        if not self.items:
+            return True
+        selected = self.items[self.index % len(self.items)]
+        if selected.kind == "latency":
+            error = self._start_latency(
+                self.stack, selected, list(self.items), self.index
+            )
+            if error:
+                self.log(error)
+                self.notice = error
+            return True
+        if selected.kind == "burst" and self.run_obj is not None:
+            # Refresh first so the batch start index is based on current items.
+            self._refresh_run()
+            if self.run_obj.pending() != 0:
+                return True
+            self.notice = ""
+            self.draw(
+                note=tr(
+                    f"正在创建 {selected.count} 个沙箱…",
+                    f"Creating {selected.count} sandboxes…",
+                )
+            )
+            try:
+                template = pick_template(self.stack)
+            except (CliError, OSError) as exc:
+                message = tr(f"创建失败：{exc}", f"Create failed: {exc}")
+                self.log(message)
+                self.notice = message
+                return True
+            batch_id = self._next_batch_id()
+            save_error = _clear_result(self.stack, selected.key)
+            if save_error:
+                self.notice = save_error
+            self.batches[self.stack] = BatchInfo(item=selected, batch_id=batch_id)
+            try:
+                self.run_obj.add_batch(selected.count, template)
+                self.snap = self.run_obj.refresh(
+                    resample_load=False, load=self.snap.load if self.snap else None
+                )
+            except (CliError, OSError) as exc:
+                message = tr(f"创建失败：{exc}", f"Create failed: {exc}")
+                self.log(message)
+                self.notice = message
+                return True
+            self._maybe_record_batch()
+        return True
+
+    # -- destroy confirmation ----------------------------------------------
+    def _destroy_count(self) -> int:
+        snap = self.snap
+        if snap is not None:
+            tracked = [
+                item for item in snap.items if item.sandbox_id or item.state == "failed"
+            ]
+            if tracked:
+                return len(tracked)
+        # The engine falls back to the backend's live list when nothing is tracked.
+        try:
+            return len(live_sandbox_ids(self.stack))
+        except (CliError, OSError) as exc:
+            self.notice = str(exc)
+            return 0
+
+    def _ask_destroy(self) -> bool:
+        self._refresh_run()
+        count = self._destroy_count()
+        if count <= 0:
+            self.notice = tr("没有可删除的沙箱", "No sandboxes to destroy")
+            return True
+        # Even a single sandbox requires an explicit confirmation.
+        self.pending_destroy = count
+        self.notice = ""
+        return True
+
+    def _handle_destroy_key(self, key: str | None) -> None:
+        if key in ("y", "Y"):
+            self._confirm_destroy()
+            return
+        if key in (None, "timeout", "resize", "ignore"):
+            return
+        self.pending_destroy = 0
+        self.notice = tr("已取消删除", "Delete cancelled")
+
+    def _confirm_destroy(self) -> None:
+        count = self.pending_destroy
+        self.pending_destroy = 0
+        run_obj = self.run_obj
+        if run_obj is None:
+            return
+        try:
+            started = run_obj.destroy_async()
+        except (CliError, OSError) as exc:
+            message = tr(f"清理失败：{exc}", f"Destroy failed: {exc}")
+            self.log(message)
+            self.notice = message
+            return
+        if not started:
+            self.notice = tr("当前没有可清理的沙箱", "No sandboxes to destroy")
+            self.log(self.notice)
+            return
+        self.log(
+            tr(f"开始清理 {count} 个沙箱…", f"Destroying {count} sandboxes…")
+        )
+        try:
+            self.snap = run_obj.refresh()
+        except (CliError, OSError) as exc:
+            self.notice = str(exc)
+
+    # -- latency jobs -------------------------------------------------------
+    def _progress_text(self) -> str:
+        state = self.latency
+        if state is None:
+            return ""
+        job = state.job
+        if state.cancelled or getattr(job, "cancelled", False):
+            return tr("正在清理…", "Cleaning up…")
+        phase = str(getattr(job, "phase", "") or "running")
+        phase_en = {
+            "serial": "SERIAL",
+            "concurrent": "CONCURRENT",
+            "warmup": "WARMUP",
+            "running": "SAMPLING",
+        }.get(phase, phase.upper())
+        phase_zh = {
+            "serial": "串行",
+            "concurrent": "并发",
+            "warmup": "预热",
+            "running": "采样",
+        }.get(phase, phase_en)
+        return tr(
+            f"运行中 {phase_zh} {getattr(job, 'phase_done', 0)}/{getattr(job, 'phase_total', 0)}",
+            f"RUNNING {phase_en} {getattr(job, 'phase_done', 0)}/{getattr(job, 'phase_total', 0)}",
+        )
+
+    def _start_latency(
+        self,
+        stack: str,
+        item: TestItem,
+        items: list[TestItem],
+        index: int,
+    ) -> str:
+        """Start a latency test in the background; return an error (empty means started)."""
+
+        if stack not in ("e2b", "agentenv", "cube"):
+            return tr(
+                "延迟测试仅支持 E2B、AgentENV 和 Cube",
+                "Latency benchmark supports E2B, AgentENV and Cube",
+            )
+        if self.latency is not None:
+            if self.latency.cancelled:
+                return tr(
+                    "延迟测试正在清理，请等待完成",
+                    "The latency test is still cleaning up; please wait",
+                )
+            return tr("延迟测试正在运行", "A latency test is already running")
+        try:
+            template = pick_template(stack)
+            if stack == "agentenv":
+                from ..engine.agentenv_bench import AgentEnvBenchJob
+
+                job = AgentEnvBenchJob(template)
+            elif stack == "cube":
+                from ..engine.cube_bench import CubeBenchJob
+
+                scenario = item.scenario or "cri"
+                mode = "c50" if scenario.endswith("-c50") else "small"
+                path = scenario.split("-", 1)[0]
+                job = CubeBenchJob(template, mode=mode, paths=(path,))
+            else:
+                from ..engine.latency import pick_bench_template
+
+                bench_id, cpu, mem, spec_note = pick_bench_template()
+                job = LatencyJob(bench_id, cpu=cpu, mem=mem, spec_note=spec_note)
+        except (CliError, OSError) as exc:
+            return str(exc)
+        # Cube paths are already filtered by paths=; passing only= would stop the run immediately.
+        kwargs = {} if stack == "cube" else {"only": item.scenario}
+        # Drop old numbers when re-running so a failed run does not show stale results.
+        previous = _results_for(stack).pop(item.key, None)
+        state = LatencyState(
+            job=job,
+            item=item,
+            stack=stack,
+            thread=threading.Thread(target=job.run, kwargs=kwargs, daemon=True),
+            previous=previous,
+            frozen_items=list(items),
+            frozen_index=index,
+        )
+        self.latency = state
+        save_error = _save_results()
+        try:
+            state.thread.start()
+        except Exception as exc:  # noqa: BLE001 - restore state if the thread cannot start
+            if previous is not None:
+                _results_for(stack)[item.key] = previous
+            self.latency = None
+            save_error = _save_results()
+            return f"{exc}\n{save_error}" if save_error else str(exc)
+        self.notice = save_error
+        return ""
+
+    def _collect_scenario_stats(self, job: object, item: TestItem) -> dict[str, float | None]:
+        """Gather create/delete/server stats and error counts for a latency run."""
+
+        scenario = job.scenario(item.scenario)  # type: ignore[attr-defined]
+        stats: dict[str, float | None] = dict(scenario.stats())
+        spec_stats = getattr(job, "spec_stats", None)
+        if spec_stats is not None:
+            stats.update(spec_stats())
+        server_stats = getattr(scenario, "server_stats", None)
+        if server_stats is not None:
+            server = server_stats()
+            for key in ("avg", "p50", "p95"):
+                if server.get(key) is not None:
+                    stats[f"server_{key}"] = server[key]
+        # AgentENV measures both create and delete.
+        destroy_stats = getattr(scenario, "destroy_stats", None)
+        if destroy_stats is not None:
+            destroyed = destroy_stats()
+            for key in ("avg", "p50", "p95"):
+                if destroyed.get(key) is not None:
+                    stats[f"destroy_{key}"] = destroyed[key]
+        delete_stats = getattr(scenario, "delete_stats", None)
+        if delete_stats is not None:
+            deleted = delete_stats()
+            for key in ("avg", "p50", "p95"):
+                if deleted.get(key) is not None:
+                    stats[f"delete_{key}"] = deleted[key]
+        # Store each concurrency level separately, one SUMMARY row per level.
+        levels_of = getattr(scenario, "levels", None)
+        if levels_of is not None:
+            for level in levels_of():
+                created = scenario.level_stats(level)
+                removed = scenario.level_stats(level, delete=True)
+                stats[f"c{level}_n"] = created.get("n") or 0
+                for key in ("avg", "p50", "p95"):
+                    if created.get(key) is not None:
+                        stats[f"c{level}_{key}"] = created[key]
+                    if removed.get(key) is not None:
+                        stats[f"c{level}_del_{key}"] = removed[key]
+        errors = int(getattr(scenario, "errors", 0) or 0)
+        if errors:
+            stats["errors"] = float(errors)
+        return stats
+
+    def _poll_latency(self) -> tuple[str, str]:
+        """Store stats when the job ends; return (item label, error message)."""
+
+        state = self.latency
+        if state is None:
+            return "", ""
+        if isinstance(state.thread, threading.Thread) and state.thread.is_alive():
+            return "", ""
+        if state.cancelled:
+            # The previous result was restored when cancellation was requested.
+            self.latency = None
+            return "", ""
+        job = state.job
+        item = state.item
+        error = ""
+        save_error = ""
+        cube_stats = getattr(job, "stats", None)
+        if cube_stats is not None:
+            # Cube results are a flattened tier × path dict.
+            try:
+                collected = dict(cube_stats() or {})
+            except Exception as exc:  # noqa: BLE001 - a broken result must not kill the TUI
+                collected = {}
+                error = str(exc)
+            if collected:
+                save_error = _store_results(state.stack, item.key, collected)
+            error = error or str(getattr(job, "error", "") or "")
+        else:
+            try:
+                stats = self._collect_scenario_stats(job, item)
+            except Exception as exc:  # noqa: BLE001 - a broken result must not kill the TUI
+                stats = {}
+                error = str(exc)
+            save_error = _store_results(state.stack, item.key, stats)
+            error = error or str(getattr(job, "error", "") or "")
+            errors = int(stats.get("errors") or 0)
+            if not stats.get("n") and errors and not error:
+                # Zero samples with recorded errors is a failure, not "finished".
+                error = tr(
+                    f"{item.label} 全部失败（{errors} 次）",
+                    f"{item.label} failed ({errors} attempts)",
+                )
+        self.latency = None
+        if save_error:
+            error = f"{error}\n{save_error}" if error else save_error
+        return item.label, error
+
+    def cancel_latency(self, *, exit_after: bool = False) -> None:
+        """Request cancellation, restore the old result, and wait for the worker."""
+
+        state = self.latency
+        if state is None:
+            if exit_after:
+                self.exit_after_cleanup = True
+            return
+        state.cancelled = True
+        if exit_after:
+            self.exit_after_cleanup = True
+        cancel = getattr(state.job, "cancel", None)
+        if callable(cancel):
+            try:
+                cancel()
+            except Exception:  # noqa: BLE001 - best effort; the thread still owns cleanup
+                pass
+        # A cancelled rerun must not lose the result it replaced.
+        results = _results_for(state.stack)
+        if state.previous is not None:
+            results[state.item.key] = state.previous
+        else:
+            results.pop(state.item.key, None)
+        save_error = _save_results()
+        if save_error:
+            self.notice = save_error
+        thread = state.thread
+        if not isinstance(thread, threading.Thread) or not thread.is_alive():
+            self.latency = None
+        # Otherwise keep the state (and "Cleaning up…") until the thread ends;
+        # _poll_latency clears it, and starting a new test is refused meanwhile.
+
+    def _supervise_latency(self) -> None:
+        """Poll the latency worker at the main-loop boundary and persist results."""
+
+        finished, error = self._poll_latency()
+        if not finished:
+            return
+        message = error or tr(f"{finished} 完成", f"{finished} finished")
+        if self.run_obj is not None:
+            self.log(message)
+            try:
+                self.snap = self.run_obj.refresh()
+                if self.snap.message and self.snap.message not in self.notice:
+                    self.notice = self.snap.message
+            except (CliError, OSError) as exc:
+                self.notice = str(exc)
+            self._maybe_record_batch()
+        if error:
+            self.notice = error
+
+    def run(self) -> None:
+        """Main benchmark loop: poll, dispatch keys, and repaint."""
+
+        while True:
+            self._supervise_latency()
+            if self.exit_after_cleanup and self.latency is None:
+                return
+            progress = self._progress_text()
+            cleaning = self.latency is not None and self.latency.cancelled
+            key = read_single_key(0.4 if progress else POLL_SECONDS)
+            if key == "resize":
+                self.draw()
+                continue
+            if cleaning:
+                # Keep waiting for the worker thread; _supervise_latency clears it.
+                continue
+            if self.pending_destroy:
+                self._handle_destroy_key(key)
+                self.draw()
+                continue
+            if key == "timeout":
+                # Latency progress hides the grid: do not query the backend every 0.4s.
+                if not progress:
+                    self._refresh_run()
+                self.draw()
+                continue
+            if key is None:
+                if not progress:
+                    self._refresh_run()
+                self.draw()
+                continue
+            action = self._MAIN_KEYS.get(key)
+            if action is None:
+                self.draw()
+                continue
+            if action in ("_move_prev", "_move_next"):
+                # Pure cursor movement: no backend query, just repaint.
+                getattr(self, action)()
+                self.draw()
+                continue
+            keep_going = getattr(self, action)()
+            if not keep_going:
+                return
+            self.draw()
 
 
 # ---------------------------------------------------------------- main ----
 def run_benchmark_panel(default_stack: str = "cube") -> None:
     """Show existing sandboxes, run the selected item, and poll until q."""
 
-    chosen = _pick_setup(default_stack)
-    if chosen is None:
-        return
-    stack, item = chosen
-    items = _items_for(stack)
-    index = next((i for i, it in enumerate(items) if it.key == item.key), 0)
-    count = item.count
-
-    try:
-        template_id = pick_template(stack) if count else ""
-    except CliError as exc:
-        _draw(
-            BenchSnapshot(stack=stack, load=node_load(), message=str(exc)),
-            stack,
-            note="Press any key to return",
-            items=items,
-            selector_line=_selector_line(items, index, _active_progress()),
-            results=_results_for(stack),
-            show_grid=_grid_visible(items, index),
-        )
-        read_single_key(None)
-        return
-
-    runs: dict[str, BenchmarkRun] = {}
-    runs[stack] = BenchmarkRun(
-        stack, count, template_id, existing=live_sandbox_ids(stack)
-    )
-    if count:
-        runs[stack].start()
-    run_obj = runs[stack]
-    snap = run_obj.snapshot("Creating concurrently\u2026" if count else "")
-    _draw(
-        snap,
-        stack,
-        items=items,
-        selector_line=_selector_line(items, index, _active_progress()),
-        results=_results_for(stack),
-        show_grid=_grid_visible(items, index),
-    )
-
-    while True:
-        finished, latency_error = _poll_latency()
-        if finished:
-            run_obj._log(
-                f"{finished} finished" if not latency_error
-                else tr(f"{finished} 失败: {latency_error}", f"{finished} failed: {latency_error}")
-            )
-        progress = _active_progress()
-        key = read_single_key(0.4 if progress else POLL_SECONDS)
-        if key == "resize":
-            continue
-        snap = run_obj.refresh()
-        results = _results_for(stack)
-        if item.kind == "burst" and item.key not in results and run_obj.pending() == 0:
-            stats = _snapshot_stats(snap)
-            if stats.get("n"):
-                _store_results(stack, item.key, stats)
-                results = _results_for(stack)
-        if key is None:
-            _draw(
-                snap,
-                stack,
-                items=items,
-                selector_line=_sel(items, index),
-                results=results,
-                show_grid=_grid_visible(items, index),
-            )
-            continue
-        if key in ("q", "Q", "esc"):
-            # Exit: keep sandboxes and cancel any running latency test.
-            _cancel_latency()
+    session = BenchmarkSession(default_stack)
+    # Reentrant when called from interactive_loop, which already holds the session.
+    with alternate_screen():
+        chosen = session.select()
+        if chosen is None:
             return
-        if key in ("x", "X", "d", "D"):
-            # Destroy only what this run created; leave pre-existing sandboxes untouched.
-            _draw(
-                run_obj.snapshot(),
-                stack,
-                items=items,
-                selector_line=_sel(items, index),
-                results=results,
-                show_grid=_grid_visible(items, index),
-            )
-            if not run_obj.destroy_async():
-                _draw(
-                    run_obj.snapshot(),
-                    stack,
-                    items=items,
-                    selector_line=_sel(items, index),
-                    results=results,
-                    show_grid=_grid_visible(items, index),
-                )
-            snap = run_obj.refresh()
-            _draw(
-                snap,
-                stack,
-                items=items,
-                selector_line=_sel(items, index),
-                results=results,
-                show_grid=_grid_visible(items, index),
-            )
-            continue
-        if key in ("left", "h", "H", "right", "l", "L"):
-            step = -1 if key in ("left", "h", "H") else 1
-            index = (index + step) % len(items)
-            _draw(
-                snap,
-                stack,
-                items=items,
-                selector_line=_sel(items, index),
-                results=results,
-                show_grid=_grid_visible(items, index),
-            )
-            continue
-        if key in ("", "\r", "\n"):
-            selected = items[index % len(items)]
-            if selected.kind == "latency":
-                error = _start_latency(stack, selected)
-                if error:
-                    run_obj._log(f"Latency test failed: {error}")
-                snap = run_obj.refresh()
-                _draw(
-                    snap,
-                    stack,
-                    items=items,
-                    selector_line=_sel(items, index),
-                    results=_results_for(stack),
-                    show_grid=_grid_visible(items, index),
-                )
-                continue
-            if selected.kind == "burst" and run_obj.pending() == 0:
-                # Draw an immediate frame while picking a template.
-                _draw(
-                    snap,
-                    stack,
-                    note=f"Creating {selected.count} sandboxes\u2026",
-                    items=items,
-                    selector_line=_sel(items, index),
-                    results=results,
-                    show_grid=_grid_visible(items, index),
-                )
-                try:
-                    tpl = pick_template(stack)
-                except CliError as exc:
-                    run_obj._log(f"Create failed: {exc}")
-                else:
-                    run_obj.add_batch(selected.count, tpl)
-                    item = selected
-                    count = selected.count
-                    results = _results_for(stack)
-                    snap = run_obj.refresh(resample_load=False, load=snap.load)
-            _draw(
-                snap,
-                stack,
-                items=items,
-                selector_line=_sel(items, index),
-                results=results,
-                show_grid=_grid_visible(items, index),
-            )
-            continue
-        if key == "\t":
-            next_stack = STACKS[(STACKS.index(stack) + 1) % len(STACKS)]
-            leftovers = live_sandbox_ids(next_stack)
-            _draw(
-                BenchSnapshot(stack=next_stack, load=snap.load),
-                next_stack,
-                items=_items_for(next_stack, leftovers),
-                selector_line=_selector_line(_items_for(next_stack, leftovers), 0),
-                results=_results_for(next_stack),
-            )
-            stack = next_stack
-            run_obj = _ensure_run(runs, stack, existing=leftovers)
-            items = _items_for(stack, leftovers)
-            index = 0
-            item = items[index]
-            count = item.count
-            snap = run_obj.refresh(resample_load=False, load=snap.load)
-            _draw(
-                snap,
-                stack,
-                items=items,
-                selector_line=_sel(items, index),
-                results=_results_for(stack),
-                show_grid=_grid_visible(items, index),
-            )
-            continue
-        _draw(
-            snap,
-            stack,
-            items=items,
-            selector_line=_selector_line(items, index, _active_progress()),
-            results=results,
-            show_grid=_grid_visible(items, index),
-        )
+        if not session.begin(chosen):
+            return
+        session.run()
