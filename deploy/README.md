@@ -7,6 +7,7 @@
 完整的安装、部署、升级、验证、故障排查和模板操作说明请参阅：
 
 - [用户指南](../docs/zh/e2b_user_guide.md)
+- [Android 沙箱用户指南](../docs/zh/e2b_android_user_guide.md)
 - [Python SDK 源码安装](../docs/zh/e2b_user_guide.md#445-python-sdk-源码安装)
 - [SDK 常用接口](../docs/zh/e2b_user_guide.md#815-sdk-常用接口)
 - [关闭大页内存](../docs/zh/e2b_user_guide.md#49-关闭大页内存可选)（配置位置、优先级、生效步骤及宿主机大页池处理）
@@ -32,6 +33,8 @@ Orchestrator 仅支持直接运行宿主机二进制：Kubernetes 模式使用 `
 | `build_prod.py` | 构建 E2B 沙箱模板 |
 | `create_sandbox.py` | 创建沙箱实例 |
 | `create_template.py` | 创建模板 |
+| `android/android-deploy.sh` | Android (StratoVirt) 节点使能、镜像初始化、推送与卸载 |
+| `android/create_android_template.py` | 构建并验证 Android 14/15/16 模板与沙箱 |
 
 ## 配置
 
@@ -64,6 +67,7 @@ deploy/
 ├── create_sandbox.py
 ├── create_template.py
 ├── nomad/                    # Nomad Job 定义
+├── android/                  # Android (StratoVirt) 使能/初始化/卸载与模板脚本
 └── dep/                      # 部署资源（镜像包/证书/Ingress 配置）
     ├── harbor.cnf
     ├── ingress-nginx.yaml
