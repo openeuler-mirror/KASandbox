@@ -125,9 +125,6 @@ type AndroidContainerRecord struct {
 }
 
 type Engine struct {
-	// stateMu 串行化 android 自己的状态 read-modify-write。
-	stateMu sync.Mutex
-
 	hostOps util.HostResourceOps
 	now     func() time.Time
 

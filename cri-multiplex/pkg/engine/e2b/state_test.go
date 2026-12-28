@@ -3,8 +3,11 @@ package e2b
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -192,5 +195,83 @@ func TestLegacyStateJSONWithoutNewFields(t *testing.T) {
 	ops, err := e.loadOperations()
 	if err != nil || len(ops) != 0 {
 		t.Fatalf("legacy store should have no operations: ops=%+v err=%v", ops, err)
+	}
+}
+
+func TestE2BConcurrentSaveAndDeletePodCoalesceAndIsolate(t *testing.T) {
+	store, err := engine.NewJSONStateStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var writes atomic.Int64
+	origWrite := store.WriteSnapshotForTest()
+	store.SetWriteSnapshotForTest(func(data []byte) error {
+		writes.Add(1)
+		return origWrite(data)
+	})
+	e := &Engine{stateStore: store, tracker: newPodTracker(), client: &fakeSandboxServiceClient{}}
+
+	const count = 40
+	origEnded := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	errs := make(chan error, count)
+	for i := 0; i < count; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			id := fmt.Sprintf("sb-%02d", i)
+			labels := map[string]string{"owner": "orig"}
+			ended := origEnded
+			<-start
+			if err := e.savePod(E2BPodState{
+				SandboxID:    id,
+				E2BSandboxID: id,
+				Labels:       labels,
+				EndedAt:      &ended,
+			}); err != nil {
+				errs <- err
+				return
+			}
+			// Mutate caller-owned map and pointer immediately after savePod returns.
+			labels["owner"] = "mutated"
+			ended = origEnded.Add(time.Hour)
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	gotWrites := writes.Load()
+	if gotWrites == 0 || gotWrites >= count {
+		t.Fatalf("expected concurrent savePod calls to coalesce: writes=%d count=%d", gotWrites, count)
+	}
+
+	// Deleting nonexistent pods must skip disk flush.
+	for i := 0; i < 5; i++ {
+		if err := e.deletePod(fmt.Sprintf("missing-%d", i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if writes.Load() != gotWrites {
+		t.Fatalf("deleting missing pods triggered flush: before=%d after=%d", gotWrites, writes.Load())
+	}
+
+	pods, err := e.loadPods()
+	if err != nil || len(pods) != count {
+		t.Fatalf("loadPods = (len=%d, err=%v), want %d", len(pods), err, count)
+	}
+	for _, pod := range pods {
+		if pod.Labels["owner"] != "orig" {
+			t.Fatalf("pod %s label leaked caller mutation: %v", pod.SandboxID, pod.Labels)
+		}
+		if pod.EndedAt == nil || !pod.EndedAt.Equal(origEnded) {
+			t.Fatalf("pod %s EndedAt leaked caller mutation: %v", pod.SandboxID, pod.EndedAt)
+		}
 	}
 }

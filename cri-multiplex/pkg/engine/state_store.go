@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"time"
@@ -33,38 +34,28 @@ type CleanupTask struct {
 	UpdatedAt    time.Time  `json:"updated_at"`
 }
 
-// persistedState 的固定字段只有 version/routes/cleanup_tasks；其余顶层键全部原样保存在
+// persistedState 的固定字段只有 version/routes/cleanup_tasks；其余顶层键全部保存在
 // Sections 里（e2b、android、e2b_operations 等），保证旧版本回滚后仍能读到同样的布局。
+// 未被 UpdateBackendState 认领的节点以及 SaveBackendState 写入的叶子为 json.RawMessage；
+// 被 UpdateBackendState 认领的节点原地替换为 Go 结构体指针，落盘时一步直出。
 type persistedState struct {
 	Version      int
 	Routes       []RouteRecord
 	CleanupTasks []CleanupTask
-	Sections     map[string]json.RawMessage
+	Sections     map[string]any
 }
 
 func (p persistedState) MarshalJSON() ([]byte, error) {
-	out := make(map[string]json.RawMessage, len(p.Sections)+3)
-	for key, raw := range p.Sections {
-		out[key] = raw
+	out := make(map[string]any, len(p.Sections)+3)
+	for key, value := range p.Sections {
+		out[key] = value
 	}
-	version, err := json.Marshal(p.Version)
-	if err != nil {
-		return nil, err
-	}
-	out["version"] = version
+	out["version"] = p.Version
 	if len(p.Routes) > 0 {
-		raw, err := json.Marshal(p.Routes)
-		if err != nil {
-			return nil, err
-		}
-		out["routes"] = raw
+		out["routes"] = p.Routes
 	}
 	if len(p.CleanupTasks) > 0 {
-		raw, err := json.Marshal(p.CleanupTasks)
-		if err != nil {
-			return nil, err
-		}
-		out["cleanup_tasks"] = raw
+		out["cleanup_tasks"] = p.CleanupTasks
 	}
 	return json.Marshal(out)
 }
@@ -74,7 +65,7 @@ func (p *persistedState) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
 	}
-	var sections map[string]json.RawMessage
+	var sections map[string]any
 	for key, value := range raw {
 		switch key {
 		case "version":
@@ -91,7 +82,7 @@ func (p *persistedState) UnmarshalJSON(data []byte) error {
 			}
 		default:
 			if sections == nil {
-				sections = make(map[string]json.RawMessage, len(raw))
+				sections = make(map[string]any, len(raw))
 			}
 			sections[key] = value
 		}
@@ -113,6 +104,24 @@ type StateStore interface {
 	SaveBackendState(path string, value any) error
 	LoadBackendState(path string, dst any) (bool, error)
 	DeleteBackendState(path string) error
+	// UpdateBackendState 在存储锁内对 path 执行原地读改写，并在释放存储锁后等待合批落盘。
+	// targetType 为期望的指针类型（如 reflect.TypeFor[*T]()，可为 nil）；newValue 返回新分配的 *T；
+	// mutate 接收该指针并返回是否发生变更。写入 *T 的值归存储层独占，调用方在 mutate 返回后不得修改其中的 map/slice/指针。
+	UpdateBackendState(path string, targetType reflect.Type, newValue func() any, mutate func(val any) (changed bool, err error)) error
+}
+
+// UpdateBackendState 为各后端提供类型安全的原地读改写入口，并在合批落盘完成后返回。
+// 写入 *T 的值归存储层独占，调用方返回后不得再修改其中的 map/slice/指针。
+func UpdateBackendState[T any](store StateStore, path string, mutate func(v *T) (changed bool, err error)) error {
+	if store == nil {
+		return nil
+	}
+	return store.UpdateBackendState(
+		path,
+		reflect.TypeFor[*T](),
+		func() any { return new(T) },
+		func(val any) (bool, error) { return mutate(val.(*T)) },
+	)
 }
 
 type JSONStateStore struct {
@@ -123,17 +132,20 @@ type JSONStateStore struct {
 	// persist 为 false 时只维护内存态：构造时不读取 state.json，保存时也不落盘。
 	// 进程内仍可通过 Load*/Save* 读写同一份内存状态。
 	persist bool
-	// pending/inflight/flushing are protected by mu. A single writer preserves
+	// pending/inflight/flushing/dirty are protected by mu. A single writer preserves
 	// snapshot order while later mutations accumulate into the next pending batch.
+	// dirty marks that the last flush failed so in-memory state may be newer than disk.
 	pending  *stateWriteBatch
 	inflight *stateWriteBatch // batch currently being written (may be nil)
 	flushing bool
+	dirty    bool
 	// Set at construction; tests can wrap the real writer before starting calls.
 	writeSnapshot func([]byte) error
 }
 
 // LazyStateStore is an optional StateStore extension: update memory and schedule
-// a durable flush without waiting for fsync. Sync drains pending writes.
+// a durable flush without waiting for fsync. Sync waits for scheduled writes and
+// retries if the last flush failed.
 type LazyStateStore interface {
 	SaveBackendStateLazy(path string, value any) error
 	Sync() error
@@ -316,15 +328,27 @@ func (s *JSONStateStore) SaveBackendStateWithPodRoutes(path string, value any, b
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	section, _, err := splitBackendStatePath(path)
+	section, key, err := splitBackendStatePath(path)
 	if err != nil {
 		return err
 	}
-	previousSection := s.state.Sections[section]
-	if err := s.setBackendStateLocked(path, value); err != nil {
+	var previousVal any
+	var hadPrevious bool
+	if key == "" {
+		previousVal, hadPrevious = s.state.Sections[section]
+	} else {
+		children, secExisted, err := s.ensureSectionChildrenLocked(section, false)
+		if err != nil {
+			return err
+		}
+		if secExisted {
+			previousVal, hadPrevious = children[key]
+		}
+	}
+	writtenRaw, err := s.setBackendStateLocked(path, value)
+	if err != nil {
 		return err
 	}
-	writtenSection := s.state.Sections[section]
 
 	previous := make(map[string]RouteRecord, len(podIDs))
 	updates := make(map[string]RouteRecord, len(podIDs))
@@ -352,11 +376,22 @@ func (s *JSONStateStore) SaveBackendStateWithPodRoutes(path string, value any, b
 	}
 	s.scheduleFlushLocked()
 	s.pending.rollback = append(s.pending.rollback, func() {
-		if bytes.Equal(s.state.Sections[section], writtenSection) {
-			if previousSection == nil {
-				delete(s.state.Sections, section)
+		if key == "" {
+			if sameRawBytes(s.state.Sections[section], writtenRaw) {
+				if !hadPrevious {
+					delete(s.state.Sections, section)
+				} else {
+					s.state.Sections[section] = previousVal
+				}
+			}
+		} else if children, ok := s.state.Sections[section].(map[string]any); ok && sameRawBytes(children[key], writtenRaw) {
+			if !hadPrevious {
+				delete(children, key)
+				if len(children) == 0 {
+					delete(s.state.Sections, section)
+				}
 			} else {
-				s.state.Sections[section] = previousSection
+				children[key] = previousVal
 			}
 		}
 		// 保留写盘期间其他调用方更新或删除的路由。
@@ -384,43 +419,49 @@ func (s *JSONStateStore) SaveBackendStateLazy(path string, value any) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := s.setBackendStateLocked(path, value); err != nil {
+	if _, err := s.setBackendStateLocked(path, value); err != nil {
 		return err
 	}
 	s.scheduleFlushLocked()
 	return nil
 }
 
-// Sync waits until all previously scheduled state writes have finished.
+// Sync waits until all previously scheduled state writes have finished, and
+// flushes again if the last flush failed.
 func (s *JSONStateStore) Sync() error {
 	if s == nil || s.disabled || !s.persist {
 		return nil
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for {
-		if s.pending != nil {
-			if err := s.flushLocked(); err != nil {
-				return err
-			}
-			continue
-		}
-		if s.inflight == nil {
-			return nil
-		}
+	return s.syncIfDirtyLocked()
+}
+
+// syncIfDirtyLocked 等待覆盖当前内存状态的落盘完成；若上次写盘失败导致内存仍有未落盘变更，
+// 则触发一次补刷。按 pending -> inflight -> dirty 顺序至多等待一个批次，避免持续写入下饥饿。
+func (s *JSONStateStore) syncIfDirtyLocked() error {
+	if !s.persist {
+		return nil
+	}
+	if s.pending != nil {
+		return s.flushLocked()
+	}
+	if s.inflight != nil {
 		batch := s.inflight
 		s.mu.Unlock()
 		<-batch.done
 		err := batch.err
 		s.mu.Lock()
-		if err != nil {
-			return err
-		}
+		return err
 	}
+	if s.dirty {
+		return s.flushLocked()
+	}
+	return nil
 }
 
 func (s *JSONStateStore) saveBackendStateLocked(path string, value any) error {
-	if err := s.setBackendStateLocked(path, value); err != nil {
+	if _, err := s.setBackendStateLocked(path, value); err != nil {
 		return err
 	}
 	return s.flushLocked()
@@ -439,38 +480,170 @@ func (s *JSONStateStore) scheduleFlushLocked() {
 	}
 }
 
-// setBackendStateLocked 只改内存，不落盘；调用方决定何时 flush。
-func (s *JSONStateStore) setBackendStateLocked(path string, value any) error {
+func isEmptyEntry(v any) bool {
+	if v == nil {
+		return true
+	}
+	raw, ok := v.(json.RawMessage)
+	return ok && len(raw) == 0
+}
+
+func sameRawBytes(v any, target json.RawMessage) bool {
+	raw, ok := v.(json.RawMessage)
+	return ok && bytes.Equal(raw, target)
+}
+
+func decodeEntryInto(path string, cur any, dst any) error {
+	if raw, ok := cur.(json.RawMessage); ok {
+		if err := json.Unmarshal(raw, dst); err != nil {
+			return fmt.Errorf("decode backend state %s: %w", path, err)
+		}
+		return nil
+	}
+	data, err := json.Marshal(cur)
+	if err != nil {
+		return fmt.Errorf("encode backend state %s: %w", path, err)
+	}
+	if err := json.Unmarshal(data, dst); err != nil {
+		return fmt.Errorf("decode backend state %s: %w", path, err)
+	}
+	return nil
+}
+
+func (s *JSONStateStore) ensureSectionChildrenLocked(section string, create bool) (map[string]any, bool, error) {
+	cur, ok := s.state.Sections[section]
+	if !ok || isEmptyEntry(cur) {
+		if !create {
+			return nil, false, nil
+		}
+		if s.state.Sections == nil {
+			s.state.Sections = make(map[string]any)
+		}
+		children := make(map[string]any)
+		s.state.Sections[section] = children
+		return children, true, nil
+	}
+	if children, isMap := cur.(map[string]any); isMap {
+		return children, true, nil
+	}
+	var rawChildren map[string]json.RawMessage
+	if err := decodeEntryInto(section, cur, &rawChildren); err != nil {
+		return nil, false, fmt.Errorf("decode backend section %s: %w", section, err)
+	}
+	if rawChildren == nil && !create {
+		return nil, false, nil
+	}
+	children := make(map[string]any, len(rawChildren))
+	for k, v := range rawChildren {
+		children[k] = v
+	}
+	if s.state.Sections == nil {
+		s.state.Sections = make(map[string]any)
+	}
+	s.state.Sections[section] = children
+	return children, true, nil
+}
+
+func (s *JSONStateStore) UpdateBackendState(path string, targetType reflect.Type, newValue func() any, mutate func(val any) (changed bool, err error)) error {
+	if s == nil || s.disabled {
+		return nil
+	}
+	if newValue == nil || mutate == nil {
+		return fmt.Errorf("backend state update %q requires non-nil callbacks", path)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
 	section, key, err := splitBackendStatePath(path)
 	if err != nil {
 		return err
 	}
-	data, err := json.Marshal(value)
-	if err != nil {
-		return fmt.Errorf("marshal backend state %s: %w", path, err)
-	}
-	s.state.Version = 1
-	if s.state.Sections == nil {
-		s.state.Sections = make(map[string]json.RawMessage)
-	}
+	var cur any
+	var existed bool
 	if key == "" {
-		s.state.Sections[section] = data
-		return nil
-	}
-
-	children := make(map[string]json.RawMessage)
-	if raw, ok := s.state.Sections[section]; ok && len(raw) > 0 {
-		if err := json.Unmarshal(raw, &children); err != nil {
-			return fmt.Errorf("decode backend section %s: %w", section, err)
+		cur, existed = s.state.Sections[section]
+	} else {
+		children, secExisted, err := s.ensureSectionChildrenLocked(section, false)
+		if err != nil {
+			return err
+		}
+		if secExisted {
+			cur, existed = children[key]
 		}
 	}
-	children[key] = data
-	sectionData, err := json.Marshal(children)
-	if err != nil {
-		return fmt.Errorf("encode backend section %s: %w", section, err)
+
+	var ptr any
+	if existed && cur != nil && targetType != nil && reflect.TypeOf(cur) == targetType {
+		ptr = cur
+	} else {
+		ptr = newValue()
+		if existed && !isEmptyEntry(cur) {
+			if err := decodeEntryInto(path, cur, ptr); err != nil {
+				return err
+			}
+		}
 	}
-	s.state.Sections[section] = sectionData
-	return nil
+
+	changed, err := mutate(ptr)
+	if err != nil {
+		return err
+	}
+	if !changed {
+		if existed && ptr != cur && s.inflight == nil && s.pending == nil {
+			if _, wasRaw := cur.(json.RawMessage); wasRaw {
+				if key == "" {
+					s.state.Sections[section] = ptr
+				} else if children, secExisted, err := s.ensureSectionChildrenLocked(section, false); err == nil && secExisted {
+					children[key] = ptr
+				}
+			}
+		}
+		return s.syncIfDirtyLocked()
+	}
+
+	s.state.Version = 1
+	if key == "" {
+		if s.state.Sections == nil {
+			s.state.Sections = make(map[string]any)
+		}
+		s.state.Sections[section] = ptr
+	} else {
+		children, _, err := s.ensureSectionChildrenLocked(section, true)
+		if err != nil {
+			return err
+		}
+		children[key] = ptr
+	}
+	return s.flushLocked()
+}
+
+// setBackendStateLocked 只改内存，不落盘；调用方决定何时 flush。
+// SaveBackendState 系列保持当场序列化为 json.RawMessage，隔离调用方内存并在非法值时立即报错。
+func (s *JSONStateStore) setBackendStateLocked(path string, value any) (json.RawMessage, error) {
+	section, key, err := splitBackendStatePath(path)
+	if err != nil {
+		return nil, err
+	}
+	data, err := json.Marshal(value)
+	if err != nil {
+		return nil, fmt.Errorf("marshal backend state %s: %w", path, err)
+	}
+	raw := json.RawMessage(data)
+	s.state.Version = 1
+	if key == "" {
+		if s.state.Sections == nil {
+			s.state.Sections = make(map[string]any)
+		}
+		s.state.Sections[section] = raw
+		return raw, nil
+	}
+
+	children, _, err := s.ensureSectionChildrenLocked(section, true)
+	if err != nil {
+		return nil, err
+	}
+	children[key] = raw
+	return raw, nil
 }
 
 // LoadBackendState 读取 "<section>" 或 "<section>.<key>"；不存在时返回 (false, nil)。
@@ -488,26 +661,24 @@ func (s *JSONStateStore) loadBackendStateLocked(path string, dst any) (bool, err
 	if err != nil {
 		return false, err
 	}
-	raw, ok := s.state.Sections[section]
-	if !ok || len(raw) == 0 {
-		return false, nil
-	}
+	var val any
+	var ok bool
 	if key == "" {
-		if err := json.Unmarshal(raw, dst); err != nil {
-			return false, fmt.Errorf("decode backend state %s: %w", path, err)
+		val, ok = s.state.Sections[section]
+	} else {
+		children, secExisted, err := s.ensureSectionChildrenLocked(section, false)
+		if err != nil {
+			return false, err
 		}
-		return true, nil
+		if secExisted {
+			val, ok = children[key]
+		}
 	}
-	var children map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &children); err != nil {
-		return false, fmt.Errorf("decode backend section %s: %w", section, err)
-	}
-	value, ok := children[key]
-	if !ok || len(value) == 0 {
+	if !ok || isEmptyEntry(val) {
 		return false, nil
 	}
-	if err := json.Unmarshal(value, dst); err != nil {
-		return false, fmt.Errorf("decode backend state %s: %w", path, err)
+	if err := decodeEntryInto(path, val, dst); err != nil {
+		return false, err
 	}
 	return true, nil
 }
@@ -528,37 +699,30 @@ func (s *JSONStateStore) deleteBackendStateLocked(path string) error {
 		return err
 	}
 	if s.state.Sections == nil {
-		return nil
+		return s.syncIfDirtyLocked()
 	}
 	if key == "" {
 		if _, ok := s.state.Sections[section]; !ok {
-			return nil
+			return s.syncIfDirtyLocked()
 		}
 		delete(s.state.Sections, section)
 		return s.flushLocked()
 	}
 
-	raw, ok := s.state.Sections[section]
-	if !ok || len(raw) == 0 {
-		return nil
+	children, secExisted, err := s.ensureSectionChildrenLocked(section, false)
+	if err != nil {
+		return err
 	}
-	children := make(map[string]json.RawMessage)
-	if err := json.Unmarshal(raw, &children); err != nil {
-		return fmt.Errorf("decode backend section %s: %w", section, err)
+	if !secExisted {
+		return s.syncIfDirtyLocked()
 	}
 	if _, ok := children[key]; !ok {
-		return nil
+		return s.syncIfDirtyLocked()
 	}
 	delete(children, key)
 	if len(children) == 0 {
 		delete(s.state.Sections, section)
-		return s.flushLocked()
 	}
-	sectionData, err := json.Marshal(children)
-	if err != nil {
-		return fmt.Errorf("encode backend section %s: %w", section, err)
-	}
-	s.state.Sections[section] = sectionData
 	return s.flushLocked()
 }
 
@@ -605,6 +769,9 @@ func (s *JSONStateStore) flushBatches() {
 			for i := len(batch.rollback) - 1; i >= 0; i-- {
 				batch.rollback[i]()
 			}
+			s.dirty = true
+		} else {
+			s.dirty = false
 		}
 		batch.err = err
 		close(batch.done)

@@ -124,8 +124,6 @@ type attachStreamRequest struct {
 type Engine struct {
 	hostOps util.HostResourceOps
 	now     func() time.Time
-	// stateMu 串行化 e2b 自己的状态 read-modify-write（store 的 KV 只有单次调用原子性）。
-	stateMu sync.Mutex
 
 	orchestratorAddr      string
 	orchestratorProxyAddr string
