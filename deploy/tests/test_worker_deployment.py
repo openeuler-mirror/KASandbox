@@ -45,7 +45,7 @@ if [[ "$1" == -qp ]]; then
     case "${@: -1}" in
         *KASandbox*) echo KASandbox ;;
         *e2b-infra*) [[ "$2" == --requires ]] && echo "${INFRA_REQUIRES:-/bin/sh}" || echo e2b-infra ;;
-        *firecracker*) echo firecracker-1.14 ;;
+        *firecracker*) [[ "$2" == --list ]] && echo "${FIRECRACKER_FILE:-/fc-versions/v1.14.4/arm64/firecracker}" || echo firecracker-1.14 ;;
     esac
 else
     echo rpm-install >> "$CALLS"
@@ -210,12 +210,16 @@ printf '%s\n' "$SERVER_IP" "$HARBOR_HOST" "$NODE_ID" "$NODE_LOCAL_IP" \
     def test_firecracker_package_is_required_with_e2b_infra_that_ships_none(self):
         source = 'set -euo pipefail\nsource "$WORKER_PAYLOAD_DIR/worker-common.sh"\nvalidate_worker_rpms "$WORKER_PAYLOAD_DIR"\n'
         self.assert_ok(self.run_shell(source))
-        self.env["INFRA_REQUIRES"] = "firecracker-1.14 >= 1.14.4-7"
+        self.env["INFRA_REQUIRES"] = "firecracker-1.14"
         result = self.run_shell(source)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("firecracker-1.14 RPM", result.stderr)
         (self.payload / "firecracker-1.14-1.14.4-7.rpm").touch()
         self.assert_ok(self.run_shell(source + 'printf "%s\\n" "${WORKER_RPMS[@]##*/}" | grep firecracker\n'))
+        self.env["FIRECRACKER_FILE"] = "/opt/e2b-infra/fc-versions/v1.14.4_621718e/firecracker"
+        result = self.run_shell(source)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("1.14.4-7", result.stderr)
 
     def test_remote_missing_mux_is_failure_before_init(self):
         self.prepare_remote()

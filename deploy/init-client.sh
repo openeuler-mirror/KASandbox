@@ -164,7 +164,7 @@ else
 fi
 
 # Firecracker：orchestrator 默认版本在 /fc-versions/<版本>/<架构>/firecracker，由 firecracker-1.14 包安装
-# （2026.30-76 以前的 e2b-infra 自带），bin/firecracker 是指向它的链接。
+# （2026.30-79 以前的 e2b-infra 自带），bin/firecracker 是指向它的链接。
 # 版本号取自 bin/firecracker 本身；包里已有该版本时不动，较旧的包没有时才补放到 /fc-versions/<版本>/。
 fc_versions_dir="/fc-versions"
 mkdir -p $fc_versions_dir

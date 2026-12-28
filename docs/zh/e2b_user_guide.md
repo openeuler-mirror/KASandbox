@@ -344,7 +344,7 @@ systemctl restart e2b-orchestrator cri-multiplex
 
 > **说明**：
 > - KASandbox 自 1.1.0 起合并为单一包，不再区分 Android 与非 Android，RPM 名也不再带 `.android` 后缀；Android 能力差异只由 e2b-infra 变体决定，与本包无关。
-> - 从 Release 43 起，`/fc-*` 资产已随 e2b-infra 两个变体包安装（2026.30-76 起 `/fc-versions` 由它们依赖的 firecracker-1.14 安装），桥接时无需另行处理 firecracker 内核镜像。
+> - 从 Release 43 起，`/fc-*` 资产已随 e2b-infra 两个变体包安装（2026.30-79 起 `/fc-versions` 由它们依赖的 firecracker-1.14 安装），桥接时无需另行处理 firecracker 内核镜像。
 > - 重装 / 升级 KASandbox RPM 会用包内自带配置覆盖 `/opt/e2b-infra/.env`，升级后请重新检查关键配置项（`SERVER_IP`、`DEPLOY_MODE`、`ENABLE_WEBHOOK`、`ORCHESTRATOR_TYPE`、`ORCHESTRATOR_STATIC_NODES`、Mooncake 相关地址等），再执行部署或重启服务。
 > - 切回标准变体：`rpm -e e2b-infra-android`，再安装标准 `e2b-infra-*.rpm`（标准包直接落位 `/opt/e2b-infra/`），随后 `systemctl restart e2b-orchestrator cri-multiplex`。
 
@@ -460,7 +460,7 @@ cd /opt/e2b-infra
 >
 > **只装 KASandbox 会怎样**：`bin/` 里没有 `orchestrator` / `api` / `envd`，`./build.sh --install` 复制 `/usr/bin/orchestrator` 会失败，`deploy.sh` 也没有 `bin/*.Dockerfile` 可构建，集群起不来。
 >
-> **Firecracker 单独成包**：e2b-infra 从 2026.30-76 起不再自带 Firecracker，改为依赖 `firecracker-1.14`，`bin/firecracker` 和 `/fc-versions/v1.14.4_optimized` 只是指向它的链接。从更早的 e2b-infra 升级时，两个包要放在同一条 `rpm -Uvh` 命令里，分开安装会因文件冲突或缺少依赖而失败。原来使用 `v1.14.4_optimized`、且 CPU 支持硬件脏页跟踪的节点（如鲲鹏 950），换用此包后会默认打开脏页跟踪，沙箱创建和恢复变慢；不需要增量 checkpoint 时，在 `.env` 中加 `export FC_DIRTY_TRACKING=off` 可保持原来的行为。
+> **Firecracker 单独成包**：e2b-infra 从 2026.30-79 起不再自带 Firecracker，改为依赖 `firecracker-1.14`，`bin/firecracker` 和 `/fc-versions/v1.14.4_optimized` 只是指向它的链接。从更早的 e2b-infra 升级时，两个包要放在同一条 `rpm -Uvh` 命令里，分开安装会因文件冲突或缺少依赖而失败。`firecracker-1.14` 须为 1.14.4-7 或更新：更早的包也能装上，但程序不在 `/fc-versions` 下，沙箱无法启动。原来使用 `v1.14.4_optimized`、且 CPU 支持硬件脏页跟踪的节点（如鲲鹏 950），换用此包后会默认打开脏页跟踪，沙箱创建和恢复变慢；不需要增量 checkpoint 时，把 `FC_DIRTY_TRACKING` 设为 `off` 可保持原来的行为：`ORCHESTRATOR_TYPE=systemd` 时在 `.env` 中加 `export FC_DIRTY_TRACKING=off`；`ORCHESTRATOR_TYPE=nomad`（raw_exec）时 `.env` 里的这一行不会传给 orchestrator，须在 `nomad/template-manager.hcl` 的 `env` 块中加 `FC_DIRTY_TRACKING = "off"`，再重新部署 template-manager。
 >
 > Android / StratoVirt 场景把 e2b-infra 换成 `e2b-infra-android-*.rpm`，并需要 rsync 桥接，见 [2.4](#24-安装-e2b-infra-android-变体android-与-stratovirt-场景)。
 
@@ -1138,7 +1138,7 @@ kubectl get pods -n kube-system -o wide
 | 项目 | 默认路径 | 说明 |
 |------|----------|------|
 | Master 运行配置 | `/opt/e2b-infra/.env`（`--env-file` 可覆盖） | 必须配置 `SERVER_IP`；继承存储、Harbor、Mooncake、组件开关等设置 |
-| 安装包 | `/home/e2b`（`--infra-src` 可覆盖） | 仅保留一个 `KASandbox` RPM 与一个 `e2b-infra` RPM（或 android 变体）；e2b-infra 为 2026.30-76 或更新时，还须放入 `firecracker-1.14` RPM；可同时放入其他依赖 RPM。两种运行栈变体不能同时提供，整批节点须匹配安装包架构 |
+| 安装包 | `/home/e2b`（`--infra-src` 可覆盖） | 仅保留一个 `KASandbox` RPM 与一个 `e2b-infra` RPM（或 android 变体）；e2b-infra 为 2026.30-79 或更新时，还须放入 `firecracker-1.14` RPM；可同时放入其他依赖 RPM。两种运行栈变体不能同时提供，整批节点须匹配安装包架构 |
 | containerd 仓库证书 | `/etc/containerd/certs.d/<HARBOR_HOST>` | `--cert-src` 可覆盖；默认 Harbor 地址为 `<SERVER_IP>:30443` |
 | Harbor CA | `/etc/harbor/certs/harbor.crt` | `--harbor-cert` 可覆盖 |
 | E2B API Token | `/root/.e2b/config.json` | `--api-token` 可覆盖 |
