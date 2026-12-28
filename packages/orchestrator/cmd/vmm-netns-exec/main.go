@@ -26,7 +26,6 @@ const netnsFDEnv = "E2B_VMM_NETNS_FD"
 
 // prepareVMArgs covers every preparation step the V2 start script runs in bash:
 //
-//	mount --make-rprivate /
 //	mount -t tmpfs tmpfs <SandboxDir> -o X-mount.mkdir
 //	ln -s <HostRootfsPath> <SandboxDir>/<rootfsName>
 //	mkdir -p <SandboxDir>/<kernelDir>
@@ -34,7 +33,9 @@ const netnsFDEnv = "E2B_VMM_NETNS_FD"
 //
 // Done as direct system calls, this saves the fork/exec and dynamic linking of
 // bash, mount, ln and mkdir. The order is the script's (the kernel directory
-// must be created after the tmpfs mount).
+// must be created after the tmpfs mount). The script's mount --make-rprivate /
+// is left out: the namespace is a copy of the orchestrator's pinned one, which
+// is private, and it would walk the table under namespace_sem.
 type prepareVMArgs struct {
 	sandboxDir string
 	rootfsSrc  string
@@ -161,13 +162,6 @@ func (p *prepareVMArgs) validate() error {
 // failure names its step, as the bash && chain shows the failing command on
 // stderr.
 func (p *prepareVMArgs) run() error {
-	// mount --make-rprivate /, unless the namespace copies the private pinned one: it walks the table under namespace_sem.
-	if os.Getenv("E2B_VMM_MOUNT_PRIVATE") != "1" {
-		if err := unix.Mount("", "/", "", unix.MS_REC|unix.MS_PRIVATE, ""); err != nil {
-			return fmt.Errorf("mount --make-rprivate /: %w", err)
-		}
-	}
-
 	// -o X-mount.mkdir: create the mount point if it does not exist
 	if err := os.MkdirAll(p.sandboxDir, 0o755); err != nil {
 		return fmt.Errorf("mkdir %s: %w", p.sandboxDir, err)

@@ -214,11 +214,10 @@ Key mechanisms (all under `pkg/sandbox/`):
   Guest metadata (sandbox ID, envd access token hash) is passed via MMDS.
 - **Lazy memory / UFFD** (`uffd/`): on resume, Firecracker restores the VM without loading
   memory; a userfaultfd handler serves page faults directly from the template's memfile, so only
-  touched pages are read. An optional prefetcher warms known-hot pages. With the `uffd-minor`
-  flag (off by default), huge page guest memory is backed by a memfd, as with `use-memfd`, and
-  the handler maps each page into it with UFFDIO_CONTINUE instead of copying it with
-  UFFDIO_COPY. The Firecracker build and the kernel these flags need, and the switches that
-  tune them, are in [SWITCHES.md](SWITCHES.md).
+  touched pages are read. An optional prefetcher warms known-hot pages. With the `use-memfd`
+  flag (off by default), huge page guest memory is backed by a memfd, which a pause exports
+  without reading the Firecracker process. The Firecracker build and the kernel the flag needs,
+  and the switches that tune it, are in [SWITCHES.md](SWITCHES.md).
 - **Copy-on-write rootfs** (`rootfs/`, `nbd/`, `block/`): the template rootfs stays read-only;
   writes go to a per-sandbox COW cache exposed to Firecracker as an NBD block device served by
   an in-process userspace NBD server. On pause, the dirty blocks are exported as a diff.

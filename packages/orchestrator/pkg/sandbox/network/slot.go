@@ -383,8 +383,8 @@ func (s *Slot) CloseFirewall() error {
 
 		return nil
 	}
-	// A per-operation socket (or the transient fallback of a failed lasting-socket reset) opens in the calling thread's
-	// namespace, so the delete runs inside the slot namespace. A namespace already gone took the table with it.
+	// A per-operation socket opens in the calling thread's namespace, so the delete runs inside the slot namespace. A
+	// namespace already gone took the table with it.
 	n, err := ns.GetNS(s.NamespacePath())
 	if err != nil {
 		var notExist ns.NSPathNotExistErr

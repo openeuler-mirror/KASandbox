@@ -128,8 +128,10 @@ elif [ -f /opt/e2b-infra/bin/firecracker ]; then
     fc_src="/opt/e2b-infra/bin/firecracker"
 fi
 if [ -n "${fc_src}" ]; then
-    cp "${fc_src}" "${fc_versions_dir}/v${fc_ver}/firecracker"
-    cp "${fc_src}" "${fc_versions_dir}/v${fc_ver}/${goarch}/firecracker"
+    for fc_dst in "${fc_versions_dir}/v${fc_ver}/firecracker" "${fc_versions_dir}/v${fc_ver}/${goarch}/firecracker"; do
+        # bin/firecracker can be a link to the packaged binary, which is one of these files already
+        [ "${fc_src}" -ef "${fc_dst}" ] || cp "${fc_src}" "${fc_dst}"
+    done
     chmod +x "${fc_versions_dir}/v${fc_ver}/firecracker" "${fc_versions_dir}/v${fc_ver}/${goarch}/firecracker"
 fi
 chmod -R 755 "${fc_versions_dir}/v${fc_ver}"

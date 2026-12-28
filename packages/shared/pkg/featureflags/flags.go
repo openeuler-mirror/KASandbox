@@ -5,11 +5,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net"
 	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -63,6 +65,9 @@ const (
 // flagKinds holds each flag's value kind by key: the SDK quietly returns the fallback for an unknown key or a wrong type.
 var flagKinds sync.Map
 
+// removedFlags are ignored in the overrides: an E2B_FF_OVERRIDES written for an older orchestrator may still set them.
+var removedFlags = []string{"uffd-minor"}
+
 func validateFlagOverride(key string, value ldvalue.Value) error {
 	kind, ok := flagKinds.Load(key)
 	if !ok {
@@ -106,6 +111,12 @@ func ParseOverrides(raw []byte) (map[string]ldvalue.Value, error) {
 		return nil, fmt.Errorf("parse: %w", err)
 	}
 	for key, value := range want {
+		if slices.Contains(removedFlags, key) {
+			log.Printf("feature flag %s is ignored: it was removed", key)
+			delete(want, key)
+
+			continue
+		}
 		if err := validateFlagOverride(key, value); err != nil {
 			return nil, err
 		}
@@ -262,9 +273,6 @@ var (
 	// pass the fd over the UFFD socket; the orchestrator then mmaps it
 	// directly instead of using process_vm_readv on pause.
 	UseMemFdFlag = NewBoolFlag("use-memfd", false)
-
-	// UffdMinorFlag fills huge page guest memory through a memfd and UFFDIO_CONTINUE instead of UFFDIO_COPY.
-	UffdMinorFlag = NewBoolFlag("uffd-minor", false)
 
 	// MemfdExportSkipUnchangedFlag leaves out of the memfd export the dirty blocks equal to the memory resumed from.
 	MemfdExportSkipUnchangedFlag = NewBoolFlag("memfd-export-skip-unchanged", false)

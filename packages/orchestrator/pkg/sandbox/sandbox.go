@@ -8,9 +8,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"net/http"
-	"os"
 	"path/filepath"
-	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -1311,12 +1309,8 @@ type resumeOptions struct {
 	// pre-/init auth window after the upgrade re-exec. Unlike skipLiveRegistration
 	// the sandbox IS meant to go live — just later.
 	deferMarkRunning bool
-	// nodeMirror reads the template memory through the per-node mirror (E2B_SLOT_DISABLE_IPV6).
-	nodeMirror bool
 	// attempt counts the attempts of ResumeSandbox from 0 (see retryFCStart).
 	attempt int
-	// starting is the number of resumes in flight, this one included (see minorAllowed).
-	starting int64
 }
 
 // describesCustomerStart reports whether this resume's start-path telemetry describes a
@@ -1337,14 +1331,6 @@ type resumeOptions struct {
 // init.calls counts throwaways, so the histogram must too.
 func (o *resumeOptions) describesCustomerStart() bool {
 	return !o.skipLiveRegistration
-}
-
-func (o *resumeOptions) mirror(memfile block.ReadonlyDevice, t template.Template) block.ReadonlyDevice {
-	if !o.nodeMirror {
-		return memfile
-	}
-
-	return block.WrapNodeMirror(memfile, t.Files().BuildID)
 }
 
 // E2B_HARVEST_FAULT_ONLY=1 resumes the harvest's throwaway without copying the init trace into its memory: a uffd
@@ -1390,12 +1376,6 @@ func WithDeferredLiveRegistration() ResumeOption {
 	return func(o *resumeOptions) { o.deferMarkRunning = true }
 }
 
-// WithNodeMirror(true) reads the template memory through the per-node mirror when it is enabled. Only for creates from
-// a template: a snapshot is resumed once, and mirroring it would take the mirror from the template.
-func WithNodeMirror(on bool) ResumeOption {
-	return func(o *resumeOptions) { o.nodeMirror = on }
-}
-
 // ThrowawayResumeOptions are the resume options for a caller-reaped throwaway
 // (e.g. the pause-resume prefetch harvest): network-isolated and kept out of the
 // live registry. It is the single source of truth for that option set so callers
@@ -1417,36 +1397,12 @@ func (f *Factory) ResumeSandbox(
 	apiConfigToStore *orchestrator.SandboxConfig,
 	opts ...ResumeOption,
 ) (*Sandbox, error) {
-	starting := resumesInFlight.Add(1)
-	defer resumesInFlight.Add(-1)
-
 	return retryFCStart(ctx, runtime.SandboxID, fcStartRetries, func(ctx context.Context, attempt int) (*Sandbox, error) {
 		// A failed attempt runs its cleanup before it returns; only the first attempt counts the per-start counters.
-		attemptOpts := append(opts[:len(opts):len(opts)], func(o *resumeOptions) {
-			o.attempt, o.starting = attempt, starting
-		})
+		attemptOpts := append(opts[:len(opts):len(opts)], func(o *resumeOptions) { o.attempt = attempt })
 
 		return f.resumeSandbox(ctx, t, config, runtime, startedAt, endAt, apiConfigToStore, attemptOpts...)
 	})
-}
-
-var resumesInFlight atomic.Int64
-
-// minorMaxStarting (E2B_UFFD_MINOR_MAX_STARTING) is how many resumes may be in flight for one to use uffd-minor:
-// during a burst the handlers' page writes queue behind each other and UFFDIO_COPY is faster.
-var minorMaxStarting = minorMaxStartingFromEnv()
-
-func minorMaxStartingFromEnv() int64 {
-	v, err := strconv.ParseInt(os.Getenv("E2B_UFFD_MINOR_MAX_STARTING"), 10, 64)
-	if err != nil {
-		return 1
-	}
-
-	return v
-}
-
-func minorAllowed(starting int64) bool {
-	return minorMaxStarting <= 0 || starting <= minorMaxStarting
 }
 
 // fcStartRetries retries once a resume whose Firecracker or helper failed by itself before the VM ran: in bursts of
@@ -1561,7 +1517,6 @@ func (f *Factory) resumeSandbox(
 		if err != nil {
 			return nil, fmt.Errorf("failed to get memfile: %w", err)
 		}
-		memfile = ropts.mirror(memfile, t)
 
 		zap.L().Sugar().Debugf("[ResumeSandbox] t.Memfile cost: %.3f ms, traceID=%s", time.Since(tMemfile).Seconds()*1000, traceID)
 		telemetry.ReportEvent(ctx, "got template memfile")
@@ -1609,7 +1564,6 @@ func (f *Factory) resumeSandbox(
 		if err != nil {
 			return
 		}
-		memfile = ropts.mirror(memfile, t)
 
 		meta, err := t.Metadata()
 		if err != nil {
@@ -1986,18 +1940,22 @@ func (f *Factory) resumeSandbox(
 		skipStartupMetrics: !ropts.describesCustomerStart(),
 	}
 
-	// uffd-minor needs the memfd, which a resume with others in flight keeps while it copies the pages (minorAllowed).
 	ld := sandboxLDContext(runtime, config)
 	isFirecracker := config.VMM.Backend() == vmm.BackendFirecracker
-	useMinor := f.featureFlags.BoolFlag(ctx, featureflags.UffdMinorFlag, ld)
-	useMemfd := useMinor || f.featureFlags.BoolFlag(ctx, featureflags.UseMemFdFlag, ld)
-	privateBecause := "flags"
+	useMemfd, memoryModeReason := f.featureFlags.BoolFlag(ctx, featureflags.UseMemFdFlag, ld), "flags"
 	if useMemfd && (!isFirecracker || !fc.FCSupportsMemfd(config.FirecrackerConfig.FirecrackerVersion, config.FirecrackerConfig.FirecrackerPath(f.config))) {
-		useMemfd, privateBecause = false, "firecracker"
+		useMemfd, memoryModeReason = false, "firecracker"
+		if isFirecracker {
+			memfdUnsupportedWarned.Do(func() {
+				logger.L().Warn(ctx, "use-memfd is on but the Firecracker binary has no use_memfd or registers minor faults, resuming on private memory",
+					zap.String("firecracker_version", config.FirecrackerConfig.FirecrackerVersion))
+			})
+		}
 	}
-	minor := useMemfd && useMinor && minorAllowed(ropts.starting)
-	fcUffd.SetSharedGuestMemory(minor)
-	memoryMode, memoryModeReason := resumeMemoryMode(useMemfd, useMinor, minor, privateBecause)
+	memoryMode := "private"
+	if useMemfd {
+		memoryMode = "memfd-copy"
+	}
 	resumeMemoryModeCounter.Add(ctx, 1, metric.WithAttributes(attribute.String("mode", memoryMode), attribute.String("reason", memoryModeReason)))
 
 	// Synchronous WP fault delivery (vs the kernel's in-place WP_ASYNC clears).
@@ -2195,22 +2153,9 @@ func (f *Factory) resumeSandbox(
 // resumeMemoryModeCounter shows a node whose resumes quietly run on another memory backing than their flags ask for.
 var resumeMemoryModeCounter = utils.Must(otel.Meter("github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox").
 	Int64Counter("orchestrator.resume.memory_mode",
-		metric.WithDescription("Resumes by guest memory backing: mode memfd-minor, memfd-copy or private, and why")))
+		metric.WithDescription("Resumes by guest memory backing: mode memfd-copy or private, and why")))
 
-func resumeMemoryMode(memfd, wantMinor, minor bool, privateBecause string) (mode, reason string) {
-	switch {
-	case minor:
-		return "memfd-minor", ""
-	case memfd && wantMinor:
-		return "memfd-copy", "minor-busy"
-	case memfd:
-		return "memfd-copy", "flags"
-	default:
-		return "private", privateBecause
-	}
-}
-
-var syncWPUnsupportedWarned sync.Once
+var memfdUnsupportedWarned, syncWPUnsupportedWarned sync.Once
 
 // E2B_INPLACE_CHECKPOINT=1 also applies memfd-export-skip-unchanged to the in-place export. Safe as every in-place
 // diff parents the template and the union is recorded before the skip, so a skipped block is compared again next time.
@@ -3111,7 +3056,7 @@ func (s *Sandbox) processMemorySnapshot(ctx context.Context, buildID uuid.UUID, 
 	var skipBase block.ReadonlyDevice
 	if memfd != nil && (!keepMemfdOpen || inPlaceSkipUnchanged) && dedupBase == nil &&
 		s.featureFlags.BoolFlag(ctx, featureflags.MemfdExportSkipUnchangedFlag, sandboxLDContext(s.Runtime, s.Config)) {
-		skipBase = block.WrapNodeMirror(originalMemfile, s.Template.Files().BuildID)
+		skipBase = originalMemfile
 	}
 	bgCopy := s.featureFlags.BoolFlag(ctx, featureflags.MemfdBackgroundCopyFlag, sandboxLDContext(s.Runtime, s.Config))
 	if fcProc == nil {

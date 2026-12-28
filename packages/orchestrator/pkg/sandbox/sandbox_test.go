@@ -34,40 +34,6 @@ func TestHarvestFaultOnlySkipsTheThrowawayOnly(t *testing.T) {
 	require.False(t, optionsOf(WithoutLiveRegistration()).copiesPrefetchLists())
 	require.True(t, optionsOf().copiesPrefetchLists())
 	require.True(t, optionsOf(WithDenyEgress()).copiesPrefetchLists())
-	require.True(t, optionsOf(WithNodeMirror(true)).copiesPrefetchLists())
-}
-
-func TestResumeMemoryMode(t *testing.T) {
-	t.Parallel()
-	for _, tc := range []struct {
-		memfd, wantMinor, minor bool
-		privateBecause          string
-		mode, reason            string
-	}{
-		{true, true, true, "flags", "memfd-minor", ""},
-		{true, true, false, "flags", "memfd-copy", "minor-busy"},
-		{true, false, false, "flags", "memfd-copy", "flags"},
-		{false, false, false, "flags", "private", "flags"},
-		{false, true, false, "firecracker", "private", "firecracker"},
-	} {
-		mode, reason := resumeMemoryMode(tc.memfd, tc.wantMinor, tc.minor, tc.privateBecause)
-		assert.Equal(t, tc.mode, mode, "%+v", tc)
-		assert.Equal(t, tc.reason, reason, "%+v", tc)
-	}
-}
-
-//nolint:paralleltest // replaces minorMaxStarting
-func TestMinorAllowed(t *testing.T) {
-	saved := minorMaxStarting
-	t.Cleanup(func() { minorMaxStarting = saved })
-	minorMaxStarting = 1
-	assert.True(t, minorAllowed(1), "a lone resume uses minor faults")
-	assert.False(t, minorAllowed(2), "a resume with another one in flight copies")
-	minorMaxStarting = 4
-	assert.True(t, minorAllowed(4))
-	assert.False(t, minorAllowed(5))
-	minorMaxStarting = 0
-	assert.True(t, minorAllowed(100), "0 removes the limit")
 }
 
 // startExitErr is what a resume returns when its Firecracker panicked during start.

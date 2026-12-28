@@ -21,7 +21,7 @@ type switchKind int
 const (
 	kindBool   switchKind = iota // true or false (1/0, yes/no, on/off also taken, see env.SwitchValues); unset or empty is off
 	kindInt                      // an integer; the meaning of 0 and less depends on the switch
-	kindTruthy                   // 1/true/yes/on, 0/false/no/off; for the switches on unless turned off
+	kindTruthy                   // 1/true/yes/on, 0/false/no/off
 	kindEnum                     // one of values
 	kindAny                      // any value
 )
@@ -40,17 +40,13 @@ var switchSpecs = map[string]switchSpec{
 	"E2B_SNAPSHOT_SLOT_SCOPE_VM":      {kind: kindBool},
 	// Start chain
 	"E2B_VMM_NETNS_EXEC_HELPER":   {kind: kindAny},
-	"E2B_VMM_PREPARE_VM":          {kind: kindTruthy},
-	"E2B_VMM_DIRECT_HELPER":       {kind: kindBool, needs: []string{"E2B_VMM_PREPARE_VM"}},
-	"E2B_VMM_SLIM_MOUNT_NS":       {kind: kindBool},
 	"E2B_VMM_SPAWNER":             {kind: kindInt},
 	"E2B_VMM_SETPGID":             {kind: kindBool},
 	"E2B_VMM_EXIT_NETPOLL":        {kind: kindBool},
 	"SOCKET_WAIT_TIMEOUT_SECONDS": {kind: kindInt},
 	// Network slots and firewall (the pool sizes are checked with the rest of the configuration)
 	"E2B_SLOT_DISABLE_IPV6":         {kind: kindBool},
-	"E2B_FW_KEEPER_CLOSE":           {kind: kindBool, needs: []string{"E2B_VMM_SLIM_MOUNT_NS", "E2B_PAUSE_DEFER_VMM_EXIT"}},
-	"E2B_FW_STICKY_CONN":            {kind: kindBool, needs: []string{"E2B_VMM_SLIM_MOUNT_NS"}},
+	"E2B_FW_KEEPER_CLOSE":           {kind: kindBool, needs: []string{"E2B_PAUSE_DEFER_VMM_EXIT"}},
 	"E2B_THROWAWAY_SLOT_RETURN_NOW": {kind: kindBool},
 	// NBD rootfs
 	"E2B_NBD_ASYNC_TEARDOWN":   {kind: kindBool},
@@ -58,7 +54,6 @@ var switchSpecs = map[string]switchSpec{
 	"E2B_NBD_WRITE_BUF_POOL":   {kind: kindBool},
 	"E2B_NBD_FAIL_FAST":        {kind: kindBool},
 	// Guest memory and the memfd export
-	"E2B_UFFD_MINOR_MAX_STARTING":   {kind: kindInt},
 	"E2B_UFFD_PREFETCH_COPIERS":     {kind: kindInt},
 	"E2B_NUMA_SPREAD_WORKERS":       {kind: kindBool},
 	"E2B_MEMFD_COPY_PWRITE":         {kind: kindBool},
@@ -87,10 +82,18 @@ var switchSpecs = map[string]switchSpec{
 	"E2B_FF_RESUME_PREFETCH_SOURCE":        {kind: kindAny},
 }
 
+// removedSwitches are the switches a configuration written for an older orchestrator may still set, with their former
+// names; docs/SWITCHES.md tells what became of each.
+var removedSwitches = []string{
+	"E2B_VMM_PREPARE_VM", "E2B_FC_PREPARE_VM", "E2B_VMM_DIRECT_HELPER", "E2B_FC_DIRECT_HELPER",
+	"E2B_VMM_SLIM_MOUNT_NS", "E2B_FC_SLIM_MOUNT_NS", "E2B_FW_STICKY_CONN",
+	"E2B_UFFD_MINOR_MAX_STARTING",
+}
+
 // otherE2BVariables are the E2B_ variables that are no orchestrator switch: set by it for its helpers, or read by
 // tools, tests or other services.
 var otherE2BVariables = []string{
-	"E2B_VMM_SPAWNER_SERVE", "E2B_VMM_NETNS_FD", "E2B_VMM_MOUNT_PRIVATE", "E2B_VMM_START_SCRIPT_DIAG",
+	"E2B_VMM_SPAWNER_SERVE", "E2B_VMM_NETNS_FD", "E2B_VMM_START_SCRIPT_DIAG",
 	"E2B_DEBUG", "E2B_API_KEY", "E2B_DOMAIN", "E2B_BENCH_FDS", "E2B_CHRONY_PHC", "E2B_ID_LIKE",
 	"E2B_LIVE_S3_BUCKET", "E2B_LIVE_S3_LARGE_MB", "E2B_UFFD_KERNEL_SEMANTICS",
 	"E2B_WP_HANDLERS", "E2B_WP_PAGES", "E2B_WP_ROUNDS", "E2B_USE_HUGE_PAGES",
@@ -110,10 +113,6 @@ func switchOn(name, value string) bool {
 
 		return err == nil && n > 0
 	case kindTruthy:
-		if name == "E2B_VMM_PREPARE_VM" { // on unless turned off
-			return !slices.Contains(truthyOff, v)
-		}
-
 		return slices.Contains(truthyOn, v)
 	default:
 		return v != ""
@@ -148,7 +147,8 @@ func valueProblem(name, value string, spec switchSpec) string {
 
 // checkSwitches returns the switches set in environ as NAME=VALUE in name order, the problems (a value a switch does not
 // take, a switch on without one it needs), the names of the E2B_ variables that are no switch, and a note for each
-// switch set under its former name (env.LegacySwitchNames), which is read as the switch unless the new name is set.
+// switch set under its former name (env.LegacySwitchNames), which is read as the switch unless the new name is set, and
+// for each removed one.
 func checkSwitches(environ []string) (set, problems, unknown, renamed []string) {
 	values := map[string]string{}
 	formerOf := map[string]string{}
@@ -172,6 +172,13 @@ func checkSwitches(environ []string) (set, problems, unknown, renamed []string) 
 			// An empty value is the default: deployment templates render a variable left out of .env as empty.
 			if strings.TrimSpace(v) != "" {
 				values[k] = v
+			}
+
+			continue
+		}
+		if slices.Contains(removedSwitches, k) {
+			if strings.TrimSpace(v) != "" {
+				renamed = append(renamed, fmt.Sprintf("%s=%s is ignored: the switch was removed, see docs/SWITCHES.md", k, v))
 			}
 
 			continue
@@ -222,7 +229,7 @@ func checkSwitches(environ []string) (set, problems, unknown, renamed []string) 
 func ReportSwitches(ctx context.Context) {
 	set, problems, unknown, renamed := checkSwitches(os.Environ())
 	if len(renamed) > 0 {
-		logger.L().Warn(ctx, "switches set under their former name", zap.Strings("renamed", renamed))
+		logger.L().Warn(ctx, "switches renamed or removed", zap.Strings("renamed", renamed))
 	}
 	for _, p := range problems {
 		logger.L().Error(ctx, "switch misconfigured", zap.String("problem", p))

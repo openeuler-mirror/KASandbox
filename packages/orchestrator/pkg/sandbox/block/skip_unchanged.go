@@ -19,9 +19,6 @@ import (
 
 const skipUnchangedWorkers = 8
 
-// Most dirty blocks did change: comparing in chunks stops at the first that differs instead of copying a whole block.
-const skipUnchangedChunk = 256 << 10
-
 // skipBlockSlots bounds the blocks compared at once by all background comparisons; nil is no bound.
 var skipBlockSlots = EnvSlots("E2B_SKIP_UNCHANGED_MAX_BLOCKS")
 
@@ -166,19 +163,12 @@ func hugePagesShortOf(total, free, rsvd uint64) bool {
 	return total > 0 && (int64(free)-int64(rsvd))*10 < int64(total)
 }
 
-var skipUnchangedBufs = sync.Pool{New: func() any {
-	b := make([]byte, skipUnchangedChunk)
-
-	return &b
-}}
-
 type guestView interface {
 	Slice(offset, size int64) ([]byte, error)
 }
 
-// baseReader is read, not sliced: ReadAt recovers memory faults and keeps the device open while it reads.
 type baseReader interface {
-	ReadAt(ctx context.Context, p []byte, off int64) (int, error)
+	Slice(ctx context.Context, off, length int64) ([]byte, error)
 }
 
 // SkipUnchangedBlocks returns the dirty blocks of guest that differ from base, the memory the sandbox was resumed
@@ -199,14 +189,12 @@ func skipUnchangedBlocks(ctx context.Context, guest guestView, base baseReader, 
 	for w := range workers {
 		wg.Go(func() {
 			defer numaspread.Pin(ctx)()
-			buf := skipUnchangedBufs.Get().(*[]byte)
-			defer skipUnchangedBufs.Put(buf)
 			for j := w; j < len(blocks); j += workers {
 				if ctx.Err() != nil {
 					return
 				}
 				unchanged[j] = compareBlockBounded(ctx, slots, func() bool {
-					return blockUnchanged(ctx, guest, base, *buf, int64(blocks[j])*blockSize, blockSize)
+					return blockUnchanged(ctx, guest, base, int64(blocks[j])*blockSize, blockSize)
 				})
 			}
 		})
@@ -224,28 +212,16 @@ func skipUnchangedBlocks(ctx context.Context, guest guestView, base baseReader, 
 	return kept
 }
 
-func blockUnchanged(ctx context.Context, guest guestView, base baseReader, buf []byte, off, blockSize int64) bool {
-	if v, ok := base.(mirrorViewer); ok {
-		if prev, ok := v.mirrorSlice(off, blockSize); ok {
-			return sameAsGuest(ctx, guest, off, prev)
-		}
-	}
-	for done := int64(0); done < blockSize; {
-		chunk := buf[:min(int64(len(buf)), blockSize-done)]
-		n, err := base.ReadAt(ctx, chunk, off+done)
-		if err != nil || n != len(chunk) {
-			return false
-		}
-		if !sameAsGuest(ctx, guest, off+done, chunk) {
-			return false
-		}
-		done += int64(len(chunk))
-	}
+// blockUnchanged compares with the base in place, without copying it, and asks for the block at once: every Slice takes
+// the lock of the build cache, which all sandboxes share. A base closed meanwhile faults (see unmapAfterViews) and
+// sameAsGuest turns the fault into a block that stays dirty.
+func blockUnchanged(ctx context.Context, guest guestView, base baseReader, off, blockSize int64) bool {
+	prev, err := base.Slice(ctx, off, blockSize)
 
-	return true
+	return err == nil && int64(len(prev)) == blockSize && sameAsGuest(ctx, guest, off, prev)
 }
 
-// SetPanicOnFault is per goroutine, so each worker guards its own reads of the guest mapping.
+// SetPanicOnFault is per goroutine, so each worker guards its own reads of both mappings.
 func sameAsGuest(ctx context.Context, guest guestView, off int64, prev []byte) bool {
 	same := false
 	err := RunFaultSafe(ctx, func() error {
