@@ -14,7 +14,6 @@ import (
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/trace"
-	noopTrace "go.opentelemetry.io/otel/trace/noop"
 )
 
 const metricExportPeriod = 15 * time.Second
@@ -30,7 +29,21 @@ type Client struct {
 
 func New(ctx context.Context, nodeID, serviceName, serviceCommit, serviceVersion, serviceInstanceID string) (*Client, error) {
 	if otelCollectorGRPCEndpoint == "" {
-		return NewNoopClient(), nil
+		c := NewNoopClient()
+		// 无 collector 也要把 tracer provider 装配到全局：业务代码统一通过
+		// otel.Tracer(...) 取 tracer，阶段耗时日志（[ResumeSandbox] ...
+		// traceID=%s 等）以 span context 的 traceID 作为单次创建的关联键。
+		// 不装配则全局保持 otel 默认 noop provider，traceID 全 0，并发创建
+		// 时日志无法按次归属。
+		otel.SetTracerProvider(c.TracerProvider)
+
+		// 与 collector 路径对齐：otel 默认全局传播器是空组合（Extract/Inject
+		// 什么都不做），noop 模式下会把入站 traceparent 丢弃，跨服务 traceID
+		// 无法关联。装配同一 W3C 传播器后，api→scheduler→agent→orchestrator
+		// 链路共享同一条 trace。
+		otel.SetTextMapPropagator(c.TracePropagator)
+
+		return c, nil
 	}
 
 	// Setup metrics
@@ -135,11 +148,21 @@ func ShutdownWithTimeout(timeout time.Duration, shutdown func(ctx context.Contex
 
 func NewNoopClient() *Client {
 	return &Client{
-		MetricExporter:  &noopMetricExporter{},
-		MeterProvider:   noopMetric.MeterProvider{},
-		SpanExporter:    &noopSpanExporter{},
-		TracerProvider:  noopTrace.NewTracerProvider(),
-		TracePropagator: propagation.NewCompositeTextMapPropagator(),
+		MetricExporter: &noopMetricExporter{},
+		MeterProvider:  noopMetric.MeterProvider{},
+		SpanExporter:   &noopSpanExporter{},
+		// 仍使用 SDK tracer provider，但采样器为 NeverSample：span 不记录、
+		// 不导出（未注册 processor，开销近似 noop tracer），而 root span 会
+		// 生成真实的随机 trace/span ID，子 span 延续父 trace。noop tracer
+		// provider 产出全 0 ID，会使以 traceID 为关联键的日志（[ResumeSandbox]
+		// 阶段耗时等）在并发创建时无法区分归属。
+		TracerProvider: sdktrace.NewTracerProvider(
+			sdktrace.WithSampler(sdktrace.NeverSample()),
+		),
+		// 与 collector 路径一致使用 W3C TraceContext+Baggage 传播器：
+		// 空组合会让 noop 模式丢弃入站 traceparent（otel 默认全局传播器
+		// 也是空组合，api 中间件经全局提取时同样受影响）。
+		TracePropagator: NewTextPropagator(),
 		LogsProvider:    NewNoopLogProvider(),
 	}
 }
