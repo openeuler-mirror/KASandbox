@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from .errors import CliError
+from ..translations import tr
 
 COMPAT_RELATIVE_PATH = Path("metadata") / "compat.json"
 
@@ -117,20 +118,40 @@ def _read_compat_json(bundle: Path) -> dict[str, Any]:
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
-        raise CliError(f"离线包兼容清单格式错误: {path}: {exc}") from exc
+        raise CliError(
+            tr(
+                f"离线包兼容清单格式错误: {path}: {exc}",
+                f"Invalid bundle compatibility manifest: {path}: {exc}",
+            )
+        ) from exc
     if not isinstance(payload, dict):
-        raise CliError(f"离线包兼容清单必须是 JSON 对象: {path}")
+        raise CliError(
+            tr(
+                f"离线包兼容清单必须是 JSON 对象: {path}",
+                f"The bundle compatibility manifest must be a JSON object: {path}",
+            )
+        )
     return payload
 
 
 def _validate_value(path: Path, key: str, value: Any, expected: str) -> Any:
     if expected == "str":
         if not isinstance(value, str) or not value.strip():
-            raise CliError(f"离线包兼容清单字段 {key} 必须是非空字符串: {path}")
+            raise CliError(
+                tr(
+                    f"离线包兼容清单字段 {key} 必须是非空字符串: {path}",
+                    f"Bundle compatibility field {key} must be a non-empty string: {path}",
+                )
+            )
         return value.strip()
     if expected == "int":
         if not isinstance(value, int) or isinstance(value, bool):
-            raise CliError(f"离线包兼容清单字段 {key} 必须是整数: {path}")
+            raise CliError(
+                tr(
+                    f"离线包兼容清单字段 {key} 必须是整数: {path}",
+                    f"Bundle compatibility field {key} must be an integer: {path}",
+                )
+            )
         return value
     raise AssertionError(expected)
 
@@ -156,7 +177,12 @@ def load_bundle_compat(bundle: Path | None) -> BundleCompat:
             if not isinstance(value, list) or any(
                 not isinstance(item, str) for item in value
             ):
-                raise CliError(f"离线包兼容清单字段 {key} 必须是字符串数组: {path}")
+                raise CliError(
+                    tr(
+                        f"离线包兼容清单字段 {key} 必须是字符串数组: {path}",
+                        f"Bundle compatibility field {key} must be an array of strings: {path}",
+                    )
+                )
             # An empty array overrides the default (e.g. disable the version allowlist).
             values[key] = tuple(item.strip() for item in value)
         elif key in _INT_FIELDS:
@@ -259,13 +285,3 @@ def kasandbox_version_allowed(installed: str, allowed: tuple[str, ...]) -> bool:
     if installed in ("", "missing") or not allowed:
         return True
     return any(fragment in installed for fragment in allowed)
-
-
-def native_assets(bundle: Path | None) -> tuple[str, ...]:
-    return load_bundle_compat(bundle).agentenv_native_assets
-
-
-def webhook_image_from_chart(bundle: Path | None) -> str:
-    """Public chart-reading entry point for tests/callers."""
-
-    return _chart_webhook_image(bundle)

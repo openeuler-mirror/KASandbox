@@ -3,17 +3,26 @@
 from __future__ import annotations
 
 import fcntl
+import importlib
+import json
+import os
+import re
 import sys
+import tempfile
+import tomllib
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 
 from .core.bundle import check_payloads, resolve_bundle
 from .core.env import output, require_root, rpm_query
+from .core.fs import atomic_write
+from .core.k8s import local_k8s_node
 from .engine.progress import ConsoleTaskPanel
 from .engine.uninstall import UNINSTALL_STEPS
 from .translations import step_title, tr
 from .core.errors import CliError
-from .core.paths import log_dir
+from .core.paths import log_dir, state_dir
 from .core.state import StateStore
 from .options import InstallOptions, UninstallOptions
 from .products import InstallRequest, UninstallRequest, resolve_installer
@@ -132,26 +141,75 @@ def _agentenv_example_image(image: str) -> bool:
     )
 
 
-def _agentenv_toml_with_defaults(config: Path, bundle: Path | None = None) -> Path:
-    """Fill placeholder context/node/image values in the example TOML with local values."""
+_AGENTENV_CONTEXT_PLACEHOLDERS = frozenset(
+    {"kube-context", "test-cluster", "context", "cluster.local"}
+)
+_AGENTENV_NODE_PLACEHOLDERS = frozenset({"node-name", "node1", "worker1"})
 
-    import re as _re
+
+def _agentenv_context_is_placeholder(value: object) -> bool:
+    if not isinstance(value, str):
+        return False
+    text = value.strip()
+    # The example file used both "kube-context" and a cluster.local-based
+    # context; only a placeholder *value* is replaced, never a user context
+    # merely because a comment somewhere mentions cluster.local.
+    return text in _AGENTENV_CONTEXT_PLACEHOLDERS or text.endswith("@cluster.local")
+
+
+def _agentenv_node_is_placeholder(value: object) -> bool:
+    return isinstance(value, str) and value.strip() in _AGENTENV_NODE_PLACEHOLDERS
+
+
+def _replace_toml_string(text: str, key: str, value: str) -> str:
+    """Rewrite one top-level string assignment, keeping comments/formatting."""
+
+    pattern = re.compile(
+        rf"""(?m)^(\s*{re.escape(key)}\s*=\s*)(?:"(?:[^"\\\n]|\\.)*"|'[^'\n]*')"""
+    )
+    replacement = json.dumps(value, ensure_ascii=False)
+    return pattern.sub(lambda match: match.group(1) + replacement, text, count=1)
+
+
+def _agentenv_toml_with_defaults(config: Path, bundle: Path | None = None) -> Path:
+    """Fill placeholder context/node/image values in the example TOML with local values.
+
+    Values are read with :mod:`tomllib` so a comment or unrelated field that
+    happens to mention "cluster.local" never triggers a rewrite; only a field
+    whose actual value is still a placeholder is replaced.
+    """
 
     from .core.bundle_compat import load_bundle_compat
-    from .products import agentenv as _agentenv
+
+    try:
+        _agentenv = importlib.import_module(f"{__package__}.products.agentenv")
+    except ModuleNotFoundError as exc:
+        if exc.name != "kasandbox_deploy.products.agentenv":
+            raise
+        raise CliError(
+            tr(
+                "AgentENV 安装器未包含在本次构建中（需要 PR #500 的 products/agentenv.py 模块）",
+                "The AgentENV installer is not part of this build "
+                "(requires products/agentenv.py from PR #500)",
+            )
+        ) from exc
 
     compat = load_bundle_compat(bundle)
     text = config.read_text(encoding="utf-8")
-    context = output(["kubectl", "config", "current-context"], timeout=10).strip()
-    nodes = output(["kubectl", "get", "nodes", "-o", "name"], timeout=15).split()
-    node = nodes[0].split("/", 1)[-1] if nodes else ""
-    lowered = text.lower()
-    if context and ("kube-context" in text or "cluster.local" in text or "kube-context" in lowered):
-        text = _re.sub(r'(?m)^context\s*=\s*".*"$', f'context = "{context}"', text)
+    try:
+        document = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as exc:
+        raise CliError(tr(f"AgentENV 配置不是有效的 TOML: {config}: {exc}",
+                          f"AgentENV config is not valid TOML: {config}: {exc}")) from exc
+
+    if _agentenv_context_is_placeholder(document.get("context")):
+        context = output(["kubectl", "config", "current-context"], timeout=10).strip()
+        if context:
+            text = _replace_toml_string(text, "context", context)
+
     # Short or example-registry images are unreachable; replace them with internal refs.
-    image_line = _re.search(r'(?m)^image\s*=\s*"([^"]*)"\s*$', text)
-    if image_line is not None:
-        current = image_line.group(1)
+    current = document.get("image")
+    if isinstance(current, str):
         placeholder = not _agentenv.is_registry_image(current) or _agentenv_example_image(
             current
         )
@@ -171,35 +229,49 @@ def _agentenv_toml_with_defaults(config: Path, bundle: Path | None = None) -> Pa
                     "请在 agentenv.toml 中填写完整引用，"
                     f"例如 <Harbor>:30443/e2b-orchestration/{compat.agentenv_template_image}"
                 )
-            text = _re.sub(
-                r'(?m)^image\s*=\s*".*"$', f'image = "{replacement}"', text
-            )
-    if node and ("node-name" in text or "node1" in text):
-        # Keep an existing usable node name; only replace placeholder values.
-        if "node-name" in text:
-            text = _re.sub(r'(?m)^node\s*=\s*".*"$', f'node = "{node}"', text)
-    import tempfile
+            text = _replace_toml_string(text, "image", replacement)
 
-    from .core.paths import state_dir
+    if _agentenv_node_is_placeholder(document.get("node")):
+        # Use the node actually running on this machine rather than the first
+        # entry returned by `kubectl get nodes`.
+        node = local_k8s_node().get("name", "")
+        if node:
+            text = _replace_toml_string(text, "node", node)
 
-    for target in (state_dir() / "agentenv.toml", Path(tempfile.mkdtemp()) / "agentenv.toml"):
-        try:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(text, encoding="utf-8")
-            return target
-        except OSError:
-            continue
-    return config
+    target = state_dir() / "agentenv.toml"
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write(target, text, 0o600)
+        return target
+    except OSError:
+        pass
+    # Never create an empty temporary directory per attempt; fall back to a
+    # single 0600 file only when the state directory is not writable.
+    try:
+        descriptor, temporary = tempfile.mkstemp(prefix="kasandbox-agentenv-", suffix=".toml")
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        os.chmod(temporary, 0o600)
+        return Path(temporary)
+    except OSError:
+        return config
 
-def command_install(
-    options: InstallOptions,
-    *,
-    show_steps: bool = False,
-    choose_optional=None,
-) -> int:
-    """Validate and preview a deployment before executing product steps."""
-    require_root()
-    installer = resolve_installer(options.product)
+
+@dataclass(frozen=True)
+class _InstallPreparation:
+    """Bundle/config resolution needed to display and execute an install."""
+
+    state: StateStore
+    bundle: Path
+    config: Path | None
+    config_source: Path | None
+
+
+def _validate_install_options(
+    options: InstallOptions, installer
+) -> tuple[str, list[tuple[str, str]], bool, tuple[str, ...], dict]:
+    """Validate the requested product/options before touching the filesystem."""
+
     if installer.spec.panel == "manage":
         raise CliError(tr("模板 / Harbor 请使用运维菜单或 ./kasandbox templates",
                           "Use the Operations menu or ./kasandbox templates for Template / Harbor"))
@@ -233,10 +305,21 @@ def command_install(
             f"{label} 不支持可选组件 {', '.join(sorted(unknown))}，可用: {allowed}",
             f"{label} does not support optional components {', '.join(sorted(unknown))}; available: {allowed}",
         ))
+    return label, steps, agentenv, optional, components
+
+
+def _prepare_install(
+    options: InstallOptions,
+    *,
+    agentenv: bool,
+    show_steps: bool,
+    indent: int,
+) -> _InstallPreparation:
+    """Resolve the bundle/config and run the read-only preflight checks."""
 
     state = StateStore()
     bundle_product = options.product if options.product in ("e2b", "agentenv", "cube") else "kasandbox"
-    bundle = resolve_bundle(options.bundle, state, product=bundle_product)
+    bundle = resolve_bundle(options.bundle, product=bundle_product)
     check_payloads(bundle, bundle_product)
     config = None
     config_source = None
@@ -246,13 +329,25 @@ def command_install(
         config = _agentenv_toml_with_defaults(config_source, bundle)
 
     # Shared page margins: headers at 2 columns, fields/steps at 4, step notes at 8.
-    indent = 2
     if not agentenv:
         _preflight(
             options.product, bundle, strict_disk=options.strict_disk, compact=show_steps, indent=indent
         )
+    return _InstallPreparation(
+        state=state, bundle=bundle, config=config, config_source=config_source
+    )
 
-    # Choose optional components before showing the plan and confirming the install.
+
+def _choose_optional_components(
+    components: dict,
+    optional: tuple[str, ...],
+    *,
+    show_steps: bool,
+    choose_optional,
+    indent: int,
+) -> tuple[str, ...] | None:
+    """Let the interactive UI adjust optional components; None means cancel."""
+
     if show_steps and components and choose_optional is not None:
         picked = choose_optional(
             list(components.values()),
@@ -261,47 +356,121 @@ def command_install(
             page_indent=indent,
         )
         if picked is None:
-            print(" " * indent + tr("安装已取消。", "Install cancelled."))
-            return 0
-        optional = tuple(picked)
+            return None
+        return tuple(picked)
+    return optional
 
-    plan_fields: list[tuple[str, str]] = [(tr("离线包", "Bundle"), str(bundle))]
-    if config is not None:
-        plan_fields.append((tr("节点配置", "Node config"), str(config)))
-        if config_source is not None and config != config_source:
-            plan_fields.append((tr("源配置", "Source config"), str(config_source)))
+
+def _install_plan_fields(
+    options: InstallOptions,
+    preparation: _InstallPreparation,
+    *,
+    components: dict,
+    optional: tuple[str, ...],
+) -> list[tuple[str, str]]:
+    fields: list[tuple[str, str]] = [(tr("离线包", "Bundle"), str(preparation.bundle))]
+    if preparation.config is not None:
+        fields.append((tr("节点配置", "Node config"), str(preparation.config)))
+        if (
+            preparation.config_source is not None
+            and preparation.config != preparation.config_source
+        ):
+            fields.append((tr("源配置", "Source config"), str(preparation.config_source)))
     if components:
-        plan_fields.append((tr("可选组件", "Optional components"), ", ".join(components[item].label for item in optional) or tr("无", "none")))
+        fields.append((
+            tr("可选组件", "Optional components"),
+            ", ".join(components[item].label for item in optional) or tr("无", "none"),
+        ))
     if options.resume_from:
-        plan_fields.append((tr("恢复起点", "Resume from"), options.resume_from))
-    plan_fields.append((tr("日志目录", "Log directory"), str(log_dir())))
-    label_width = _plan_label_width(plan_fields)
+        fields.append((tr("恢复起点", "Resume from"), options.resume_from))
+    fields.append((tr("日志目录", "Log directory"), str(log_dir())))
+    return fields
 
+
+def _show_install_plan(
+    label: str,
+    steps: list[tuple[str, str]],
+    fields: list[tuple[str, str]],
+    *,
+    show_steps: bool,
+    yes: bool,
+    indent: int,
+) -> bool:
+    """Print the install plan and return whether the operator confirmed it."""
+
+    label_width = _plan_label_width(fields)
     print("\n" + section_rule(tr(f"安装 / {label}", f"Install / {label}"), terminal_width(), indent=indent))
-    for field_label, field_value in plan_fields:
+    for field_label, field_value in fields:
         _plan_field(field_label, field_value, label_width=label_width, indent=indent)
-    if show_steps or not options.yes:
+    if show_steps or not yes:
         _print_step_plan(steps, label_width=label_width, indent=indent)
-    if not _confirm(label, yes=options.yes, operation=tr("安装", "install"), indent=indent):
-        print(" " * indent + tr("安装已取消。", "Install cancelled."))
-        return 0
+    return _confirm(label, yes=yes, operation=tr("安装", "install"), indent=indent)
 
+
+def _execute_install(
+    installer,
+    options: InstallOptions,
+    preparation: _InstallPreparation,
+    *,
+    steps: list[tuple[str, str]],
+    optional: tuple[str, ...],
+    indent: int,
+) -> None:
     with _deployment_lock():
-        state.reload()
+        preparation.state.reload()
         print(section_rule(tr("执行安装", "Running install"), terminal_width(), indent=indent), flush=True)
         installer.install(
             InstallRequest(
-                bundle=bundle,
-                state=state,
+                bundle=preparation.bundle,
+                state=preparation.state,
                 verbose=options.verbose,
                 strict_disk=options.strict_disk,
                 resume_from=options.resume_from,
                 optional=optional,
                 progress=ConsoleTaskPanel(steps, show_commands=options.verbose, indent=indent),
-                config=config,
+                config=preparation.config,
                 drained=options.drained,
             )
         )
+
+
+def command_install(
+    options: InstallOptions,
+    *,
+    show_steps: bool = False,
+    choose_optional=None,
+) -> int:
+    """Validate, preview and execute one deployment."""
+
+    require_root()
+    installer = resolve_installer(options.product)
+    label, steps, agentenv, optional, components = _validate_install_options(options, installer)
+    indent = 2
+    preparation = _prepare_install(
+        options, agentenv=agentenv, show_steps=show_steps, indent=indent
+    )
+    # Choose optional components before showing the plan and confirming the install.
+    selected = _choose_optional_components(
+        components,
+        optional,
+        show_steps=show_steps,
+        choose_optional=choose_optional,
+        indent=indent,
+    )
+    if selected is None:
+        print(" " * indent + tr("安装已取消。", "Install cancelled."))
+        return 0
+    fields = _install_plan_fields(
+        options, preparation, components=components, optional=selected
+    )
+    if not _show_install_plan(
+        label, steps, fields, show_steps=show_steps, yes=options.yes, indent=indent
+    ):
+        print(" " * indent + tr("安装已取消。", "Install cancelled."))
+        return 0
+    _execute_install(
+        installer, options, preparation, steps=steps, optional=selected, indent=indent
+    )
     return 0
 
 
@@ -314,9 +483,11 @@ def command_uninstall(options: UninstallOptions, *, show_steps: bool = False) ->
     if not installer.spec.implemented:
         raise CliError(tr(f"{installer.spec.unavailable_reason}，暂不能卸载",
                           f"{installer.spec.unavailable_reason}; uninstallation is not available yet"))
-    if options.product in {"agentenv", "cube"} and (options.stop_harbor or options.purge_runtime_data):
-        raise CliError(tr(f"{installer.spec.label} 卸载不支持 --stop-harbor 或 --purge-runtime-data",
-                          f"{installer.spec.label} uninstall does not support --stop-harbor or --purge-runtime-data"))
+    if options.product in {"agentenv", "cube"} and (
+        options.harbor == "remove" or options.purge_runtime_data
+    ):
+        raise CliError(tr(f"{installer.spec.label} 卸载不支持 --harbor=remove 或 --purge-runtime-data",
+                          f"{installer.spec.label} uninstall does not support --harbor=remove or --purge-runtime-data"))
     if options.product == "agentenv" and not options.drained:
         raise CliError(tr("请停止 AgentENV 投递、排空 Sandbox 并协调维护窗口，再传入 --drained",
                           "Stop AgentENV traffic, drain sandboxes and schedule a maintenance window before passing --drained"))
@@ -333,7 +504,11 @@ def command_uninstall(options: UninstallOptions, *, show_steps: bool = False) ->
         plan_fields.append(("Harbor", kept))
         plan_fields.append((tr("运行时数据", "Runtime data"), kept))
     else:
-        harbor_effect = tr("移除容器，保留数据", "remove containers, keep data") if options.stop_harbor else tr("停止容器，保留数据", "stop containers, keep data")
+        harbor_effect = {
+            "stop": tr("停止容器，保留数据", "stop containers, keep data"),
+            "remove": tr("移除容器，保留数据", "remove containers, keep data"),
+            "keep": tr("保留运行，不改动容器", "keep running, leave containers untouched"),
+        }[options.harbor]
         plan_fields.append(("Harbor", harbor_effect + tr("，共享 Webhook 使用时保留运行", "; stays running when a shared webhook is in use")))
         runtime_paths = "/fc-vm、/fc-envd、/mnt/snapshot-cache"
         plan_fields.append((tr("运行时数据", "Runtime data"), (tr("删除 ", "delete ") if options.purge_runtime_data else kept + " ") + runtime_paths))
@@ -362,7 +537,8 @@ def command_uninstall(options: UninstallOptions, *, show_steps: bool = False) ->
         installer.uninstall(
             UninstallRequest(
                 state=StateStore(),
-                keep_harbor=not options.stop_harbor,
+                keep_harbor=options.harbor != "remove",
+                harbor=options.harbor,
                 purge_runtime_data=options.purge_runtime_data,
                 progress=ConsoleTaskPanel(steps, show_commands=options.verbose, indent=indent),
                 drained=options.drained,
@@ -380,14 +556,27 @@ def check_packages(directory: str, product: str) -> int:
     if not root.is_dir():
         raise CliError(tr(f"请指定已解包的目录: {root}", f"Specify an unpacked directory: {root}"))
     products = ("kasandbox", "e2b", "cube", "agentenv") if product == "all" else (product,)
-    state = StateStore()
     failed = False
     for name in products:
         try:
-            bundle = resolve_bundle(root, state, product=name)
+            bundle = resolve_bundle(root, product=name)
             check_payloads(bundle, name)
             if name == "agentenv":
-                from .products.agentenv import verified_bundle
+                try:
+                    _agentenv = importlib.import_module(
+                        f"{__package__}.products.agentenv"
+                    )
+                    verified_bundle = _agentenv.verified_bundle
+                except ModuleNotFoundError as exc:
+                    if exc.name != "kasandbox_deploy.products.agentenv":
+                        raise
+                    raise CliError(
+                        tr(
+                            "AgentENV 校验器未包含在本次构建中（需要 PR #500 的 products/agentenv.py 模块）",
+                            "The AgentENV verifier is not part of this build "
+                            "(requires products/agentenv.py from PR #500)",
+                        )
+                    ) from exc
 
                 verified_bundle(bundle)
             else:
