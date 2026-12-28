@@ -78,6 +78,31 @@ func prepareVMEnabled() bool {
 // helper，启动链收敛为 nsenter → unshare → helper → VMM；否则保持
 // `nsenter → unshare → bash -c <script>`。helper 不可用或非恢复沙箱时回退为
 // `unshare -m -- bash -c <script>`（直接复制宿主挂载表）。
+// vmmStartEnv returns the environment for the VMM start chain. The chain's
+// only Go program is the netns exec helper, and Go runtime init cost scales
+// with GOMAXPROCS: on very wide hosts (this deploy runs on a 384-CPU node) a
+// Go 1.25 binary spends ~10 ms initializing per-P runtime state before main
+// even runs, which lands straight on the create critical path. The helper is
+// single-threaded (LockOSThread + setns + exec), so pin GOMAXPROCS=1 when the
+// operator has not set it explicitly. The VMM itself (firecracker/stratovirt)
+// is not a Go program and ignores the variable, as do nsenter/unshare/bash.
+// Note that the variable also propagates into the VMM process environment via
+// the start chain: harmless today, but any future Go program added to the
+// chain would inherit the pin and run with a single P, so this optimization
+// assumes the netns helper stays the only Go program in the chain. The
+// operator can still override the pin by setting GOMAXPROCS in the
+// environment.
+func vmmStartEnv() []string {
+	env := os.Environ()
+	for _, kv := range env {
+		if strings.HasPrefix(kv, "GOMAXPROCS=") {
+			return env
+		}
+	}
+
+	return append(env, "GOMAXPROCS=1")
+}
+
 func BuildStartCommand(
 	ctx context.Context,
 	execCtx context.Context,
@@ -88,14 +113,18 @@ func BuildStartCommand(
 	prepArgv []string,
 ) (*exec.Cmd, func()) {
 	fallback := func() (*exec.Cmd, func()) {
-		return exec.CommandContext(execCtx,
+		cmd := exec.CommandContext(execCtx,
 			"unshare",
 			"-m",
 			"--",
 			"bash",
 			"-c",
 			startScript,
-		), func() {}
+		)
+		// The fallback chain still execs the Go netns helper before the VMM.
+		cmd.Env = vmmStartEnv()
+
+		return cmd, func() {}
 	}
 
 	helper := strings.TrimSpace(config.VMMNetnsExecHelper)
@@ -139,7 +168,7 @@ func BuildStartCommand(
 		"nsenter", append([]string{"--mount=" + pinPath}, inner...)...,
 	)
 	cmd.ExtraFiles = []*os.File{netnsFile}
-	cmd.Env = append(os.Environ(), fmt.Sprintf("%s=%d", netnsFDEnv, 3))
+	cmd.Env = append(vmmStartEnv(), fmt.Sprintf("%s=%d", netnsFDEnv, 3))
 
 	return cmd, func() { netnsFile.Close() }
 }
