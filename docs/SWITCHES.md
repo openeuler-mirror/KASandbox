@@ -15,10 +15,10 @@ Where the code is: what this tree changes in a package of the packaged release
 is in the files it changes, and a new feature is in a file of its own in that
 package (such as `fc/spawner.go` or `network/tap_keeper.go`).
 `packages/shared/pkg/numaspread` is a new package.
-Firecracker is not changed in this tree: the prebuilt binary
-`firecracker/fc-versions/v1.14.4_optimized/arm64/firecracker` carries the Firecracker
-changes; a node selects it with `DEFAULT_FIRECRACKER_VERSION=v1.14.4_optimized` and
-the `firecracker-versions` flag set to `{"v1.14":"v1.14.4_optimized"}`.
+Firecracker is not in this tree: the `firecracker-1.14` package of
+src-openeuler/firecracker carries the Firecracker changes from 1.14.4-6 on. From
+1.14.4-7 on it installs `/fc-versions/v1.14.4/<arm64|amd64>/firecracker`, the
+version the orchestrator uses by default, so no variable or flag has to select it.
 
 Unless a row says otherwise:
 
@@ -83,8 +83,14 @@ variable left out of `.env` empty.
 
 ## Guest memory and the memfd export
 
-The flag `use-memfd` needs the Firecracker binary
-`v1.14.4_optimized` and a kernel that carries the hugetlb fault mutex fix
+The flag `use-memfd` needs a Firecracker binary that takes a memfd and does not
+register it for minor faults: it has `use_memfd` in it and not `uffd_minor`. The
+`firecracker-1.14` package qualifies from 1.14.4-6 on. The `v1.14.4_optimized`
+binary that earlier e2b-infra packages shipped does not: with it sandboxes resume
+on private memory, and `memfd-background-copy` and `memfd-export-skip-unchanged`
+do nothing.
+
+The flag also needs a kernel that carries the hugetlb fault mutex fix
 0217c7fb4de4. The 6.6.0-132.* kernels of openEuler 24.03 SP3 lack it; there they
 need the `klp_uffd_hash` live patch, enabled and past its transition, before the
 flag is turned on. The orchestrator does not check the kernel: without the
