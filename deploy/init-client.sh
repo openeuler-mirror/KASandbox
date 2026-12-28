@@ -163,8 +163,8 @@ else
     echo "未找到 ./bin/vmlinux-stratovirt.bin，跳过 StratoVirt Linux 内核安装"
 fi
 
-# Firecracker：orchestrator 默认版本在 /fc-versions/<版本>/<架构>/firecracker，由 firecracker-1.14 包安装
-# （2026.30-74 以前的 e2b-infra 自带），bin/firecracker 是指向它的链接。
+# Firecracker：orchestrator 默认版本在 /fc-versions/<版本>/<架构>/firecracker。2026.30-75 起的 e2b-infra 依赖
+# firecracker-1.14 包，这个路径和 bin/firecracker 都是指向该包程序的链接；更早的 e2b-infra 自带程序。
 # 版本号取自 bin/firecracker 本身；包里已有该版本时不动，较旧的包没有时才补放到 /fc-versions/<版本>/。
 fc_versions_dir="/fc-versions"
 mkdir -p $fc_versions_dir

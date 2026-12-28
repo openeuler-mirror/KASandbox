@@ -24,7 +24,7 @@ validate_worker_rpms() {
         echo "须提供且仅提供一个 KASandbox RPM 和一个 e2b-infra RPM（或 android 变体）: $directory" >&2
         return 1
     fi
-    # Since 2026.30-74 e2b-infra requires this package instead of shipping Firecracker, and rpm -Uvh downloads nothing.
+    # Since 2026.30-75 e2b-infra requires this package instead of shipping Firecracker, and rpm -Uvh downloads nothing.
     if [ "$firecracker" -eq 0 ] && rpm -qp --requires "$infra_file" | grep '^firecracker-1\.14' >/dev/null; then
         echo "e2b-infra 不再自带 Firecracker，还须提供 firecracker-1.14 RPM: $directory" >&2
         return 1

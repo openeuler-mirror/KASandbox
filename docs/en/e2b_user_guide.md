@@ -134,8 +134,8 @@ After extracting the package on the target machine, prepare the build environmen
 ```bash
 # 1. Install the RPM packages (KASandbox first, then firecracker-1.14 and e2b-infra; or build from source as described in Chapter 1, "Building from Source").
 #    KASandbox: deployment scripts, .env, helm, nomad, cri-multiplex, e2b-webhook
-#    e2b-infra: orchestration binaries such as api/orchestrator/envd/client-proxy, image recipes, DB migrations, /fc-kernels and /fc-busybox
-#    firecracker-1.14: Firecracker under /fc-versions, required by e2b-infra
+#    e2b-infra: orchestration binaries such as api/orchestrator/envd/client-proxy, image recipes, DB migrations, /fc-* assets
+#    firecracker-1.14: the Firecracker binary, required by e2b-infra; /fc-versions holds links to it
 #    KASandbox and e2b-infra are installed to /opt/e2b-infra/. Run all the following commands in that directory.
 rpm -ivh KASandbox-*.aarch64.rpm        # On x86_64 machines, choose the matching x86_64 package.
 rpm -ivh firecracker-1.14-*.aarch64.rpm e2b-infra-*.aarch64.rpm  # For Android / StratoVirt scenarios, install e2b-infra-android-*.aarch64.rpm instead (see 2.4).
@@ -187,8 +187,8 @@ python3 create_sandbox.py --server-ip <SERVER_IP>
 ```bash
 # 1. Install the RPM packages (KASandbox first, then firecracker-1.14 and e2b-infra; or build from source as described in Chapter 1, "Building from Source").
 #    KASandbox: deployment scripts, .env, helm, nomad, cri-multiplex, e2b-webhook
-#    e2b-infra: orchestration binaries such as api/orchestrator/envd/client-proxy, image recipes, DB migrations, /fc-kernels and /fc-busybox
-#    firecracker-1.14: Firecracker under /fc-versions, required by e2b-infra
+#    e2b-infra: orchestration binaries such as api/orchestrator/envd/client-proxy, image recipes, DB migrations, /fc-* assets
+#    firecracker-1.14: the Firecracker binary, required by e2b-infra; /fc-versions holds links to it
 #    KASandbox and e2b-infra are installed to /opt/e2b-infra/. Run all the following commands in that directory.
 rpm -ivh KASandbox-*.aarch64.rpm        # On x86_64 machines, choose the matching x86_64 package.
 rpm -ivh firecracker-1.14-*.aarch64.rpm e2b-infra-*.aarch64.rpm  # For Android / StratoVirt scenarios, install e2b-infra-android-*.aarch64.rpm instead (see 2.4).
@@ -265,7 +265,7 @@ systemctl restart e2b-orchestrator cri-multiplex
 > [!NOTE]Note
 >
 > - Starting with 1.1.0, KASandbox is merged into a single package and no longer distinguishes between Android and non-Android builds, and RPM names no longer carry the `.android` suffix. Android capability differences are determined solely by the e2b-infra variant and are unrelated to this package.
-> - Starting with Release 43, the `/fc-*` assets are installed with both e2b-infra variant packages (since 2026.30-74, `/fc-versions` comes from firecracker-1.14, which they require), so the firecracker kernel image does not need separate handling during bridging.
+> - Starting with Release 43, the `/fc-*` assets are installed with both e2b-infra variant packages (since 2026.30-75, `/fc-versions` holds links to the binary of firecracker-1.14, which they require), so the firecracker kernel image does not need separate handling during bridging.
 > - Reinstalling or upgrading the KASandbox RPM overwrites `/opt/e2b-infra/.env` with the configuration bundled in the package. After upgrading, recheck the key configuration items (`SERVER_IP`, `DEPLOY_MODE`, `ENABLE_WEBHOOK`, `ORCHESTRATOR_TYPE`, `ORCHESTRATOR_STATIC_NODES`, Mooncake-related addresses, and so on) before running the deployment or restarting the services.
 > - To switch back to the standard variant: run `rpm -e e2b-infra-android`, install the standard `e2b-infra-*.rpm` (the standard package installs directly to `/opt/e2b-infra/`), and then run `systemctl restart e2b-orchestrator cri-multiplex`.
 
@@ -365,8 +365,8 @@ Before deploying any component, you must install the following **three** RPM pac
 | Package | Contents | Install order |
 |---|---|---|
 | `KASandbox-*.rpm` | Deployment scripts (`build.sh` / `deploy.sh` / `k8s-deploy.sh`, and so on), `.env` template, `helm/`, `nomad/`, `dep/`, `cri-multiplex`, `e2b-webhook` | First |
-| `e2b-infra-*.rpm` | Orchestration binaries such as `api` / `orchestrator` / `envd` / `client-proxy` / `migrator` / `seed-db` / `fc-netns-exec`, `bin/*.Dockerfile`, PostgreSQL and ClickHouse migrations, `/fc-kernels`, `/fc-busybox` | Second |
-| `firecracker-1.14-*.rpm` | `/fc-versions/v1.14.4/<arm64 or amd64>/firecracker`; 1.14.4-7 or later is required | In the same command as e2b-infra |
+| `e2b-infra-*.rpm` | Orchestration binaries such as `api` / `orchestrator` / `envd` / `client-proxy` / `migrator` / `seed-db` / `fc-netns-exec`, `bin/*.Dockerfile`, PostgreSQL and ClickHouse migrations, `/fc-versions`, `/fc-kernels`, `/fc-busybox` | Second |
+| `firecracker-1.14-*.rpm` | The Firecracker binary; 1.14.4-6 or later is required | Before e2b-infra, or in the same command |
 
 ```bash
 # Download KASandbox and e2b-infra from their release pages for your architecture, and firecracker-1.14 from the openEuler EPOL repository:
@@ -383,7 +383,7 @@ cd /opt/e2b-infra
 >
 > **What happens if only KASandbox is installed**: `bin/` has no `orchestrator` / `api` / `envd`, so `./build.sh --install` fails when copying `/usr/bin/orchestrator`, and `deploy.sh` has no `bin/*.Dockerfile` to build. The cluster cannot start.
 >
-> **Firecracker is a package of its own**: Since 2026.30-74, e2b-infra no longer ships Firecracker and requires `firecracker-1.14` instead. `bin/firecracker` and `/fc-versions/v1.14.4_optimized` are only links to it. When upgrading from an earlier e2b-infra, put both packages in one `rpm -Uvh` command. Installing them separately fails with a file conflict or a missing dependency. On nodes that used `v1.14.4_optimized` and whose CPU tracks dirty pages in hardware (such as Kunpeng 950), this package turns on dirty page tracking by default, which slows down sandbox creation and resume. If you do not need incremental checkpoints, add `export FC_DIRTY_TRACKING=off` to `.env` to keep the previous behavior.
+> **Firecracker is a package of its own**: Since 2026.30-75, e2b-infra no longer ships Firecracker and requires `firecracker-1.14` instead. `bin/firecracker`, and `v1.14.4` and `v1.14.4_optimized` under `/fc-versions`, are links to the binary of that package. Without it, rpm refuses to install e2b-infra. On nodes that used `v1.14.4_optimized` and whose CPU tracks dirty pages in hardware (such as Kunpeng 950), this package turns on dirty page tracking by default, which slows down sandbox creation and resume. If you do not need incremental checkpoints, add `export FC_DIRTY_TRACKING=off` to `.env` to keep the previous behavior.
 >
 > In Android / StratoVirt scenarios, replace e2b-infra with `e2b-infra-android-*.rpm` and perform the rsync bridge as described in [2.4](#24-installing-the-e2b-infra-android-variant-android-and-stratovirt-scenarios).
 
@@ -1066,7 +1066,7 @@ Deployment behavior is controlled by command-line arguments and does not read le
 | Item | Default path | Description |
 |------|----------|------|
 | Master runtime configuration | `/opt/e2b-infra/.env` (can be overridden with `--env-file`) | `SERVER_IP` must be configured. It inherits storage, Harbor, Mooncake, component switches, and other settings |
-| Installation packages | `/home/e2b` (can be overridden with `--infra-src`) | Keep only one `KASandbox` RPM and one `e2b-infra` RPM (or the android variant). With e2b-infra 2026.30-74 or later, the `firecracker-1.14` RPM must be placed there too. Other dependency RPMs may be placed there as well. The two runtime stack variants cannot be provided at the same time, and the entire batch of nodes must match the package architecture |
+| Installation packages | `/home/e2b` (can be overridden with `--infra-src`) | Keep only one `KASandbox` RPM and one `e2b-infra` RPM (or the android variant). With e2b-infra 2026.30-75 or later, the `firecracker-1.14` RPM must be placed there too. Other dependency RPMs may be placed there as well. The two runtime stack variants cannot be provided at the same time, and the entire batch of nodes must match the package architecture |
 | containerd registry certificate | `/etc/containerd/certs.d/<HARBOR_HOST>` | Can be overridden with `--cert-src`. The default Harbor address is `<SERVER_IP>:30443` |
 | Harbor CA | `/etc/harbor/certs/harbor.crt` | Can be overridden with `--harbor-cert` |
 | E2B API Token | `/root/.e2b/config.json` | Can be overridden with `--api-token` |

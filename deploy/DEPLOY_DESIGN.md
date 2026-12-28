@@ -168,7 +168,7 @@ E2B Infra 是一个基于沙箱（Sandbox）的代码执行平台，支持在隔
 └── harbor:443/
     └── ca.crt
 
-/fc-versions/v1.14.4/<arch>/         # Firecracker 二进制（firecracker-1.14 包安装，arch 为 amd64/arm64）
+/fc-versions/v1.14.4/<arch>/         # Firecracker（链接到 firecracker-1.14 包的程序，arch 为 amd64/arm64）
 └── firecracker
 ```
 

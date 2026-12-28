@@ -210,11 +210,11 @@ printf '%s\n' "$SERVER_IP" "$HARBOR_HOST" "$NODE_ID" "$NODE_LOCAL_IP" \
     def test_firecracker_package_is_required_with_e2b_infra_that_ships_none(self):
         source = 'set -euo pipefail\nsource "$WORKER_PAYLOAD_DIR/worker-common.sh"\nvalidate_worker_rpms "$WORKER_PAYLOAD_DIR"\n'
         self.assert_ok(self.run_shell(source))
-        self.env["INFRA_REQUIRES"] = "firecracker-1.14 >= 1.14.4-7"
+        self.env["INFRA_REQUIRES"] = "firecracker-1.14 >= 1.14.4-6"
         result = self.run_shell(source)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("firecracker-1.14 RPM", result.stderr)
-        (self.payload / "firecracker-1.14-1.14.4-7.rpm").touch()
+        (self.payload / "firecracker-1.14-1.14.4-6.rpm").touch()
         self.assert_ok(self.run_shell(source + 'printf "%s\\n" "${WORKER_RPMS[@]##*/}" | grep firecracker\n'))
 
     def test_remote_missing_mux_is_failure_before_init(self):

@@ -820,7 +820,7 @@ download_packages() {
     case "$filter" in
         all|harbor|docker|compose|nomad|consul|openeuler) ;;
         firecracker)
-            error "Firecracker 由 firecracker-1.14 包（e2b-infra 的依赖）安装到 /fc-versions，无需下载"
+            error "Firecracker 由 firecracker-1.14 包（e2b-infra 的依赖）提供，无需下载"
             ;;
         *)
             error "未知 --download 组件: $filter（支持: all harbor docker compose nomad consul openeuler）"
