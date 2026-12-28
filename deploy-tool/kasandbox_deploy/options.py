@@ -26,7 +26,18 @@ class InstallOptions:
 class UninstallOptions:
     product: str = "kasandbox"
     yes: bool = False
+    #: Backwards-compatible boolean form.  ``stop_harbor=True`` maps to the
+    #: ``remove`` harbour mode below; new callers should pass ``harbor``.
     stop_harbor: bool = False
     purge_runtime_data: bool = False
     verbose: bool = False
     drained: bool = False
+    #: What to do with Harbor containers: ``stop`` (default; data kept),
+    #: ``remove`` (compose down; data kept), or ``keep`` (leave running).
+    harbor: str = "stop"
+
+    def __post_init__(self) -> None:
+        if self.harbor not in ("stop", "remove", "keep"):
+            raise ValueError(f"unknown Harbor mode: {self.harbor!r}")
+        if self.stop_harbor and self.harbor == "stop":
+            object.__setattr__(self, "harbor", "remove")

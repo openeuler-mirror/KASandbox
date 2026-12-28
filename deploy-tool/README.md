@@ -20,7 +20,7 @@ tar --exclude=.git --exclude=envinfo.txt -cf kasandbox-offline.tar kasandbox-dep
 
 ## 2. 在目标节点上校验
 
-以下命令以 **root** 身份在 **openEuler 24.03 LTS SP4、aarch64** 节点执行。确保 `python3` 为 **3.11 或更高版本**。离线前备好系统依赖或可用的本地 DNF 源。
+以下命令以 **root** 身份在 **openEuler 24.03 LTS SP4、aarch64** 节点执行。确保 `python3` 为 **3.11 或更高版本**；`./kasandbox` 启动脚本会校验版本，低于 3.11 时直接报错退出。离线前备好系统依赖或可用的本地 DNF 源。
 
 ```bash
 cd /home
@@ -155,6 +155,16 @@ vi ./agentenv.toml
 | 定位安装失败 | 运行 `./kasandbox status`，按提示查看 `/var/log/kasandbox-installer/` 下的步骤日志 |
 | 从失败步骤重试 | 修复原因后，在原安装命令后加 `--resume-from <步骤ID>`。AgentENV 需重新执行完整安装命令 |
 | 查看命令参数 | `./kasandbox install --help`。自动化安装可用 `--yes` 跳过确认，排障可加 `--verbose` |
-| 卸载指定产品 | 例如 `./kasandbox uninstall --product e2b`。先备份配置与数据，确认卸载计划后再执行。AgentENV 卸载也需排空后加 `--drained` |
+| 卸载指定产品 | 例如 `./kasandbox uninstall --product e2b`。先备份配置与数据，确认卸载计划后再执行。默认会停止 Harbor 容器（保留数据）并删除 `e2b` 命名空间；Harbor 处理方式可用 `--harbor=stop\|remove\|keep` 选择。AgentENV 卸载也需排空后加 `--drained` |
+
+### 卸载时的 Harbor 选项
+
+`./kasandbox uninstall` 默认 `--harbor=stop`：停止 Harbor 容器但保留 `/data` 等持久化数据，并删除本工具部署的 `e2b` 命名空间资源（检测到共享 Webhook 等外部占用时会保留运行并跳过删除）。可用 `--harbor` 选择以下行为：
+
+| 取值 | Harbor 行为 |
+| --- | --- |
+| `stop`（默认） | 停止 Harbor 容器，保留数据 |
+| `remove` | 移除 Harbor 容器（`docker compose down --remove-orphans`），保留数据 |
+| `keep` | 保持 Harbor 容器运行，不改动 |
 
 更多说明见[上游中文使用指南](https://atomgit.com/openeuler/KASandbox/tree/master/docs/zh)。
