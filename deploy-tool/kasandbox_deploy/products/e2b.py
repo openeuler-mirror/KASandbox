@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import base64
 import ipaddress
 import json
 import os
@@ -11,20 +10,14 @@ import re
 import shutil
 import shlex
 import time
-import subprocess
 import tempfile
 from glob import glob
 from pathlib import Path
 
+from ..core import http
 from ..core.bundle import repo_rpms
-from ..core.bundle_compat import (
-    DEFAULT_E2B_REDIS_VERSION,
-    load_bundle_compat,
-    version_at_least,
-)
+from ..core.bundle_compat import DEFAULT_E2B_REDIS_VERSION, load_bundle_compat
 from ..core.env import (
-    e2b_redis_port,
-    local_addresses,
     output,
     port_is_listening,
     read_env_file,
@@ -33,18 +26,13 @@ from ..core.env import (
     wait_for_port,
 )
 from ..core.errors import CliError
-from ..core.exec import run
+from ..core.exec import run, run_json
 from ..core.k8s import foreign_e2b_webhook, k8s_json, local_k8s_node, registers_e2b_admission
 from ..core.webhook_image import ensure_webhook_chart_tag, webhook_image_tag
 from ..core.paths import (
     MUX_CNI_DROPIN,
-    CUBE_MINIO_PORT,
-    E2B_API_GRPC_PORT,
     E2B_API_PORT,
     E2B_DIR,
-    E2B_DNS_PORT,
-    E2B_DOCKER_PROXY_PORT,
-    E2B_EDGE_API_PORT,
     E2B_EDGE_HEALTH_PORT,
     E2B_EDGE_HTTP_ENTRY_CONF,
     E2B_EDGE_HTTP_ENTRY_DIR,
@@ -55,22 +43,17 @@ from ..core.paths import (
     E2B_DNSMASQ_CONF,
     E2B_HARBOR_COMPOSE,
     E2B_HOSTS_FILE,
+    E2B_HOSTS_MARKER,
     E2B_EDGE_PROXY_PORT,
     E2B_BUILD_CACHE_STORAGE,
     E2B_ENV,
     E2B_TEMPLATE_STORAGE,
     E2B_IMAGE_ARCHIVE,
-    E2B_MINIO_CONSOLE_PORT,
-    E2B_MINIO_PORT,
-    E2B_ORCHESTRATOR_PORT,
-    E2B_ORCHESTRATOR_PROXY_PORT,
-    E2B_POSTGRES_PORT,
     E2B_WEBHOOK_RELEASE,
     HARBOR_HTTP_PORT,
     HARBOR_HTTPS_PORT,
     INGRESS_HTTP_PORT,
 )
-from ..engine.harbor_registry import sync_host_trust
 from ..engine.uninstall import UninstallFlow, UninstallPlan
 from .e2b_webhook import install_e2b_webhook
 from ..style import warning
@@ -83,6 +66,18 @@ from .base import (
     finish_install,
     run_steps,
 )
+from .e2b_config import e2b_host_port_updates, read_env_raw
+from .e2b_credentials import E2B_SDK_CONFIG, SdkCredentials
+from .e2b_harbor import (
+    _LOOPBACK_HOSTS,
+    HarborDeployer,
+    HarborState,
+    harbor_ping_ok,
+    registry_host_for_docker,
+)
+
+# Compatibility re-export for code importing the old e2b.harbor_ping_ok symbol.
+harbor_ping_ok = harbor_ping_ok
 
 #: Optional subcomponents, all checked by default in the install UI.
 #: Only items this tool can safely install and verify are listed;
@@ -141,9 +136,6 @@ INSTALL_STEPS: tuple[tuple[str, str], ...] = (
     *PRODUCT_STEPS,
 )
 
-
-_LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost"}
-
 #: NBD convention from KASandbox init-client.sh: 4096 devices, inotify watching disabled.
 NBD_MODULES_CONF = Path("/etc/modules-load.d/nbd.conf")
 NBD_MODPROBE_CONF = Path("/etc/modprobe.d/nbd.conf")
@@ -154,25 +146,8 @@ FC_ENVD_DIR = Path("/fc-envd")
 FC_VM_DIR = Path("/fc-vm")
 SNAPSHOT_CACHE_DIR = Path("/mnt/snapshot-cache")
 
-
-def harbor_ping_ok(base: str, *, timeout: int = 3) -> bool:
-    """Return True only for an actual HTTP 200 from Harbor's ping endpoint (502 means still starting)."""
-
-    result = run(
-        [
-            "curl",
-            "-sk",
-            "-o",
-            "/dev/null",
-            "-w",
-            "%{http_code}",
-            "-m",
-            str(timeout),
-            f"{base}/api/v2.0/ping",
-        ],
-        timeout=timeout + 2,
-    )
-    return (result.stdout or "").strip() == "200"
+#: The host resolver file written by :meth:`E2BInstallRun.ensure_host_resolver`.
+E2B_RESOLV_CONF = Path("/etc/resolv.conf")
 
 
 def ensure_envd_asset(source: Path, target: Path | None = None) -> str:
@@ -226,60 +201,36 @@ MUX_CNI_ARGS = (
     "--cni-netns-dir=/var/run/netns",
 )
 #: Client config read by the E2B SDK/CLI; its teamApiKey is required for template builds.
-E2B_SDK_CONFIG = Path("/root/.e2b/config.json")
+def split_flags(args: list[str], names: set[str]) -> tuple[list[str], dict[str, str]]:
+    """Split ``--name=value`` / ``--name value`` flags from a process command line.
 
+    Compatibility copy of the helper shared by the AgentENV modules (which are
+    not part of this checkout): repeated or valueless flags are rejected,
+    ``--agentenv-enabled`` takes no value.
+    """
 
-def e2b_host_port_updates(current: dict[str, str] | None = None) -> dict[str, str]:
-    """E2B host ports; Cube keeps 3000 / 6379 / 9000."""
-
-    updates = {
-        "API_PORT": str(E2B_API_PORT),
-        "API_GRPC_PORT": str(E2B_API_GRPC_PORT),
-        "REDIS_PORT": str(e2b_redis_port(current or {})),
-        "MINIO_PORT": str(E2B_MINIO_PORT),
-        "MINIO_CONSOLE_PORT": str(E2B_MINIO_CONSOLE_PORT),
-        "EDGE_API_PORT": str(E2B_EDGE_API_PORT),
-        "EDGE_PROXY_PORT": str(E2B_EDGE_PROXY_PORT),
-        "EDGE_HEALTH_PORT": str(E2B_EDGE_HEALTH_PORT),
-        "ORCHESTRATOR_PORT": str(E2B_ORCHESTRATOR_PORT),
-        "ORCHESTRATOR_PROXY_PORT": str(E2B_ORCHESTRATOR_PROXY_PORT),
-        "TEMPLATE_MANAGER_PORT": str(E2B_ORCHESTRATOR_PORT),
-        "POSTGRES_PORT": str(E2B_POSTGRES_PORT),
-        "DNS_PORT": str(E2B_DNS_PORT),
-        "DOCKER_REVERSE_PROXY_PORT": str(E2B_DOCKER_PROXY_PORT),
-        "HARBOR_HTTP_PORT": str(HARBOR_HTTP_PORT),
-        "HARBOR_HTTPS_PORT": str(HARBOR_HTTPS_PORT),
-    }
-    endpoint = (current or {}).get("MINIO_ENDPOINT", "")
-    if re.fullmatch(rf"\d+\.\d+\.\d+\.\d+:{CUBE_MINIO_PORT}", endpoint):
-        # Keep $SERVER_IP unexpanded so the address is not baked into the config.
-        updates["MINIO_ENDPOINT"] = f'"$SERVER_IP:{E2B_MINIO_PORT}"'
-    elif endpoint:
-        updates["MINIO_ENDPOINT"] = re.sub(
-            rf":{CUBE_MINIO_PORT}(?!\d)",
-            f":{E2B_MINIO_PORT}",
-            endpoint,
-            count=1,
-        )
-    return updates
-
-
-def registry_host_for_docker(configured: str, cert_names: set[str], port: str) -> str:
-    """Docker treats 127.0.0.0/8 as a plaintext registry, so use a non-loopback address for HTTPS login."""
-
-    raw = (configured or "").strip()
-    host = raw.split("/")[0]
-    name = host.split(":")[0]
-    if name and name not in _LOOPBACK_HOSTS:
-        return host if ":" in host else f"{host}:{port}"
-    addresses = sorted(
-        item
-        for item in cert_names
-        if re.fullmatch(r"\d+\.\d+\.\d+\.\d+", item) and item not in _LOOPBACK_HOSTS
-    )
-    if not addresses:
-        raise CliError("Harbor 证书没有可用的非回环地址，无法登录 HTTPS 仓库")
-    return f"{addresses[0]}:{port}"
+    remaining: list[str] = []
+    found: dict[str, str] = {}
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        name, equal, value = arg.lstrip("-").partition("=")
+        if arg.startswith("-") and name in names:
+            if name in found:
+                raise CliError(f"启动参数重复: {name}")
+            if not equal:
+                if name == "agentenv-enabled":
+                    value = "true"
+                else:
+                    index += 1
+                    if index >= len(args) or args[index].startswith("-"):
+                        raise CliError(f"启动参数缺值: {name}")
+                    value = args[index]
+            found[name] = value
+        else:
+            remaining.append(arg)
+        index += 1
+    return remaining, found
 
 
 def image_names_from_env(
@@ -361,15 +312,16 @@ def redis_recreate_template(source: str) -> str:
 
 
 _WEBHOOK_TIMEOUT_HINT = """修复建议（kube-apiserver 访问集群内 .svc 的 webhook 被代理接管）：
-  1) 备份：
+  1) 备份（不要放在 /etc/kubernetes/manifests/ 下，kubelet 会把备份当成第二份静态 Pod）：
+     mkdir -p /var/backups/kasandbox
      cp -a /etc/kubernetes/manifests/kube-apiserver.yaml \\
-           /etc/kubernetes/manifests/kube-apiserver.yaml.bak.$(date +%s)
+           /var/backups/kasandbox/kube-apiserver.yaml.bak.$(date +%s)
   2) 在 NO_PROXY 和 no_proxy 中追加 .svc,.cluster.local：
      sed -i 's#local,\\.local,#local,.local,.svc,.cluster.local,#g' \\
            /etc/kubernetes/manifests/kube-apiserver.yaml
   3) 等待 apiserver 自动重建就绪：
      kubectl get --raw /readyz
-  4) 重新执行一键部署（建议加 --resume-from domain，从 S13 继续并自动执行后续步骤）
+  4) 重新执行一键部署并加 --resume-from domain，自动执行后续步骤
 
   可选：如果以后会重建集群（k8s-deploy.sh create/all 或 kubeadm init），
   建议同时把该配置持久化到 /etc/profile.d/proxy.sh，避免重新生成清单后丢失：
@@ -378,11 +330,47 @@ _WEBHOOK_TIMEOUT_HINT = """修复建议（kube-apiserver 访问集群内 .svc �
 
 
 class E2BInstallRun(InstallRunBase):
+    INSTALL_STEPS = INSTALL_STEPS
+
     def __init__(
         self, request: InstallRequest, *, scope: frozenset[str], runner=None
     ) -> None:
         super().__init__(request, scope=scope, runner=runner)
         self.images_imported = False
+        # Composition instead of the old instance shim for Harbor operations.
+        self._harbor: HarborDeployer | None = None
+        self._credentials: SdkCredentials | None = None
+
+    @property
+    def harbor(self) -> HarborDeployer:
+        """Lazily built Harbor helper (also keeps partial test doubles working)."""
+
+        harbor = getattr(self, "_harbor", None)
+        if harbor is None:
+            harbor = HarborDeployer(
+                self.runner,
+                self.bundle,
+                env_path=E2B_ENV,
+                compose=E2B_HARBOR_COMPOSE,
+            )
+            self._harbor = harbor
+        return harbor
+
+    @harbor.setter
+    def harbor(self, value: HarborDeployer) -> None:
+        self._harbor = value
+
+    @property
+    def credentials(self) -> SdkCredentials:
+        credentials = getattr(self, "_credentials", None)
+        if credentials is None:
+            credentials = SdkCredentials(self.runner)
+            self._credentials = credentials
+        return credentials
+
+    @credentials.setter
+    def credentials(self, value: SdkCredentials) -> None:
+        self._credentials = value
 
     def step_functions(self) -> dict:
         return {
@@ -414,15 +402,6 @@ class E2BInstallRun(InstallRunBase):
                     repo_rpms(self.repo, "e2b-infra")
                 )
             return True
-
-        def deps_ok() -> bool:
-            return all(
-                shutil.which(command) is not None
-                for command, _ in self.SYSTEM_DEPENDENCIES
-            )
-
-        def backup_ok() -> bool:
-            return self.backup_dir is not None and self.backup_dir.is_dir()
 
         def rpm_ok() -> bool:
             return rpm_query("e2b-infra") != "missing"
@@ -491,9 +470,9 @@ class E2BInstallRun(InstallRunBase):
             return bool(str(data.get("teamApiKey") or "").strip())
 
         return {
-            "deps": deps_ok,
+            "deps": self.deps_ok,
             "bundle": bundle_ok,
-            "backup": backup_ok,
+            "backup": self.backup_ok,
             "e2b_rpm": rpm_ok,
             "harbor_start": harbor_running_ok,
             "e2b_config": config_ok,
@@ -507,9 +486,6 @@ class E2BInstallRun(InstallRunBase):
             "domain": domain_ok,
             "e2b_verify": verify_ok,
         }
-
-    def steps(self) -> list:
-        return self.build_steps(INSTALL_STEPS, self.step_functions(), self.step_checks())
 
     def install_e2b_runtime(self) -> list[tuple[str, str]]:
         """Install e2b-infra with rpm, then verify its Runtime files (shared /opt/e2b-infra/bin)."""
@@ -563,116 +539,63 @@ class E2BInstallRun(InstallRunBase):
             ("运行时文件", f"{len(required)} 项通过"),
             ("RPM 校验", "通过"),
         ]
+        restored = self.restore_backed_up_env()
+        if restored:
+            notes.append(("配置恢复", "已合并备份 .env 的用户配置"))
         return notes
 
     def _harbor_cert_hosts(self, port: str, node_ip: str) -> set[str]:
         """Return usable IP/DNS names from the Harbor certificate SAN."""
 
-        for host in (node_ip, "127.0.0.1"):
-            if not host:
-                continue
-            # Harbor may be stopped after uninstall; probe with a hard timeout.
-            try:
-                result = run(
-                    [
-                        "bash",
-                        "-c",
-                        f"timeout 5 bash -c 'echo | openssl s_client -connect {host}:{port}"
-                        f" -servername {host} 2>/dev/null | openssl x509 -noout -text 2>/dev/null'",
-                    ],
-                    timeout=10,
-                )
-            except CliError:
-                continue
-            if result.returncode != 0 or not result.stdout:
-                continue
-            ips = set(re.findall(r"IP Address:([0-9.]+)", result.stdout))
-            names = set(re.findall(r"DNS:([^,\s]+)", result.stdout))
-            if ips or names:
-                return ips | names
-        return set()
+        return self.harbor._harbor_cert_hosts(port, node_ip)
 
     def resolve_harbor_address(self, values: dict[str, str], node_ip: str) -> tuple[str, str]:
-        """Determine (SERVER_IP, HARBOR_HOST), preferring a local address in the certificate SAN."""
+        """Determine (SERVER_IP, HARBOR_HOST), preserving a configured external Harbor."""
 
-        port = values.get("HARBOR_HTTPS_PORT") or "30443"
-        candidates: list[str] = []
-        for raw in (values.get("SERVER_IP", ""), values.get("HARBOR_HOST", "")):
-            host = (raw or "").strip().split(":")[0]
-            if host and "$" not in host and host not in candidates:
-                candidates.append(host)
-        if node_ip and node_ip not in candidates:
-            candidates.append(node_ip)
-        for address in sorted(local_addresses()):
-            if address not in candidates and address not in ("::1", "localhost"):
-                candidates.append(address)
-
-        valid = self._harbor_cert_hosts(port, node_ip)
-        # Loopback addresses cannot be SERVER_IP; keep them as a last resort.
-        loopback = {"127.0.0.1", "::1", "localhost"}
-        reachable = [c for c in candidates if c not in loopback]
-        chosen = next((c for c in reachable if c in valid), None)
-        if chosen is None:
-            chosen = next((c for c in candidates if c in valid), None)
-        if chosen is None:
-            # Certificate unreadable (Harbor down or not self-signed): fall back to config or node IP.
-            chosen = candidates[0] if candidates else node_ip
-            print(warning(f"无法读取 Harbor 证书 SAN，沿用地址 {chosen}"))
-        return chosen, f"{chosen}:{port}"
+        return self.harbor.resolve_harbor_address(values, node_ip)
 
     def _harbor_reachable(self) -> bool:
-        api, _user, _password, _project = self._harbor_endpoint()
-        base = api.split("/api/")[0]
-        return harbor_ping_ok(base, timeout=5)
+        return self.harbor.reachable()
 
     def _harbor_trust_note(self) -> tuple[str, str] | None:
         """Refresh system/containerd/Docker trust after Harbor cert changes (best effort)."""
 
-        try:
-            changed = sync_host_trust()
-        except (CliError, OSError, ValueError):
-            return None
-        if not changed:
-            return None
-        return ("Harbor CA", f"已刷新 {len(changed)} 项")
+        return self.harbor._harbor_trust_note()
 
-    # -- Harbor bootstrap reused by other install flows --------------------------------
-    @staticmethod
-    def harbor_boot_for(runner, bundle: Path):
-        """Build a Harbor install/start shim; ``bundle`` must point at the e2b bundle dir."""
+    # -- Harbor operations (delegated to HarborDeployer) ------------------------------
 
-        shim = object.__new__(E2BInstallRun)
-        shim.bundle = bundle
-        shim.runner = runner
-        return shim
+    def _ensure_harbor_ready(self) -> HarborState:
+        """Ensure Harbor is running; install it from the bundle only when NOT_DEPLOYED."""
 
-    def _ensure_harbor_ready(self) -> str:
-        """Ensure Harbor is running; install it from the bundle if an old node lacks it."""
-
-        state = self.ensure_harbor_running()
-        if not self._harbor_reachable():
-            # Old KASandbox installs may not have Harbor yet; install it once here.
-            print(warning("Harbor 未就绪，按离线包补装"))
-            self.install_harbor_from_bundle()
-            state = self.ensure_harbor_running()
-        if not self._harbor_reachable():
-            raise CliError("Harbor 不可达（/api/v2.0/ping 未返回 200）")
-        return state
+        return self.harbor._ensure_harbor_ready()
 
     def start_harbor(self) -> list[tuple[str, str]]:
         """Confirm Harbor is up, refresh CA trust, then create the project."""
 
-        state = self._ensure_harbor_ready()
-        api, _user, _password, _project = self._harbor_endpoint()
-        notes = [
-            ("Harbor", state),
-            ("访问地址", api.split("/api/")[0].split("://")[-1]),
-            ("健康检查", "HTTP 200"),
-        ]
-        trust = self._harbor_trust_note()
-        if trust:
-            notes.append(trust)
-        return notes
+        return self.harbor.start_harbor()
+
+    def ensure_harbor_running(self) -> HarborState:
+        """Return Harbor's state (RUNNING / STARTED / EXTERNAL / NOT_DEPLOYED)."""
+
+        return self.harbor.ensure_harbor_running()
+
+    def ensure_harbor_project(self) -> list[tuple[str, str]]:
+        return self.harbor.ensure_harbor_project()
+
+    def _harbor_endpoint(self) -> tuple[str, str, str, str]:
+        return self.harbor._harbor_endpoint()
+
+    def _harbor_project_exists(self) -> bool:
+        return self.harbor._harbor_project_exists()
+
+    def install_harbor_from_bundle(self) -> list[tuple[str, str]]:
+        return self.harbor.install_harbor_from_bundle()
+
+    def _ensure_registry_reachable(self, host: str) -> None:
+        return self.harbor._ensure_registry_reachable(host)
+
+    def docker_login(self, values: dict[str, str]) -> None:
+        return self.harbor.docker_login(values)
 
     def prepare_e2b_config(self) -> list[tuple[str, str]]:
         """Write .env from the current node and Harbor SAN (k8s + systemd mode)."""
@@ -687,21 +610,26 @@ class E2BInstallRun(InstallRunBase):
             raise CliError(f"Kubernetes 节点 {node_name} 没有 InternalIP")
 
         values = read_env_file(E2B_ENV)
-        https_port = values.get("HARBOR_HTTPS_PORT", "30443")
+        raw_values = read_env_raw(E2B_ENV)
+        https_port = (values.get("HARBOR_HTTPS_PORT") or "").strip() or str(HARBOR_HTTPS_PORT)
+        http_port = (values.get("HARBOR_HTTP_PORT") or "").strip() or str(HARBOR_HTTP_PORT)
         project = values.get("REGISTRY_PROJECT") or values.get("HARBOR_PROJECT") or "e2b-orchestration"
         # On multi-NIC hosts the node InternalIP may not be in the cert; choose one that is.
         server_ip, harbor_host = self.resolve_harbor_address(values, node_ip)
         if server_ip in _LOOPBACK_HOSTS and node_ip:
             server_ip = node_ip
-        harbor_host = registry_host_for_docker(
-            harbor_host, self._harbor_cert_hosts(https_port, node_ip), https_port
-        )
+        if not self.harbor.is_external(harbor_host, values):
+            harbor_host = registry_host_for_docker(
+                harbor_host, self._harbor_cert_hosts(https_port, node_ip), https_port
+            )
         updates = {
             "SERVER_IP": server_ip,
             "HARBOR_HOST": harbor_host,
             "HARBOR_HTTPS_PORT": https_port,
+            "HARBOR_HTTP_PORT": http_port,
             "HARBOR_PROJECT": project,
             "REGISTRY_PROJECT": project,
+            "REGISTRY_URL": f"{harbor_host}/{project}",
             "DEPLOY_MODE": "k8s",
             "ORCHESTRATOR_TYPE": "systemd",
             "NODE_ID": node_name,
@@ -711,7 +639,7 @@ class E2BInstallRun(InstallRunBase):
             # Caches default to /tmp (tmpfs); pin them under /data so templates survive reboot.
             "LOCAL_TEMPLATE_STORAGE_BASE_PATH": str(E2B_TEMPLATE_STORAGE),
             "LOCAL_BUILD_CACHE_STORAGE_BASE_PATH": str(E2B_BUILD_CACHE_STORAGE),
-            **e2b_host_port_updates(values),
+            **e2b_host_port_updates(raw_values),
         }
         for directory in (E2B_TEMPLATE_STORAGE, E2B_BUILD_CACHE_STORAGE):
             directory.mkdir(parents=True, exist_ok=True)
@@ -729,12 +657,8 @@ class E2BInstallRun(InstallRunBase):
         ]
 
     def crictl_images(self) -> set[str]:
-        raw = output(["crictl", "images", "-o", "json"], timeout=15)
-        if not raw:
-            return set()
-        try:
-            payload = json.loads(raw)
-        except json.JSONDecodeError:
+        payload = run_json(["crictl", "images", "-o", "json"], timeout=15, check=False)
+        if not isinstance(payload, dict):
             return set()
         names: set[str] = set()
         for image in payload.get("images", []):
@@ -795,11 +719,10 @@ class E2BInstallRun(InstallRunBase):
         """Import control-plane images into containerd and push them to Harbor."""
         values = read_env_file(E2B_ENV)
         node_ip = (local_k8s_node().get("address") or "").strip()
-        port = values.get("HARBOR_HTTPS_PORT") or "30443"
         project = values.get("REGISTRY_PROJECT") or values.get("HARBOR_PROJECT") or "e2b-orchestration"
-        harbor_host = registry_host_for_docker(
-            values.get("HARBOR_HOST", ""), self._harbor_cert_hosts(port, node_ip), port
-        )
+        # Keeps an external HARBOR_HOST exactly as configured; only loopback
+        # addresses are rewritten to a certificate SAN address for Docker.
+        harbor_host = self.harbor.docker_host(values, node_ip)
         self._ensure_registry_reachable(harbor_host)
         updates = {"HARBOR_HOST": harbor_host, "REGISTRY_URL": f"{harbor_host}/{project}"}
         if node_ip and (values.get("SERVER_IP") or "") in _LOOPBACK_HOSTS | {""}:
@@ -902,44 +825,6 @@ class E2BInstallRun(InstallRunBase):
             ("Webhook 镜像标签", webhook_tag),
         ]
 
-    def _ensure_registry_reachable(self, host: str) -> None:
-        """Add the certificate's registry IP to lo if absent, and make Docker trust its CA."""
-
-        ip, _, port = host.partition(":")
-        if re.fullmatch(r"\d+\.\d+\.\d+\.\d+", ip):
-            listed = run(["ip", "-4", "-o", "addr", "show"], timeout=10)
-            present = f" {ip}/" in (listed.stdout or "")
-            if not present:
-                added = run(["ip", "addr", "add", f"{ip}/32", "dev", "lo"], timeout=10)
-                listed = run(["ip", "-4", "-o", "addr", "show"], timeout=10)
-                present = f" {ip}/" in (listed.stdout or "")
-                if added.returncode != 0 and not present:
-                    raise CliError(f"无法在本机添加 Harbor 地址 {ip}")
-        try:
-            showed = run(
-                [
-                    "bash",
-                    "-c",
-                    f"timeout 5 bash -c 'echo | openssl s_client -showcerts"
-                    f" -connect {ip}:{port or '30443'} 2>/dev/null'",
-                ],
-                timeout=10,
-            )
-        except CliError:
-            return
-        certs = re.findall(
-            r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----",
-            showed.stdout or "",
-            re.S,
-        )
-        if not certs:
-            return
-        destination = Path(f"/etc/docker/certs.d/{host}")
-        destination.mkdir(parents=True, exist_ok=True)
-        ca_file = destination / "ca.crt"
-        if not ca_file.is_file():
-            ca_file.write_text("\n".join(certs) + "\n", encoding="utf-8")
-
     def _align_loaded_image(self, target: str) -> None:
         """Retarget offline image names from another node address to the current Harbor."""
 
@@ -968,73 +853,21 @@ class E2BInstallRun(InstallRunBase):
             self.runner.run(["docker", "tag", source, target], timeout=60)
         elif ctr_source:
             # Only in containerd: export and docker load first, or docker push cannot find the tag.
-            staged = Path(tempfile.mkdtemp(prefix="e2b-img-")) / "image.tar"
-            exported = self.runner.run(
-                ["ctr", "-n", "k8s.io", "images", "export", str(staged), ctr_source],
-                timeout=600,
-                check=False,
-            )
-            if exported.returncode == 0 and staged.is_file():
-                self.runner.run(["docker", "load", "-i", str(staged)], timeout=600)
-                self.runner.run(["docker", "tag", ctr_source, target], timeout=60)
-            shutil.rmtree(staged.parent, ignore_errors=True)
+            with tempfile.TemporaryDirectory(prefix="e2b-img-") as directory:
+                staged = Path(directory) / "image.tar"
+                exported = self.runner.run(
+                    ["ctr", "-n", "k8s.io", "images", "export", str(staged), ctr_source],
+                    timeout=600,
+                    check=False,
+                )
+                if exported.returncode == 0 and staged.is_file():
+                    self.runner.run(["docker", "load", "-i", str(staged)], timeout=600)
+                    self.runner.run(["docker", "tag", ctr_source, target], timeout=60)
         if ctr_source:
             self.runner.run(
                 ["ctr", "-n", "k8s.io", "images", "tag", ctr_source, target],
                 timeout=60,
                 check=False,
-            )
-
-    @staticmethod
-    def _docker_login_proxy_hint(detail: str) -> str:
-        """Suggest NO_PROXY changes when docker login fails with proxy-like symptoms."""
-
-        if re.search(
-            r"gateway\s*time[- ]?out|\b504\b|i/o timeout|context deadline exceeded|"
-            r"client\.timeout|proxyconnect|timed out|timeout",
-            detail,
-            re.I,
-        ):
-            return (
-                "；疑似 docker 访问 Harbor 走了 HTTP 代理。请在 docker 的 systemd drop-in"
-                "（/etc/systemd/system/docker.service.d/*.conf）的 NO_PROXY/no_proxy 中"
-                "加入内网网段（如 127.0.0.0/8,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16），"
-                "再 systemctl daemon-reload && systemctl restart docker 后重试"
-            )
-        return ""
-
-    def docker_login(self, values: dict[str, str]) -> None:
-        host = values.get("HARBOR_HOST", "")
-        username = values.get("HARBOR_USERNAME", "")
-        password = values.get("HARBOR_PASSWORD", "")
-        if not host or not username or not password:
-            return
-        if host.split(":")[0] in _LOOPBACK_HOSTS:
-            port = values.get("HARBOR_HTTPS_PORT") or "30443"
-            host = registry_host_for_docker(host, self._harbor_cert_hosts(port, ""), port)
-            self._ensure_registry_reachable(host)
-        try:
-            result = subprocess.run(
-                ["docker", "login", host, "--username", username, "--password-stdin"],
-                input=password + "\n",
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                timeout=60,
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise CliError(
-                f"Harbor 登录超时（docker login {host}）"
-                + self._docker_login_proxy_hint("i/o timeout")
-            ) from exc
-        detail = "\n".join(
-            line for line in (result.stdout or "").splitlines() if "password" not in line.lower()
-        )
-        self.runner.log(f"docker login {host} --username {username} --password-stdin", detail)
-        if result.returncode != 0:
-            last = detail.strip().splitlines()[-1] if detail.strip() else "无输出"
-            raise CliError(
-                f"Harbor 登录失败: {last}" + self._docker_login_proxy_hint(detail)
             )
 
     def _ensure_orchestrator_wrapper(self, wrapper: Path) -> None:
@@ -1224,115 +1057,22 @@ class E2BInstallRun(InstallRunBase):
             ("gRPC 端口", "5008 正在监听"),
         ]
 
-    def _probe_api_key(self, api_key: str) -> str:
-        """Hit /templates once with the key and return the HTTP status code."""
+    # -- SDK credentials (delegated to SdkCredentials) --------------------------------
 
-        probe = run(
-            [
-                "curl", "-sS", "-m", "10", "-o", "/dev/null", "-w", "%{http_code}",
-                "-H", f"X-API-Key: {api_key}",
-                f"http://127.0.0.1:{E2B_API_PORT}/templates",
-            ],
-            timeout=15,
-        )
-        return (probe.stdout or "").strip()
+    def _probe_api_key(self, api_key: str) -> str:
+        return self.credentials._probe_api_key(api_key)
 
     def _secret_api_key(self) -> str:
-        """Read the e2b-api-key Secret; empty string when the Secret is absent."""
-
-        secret = run(
-            [
-                "kubectl", "-n", "e2b", "get", "secret", "e2b-api-key",
-                "-o", "jsonpath={.data.api-key}",
-            ],
-            timeout=20,
-        )
-        encoded = (secret.stdout or "").strip()
-        if secret.returncode != 0 or not encoded:
-            return ""
-        try:
-            return base64.b64decode(encoded).decode("utf-8").strip()
-        except (ValueError, UnicodeDecodeError):
-            return ""
+        return self.credentials._secret_api_key()
 
     def _config_api_key(self) -> tuple[str, dict[str, object]]:
-        try:
-            data = json.loads(E2B_SDK_CONFIG.read_text(encoding="utf-8") or "{}")
-        except (OSError, json.JSONDecodeError):
-            return "", {}
-        if not isinstance(data, dict):
-            return "", {}
-        return str(data.get("teamApiKey") or "").strip(), data
+        return self.credentials._config_api_key()
 
     def _refresh_api_secret(self, api_key: str) -> bool:
-        """Recreate the e2b-api-key Secret; failure is non-fatal (webhook may be disabled)."""
-
-        removed = run(
-            ["kubectl", "-n", "e2b", "delete", "secret", "e2b-api-key", "--ignore-not-found"],
-            timeout=20,
-        )
-        if removed.returncode != 0:
-            return False
-        created = run(
-            [
-                "kubectl", "-n", "e2b", "create", "secret", "generic", "e2b-api-key",
-                "--from-literal", f"api-key={api_key}",
-            ],
-            timeout=20,
-        )
-        return created.returncode == 0
+        return self.credentials._refresh_api_secret(api_key)
 
     def sync_sdk_credentials(self) -> list[tuple[str, str]]:
-        """Make the SDK config, e2b-api-key Secret and API use one usable team API Key."""
-
-        secret_key = self._secret_api_key()
-        config_key, data = self._config_api_key()
-        candidates: list[tuple[str, str]] = []
-        if secret_key:
-            candidates.append(("e2b-api-key Secret", secret_key))
-        if config_key and config_key != secret_key:
-            candidates.append((E2B_SDK_CONFIG.name, config_key))
-        if not candidates:
-            raise CliError(
-                "未找到 E2B team API Key：e2b-api-key Secret 与 "
-                f"{E2B_SDK_CONFIG} 都没有可用值。请先执行 "
-                "bash /opt/e2b-infra/deploy.sh createapikey --type k8s"
-            )
-
-        failures: list[str] = []
-        api_key = ""
-        origin = ""
-        for label, key in candidates:
-            code = self._probe_api_key(key)
-            if code == "200":
-                api_key, origin = key, label
-                break
-            failures.append(f"{label}={code or '无响应'}")
-        if not api_key:
-            raise CliError(
-                "E2B team API Key 鉴权失败（GET /templates）: "
-                + "、".join(failures)
-                + "。请确认 API 已就绪，或重新执行 deploy.sh createapikey --type k8s"
-            )
-
-        data["teamApiKey"] = api_key
-        E2B_SDK_CONFIG.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        E2B_SDK_CONFIG.write_text(
-            json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-        )
-        os.chmod(E2B_SDK_CONFIG, 0o600)
-
-        notes: list[tuple[str, str]] = [
-            ("API Key 来源", origin),
-            ("SDK 配置", str(E2B_SDK_CONFIG)),
-            ("API 校验", "GET /templates 返回 200"),
-        ]
-        if secret_key != api_key:
-            # Refresh the Secret when missing or inconsistent with a usable key.
-            notes.append(
-                ("e2b-api-key Secret", "已按可用 API Key 刷新" if self._refresh_api_secret(api_key) else "刷新失败，不影响 SDK 凭据")
-            )
-        return notes
+        return self.credentials.sync()
 
     def can_reuse_e2b_workload(
         self, charts: tuple[Path, ...], webhook_value: str
@@ -1418,13 +1158,8 @@ class E2BInstallRun(InstallRunBase):
     def _ensure_node_role_labels(self) -> str:
         """Add node-role labels required by the E2B chart; return which were added."""
 
-        raw = output(["kubectl", "get", "nodes", "-o", "json"], timeout=20)
-        if not raw:
-            return ""
-        try:
-            nodes = json.loads(raw).get("items") or []
-        except json.JSONDecodeError:
-            return ""
+        payload = run_json(["kubectl", "get", "nodes", "-o", "json"], timeout=20, check=False)
+        nodes = payload.get("items") or [] if isinstance(payload, dict) else []
         if not nodes:
             return ""
 
@@ -1452,7 +1187,7 @@ class E2BInstallRun(InstallRunBase):
     @staticmethod
     def _workload_deployments(legacy_webhook: bool) -> list[str]:
         """Re-query deployments after Helm, since the resource set may have changed."""
-        deployments = output(
+        result = run(
             [
                 "kubectl",
                 "get",
@@ -1463,7 +1198,9 @@ class E2BInstallRun(InstallRunBase):
                 "jsonpath={range .items[*]}{.metadata.name}{'\\n'}{end}",
             ],
             timeout=15,
-        ).splitlines()
+            merge_stderr=False,
+        )
+        deployments = (result.stdout or "").splitlines()
         targets = {"api", "edge"}
         if legacy_webhook:
             targets.add("e2b-webhook")
@@ -1481,17 +1218,15 @@ class E2BInstallRun(InstallRunBase):
         owner, webhook_objects = foreign_e2b_webhook()
         legacy_webhook = not owner and any(webhook_objects)
         if E2B_ENV.is_file():
-            update_env_file(E2B_ENV, e2b_host_port_updates(read_env_file(E2B_ENV)))
-        helm_status_raw = output(
+            # Decide from the raw (unexpanded) values so $SERVER_IP templates stay intact.
+            update_env_file(E2B_ENV, e2b_host_port_updates(read_env_raw(E2B_ENV)))
+        helm_status = run_json(
             ["helm", "status", "e2b-api", "-n", "e2b", "-o", "json"],
             timeout=20,
+            check=False,
         )
         release_status = ""
-        if helm_status_raw:
-            try:
-                helm_status = json.loads(helm_status_raw)
-            except json.JSONDecodeError:
-                helm_status = {}
+        if isinstance(helm_status, dict) and helm_status:
             release_status = str(helm_status.get("info", {}).get("status", ""))
             if release_status.startswith("pending-"):
                 print(warning(f"清理未完成的 Helm 发布：{release_status}"))
@@ -1510,10 +1245,11 @@ class E2BInstallRun(InstallRunBase):
                     check=False,
                 )
         render_script = (
-            "set -eu; "
+            "set -eu; umask 077; "
             "set -a; source ./.env; set +a; "
-            'export REGISTRY_URL="${SERVER_IP}:${HARBOR_HTTPS_PORT}/${REGISTRY_PROJECT}"; '
+            "rm -f ./helm/values.yaml; "
             "envsubst < ./helm/values-template.yaml > ./helm/values.yaml; "
+            "chmod 600 ./helm/values.yaml; "
             "rm -f ./helm/templates/clickhouse.yaml "
             "./helm/templates/logs-collector.yaml "
             "./helm/templates/otel-collector.yaml "
@@ -1615,305 +1351,6 @@ class E2BInstallRun(InstallRunBase):
 
     # -- Harbor project, Worker distribution and sandbox domain ------------------------------
 
-    def _harbor_endpoint(self) -> tuple[str, str, str, str]:
-        """Return (API base URL, username, password, project) for the K8S HTTPS Harbor."""
-
-        values = read_env_file(E2B_ENV)
-        node = local_k8s_node()
-        node_ip = node.get("address", "")
-        host = (values.get("HARBOR_HOST") or "").strip()
-        if not host or host.startswith(":") or "$" in host:
-            _server_ip, host = self.resolve_harbor_address(values, node_ip)
-        user = values.get("HARBOR_USERNAME") or "admin"
-        password = values.get("HARBOR_PASSWORD", "")
-        project = (
-            values.get("REGISTRY_PROJECT")
-            or values.get("HARBOR_PROJECT")
-            or "e2b-orchestration"
-        )
-        return f"https://{host}/api/v2.0", user, password, project
-
-    def _harbor_project_exists(self) -> bool:
-        """Whether Harbor GET /projects/<name> returns 200 with a project ``name``."""
-
-        api, user, password, project = self._harbor_endpoint()
-        result = run(
-            ["curl", "-skf", "-u", f"{user}:{password}", f"{api}/projects/{project}"],
-            timeout=30,
-        )
-        return result.returncode == 0 and '"name"' in result.stdout
-
-    # -- Install Harbor from the offline bundle -------------------------------------------
-    def _find_harbor_installer(self) -> Path | None:
-        installers = sorted((self.bundle / "harbor").glob("harbor-offline-installer*.tgz"))
-        if len(installers) > 1:
-            raise CliError(f"{self.bundle}/harbor 中存在多个安装包，请仅保留一个版本")
-        return installers[0] if installers else None
-
-    def _harbor_yaml(
-        self,
-        workdir: Path,
-        server_ip: str,
-        https_port: str,
-        data_dir: str,
-        certs_dir: Path,
-        http_port: str = "2900",
-    ) -> None:
-        """Generate harbor.yml like build.sh, but keep http on ``http_port`` to avoid port 80."""
-
-        template = workdir / "harbor.yml.tmpl"
-        if not template.is_file():
-            raise CliError(f"Harbor 安装包缺少 harbor.yml.tmpl: {template}")
-        lines = template.read_text(encoding="utf-8").splitlines(True)
-
-        def section(name: str) -> tuple[int, int]:
-            """Return the [start, end) line range of this top-level section."""
-
-            begin = next(i for i, line in enumerate(lines) if line.rstrip("\n") == f"{name}:")
-            stop = begin + 1
-            while stop < len(lines) and (
-                not lines[stop].strip() or lines[stop].startswith((" ", "\t"))
-            ):
-                stop += 1
-            return begin, stop
-
-        def put(name: str, key: str, value: str) -> None:
-            begin, stop = section(name)
-            pattern = re.compile(rf"^(#*\s*{re.escape(key)}:).*$")
-            for index in range(begin + 1, stop):
-                if pattern.match(lines[index]):
-                    lines[index] = f"  {key}: {value}\n"
-                    return
-            lines.insert(begin + 1, f"  {key}: {value}\n")
-
-        # hostname / data_volume (top-level keys)
-        lines = [
-            re.sub(r"^hostname: .*$", f"hostname: {server_ip}", line)
-            for line in lines
-        ]
-        lines = [
-            re.sub(r"^#*data_volume: .*$", f"data_volume: {data_dir}", line)
-            for line in lines
-        ]
-        # Recompute section positions after editing top-level keys.
-        put("http", "port", http_port)
-        put("https", "port", https_port)
-        put("https", "certificate", f"{certs_dir}/harbor.crt")
-        put("https", "private_key", f"{certs_dir}/harbor.key")
-        (workdir / "harbor.yml").write_text("".join(lines), encoding="utf-8")
-
-    def _ensure_harbor_certs(self, workdir: Path, server_ip: str, certs_dir: Path) -> str:
-        """Issue a Harbor certificate with harbor.cnf when missing."""
-
-        crt, key = certs_dir / "harbor.crt", certs_dir / "harbor.key"
-        if crt.is_file() and key.is_file():
-            return "现有证书"
-        cnf = Path("/opt/e2b-infra/dep/harbor.cnf")
-        if not cnf.is_file():
-            cnf = workdir.parent / "dep" / "harbor.cnf"
-        if not cnf.is_file():
-            raise CliError("缺少 harbor.cnf，无法签发 Harbor 证书")
-        certs_dir.mkdir(parents=True, exist_ok=True)
-        staged = certs_dir / "harbor.cnf"
-        staged.write_text(
-            cnf.read_text(encoding="utf-8").replace("{ip}", server_ip), encoding="utf-8"
-        )
-        result = run(
-            [
-                "openssl", "req", "-x509", "-nodes", "-days", "3650", "-newkey", "rsa:2048",
-                "-keyout", str(key), "-out", str(crt),
-                "-config", str(staged), "-extensions", "v3_req",
-            ],
-            timeout=120,
-        )
-        if result.returncode != 0 or not crt.is_file():
-            raise CliError(f"签发 Harbor 证书失败: {(result.stdout or '')[-200:]}")
-        return f"新签发 {crt}"
-
-    @staticmethod
-    def _docker_iptables_chain_missing() -> str:
-        """Return the iptables table missing Docker's chain, or "" if OK (restart docker to fix)."""
-
-        binaries = [
-            name
-            for name in ("iptables", "iptables-nft", "iptables-legacy")
-            if shutil.which(name)
-        ]
-        if not binaries:
-            return ""                     # no iptables to inspect; do not false-report
-        for table in ("nat", "filter"):
-            if not any(
-                run([binary, "-t", table, "-S", "DOCKER"], timeout=10).returncode == 0
-                for binary in binaries
-            ):
-                return table
-        return ""
-
-    @staticmethod
-    def _require_docker_for_harbor(bundle: Path | None = None) -> None:
-        """Check docker and docker-compose (v2) versions before Harbor install or start."""
-
-        compat = load_bundle_compat(bundle)
-        hint = (
-            f"Harbor 需要 docker-{compat.min_docker_version} 与 "
-            f"docker-compose v{compat.min_compose_version}；"
-            f"离线包 dep/ 应包含 docker-{compat.min_docker_version}.tgz 与 "
-            "docker-compose-linux-aarch64（可用 build.sh --download 补齐）"
-        )
-        if shutil.which("docker") is None:
-            raise CliError(f"缺少 docker，无法安装/启动 Harbor。{hint}")
-        try:
-            info = run(["docker", "info"], timeout=20)
-        except OSError as exc:
-            raise CliError(
-                f"无法执行 docker，Harbor 无法安装/启动：{exc}。{hint}"
-            ) from exc
-        if info.returncode != 0:
-            tail = (info.stdout or "").strip().splitlines()
-            detail = f"（{tail[-1][:200]}）" if tail else ""
-            raise CliError(
-                "docker 不可用（docker info 失败），Harbor 无法安装/启动。"
-                f"{hint}；可先执行 systemctl start docker 后重试{detail}"
-            )
-        # Check the Docker version only when output is a plain version number.
-        docker_version = run(
-            ["docker", "version", "--format", "{{.Server.Version}}"], timeout=20
-        )
-        if docker_version.returncode == 0:
-            actual = (docker_version.stdout or "").strip()
-            if (
-                actual
-                and re.fullmatch(r"v?\d+(?:\.\d+){1,3}", actual)
-                and not version_at_least(actual, compat.min_docker_version)
-            ):
-                raise CliError(
-                    f"Docker 版本不满足要求（需要 >= {compat.min_docker_version}）："
-                    f"{actual}。{hint}"
-                )
-        compose = shutil.which("docker-compose")
-        if compose is not None:
-            version = run([compose, "version"], timeout=20)
-            text = (version.stdout or "").strip()
-            if version.returncode != 0 or not version_at_least(
-                text, compat.min_compose_version
-            ):
-                raise CliError(
-                    f"docker-compose 版本不满足要求（需要 v{compat.min_compose_version}）："
-                    f"{text or '未知'}。{hint}"
-                )
-            return
-        plugin = run(["docker", "compose", "version"], timeout=20)
-        if plugin.returncode != 0:
-            raise CliError(
-                f"缺少 docker-compose（需要 v{compat.min_compose_version}：独立二进制 docker-compose"
-                f" 或 docker compose 插件）。{hint}"
-            )
-        plugin_text = (plugin.stdout or "").strip()
-        if plugin_text and not version_at_least(plugin_text, compat.min_compose_version):
-            raise CliError(
-                f"docker compose 版本不满足要求（需要 v{compat.min_compose_version}）："
-                f"{plugin_text}。{hint}"
-            )
-
-    def install_harbor_from_bundle(self) -> list[tuple[str, str]]:
-        """Install a local Harbor from the offline bundle when it is unavailable."""
-
-        api, _user, _password, _project = self._harbor_endpoint()
-        base = api.split("/api/")[0]
-        if harbor_ping_ok(base):
-            notes = [("Harbor", "已在运行，跳过安装")]
-            trust = self._harbor_trust_note()
-            if trust:
-                notes.append(trust)
-            return notes
-
-        self._require_docker_for_harbor(self.bundle)
-        missing_table = self._docker_iptables_chain_missing()
-        if missing_table:
-            raise CliError(
-                f"Docker 的 iptables 链被清空（{missing_table} 表缺少 DOCKER 链），"
-                "Harbor 的 bridge 网络建不起来。先执行 systemctl restart docker "
-                "重建链与规则（会短暂重启本机容器），再重跑安装"
-            )
-
-        installer = self._find_harbor_installer()
-        if installer is None:
-            raise CliError(
-                "离线包里没有 Harbor 安装包（e2b/harbor/harbor-offline-installer-*.tgz）；"
-                "请使用包含 e2b/harbor 的完整 kasandbox-package 仓库"
-            )
-        values = read_env_file(E2B_ENV) if E2B_ENV.is_file() else {}
-        server_ip = (values.get("SERVER_IP") or "").strip() or local_k8s_node().get("address", "")
-        https_port = (values.get("HARBOR_HTTPS_PORT") or "").strip() or "30443"
-        data_dir = (values.get("HARBOR_DATA_DIR") or "").strip() or "/data"
-        certs_dir = Path((values.get("HARBOR_CERTS_DIR") or "").strip() or "/etc/harbor/certs")
-        if not server_ip:
-            raise CliError("无法确定 SERVER_IP，Harbor 的 hostname 需要它（先配置 .env）")
-
-        workdir = Path("/opt/e2b-infra")
-        target = workdir / "harbor"
-        if not (target / "install.sh").is_file():
-            self.runner.run(
-                ["tar", "-xzf", str(installer), "-C", str(workdir)], timeout=1800
-            )
-        if not (target / "install.sh").is_file():
-            raise CliError(f"Harbor 安装包解压后缺少 install.sh: {target}")
-
-        http_port = (values.get("HARBOR_HTTP_PORT") or "").strip() or "2900"
-        self._harbor_yaml(target, server_ip, https_port, data_dir, certs_dir, http_port)
-        certs = self._ensure_harbor_certs(target, server_ip, certs_dir)
-
-        compose = "docker compose" if shutil.which("docker") else "docker-compose"
-        self.runner.run(["bash", "-c", f"cd {target} && ./install.sh"], timeout=1800)
-        deadline = time.monotonic() + 300
-        while time.monotonic() < deadline:
-            if harbor_ping_ok(base):
-                notes = [
-                    ("Harbor", f"{server_ip}:{https_port}，安装器 {installer.name}"),
-                    ("证书", certs),
-                    ("Compose", compose),
-                ]
-                trust = self._harbor_trust_note()
-                if trust:
-                    notes.append(trust)
-                return notes
-            time.sleep(5)
-        raise CliError(f"Harbor 安装后 300s 仍不可达（{base}/api/v2.0/ping）；日志见 harbor 容器")
-
-    def ensure_harbor_running(self) -> str:
-        """Bring Harbor containers back up (uninstall stops them but keeps data)."""
-
-        compose = E2B_HARBOR_COMPOSE
-        api, _user, _password, _project = self._harbor_endpoint()
-        base = api.split("/api/")[0]
-        if not compose.is_file():
-            # No compose: either an external Harbor is reachable, or local Harbor was never deployed.
-            if harbor_ping_ok(base):
-                return "使用外部 Harbor"
-            raise CliError(
-                f"Harbor 未部署且不可达：缺少 {compose}。"
-                "先执行 build.sh --install 部署本地 Harbor"
-                "（离线机需先 build.sh --download 取到 harbor-offline-installer），"
-                "或把 .env 的 HARBOR_HOST 指向可用的外部 Harbor"
-            )
-        if harbor_ping_ok(base):
-            return "已在运行"
-        self._require_docker_for_harbor(self.bundle)
-        binary = shutil.which("docker-compose") or shutil.which("docker")
-        if not binary:
-            raise CliError("Harbor 未运行且缺少 docker-compose")
-        if Path(binary).name == "docker":
-            args = [binary, "compose", "-f", str(compose), "up", "-d"]
-        else:
-            args = [binary, "-f", str(compose), "up", "-d"]
-        self.runner.run(args, timeout=600, cwd=compose.parent)
-        deadline = time.monotonic() + 180
-        while time.monotonic() < deadline:
-            if harbor_ping_ok(base):
-                return "已重新启动"
-            time.sleep(3)
-        raise CliError("Harbor 启动后 180s 仍不可访问")
-
     def ensure_dnsmasq_registration(self) -> str:
         """Re-register *.e2b.app resolution in dnsmasq (cleaned up on uninstall)."""
 
@@ -1944,7 +1381,7 @@ class E2BInstallRun(InstallRunBase):
             return
         if output(["getent", "hosts", probe]).split()[:1] == ["127.0.0.1"]:
             return
-        resolver = E2B_DNSMASQ_CONF.with_name("resolv.conf")
+        resolver = E2B_RESOLV_CONF
         if not resolver.is_file() or resolver.is_symlink():
             raise CliError("请在系统 DNS 管理器中将 *.e2b.app 指向本机入口")
         original = resolver.read_text(encoding="utf-8")
@@ -1956,41 +1393,6 @@ class E2BInstallRun(InstallRunBase):
         if output(["getent", "hosts", probe]).split()[:1] != ["127.0.0.1"]:
             resolver.write_text(original, encoding="utf-8")
             raise CliError("本机通配域名解析失败，已回退 resolv.conf")
-
-    def ensure_harbor_project(self) -> list[tuple[str, str]]:
-        """S7: create the Harbor project if it is missing."""
-
-        harbor_note = self.ensure_harbor_running()
-        api, user, password, project = self._harbor_endpoint()
-        if self._harbor_project_exists():
-            return [
-                ("Harbor", f"{api.split('/api/')[0].split('://')[-1]}，{harbor_note}"),
-                ("项目", f"{project}，已存在"),
-            ]
-
-        payload = json.dumps({"project_name": project, "public": True})
-        result = run(
-            [
-                "curl",
-                "-sk",
-                "-X",
-                "POST",
-                "-H",
-                "Content-Type: application/json",
-                "-u",
-                f"{user}:{password}",
-                "-d",
-                payload,
-                f"{api}/projects",
-            ],
-            timeout=60,
-        )
-        body = (result.stdout or "").strip()
-        # Harbor returns CONFLICT when the project already exists; treat it as success.
-        if "CONFLICT" not in body and not self._harbor_project_exists():
-            raise CliError(f"创建 Harbor 项目 {project} 失败: {body[:200]}")
-        state = "已存在" if "CONFLICT" in body else "已创建"
-        return [("Harbor", api.split("/api/")[0].split("://")[-1]), ("项目", f"{project}，{state}")]
 
     # -- Optional components: ingress-nginx prerequisite checks -----------------------------
 
@@ -2018,12 +1420,8 @@ class E2BInstallRun(InstallRunBase):
     def _node_images() -> set[str]:
         """Set of repo:tags already in node containerd."""
 
-        raw = output(["crictl", "images", "-o", "json"], timeout=20)
-        if not raw:
-            return set()
-        try:
-            payload = json.loads(raw)
-        except json.JSONDecodeError:
+        payload = run_json(["crictl", "images", "-o", "json"], timeout=20, check=False)
+        if not isinstance(payload, dict):
             return set()
         names: set[str] = set()
         for image in payload.get("images", []):
@@ -2078,14 +1476,18 @@ class E2BInstallRun(InstallRunBase):
         return notes
 
     @staticmethod
-    def _manifest_without_digests(manifest: Path) -> Path:
+    def _manifest_without_digests(manifest: Path, directory: Path | None = None) -> Path:
         """Return a manifest copy without ``@sha256:`` digests so kubelet resolves tags locally."""
 
         text = manifest.read_text(encoding="utf-8")
         stripped = re.sub(r"@sha256:[0-9a-f]{64}", "", text)
         if stripped == text:
             return manifest
-        directory = Path(tempfile.mkdtemp(prefix="kasandbox-ingress-"))
+        if directory is None:
+            # Kept for direct callers; the install flow passes a TemporaryDirectory
+            # so the rewritten manifest is removed after ``kubectl apply``.
+            directory = Path(tempfile.mkdtemp(prefix="kasandbox-ingress-"))
+        directory.mkdir(parents=True, exist_ok=True)
         target = directory / manifest.name
         target.write_text(stripped, encoding="utf-8")
         return target
@@ -2214,8 +1616,6 @@ class E2BInstallRun(InstallRunBase):
                 if arg
             ]
 
-        from .agentenv_host import split_flags
-
         mux_cmdline = running_args("cri-multiplex")
         if mux_cmdline is None:
             # Unit exists but is not running; let the deployment script start it.
@@ -2260,7 +1660,7 @@ class E2BInstallRun(InstallRunBase):
             )
         for handler in ("e2b", "android"):
             args = ["kubectl", "get", "runtimeclass", handler, "--ignore-not-found", "-o", "json"]
-            result = run(args, timeout=15, check=True)
+            result = run(args, timeout=15, check=True, merge_stderr=False)
             if not result.stdout.strip():
                 with tempfile.TemporaryDirectory(prefix="e2b-runtimeclass.") as directory:
                     manifest = Path(directory) / "runtimeclass.json"
@@ -2269,8 +1669,15 @@ class E2BInstallRun(InstallRunBase):
                         "metadata": {"name": handler}, "handler": handler,
                     }), encoding="utf-8")
                     self.runner.run(["kubectl", "create", "-f", str(manifest)], timeout=20)
-            elif json.loads(result.stdout).get("handler") != handler:
-                raise CliError(f"已有 RuntimeClass {handler} 的 handler 配置不一致")
+            else:
+                try:
+                    existing = json.loads(result.stdout)
+                except json.JSONDecodeError as exc:
+                    raise CliError(
+                        f"已有 RuntimeClass {handler} 的输出无法解析"
+                    ) from exc
+                if existing.get("handler") != handler:
+                    raise CliError(f"已有 RuntimeClass {handler} 的 handler 配置不一致")
         return True
 
     def install_optional_components(self) -> list[tuple[str, str]]:
@@ -2285,98 +1692,135 @@ class E2BInstallRun(InstallRunBase):
             raise CliError(
                 f"现有 Helm 发布 {owner} 仍处理 E2B 准入，请先将其准入范围限定到 AgentENV"
             )
+        installers = {
+            "ingress_nginx": self._install_ingress_nginx,
+            "cri_multiplex": self._install_cri_multiplex,
+            "e2b_webhook": lambda: self._install_e2b_webhook(owner, objects),
+        }
         notes: list[tuple[str, str]] = []
-        if "ingress_nginx" in selected:
-            from .cube import ensure_cube_proxy_ports
+        for component in OPTIONAL_COMPONENTS:
+            if component.id not in selected:
+                continue
+            installer = installers.get(component.id)
+            if installer is not None:
+                notes.extend(installer())
+        return notes
 
+    def _install_ingress_nginx(self) -> list[tuple[str, str]]:
+        """Install or reuse ingress-nginx; only touch hostNetwork for owned ingress."""
+
+        notes: list[tuple[str, str]] = []
+        try:
+            from .cube import ensure_cube_proxy_ports
+        except ModuleNotFoundError as exc:
+            if exc.name != "kasandbox_deploy.products.cube":
+                raise
+            # Cube is not part of this checkout (or not installed); leave port 80 to ingress.
+            notes.append(("cube-proxy", "Cube 模块不可用，跳过端口检查"))
+        else:
             # Cube not installed/running: skip immediately, leaving 80 for ingress.
             cube_note = ensure_cube_proxy_ports(self.runner)
             if re.fullmatch(r"\d+/\d+", cube_note):
                 cube_note = f"端口 {cube_note}"
             notes.append(("cube-proxy", cube_note))
-            manifest = E2B_DIR / "dep" / "ingress-nginx.yaml"
-            if not manifest.is_file():
-                raise CliError(f"缺少 ingress-nginx 清单: {manifest}")
-            if self._ingress_ready():
+        manifest = E2B_DIR / "dep" / "ingress-nginx.yaml"
+        if not manifest.is_file():
+            raise CliError(f"缺少 ingress-nginx 清单: {manifest}")
+        if self._ingress_ready():
+            if self._ingress_owned():
                 notes.append(("ingress-nginx", "已就绪，跳过"))
                 self._disable_ingress_host_network()
             else:
-                # Verify images first so nothing gets stuck in ImagePullBackOff.
-                images = self._manifest_images(manifest)
-                available = self._node_images()
-                if [image for image in images if image not in available]:
-                    archive = self.bundle / OPTIONAL_IMAGE_ARCHIVES.get("ingress_nginx", "")
-                    if archive.is_file():
-                        # The bundle carries the image; import it locally without network.
-                        self.runner.run(
-                            [
-                                "ctr", "-n", "k8s.io", "images", "import",
-                                "--platform", "linux/arm64", str(archive),
-                            ],
-                            timeout=900,
-                            check=False,
-                        )
-                        # Re-read node images after import so _align_manifest_images can
-                        # add the manifest's registry alias.
-                        available = self._node_images()
-                        for note in self._align_manifest_images(images, available):
-                            notes.append(("镜像标签", note))
-                self._require_images(images, available)
-                # Admission Jobs have immutable specs; delete them before reapplying
-                # when the image reference changes (digest -> tag).
+                # The cluster's ingress may serve other applications on :80/:443; do
+                # not flip its hostNetwork behind the user's back.
+                notes.append(("ingress-nginx", "已就绪，复用集群现有入口，不修改 hostNetwork"))
+            return notes
+        # Verify images first so nothing gets stuck in ImagePullBackOff.
+        images = self._manifest_images(manifest)
+        available = self._node_images()
+        if [image for image in images if image not in available]:
+            archive = self.bundle / OPTIONAL_IMAGE_ARCHIVES.get("ingress_nginx", "")
+            if archive.is_file():
+                # The bundle carries the image; import it locally without network.
                 self.runner.run(
                     [
-                        "kubectl", "delete", "job", "-n", "ingress-nginx",
-                        "ingress-nginx-admission-create", "ingress-nginx-admission-patch",
-                        "--ignore-not-found",
+                        "ctr", "-n", "k8s.io", "images", "import",
+                        "--platform", "linux/arm64", str(archive),
                     ],
-                    timeout=120,
+                    timeout=900,
                     check=False,
                 )
-                effective = self._manifest_without_digests(manifest)
-                self.runner.run(["kubectl", "apply", "-f", str(effective)], timeout=300)
-                self.runner.run(
-                    [
-                        "kubectl", "rollout", "status",
-                        "deployment/ingress-nginx-controller",
-                        "-n", "ingress-nginx",
-                        "--timeout=300s",
-                    ],
-                    timeout=330,
-                )
-                # Disable hostNetwork after install: admission :8443 would clash with cube-egress.
-                self._disable_ingress_host_network()
-                if not self._ingress_ready():
-                    raise CliError("ingress-nginx 控制器未就绪（检查镜像与 80 端口占用）")
-                notes.append(("ingress-nginx", "已部署并就绪"))
-                # Record ownership so uninstall only removes ingress deployed by this tool.
-                self.state.product("e2b")["owned_ingress_nginx"] = True
-                self.state.save()
+                # Re-read node images after import so _align_manifest_images can
+                # add the manifest's registry alias.
+                available = self._node_images()
+                for note in self._align_manifest_images(images, available):
+                    notes.append(("镜像标签", note))
+        self._require_images(images, available)
+        # Admission Jobs have immutable specs; delete them before reapplying
+        # when the image reference changes (digest -> tag).
+        self.runner.run(
+            [
+                "kubectl", "delete", "job", "-n", "ingress-nginx",
+                "ingress-nginx-admission-create", "ingress-nginx-admission-patch",
+                "--ignore-not-found",
+            ],
+            timeout=120,
+            check=False,
+        )
+        with tempfile.TemporaryDirectory(prefix="kasandbox-ingress-") as directory:
+            effective = self._manifest_without_digests(manifest, Path(directory))
+            self.runner.run(["kubectl", "apply", "-f", str(effective)], timeout=300)
+        self.runner.run(
+            [
+                "kubectl", "rollout", "status",
+                "deployment/ingress-nginx-controller",
+                "-n", "ingress-nginx",
+                "--timeout=300s",
+            ],
+            timeout=330,
+        )
+        # Disable hostNetwork after our own install: admission :8443 would clash with cube-egress.
+        self._disable_ingress_host_network()
+        if not self._ingress_ready():
+            raise CliError("ingress-nginx 控制器未就绪（检查镜像与 80 端口占用）")
+        notes.append(("ingress-nginx", "已部署并就绪"))
+        # Record ownership so uninstall only removes ingress deployed by this tool.
+        self.state.product("e2b")["owned_ingress_nginx"] = True
+        self.state.save()
+        return notes
 
-        if "cri_multiplex" in selected:
-            if self.reuse_e2b_multiplex():
-                notes.append(("cri-multiplex", "已复用共享 CRI"))
-            else:
-                script = E2B_DIR / "k8s-deploy.sh"
-                if not script.is_file():
-                    raise CliError(f"缺少 k8s-deploy.sh: {script}")
-                print(warning("cri-multiplex 会切换 kubelet 的运行时端点并重启 kubelet"))
-                self.runner.run(["bash", str(script), "cri-multiplex"], cwd=E2B_DIR, timeout=600)
-                self.runner.run(["bash", str(script), "kubelet-endpoint"], cwd=E2B_DIR, timeout=600)
-                notes.append(("cri-multiplex", "已部署并切换 kubelet"))
+    def _install_cri_multiplex(self) -> list[tuple[str, str]]:
+        """Reuse or install the shared cri-multiplex runtime."""
 
-        if "e2b_webhook" in selected:
-            if not owner and any(objects):
-                # Keep an existing E2B Webhook in production use; avoid a second admission install.
-                notes.append(("e2b-webhook", "已保留现有 E2B Webhook"))
-            else:
-                install_e2b_webhook(
-                    E2B_DIR / "helm",
-                    self.runner,
-                    chart_version=load_bundle_compat(self.bundle).e2b_webhook_chart_version,
-                )
-                notes.append(("e2b-webhook", f"已部署独立 Helm 发布 {E2B_WEBHOOK_RELEASE}"))
+        notes: list[tuple[str, str]] = []
+        if self.reuse_e2b_multiplex():
+            notes.append(("cri-multiplex", "已复用共享 CRI"))
+        else:
+            script = E2B_DIR / "k8s-deploy.sh"
+            if not script.is_file():
+                raise CliError(f"缺少 k8s-deploy.sh: {script}")
+            print(warning("cri-multiplex 会切换 kubelet 的运行时端点并重启 kubelet"))
+            self.runner.run(["bash", str(script), "cri-multiplex"], cwd=E2B_DIR, timeout=600)
+            self.runner.run(["bash", str(script), "kubelet-endpoint"], cwd=E2B_DIR, timeout=600)
+            notes.append(("cri-multiplex", "已部署并切换 kubelet"))
+        return notes
 
+    def _install_e2b_webhook(
+        self, owner: str, objects: list
+    ) -> list[tuple[str, str]]:
+        """Install the standalone E2B Webhook release, preserving an existing one."""
+
+        notes: list[tuple[str, str]] = []
+        if not owner and any(objects):
+            # Keep an existing E2B Webhook in production use; avoid a second admission install.
+            notes.append(("e2b-webhook", "已保留现有 E2B Webhook"))
+        else:
+            install_e2b_webhook(
+                E2B_DIR / "helm",
+                self.runner,
+                chart_version=load_bundle_compat(self.bundle).e2b_webhook_chart_version,
+            )
+            notes.append(("e2b-webhook", f"已部署独立 Helm 发布 {E2B_WEBHOOK_RELEASE}"))
         return notes
 
     def _optional_installed(self) -> bool:
@@ -2455,8 +1899,17 @@ class E2BInstallRun(InstallRunBase):
             self.runner.run(["bash", str(script), worker], cwd=E2B_DIR, timeout=1800)
         return [("Worker 节点", f"已分发 {'、'.join(workers)}")]
 
+    def _ingress_owned(self) -> bool:
+        """Whether the ingress-nginx deployment was installed by this tool."""
+
+        return bool(self.state.product("e2b").get("owned_ingress_nginx"))
+
     def _disable_ingress_host_network(self) -> None:
-        """Disable hostNetwork on ingress-nginx (exposes admission :8443; apply cannot clear it)."""
+        """Disable hostNetwork on ingress-nginx installed by this tool.
+
+        Only called for owned ingress: an existing cluster ingress may serve
+        other applications on host :80/:443 and must not be changed.
+        """
 
         self.runner.run(
             [
@@ -2550,6 +2003,15 @@ class E2BInstallRun(InstallRunBase):
         if port_is_listening(INGRESS_HTTP_PORT, node_ip) or port_is_listening(
             INGRESS_HTTP_PORT, "127.0.0.1"
         ):
+            # We only get here when the E2B domain path could not reuse ingress.
+            # If an unowned ingress-nginx occupies host :80 we must not change it
+            # (other applications depend on it) and cannot bind our own forwarder.
+            if self._ingress_ready() and not self._ingress_owned():
+                raise CliError(
+                    "80 端口被集群已有 ingress-nginx 占用，且 *.e2b.app 无法经它访问；"
+                    "该 ingress-nginx 不归本工具管理，请先在其上配置 E2B 的通配 Ingress/DNS "
+                    "或由管理员释放 80 端口后重试"
+                )
             return f"{INGRESS_HTTP_PORT} 已监听"
         upstream = self._ingress_http_upstream()
         if not upstream:
@@ -2614,9 +2076,8 @@ http {{
             lines = hosts.read_text(encoding="utf-8").splitlines()
         except OSError as exc:
             raise CliError(f"无法读取 {hosts}: {exc}") from exc
-        marker = "kasandbox-e2b-domain"
-        kept = [line for line in lines if marker not in line]
-        kept.append(f"{node_ip} test.e2b.app  # {marker}")
+        kept = [line for line in lines if E2B_HOSTS_MARKER not in line]
+        kept.append(f"{node_ip} test.e2b.app  # {E2B_HOSTS_MARKER}")
         hosts.write_text("\n".join(kept) + "\n", encoding="utf-8")
         return f"test.e2b.app → {node_ip}"
 
@@ -2627,7 +2088,8 @@ http {{
         if not script.is_file():
             raise CliError(f"缺少域名配置脚本: {script}")
         # Forward host 80 to the ingress ClusterIP with hostNetwork=false, avoiding admission :8443.
-        if self._ingress_ready():
+        # Only do this for ingress-nginx this tool owns; never touch a shared ingress.
+        if self._ingress_ready() and self._ingress_owned():
             self._disable_ingress_host_network()
         ingress_entry = self._existing_ingress_domain_entry()
         if ingress_entry:
@@ -2918,17 +2380,22 @@ http {{
             raise CliError("Orchestrator gRPC 端口 5008 未监听")
 
         for port, label in ((E2B_API_PORT, "API"), (E2B_EDGE_HEALTH_PORT, "Edge health")):
-            result = run(["curl", "-fsS", "--max-time", "10", f"http://127.0.0.1:{port}/health"], timeout=12)
-            if result.returncode != 0:
-                raise CliError(f"{label} 健康检查失败: {result.stdout.strip()}")
+            try:
+                status, body = http.request(
+                    "GET", f"http://127.0.0.1:{port}/health", timeout=10
+                )
+            except CliError as exc:
+                raise CliError(f"{label} 健康检查失败: {exc}") from exc
+            if status >= 400:
+                raise CliError(f"{label} 健康检查失败: HTTP {status} {body[:200]}")
 
-        release = output(["helm", "status", "e2b-api", "-n", "e2b", "-o", "json"], timeout=15)
-        if not release:
+        release_data = run_json(
+            ["helm", "status", "e2b-api", "-n", "e2b", "-o", "json"],
+            timeout=15,
+            check=False,
+        )
+        if not isinstance(release_data, dict) or not release_data:
             raise CliError("未找到 Helm 发布 e2b-api")
-        try:
-            release_data = json.loads(release)
-        except json.JSONDecodeError as exc:
-            raise CliError("Helm 发布状态无法解析") from exc
         if release_data.get("info", {}).get("status") != "deployed":
             raise CliError(f"Helm 发布状态异常：{release_data.get('info', {}).get('status')}")
 
