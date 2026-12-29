@@ -9,6 +9,7 @@ import tempfile
 from pathlib import Path
 
 from ..core.bundle_compat import DEFAULT_E2B_WEBHOOK_CHART_VERSION
+from ..core.certs import self_signed_certificate
 from ..core.errors import CliError
 from ..core.exec import run
 from ..core.paths import E2B_WEBHOOK_RELEASE
@@ -124,14 +125,7 @@ def install_e2b_webhook(chart: Path, runner, *, chart_version: str | None = None
             key = secret["data"]["tls.key"]
         else:
             fqdn = f"{E2B_WEBHOOK_RELEASE}.{NAMESPACE}.svc"
-            runner.run(
-                ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "365",
-                 "-keyout", str(work / "tls.key"), "-out", str(work / "tls.crt"),
-                 "-subj", f"/CN={fqdn}", "-addext", f"subjectAltName=DNS:{fqdn},DNS:{fqdn}.cluster.local"],
-                timeout=30,
-            )
-            cert = base64.b64encode((work / "tls.crt").read_bytes()).decode("ascii")
-            key = base64.b64encode((work / "tls.key").read_bytes()).decode("ascii")
+            cert, key = self_signed_certificate(runner.run, work, fqdn)
         secrets = {
             "apiVersion": "v1",
             "kind": "List",

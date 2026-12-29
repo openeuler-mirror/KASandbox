@@ -11,13 +11,13 @@ from __future__ import annotations
 import os
 import re
 import shutil
-import ssl
 import time
 from enum import Enum
 from pathlib import Path
 from urllib.parse import quote
 
 from ..core import http
+from ..core.certs import certificate_hosts
 from ..core.env import local_addresses, read_env_file
 from ..core.errors import CliError, CommandTimeout
 from ..core.exec import run
@@ -119,34 +119,6 @@ def harbor_ping_ok(
     except (CliError, OSError, ValueError):
         return False
     return status == 200
-
-
-def certificate_hosts(host: str, port: str) -> set[str]:
-    """Return IP / DNS names from the certificate offered at ``host:port``.
-
-    The certificate is only inspected for SAN names (to pick a local address
-    Docker can use); it is never trusted or written as a CA here.
-    """
-
-    try:
-        pem = ssl.get_server_certificate((host, int(port)), timeout=5)
-    except (OSError, ValueError, ssl.SSLError):
-        return set()
-    try:
-        result = run(
-            ["openssl", "x509", "-noout", "-text"],
-            input=pem,
-            timeout=10,
-            merge_stderr=False,
-        )
-    except (OSError, CliError):
-        return set()
-    if result.returncode != 0 or not result.stdout:
-        return set()
-    text = result.stdout
-    ips = set(re.findall(r"IP Address:([0-9.]+)", text))
-    names = set(re.findall(r"DNS:([^,\s]+)", text))
-    return ips | names
 
 
 def registry_host_for_docker(configured: str, cert_names: set[str], port: str) -> str:
