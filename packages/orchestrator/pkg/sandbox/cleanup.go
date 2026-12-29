@@ -27,8 +27,9 @@ type Cleanup struct {
 	error           error
 	once            sync.Once
 
-	hasRun atomic.Bool
+	// mu guards hasRun and the two lists: an Add that finds hasRun unset is in the list Run takes.
 	mu     sync.Mutex
+	hasRun bool
 	// VMM exit gate: armed by a stop, which does not wait for the VMM exit, open once it has
 	// exited and uffd stopped. While armed, cleanups that need FC gone (cgroup, network slot, NBD device) wait for it.
 	fcExitArmed atomic.Bool
@@ -139,35 +140,33 @@ func (c *Cleanup) AddNoContext(ctx context.Context, f func() error) {
 }
 
 func (c *Cleanup) Add(ctx context.Context, f func(ctx context.Context) error) {
-	if c.hasRun.Load() == true {
-		err := f(context.WithoutCancel(ctx))
-		if err != nil {
-			logger.L().Error(ctx, "failed to run function after cleanup has run", zap.Error(err))
-		}
-
+	if c.append(&c.cleanup, f) {
 		return
 	}
-
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	c.cleanup = append(c.cleanup, f)
+	if err := f(context.WithoutCancel(ctx)); err != nil {
+		logger.L().Error(ctx, "failed to run function after cleanup has run", zap.Error(err))
+	}
 }
 
 func (c *Cleanup) AddPriority(ctx context.Context, f func(ctx context.Context) error) {
-	if c.hasRun.Load() == true {
-		err := f(context.WithoutCancel(ctx))
-		if err != nil {
-			logger.L().Error(ctx, "failed to run priority function after cleanup has run", zap.Error(err))
-		}
-
+	if c.append(&c.priorityCleanup, f) {
 		return
 	}
+	if err := f(context.WithoutCancel(ctx)); err != nil {
+		logger.L().Error(ctx, "failed to run priority function after cleanup has run", zap.Error(err))
+	}
+}
 
+// append adds f to list unless the cleanup has started, when the caller runs f itself.
+func (c *Cleanup) append(list *[]func(ctx context.Context) error, f func(ctx context.Context) error) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.hasRun {
+		return false
+	}
+	*list = append(*list, f)
 
-	c.priorityCleanup = append(c.priorityCleanup, f)
+	return true
 }
 
 func (c *Cleanup) Run(ctx context.Context) error {
@@ -179,21 +178,21 @@ func (c *Cleanup) Run(ctx context.Context) error {
 }
 
 func (c *Cleanup) run(ctx context.Context) {
-	c.hasRun.Store(true)
-
 	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.hasRun = true
+	priority, normal := c.priorityCleanup, c.cleanup
+	c.mu.Unlock()
 
 	var errs []error
 
-	for _, cleanup := range slices.Backward(c.priorityCleanup) {
+	for _, cleanup := range slices.Backward(priority) {
 		err := cleanup(ctx)
 		if err != nil {
 			errs = append(errs, err)
 		}
 	}
 
-	for _, cleanup := range slices.Backward(c.cleanup) {
+	for _, cleanup := range slices.Backward(normal) {
 		err := cleanup(ctx)
 		if err != nil {
 			errs = append(errs, err)
