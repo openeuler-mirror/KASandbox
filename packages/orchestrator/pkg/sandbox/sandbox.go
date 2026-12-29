@@ -1653,7 +1653,7 @@ func (f *Factory) resumeSandbox(
 
 	// Slot initialization
 	slotPool := f.networkPool
-	if throwawaySlotReturnNow && ropts.skipLiveRegistration {
+	if ropts.skipLiveRegistration {
 		slotPool = noReturnDelayPool{slotPool}
 	}
 	ipsPromise := getNetworkSlot(ctx, slotPool, f.config.NetworkConfig, cleanup, config.Network, config.RuntimeNetwork, f.Sandboxes.NetworkReleased, runtime.SandboxType.EgressClass())
@@ -4523,9 +4523,6 @@ func createCgroup(ctx context.Context, cgroupManager cgroup.Manager, cgroupName 
 	return handle, handle.GetFD()
 }
 
-// E2B_THROWAWAY_SLOT_RETURN_NOW=1 returns a throwaway's slot without network.ReturnDelay: nothing routes to it.
-var throwawaySlotReturnNow = env.SwitchOn("E2B_THROWAWAY_SLOT_RETURN_NOW")
-
 func getNetworkSlot(
 	ctx context.Context,
 	networkPool network.PoolInterface,
@@ -4564,6 +4561,7 @@ func getNetworkSlot(
 	})
 }
 
+// noReturnDelayPool returns the slot of a harvest throwaway without network.ReturnDelay: nothing routes to it.
 type noReturnDelayPool struct {
 	network.PoolInterface
 }

@@ -44,7 +44,6 @@ var switchSpecs = map[string]switchSpec{
 	"SOCKET_WAIT_TIMEOUT_SECONDS": {kind: kindInt},
 	// Network slots and firewall (the pool sizes are checked with the rest of the configuration)
 	"E2B_SLOT_DISABLE_IPV6":         {kind: kindBool},
-	"E2B_THROWAWAY_SLOT_RETURN_NOW": {kind: kindBool},
 	// Guest memory and the memfd export
 	"E2B_UFFD_PREFETCH_COPIERS":     {kind: kindInt},
 	"E2B_SKIP_UNCHANGED_MAX_BLOCKS": {kind: kindInt},
@@ -86,6 +85,7 @@ var removedSwitches = []string{
 	"E2B_HARVEST_FAULT_ONLY",
 	"E2B_PAUSE_DEFER_VMM_EXIT", "E2B_PAUSE_DEFER_FC_EXIT", "E2B_FW_KEEPER_CLOSE",
 	"E2B_NUMA_SPREAD_WORKERS",
+	"E2B_THROWAWAY_SLOT_RETURN_NOW",
 }
 
 // otherE2BVariables are the E2B_ variables that are no orchestrator switch: set by it for its helpers, or read by

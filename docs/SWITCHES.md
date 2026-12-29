@@ -34,7 +34,8 @@ Unless a row says otherwise:
   `E2B_NBD_FAIL_FAST`, `E2B_NBD_QUIET_DISCONNECT`, `E2B_VMM_EXIT_NETPOLL`
   (`E2B_FC_EXIT_NETPOLL`), `E2B_VMM_SETPGID` (`E2B_FC_SETPGID`), `E2B_MEMFD_COPY_PWRITE`,
   `E2B_HARVEST_FAULT_ONLY`, `E2B_INHERIT_PREFETCH`, `E2B_PAUSE_DEFER_VMM_EXIT`
-  (`E2B_PAUSE_DEFER_FC_EXIT`), `E2B_FW_KEEPER_CLOSE` and `E2B_NUMA_SPREAD_WORKERS` were removed: what they turned on is
+  (`E2B_PAUSE_DEFER_FC_EXIT`), `E2B_FW_KEEPER_CLOSE`, `E2B_NUMA_SPREAD_WORKERS` and
+  `E2B_THROWAWAY_SLOT_RETURN_NOW` were removed: what they turned on is
   always on, for `E2B_INHERIT_PREFETCH` what `all` did.
   Setting one has no effect, and the same warning asks to remove it.
 - `E2B_UFFD_MINOR_MAX_STARTING` and the flag `uffd-minor` were removed with the
@@ -78,7 +79,6 @@ variable left out of `.env` empty.
 | Variable | Default | Values | Effect | Needs |
 |---|---|---|---|---|
 | `E2B_SLOT_DISABLE_IPV6` | off | `true` | Turns IPv6 off in each slot's network namespace and on the host end of its veth, so slot interfaces add no link-local addresses and neighbour entries; attaching a tap scans the host-wide neighbour table under rtnl. Without it, raise the IPv6 `gc_thresh1` to `gc_thresh3` together with the IPv4 ones. | |
-| `E2B_THROWAWAY_SLOT_RETURN_NOW` | off | `true` | The slot of a harvest throwaway returns to the pool as soon as its Firecracker has exited, instead of after `ReturnDelay`; a throwaway is not routed, so there is nothing to drain. | `pause-resume-prefetch-harvest` |
 
 ## Guest memory and the memfd export
 
