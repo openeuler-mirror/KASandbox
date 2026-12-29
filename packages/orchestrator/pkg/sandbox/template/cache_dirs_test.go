@@ -19,6 +19,7 @@ import (
 	blockmetrics "github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/block/metrics"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/build"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/template/peerclient"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/metadata"
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage/header"
@@ -88,6 +89,83 @@ func TestGetTemplateOfACachedBuild(t *testing.T) {
 	assert.Equal(t, 48*time.Hour+templateExpirationBuffer, item.TTL(), "a longer TTL is never shortened")
 	assert.True(t, item.ExpiresAt().After(expiresAt), "the entry is touched")
 	assert.Equal(t, []string{tmpl.Files().CacheIdentifier}, entries(t, cacheDir))
+}
+
+// TestDropFailedLoadsAgain: a template that could not be loaded completely stays failed in the cache until a start that
+// failed from it drops it.
+func TestDropFailedLoadsAgain(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		away  string
+		check func(*testing.T, *storageTemplate) bool
+	}{
+		"object missing": {storage.SnapfileName, func(_ *testing.T, tmpl *storageTemplate) bool {
+			_, err := tmpl.Snapfile()
+
+			return err == nil
+		}},
+		"header missing, taken for a v1 template": {storage.MemfileName + storage.HeaderSuffix, func(t *testing.T, tmpl *storageTemplate) bool {
+			t.Helper()
+			memfile, err := tmpl.Memfile(t.Context())
+			require.NoError(t, err)
+			size, err := memfile.Size(t.Context())
+			require.NoError(t, err)
+
+			return size == 4*header.HugepageSize
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			c, _ := newDirsTestCache(t)
+			buildID := uuid.New()
+			dir := t.TempDir()
+			provider, err := storage.NewProvider(t.Context(), storage.Spec{Provider: storage.LocalStorageProvider, BasePath: dir})
+			require.NoError(t, err)
+			c.persistence = provider
+			objects := filepath.Join(dir, buildID.String())
+			require.NoError(t, os.MkdirAll(objects, 0o755))
+			for _, o := range []struct {
+				name string
+				size uint64
+				page uint64
+			}{{storage.MemfileName, 4 * header.HugepageSize, header.HugepageSize}, {storage.RootfsName, 8 * header.PageSize, header.PageSize}} {
+				h, err := header.NewHeader(&header.Metadata{Version: 3, BuildId: buildID, BaseBuildId: buildID, Size: o.size, BlockSize: o.page, Generation: 1}, nil)
+				require.NoError(t, err)
+				b, err := header.SerializeHeader(h)
+				require.NoError(t, err)
+				require.NoError(t, os.WriteFile(filepath.Join(objects, o.name+storage.HeaderSuffix), b, 0o644))
+				require.NoError(t, os.WriteFile(filepath.Join(objects, o.name), make([]byte, o.page), 0o644))
+			}
+			writeFile(t, filepath.Join(objects, storage.SnapfileName))
+			require.NoError(t, metadata.V1TemplateVersion().ToFile(filepath.Join(objects, storage.MetadataName)))
+			away := filepath.Join(objects, tc.away)
+			require.NoError(t, os.Rename(away, away+".away"))
+
+			get := func() *storageTemplate {
+				got, err := c.GetTemplate(t.Context(), buildID.String(), true, false)
+				require.NoError(t, err)
+				tmpl := got.(*storageTemplate)
+				_, _ = tmpl.memfile.Wait()
+				_, _ = tmpl.rootfs.Wait()
+				_, _ = tmpl.snapfile.Wait()
+				_, _ = tmpl.metafile.Wait()
+
+				return tmpl
+			}
+			failed := get()
+			require.False(t, tc.check(t, failed))
+			require.NoError(t, os.Rename(away+".away", away))
+			assert.Same(t, failed, get(), "the failed template stays cached")
+			c.DropFailed(t.Context(), buildID.String(), failed)
+			loaded := get()
+			assert.NotSame(t, failed, loaded)
+			assert.True(t, tc.check(t, loaded), "loading again finds the object")
+			c.DropFailed(t.Context(), buildID.String(), loaded)
+			assert.Same(t, loaded, get(), "a completely loaded template is kept")
+			c.DropFailed(t.Context(), buildID.String(), failed)
+			assert.Same(t, loaded, get(), "a late failure of the dropped template leaves the new one")
+		})
+	}
 }
 
 func newDirsTestCache(t *testing.T) (*Cache, cfg.Config) {

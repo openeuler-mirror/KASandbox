@@ -168,6 +168,25 @@ func (c *Cache) Invalidate(buildID string) {
 	c.cache.Delete(buildID)
 }
 
+// DropFailed removes t, from which a sandbox of buildID failed to start, if it was loaded from storage incompletely: an
+// object that could not be read, or was not uploaded yet, would fail every start here until the entry expires.
+func (c *Cache) DropFailed(ctx context.Context, buildID string, t Template) {
+	st, ok := t.(*storageTemplate)
+	if !ok || !st.loadedIncompletely() {
+		return
+	}
+	key := st.Files().CacheKey()
+
+	c.extendMu.Lock()
+	defer c.extendMu.Unlock()
+	item := c.cache.Get(key, ttlcache.WithDisableTouchOnHit[string, Template]())
+	if item == nil || item.Value() != t {
+		return
+	}
+	logger.L().Warn(ctx, "dropping a template that was not loaded completely, the next start loads it again", logger.WithBuildID(buildID))
+	c.cache.Delete(key)
+}
+
 // InvalidateAll clears all cached templates and build diffs.
 // Used for cold start benchmarks to ensure no cached data is reused.
 func (c *Cache) InvalidateAll() {

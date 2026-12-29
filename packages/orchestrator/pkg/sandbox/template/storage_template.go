@@ -53,6 +53,9 @@ type storageTemplate struct {
 	// before UpdateMetadata can safely rewrite the metafile). Metadata() merges
 	// it over the on-disk metafile; UpdateMetadata clears it once durable.
 	prefetchOverlay atomic.Pointer[metadata.Prefetch]
+
+	// assumedV1 is set when a header or the metadata was missing in storage and Fetch took the build for a v1 template.
+	assumedV1 atomic.Bool
 }
 
 func newTemplateFromStorage(
@@ -168,6 +171,7 @@ func (t *storageTemplate) Fetch(ctx context.Context, buildStore *build.DiffStore
 				logger.WithBuildID(t.paths.BuildID),
 				zap.Error(err),
 			)
+			t.assumedV1.Store(true)
 			oldTemplateMetadata := metadata.V1TemplateVersion()
 			err := oldTemplateMetadata.ToFile(t.paths.CacheMetadata())
 			if err != nil {
@@ -232,6 +236,10 @@ func (t *storageTemplate) Fetch(ctx context.Context, buildStore *build.DiffStore
 			return nil
 		}
 
+		if memfileStorage.headerless {
+			t.assumedV1.Store(true)
+		}
+
 		// Wire the durable header before publishing the device (SetValue), so no
 		// caller can observe the memfile with its durable header unset: a pause
 		// then always parents off the deduped header rather than the provisional
@@ -283,6 +291,10 @@ func (t *storageTemplate) Fetch(ctx context.Context, buildStore *build.DiffStore
 			return nil
 		}
 
+		if rootfsStorage.headerless {
+			t.assumedV1.Store(true)
+		}
+
 		if err := t.rootfs.SetValue(rootfsStorage); err != nil {
 			return fmt.Errorf("failed to set rootfs value: %w", err)
 		}
@@ -302,6 +314,25 @@ func (t *storageTemplate) Fetch(ctx context.Context, buildStore *build.DiffStore
 
 		return
 	}
+}
+
+// loadedIncompletely reports whether loading t again from storage may turn out better. A template of a snapshot taken on
+// this node has its files here, and nothing better in storage.
+func (t *storageTemplate) loadedIncompletely() bool {
+	if t.localSnapfile != nil || t.localMetafile != nil {
+		return false
+	}
+	_, memfileErr := t.memfile.Result()
+	_, rootfsErr := t.rootfs.Result()
+	_, snapfileErr := t.snapfile.Result()
+	_, metafileErr := t.metafile.Result()
+	for _, err := range []error{memfileErr, rootfsErr, snapfileErr, metafileErr} {
+		if err != nil && !errors.Is(err, utils.NotSetError{}) {
+			return true
+		}
+	}
+
+	return t.assumedV1.Load()
 }
 
 func (t *storageTemplate) Close(ctx context.Context) error {
