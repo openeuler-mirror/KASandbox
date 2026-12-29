@@ -52,18 +52,23 @@ def register(subparsers) -> None:
 
 def _create_sources(ctx: BenchContext, count: int, dirty_mb: int) -> list[Any]:
     instances = []
-    for index in range(count):
-        # SDK 创建路径（与其他测试项一致）
-        created = sdk_engine.create_one(ctx.template, index, timeout=ctx.sandbox_timeout)
-        if not created["ok"] or not created["sandbox_id"]:
-            raise RuntimeError(f"无法创建测试沙箱: {created['error']}")
-        ctx.track(created["sandbox_id"])
-        instances.append(created["instance"])
-        if dirty_mb > 0:
-            run_in_sandbox(
-                connect_sdk(created["sandbox_id"], timeout=ctx.sandbox_timeout),
-                f"mkdir -p {DIRTY_DIR} && mount -t tmpfs -o size={dirty_mb + 16}m tmpfs {DIRTY_DIR}",
-            )
+    try:
+        for index in range(count):
+            # SDK 创建路径（与其他测试项一致）
+            created = sdk_engine.create_one(ctx.template, index, timeout=ctx.sandbox_timeout)
+            if not created["ok"] or not created["sandbox_id"]:
+                raise RuntimeError(f"无法创建测试沙箱: {created['error']}")
+            ctx.track(created["sandbox_id"])
+            instances.append(created["instance"])
+            if dirty_mb > 0:
+                run_in_sandbox(
+                    connect_sdk(created["sandbox_id"], timeout=ctx.sandbox_timeout),
+                    f"mkdir -p {DIRTY_DIR} && mount -t tmpfs -o size={dirty_mb + 16}m tmpfs {DIRTY_DIR}",
+                )
+    except Exception:
+        # 创建到一半失败时先回收已建的沙箱，否则它们要到整轮结束才被清理
+        _kill_sources(ctx, instances)
+        raise
     return instances
 
 
