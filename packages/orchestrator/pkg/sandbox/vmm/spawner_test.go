@@ -390,3 +390,10 @@ func TestStartIntoCgroupBypassesTheSpawners(t *testing.T) {
 	require.Error(t, err)
 	require.Nil(t, sp)
 }
+
+func TestSpawnerCount(t *testing.T) {
+	t.Parallel()
+	for cpus, want := range map[int]int{1: 1, 8: 1, 64: 2, 96: 3, 128: 4, 384: 4} {
+		require.Equal(t, want, spawnerCount(cpus), "%d CPUs", cpus)
+	}
+}

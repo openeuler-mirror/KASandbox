@@ -34,7 +34,6 @@ var switchSpecs = map[string]switchSpec{
 	"MAX_STARTING_INSTANCES_PER_NODE": {kind: kindInt},
 	// Start chain
 	"E2B_VMM_NETNS_EXEC_HELPER":   {kind: kindAny},
-	"E2B_VMM_SPAWNER":             {kind: kindInt},
 	"SOCKET_WAIT_TIMEOUT_SECONDS": {kind: kindInt},
 	// Network slots and firewall (the pool sizes are checked with the rest of the configuration)
 	"E2B_SLOT_DISABLE_IPV6":         {kind: kindBool},
@@ -81,6 +80,7 @@ var removedSwitches = []string{
 	"E2B_THROWAWAY_SLOT_RETURN_NOW",
 	"E2B_CHECKPOINT_EXPEDITE_EXPORT",
 	"MAX_STARTING_INSTANCES_SCOPE", "E2B_SNAPSHOT_SLOT_SCOPE_VM",
+	"E2B_VMM_SPAWNER", "E2B_FC_SPAWNER",
 }
 
 // otherE2BVariables are the E2B_ variables that are no orchestrator switch: set by it for its helpers, or read by
@@ -117,26 +117,12 @@ func valueProblem(name, value string, spec switchSpec) string {
 }
 
 // checkSwitches returns the switches set in environ as NAME=VALUE in name order, the problems (a value a switch does not
-// take), the names of the E2B_ variables that are no switch, and a note for each
-// switch set under its former name (env.LegacySwitchNames), which is read as the switch unless the new name is set, and
-// for each removed one.
-func checkSwitches(environ []string) (set, problems, unknown, renamed []string) {
+// take), the names of the E2B_ variables that are no switch, and a note for each removed switch still set.
+func checkSwitches(environ []string) (set, problems, unknown, removed []string) {
 	values := map[string]string{}
-	formerOf := map[string]string{}
-	for name, former := range env.LegacySwitchNames {
-		formerOf[former] = name
-	}
-	legacy := map[string]string{}
 	for _, kv := range environ {
 		k, v, ok := strings.Cut(kv, "=")
 		if !ok {
-			continue
-		}
-		if name, isFormer := formerOf[k]; isFormer {
-			if strings.TrimSpace(v) != "" {
-				legacy[name] = v
-			}
-
 			continue
 		}
 		if _, known := switchSpecs[k]; known {
@@ -149,7 +135,7 @@ func checkSwitches(environ []string) (set, problems, unknown, renamed []string) 
 		}
 		if slices.Contains(removedSwitches, k) {
 			if strings.TrimSpace(v) != "" {
-				renamed = append(renamed, fmt.Sprintf("%s=%s is ignored: the switch was removed, see docs/SWITCHES.md", k, v))
+				removed = append(removed, fmt.Sprintf("%s=%s is ignored: the switch was removed, see docs/SWITCHES.md", k, v))
 			}
 
 			continue
@@ -158,17 +144,7 @@ func checkSwitches(environ []string) (set, problems, unknown, renamed []string) 
 			unknown = append(unknown, k)
 		}
 	}
-	for name, v := range legacy {
-		former := env.LegacySwitchNames[name]
-		if _, set := values[name]; set {
-			renamed = append(renamed, fmt.Sprintf("%s is ignored: %s is set", former, name))
-
-			continue
-		}
-		values[name] = v
-		renamed = append(renamed, fmt.Sprintf("%s is read as %s; rename it", former, name))
-	}
-	slices.Sort(renamed)
+	slices.Sort(removed)
 	names := make([]string, 0, len(values))
 	for k := range values {
 		names = append(names, k)
@@ -183,14 +159,14 @@ func checkSwitches(environ []string) (set, problems, unknown, renamed []string) 
 	}
 	slices.Sort(unknown)
 
-	return set, problems, unknown, renamed
+	return set, problems, unknown, removed
 }
 
 // ReportSwitches checks and reports the switches of the process environment.
 func ReportSwitches(ctx context.Context) {
-	set, problems, unknown, renamed := checkSwitches(os.Environ())
-	if len(renamed) > 0 {
-		logger.L().Warn(ctx, "switches renamed or removed", zap.Strings("renamed", renamed))
+	set, problems, unknown, removed := checkSwitches(os.Environ())
+	if len(removed) > 0 {
+		logger.L().Warn(ctx, "switches removed", zap.Strings("removed", removed))
 	}
 	for _, p := range problems {
 		logger.L().Error(ctx, "switch misconfigured", zap.String("problem", p))

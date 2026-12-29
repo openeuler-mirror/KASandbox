@@ -819,7 +819,7 @@ func run(config cfg.Config, opts Options) (success bool) {
 		reclaimClean = !summary.HasFailures()
 	}
 
-	// The spawners (E2B_VMM_SPAWNER) start with the first sandbox; they are stopped near the end of the shutdown.
+	// The spawners start with the first sandbox; they are stopped near the end of the shutdown.
 	closers = append(closers, closer{"vmm spawners", vmm.CloseSpawners})
 
 	// NBD devices are node-global. Two shapes:

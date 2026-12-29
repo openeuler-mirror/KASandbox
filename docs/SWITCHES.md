@@ -25,9 +25,6 @@ Unless a row says otherwise:
 - An on/off switch is on when set to `true` and off when set to `false`. `1`/`0`,
   `yes`/`no` and `on`/`off` are taken too, in any case and with surrounding
   spaces ignored. Any other value leaves it off; so does none, or an empty one.
-- `E2B_VMM_SPAWNER` was named `E2B_FC_SPAWNER` before the start chain was shared with
-  StratoVirt. The former name is still read while the new one is unset or empty, and the
-  start check logs a warning `switches renamed or removed` asking to rename it.
 - `E2B_VMM_PREPARE_VM` (`E2B_FC_PREPARE_VM`), `E2B_VMM_DIRECT_HELPER`
   (`E2B_FC_DIRECT_HELPER`), `E2B_VMM_SLIM_MOUNT_NS` (`E2B_FC_SLIM_MOUNT_NS`),
   `E2B_FW_STICKY_CONN`, `E2B_NBD_ASYNC_TEARDOWN`, `E2B_NBD_WRITE_BUF_POOL`,
@@ -36,9 +33,10 @@ Unless a row says otherwise:
   `E2B_HARVEST_FAULT_ONLY`, `E2B_INHERIT_PREFETCH`, `E2B_PAUSE_DEFER_VMM_EXIT`
   (`E2B_PAUSE_DEFER_FC_EXIT`), `E2B_FW_KEEPER_CLOSE`, `E2B_NUMA_SPREAD_WORKERS`,
   `E2B_THROWAWAY_SLOT_RETURN_NOW`, `E2B_CHECKPOINT_EXPEDITE_EXPORT`,
-  `E2B_SNAPSHOT_SLOT_SCOPE_VM` and `MAX_STARTING_INSTANCES_SCOPE` (its value `vm`) were removed: what they turned on is
+  `E2B_SNAPSHOT_SLOT_SCOPE_VM`, `MAX_STARTING_INSTANCES_SCOPE` (its value `vm`) and
+  `E2B_VMM_SPAWNER` (`E2B_FC_SPAWNER`) were removed: what they turned on is
   always on, for `E2B_INHERIT_PREFETCH` what `all` did.
-  Setting one has no effect, and the same warning asks to remove it.
+  Setting one has no effect, and the start check logs a warning `switches removed`.
 - `E2B_UFFD_MINOR_MAX_STARTING` and the flag `uffd-minor` were removed with the
   minor-fault page install they tuned. The switch is reported in the same way; the
   flag is ignored in `E2B_FF_OVERRIDES`, with a line in the log. It used to turn on
@@ -81,7 +79,6 @@ orchestrator may use (`GOMAXPROCS`), at most 512 and never less than the startin
 |---|---|---|---|---|
 | `E2B_VMM_NETNS_EXEC_HELPER` (packaged) | `/opt/e2b-infra/bin/vmm-netns-exec` | path | The `vmm-netns-exec` binary. Each feature of the helper is probed at start; when a probe fails, the start chain keeps the older steps for that feature: `nsenter` and `unshare` in front of a helper that cannot enter the pinned mount namespace itself, the bash script for one that cannot make the mounts, down to `ip netns exec` when the helper is missing. `disabled` turns the helper off, and with it all of the shortened start chain. Use the helper built from the same tree as the orchestrator. | |
 | `SOCKET_WAIT_TIMEOUT_SECONDS` (packaged) | 300 | positive integer | Upper bound of each socket wait, independent of the caller's deadline; an explicit cancellation still ends the wait. A value that does not parse, or is 0 or less, is read as 300 and logged once as a warning. | |
-| `E2B_VMM_SPAWNER` | off | 1 to 16 | Starts VMM processes from N small spawner processes, the orchestrator binary run again with only its control socket, which take the starts in turn instead of the orchestrator forking itself. A spawner forks with `CLONE_PARENT`, so the VMM is still a child of the orchestrator; fewer forks share one descriptor table. A start that cannot reach a spawner falls back to the plain start. With cgroup accounting (`CGROUP_ENABLED=true`) every start is a plain one, as a spawner cannot put the VMM in the cgroup of its sandbox. | |
 
 ## Network slots and firewall
 

@@ -212,6 +212,10 @@ Key mechanisms (all under `pkg/sandbox/`):
 - **Firecracker** (`fc/`): each sandbox is one Firecracker process in its own cgroup and network
   namespace. The FC HTTP API (unix socket) configures machine, drives, network, and snapshots.
   Guest metadata (sandbox ID, envd access token hash) is passed via MMDS.
+  VMMs are forked by small spawner processes, the orchestrator binary run again with only its
+  control socket (`vmm/spawner.go`; one for every 32 CPUs, 1 to 4), so that a fork does not copy
+  the orchestrator's descriptor table; the VMM is still a child of the orchestrator. A start that
+  cannot reach a spawner, or that has to join a cgroup (`CGROUP_ENABLED=true`), is a plain fork.
 - **Lazy memory / UFFD** (`uffd/`): on resume, Firecracker restores the VM without loading
   memory; a userfaultfd handler serves page faults directly from the template's memfile, so only
   touched pages are read. An optional prefetcher warms known-hot pages. With the `use-memfd`
