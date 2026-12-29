@@ -3,6 +3,7 @@ package proxy
 import (
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"time"
 
@@ -260,6 +261,21 @@ func handler(p *pool.ProxyPool, getDestination func(r *http.Request) (*pool.Dest
 
 		ctx = pool.WithDestination(ctx, d)
 		r = r.WithContext(ctx)
+
+		// The transport reads once more after the last byte of a body of known length,
+		// to check that it ends there. An HTTP/1 server closes the body when the
+		// response starts. If the sandbox answers before that last read, the read
+		// fails and the transport drops the connection in the middle of the response.
+		// So report the end here, without going back to the server's body.
+		//
+		// EnableFullDuplex would keep the body open instead, but then the server
+		// parses what follows a malformed chunked body as the next request.
+		if r.ContentLength > 0 {
+			r.Body = struct {
+				io.Reader
+				io.Closer
+			}{io.LimitReader(r.Body, r.ContentLength), r.Body}
+		}
 
 		proxy := p.Get(ctx, d)
 		serveStream(w, r, proxy, fmt.Sprintf("the connection to sandbox %s ended before the stream completed", d.SandboxId))
