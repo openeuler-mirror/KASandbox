@@ -35,7 +35,8 @@ Unless a row says otherwise:
   (`E2B_FC_EXIT_NETPOLL`), `E2B_VMM_SETPGID` (`E2B_FC_SETPGID`), `E2B_MEMFD_COPY_PWRITE`,
   `E2B_HARVEST_FAULT_ONLY`, `E2B_INHERIT_PREFETCH`, `E2B_PAUSE_DEFER_VMM_EXIT`
   (`E2B_PAUSE_DEFER_FC_EXIT`), `E2B_FW_KEEPER_CLOSE`, `E2B_NUMA_SPREAD_WORKERS`,
-  `E2B_THROWAWAY_SLOT_RETURN_NOW` and `E2B_CHECKPOINT_EXPEDITE_EXPORT` were removed: what they turned on is
+  `E2B_THROWAWAY_SLOT_RETURN_NOW`, `E2B_CHECKPOINT_EXPEDITE_EXPORT`,
+  `E2B_SNAPSHOT_SLOT_SCOPE_VM` and `MAX_STARTING_INSTANCES_SCOPE` (its value `vm`) were removed: what they turned on is
   always on, for `E2B_INHERIT_PREFETCH` what `all` did.
   Setting one has no effect, and the same warning asks to remove it.
 - `E2B_UFFD_MINOR_MAX_STARTING` and the flag `uffd-minor` were removed with the
@@ -62,8 +63,17 @@ variable left out of `.env` empty.
 | Variable | Default | Values | Effect | Needs |
 |---|---|---|---|---|
 | `MAX_STARTING_INSTANCES_PER_NODE` (packaged) | the flag `max-starting-instances-per-node`, 30 | positive integer | Sandbox starts that may run at once on the node (creates from a template, resumes from a snapshot, checkpoints); the others wait up to the acquire timeout and then fail with ResourceExhausted. A positive value overrides the flag, which is then no longer refreshed. A value that does not parse is logged as an error and the flag is used; 0 or a negative value makes the orchestrator fail at start. | |
-| `MAX_STARTING_INSTANCES_SCOPE` | `create` | `create`, `vm`; any other value is `create` | How much of a create from a template holds its starting slot: the whole create, or from the start until the VM runs, leaving the envd wait outside. `vm` also turns on two more things (`server/restore_slot.go`). At most 512 creates and resumes are in flight on the node, counted from before the starting slot until Create returns, which bounds the envd wait once the starting slot is given back early; a create waits for this slot before the starting slot, and holds no starting slot meanwhile. And a checkpoint that resumes a new Firecracker takes its starting slot, and counts as in flight, only from right before that resume instead of from the beginning, so its pause half holds none; an in-place checkpoint never counts. It still waits, at most 10 s, for a free slot before the pause, giving it back at once, so a full node refuses it with ResourceExhausted while the sandbox is untouched. After the snapshot the resume waits at most 60 s for its slots and then goes ahead without them, since failing there would lose the sandbox. | |
-| `E2B_SNAPSHOT_SLOT_SCOPE_VM` | off | `true` | A resume from a snapshot and a checkpoint hold their starting slot only until the VM runs, as `MAX_STARTING_INSTANCES_SCOPE=vm` does for creates from a template. | |
+
+A start holds its slot until the VM runs; the envd wait holds none. A checkpoint that resumes a new
+Firecracker takes its slot only right before that resume, so its pause half holds none; before the
+pause it waits, at most 10 s, for a free slot and gives it back at once, so a full node refuses it
+with ResourceExhausted while the sandbox is untouched. After the snapshot the resume waits at most
+60 s for its slots and then goes ahead without them, since failing there would lose the sandbox.
+
+The creates, resumes and such checkpoints in flight on a node are capped as well, counted from
+before the starting slot until they return, which bounds the envd waits: 8 for each CPU the
+orchestrator may use (`GOMAXPROCS`), at most 512 and never less than the starting slots
+(`server/restore_slot.go`). A start waits for this slot first and holds no starting slot meanwhile.
 
 ## Start chain
 

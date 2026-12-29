@@ -22,20 +22,16 @@ const (
 	kindBool   switchKind = iota // true or false (1/0, yes/no, on/off also taken, see env.SwitchValues); unset or empty is off
 	kindInt                      // an integer; the meaning of 0 and less depends on the switch
 	kindTruthy                   // 1/true/yes/on, 0/false/no/off
-	kindEnum                     // one of values
 	kindAny                      // any value
 )
 
 type switchSpec struct {
 	kind   switchKind
-	values []string // kindEnum
 }
 
 var switchSpecs = map[string]switchSpec{
 	// Start limits
 	"MAX_STARTING_INSTANCES_PER_NODE": {kind: kindInt},
-	"MAX_STARTING_INSTANCES_SCOPE":    {kind: kindEnum, values: []string{"create", "vm"}},
-	"E2B_SNAPSHOT_SLOT_SCOPE_VM":      {kind: kindBool},
 	// Start chain
 	"E2B_VMM_NETNS_EXEC_HELPER":   {kind: kindAny},
 	"E2B_VMM_SPAWNER":             {kind: kindInt},
@@ -84,6 +80,7 @@ var removedSwitches = []string{
 	"E2B_NUMA_SPREAD_WORKERS",
 	"E2B_THROWAWAY_SLOT_RETURN_NOW",
 	"E2B_CHECKPOINT_EXPEDITE_EXPORT",
+	"MAX_STARTING_INSTANCES_SCOPE", "E2B_SNAPSHOT_SLOT_SCOPE_VM",
 }
 
 // otherE2BVariables are the E2B_ variables that are no orchestrator switch: set by it for its helpers, or read by
@@ -112,10 +109,6 @@ func valueProblem(name, value string, spec switchSpec) string {
 	case kindTruthy:
 		if !slices.Contains(truthyOn, v) && !slices.Contains(truthyOff, v) {
 			return fmt.Sprintf("%s=%q is none of 1/true/yes/on or 0/false/no/off", name, value)
-		}
-	case kindEnum:
-		if !slices.Contains(spec.values, v) {
-			return fmt.Sprintf("%s=%q is none of %s: the switch keeps its default", name, value, strings.Join(spec.values, ", "))
 		}
 	case kindAny:
 	}

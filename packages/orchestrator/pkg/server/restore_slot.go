@@ -10,45 +10,27 @@ import (
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/vmm"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
 	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
-
-	"github.com/e2b-dev/infra/packages/shared/pkg/env"
 )
 
-// MAX_STARTING_INSTANCES_SCOPE values: how much of a create holds its starting slot. The vm scope also caps the
-// sandboxes in flight (maxInflightCreates) and moves a checkpoint's starting slot to its resume (checkpointSlotAtResume).
+// A starting slot (MAX_STARTING_INSTANCES_PER_NODE) is held from the start until the VM runs: Process.Resume gives it back
+// then, so the envd wait holds none. A resume-fresh checkpoint takes its slot just before resuming the new FC, so its
+// pause half, like a pause, holds none and cannot keep other checkpoints from taking their snapshots.
+
+// The creates, resumes and resume-fresh checkpoints in flight are capped too, counted from before the starting slot
+// until they return: the starting slots alone do not bound how many sandboxes fault in memory and start envd at once.
 const (
-	startingScopeCreate = "create" // the whole create (default)
-	startingScopeVM     = "vm"     // from the start until the VM runs; the envd wait is outside
+	inflightCreatesPerCPU = 8
+	maxInflightCreates    = 512
 )
 
-// E2B_SNAPSHOT_SLOT_SCOPE_VM=1 gives the vm scope to resumes from a snapshot and to checkpoints: Process.Resume
-// gives the slot back when the VM runs, so the envd wait no longer holds it.
-var snapshotSlotScopeVM = env.SwitchOn("E2B_SNAPSHOT_SLOT_SCOPE_VM")
-
-// checkpointSlotAtResume: in the vm scope a resume-fresh checkpoint takes its starting slot just before resuming the
-// new FC, so its pause half, like a pause, holds none and cannot keep other checkpoints from taking their snapshots.
-func (s *Server) checkpointSlotAtResume() bool { return s.startingScope == startingScopeVM }
-
-// maxInflightCreates caps, in the vm scope, the creates and resume-fresh checkpoints in flight, counted from before the
-// starting slot until they return: once the starting slot is given back before the envd wait, the starting slots alone
-// no longer bound how many sandboxes fault in memory and start envd at once.
-const maxInflightCreates = 512
-
-// newInflightCreates returns the in-flight cap of the starting scope, nil for none.
-func newInflightCreates(scope string) (*utils.AdjustableSemaphore, error) {
-	if scope != startingScopeVM {
-		return nil, nil
-	}
-
-	return utils.NewFIFOAdjustableSemaphore(maxInflightCreates)
+// inflightCreatesLimit is the cap for a process that may use cpus CPUs, never under the starting slots.
+func inflightCreatesLimit(startingLimit, cpus int) int64 {
+	return int64(max(startingLimit, min(inflightCreatesPerCPU*cpus, maxInflightCreates)))
 }
 
 // acquireInflightCreate takes an in-flight create slot, waiting at most
 // acquireTimeout, and returns its release function.
 func (s *Server) acquireInflightCreate(ctx context.Context) (func(), error) {
-	if s.inflightCreates == nil {
-		return func() {}, nil
-	}
 	ctx, cancel := context.WithTimeout(ctx, acquireTimeout)
 	defer cancel()
 	if err := s.inflightCreates.Acquire(ctx, 1); err != nil {

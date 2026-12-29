@@ -38,6 +38,7 @@ func TestCreateTracksWorkUntilCanceled(t *testing.T) {
 	s.sandboxCreateDuration = noop.Int64Histogram{}
 
 	synctest.Test(t, func(t *testing.T) {
+		s.inflightCreates = utils.Must(utils.NewAdjustableSemaphore(1))
 		s.startingSandboxes = utils.Must(utils.NewAdjustableSemaphore(1))
 		require.True(t, s.startingSandboxes.TryAcquire(1))
 		defer s.startingSandboxes.Release(1)

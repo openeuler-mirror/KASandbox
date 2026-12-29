@@ -13,15 +13,17 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
 )
 
-func TestNewInflightCreates(t *testing.T) {
+func TestInflightCreatesLimit(t *testing.T) {
 	t.Parallel()
-	sem, err := newInflightCreates(startingScopeCreate)
-	require.NoError(t, err)
-	require.Nil(t, sem, "no cap in the create scope")
-	sem, err = newInflightCreates(startingScopeVM)
-	require.NoError(t, err)
-	require.True(t, sem.TryAcquire(maxInflightCreates))
-	require.False(t, sem.TryAcquire(1))
+	for _, c := range []struct{ starting, cpus, want int }{
+		{30, 1, 30},
+		{30, 8, 64},
+		{30, 32, 256},
+		{64, 384, maxInflightCreates},
+		{1000, 384, 1000},
+	} {
+		require.EqualValues(t, c.want, inflightCreatesLimit(c.starting, c.cpus), "%d starting slots, %d CPUs", c.starting, c.cpus)
+	}
 }
 
 func TestAcquireInflightCreateGivesUp(t *testing.T) {
@@ -39,21 +41,21 @@ func TestAcquireInflightCreateGivesUp(t *testing.T) {
 }
 
 //nolint:paralleltest // replaces checkpointAdmissionWait
-func TestCheckpointSlotAtResumeAdmission(t *testing.T) {
+func TestResumeFreshCheckpointAdmission(t *testing.T) {
 	savedWait := checkpointAdmissionWait
 	checkpointAdmissionWait = 20 * time.Millisecond
 	t.Cleanup(func() { checkpointAdmissionWait = savedWait })
 	sem, err := utils.NewAdjustableSemaphore(1)
 	require.NoError(t, err)
-	s := &Server{startingSandboxes: sem, startingScope: startingScopeVM}
-	_, inPlace, release, err := s.checkpointStartSlot(t.Context(), false)
+	s := &Server{startingSandboxes: sem}
+	inPlace, release, err := s.checkpointStartSlot(t.Context(), false)
 	require.NoError(t, err)
 	require.False(t, inPlace)
 	require.True(t, sem.TryAcquire(1), "admission gives the slot back at once")
 	release()
 	// The slot the test now holds makes a full node.
 	start := time.Now()
-	_, _, _, err = s.checkpointStartSlot(t.Context(), false)
+	_, _, err = s.checkpointStartSlot(t.Context(), false)
 	require.Equal(t, codes.ResourceExhausted, status.Code(err))
 	require.Less(t, time.Since(start), 5*time.Second, "bounded by checkpointAdmissionWait")
 	require.NoError(t, checkpointTimeLeft(t.Context()), "no deadline")
@@ -73,7 +75,7 @@ func TestCheckpointResumeSlotResumesWithoutASlot(t *testing.T) {
 	require.NoError(t, err)
 	inflight, err := utils.NewAdjustableSemaphore(1)
 	require.NoError(t, err)
-	s := &Server{startingSandboxes: sem, inflightCreates: inflight, startingScope: startingScopeVM}
+	s := &Server{startingSandboxes: sem, inflightCreates: inflight}
 	in := &orchestrator.SandboxCheckpointRequest{SandboxId: "sbx"}
 	_, release, err := s.checkpointResumeSlot(context.Background(), in)
 	require.NoError(t, err)

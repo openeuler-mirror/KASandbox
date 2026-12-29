@@ -17,22 +17,20 @@ func TestCheckSwitches(t *testing.T) {
 		"PATH=/usr/bin",
 		"E2B_CACHE_META_SKIP_FSYNC=true",
 		"SOCKET_WAIT_TIMEOUT_SECONDS=30s",
-		"MAX_STARTING_INSTANCES_SCOPE=node",
 		"E2B_CACHE_META_SKIP_FSYNCC=1",
 		"E2B_API_KEY=secret", // not a switch, not reported
 		"E2B_FS_STORE_LINK=ture",
-		"E2B_SLOT_DISABLE_IPV6=",       // empty: the default, as a rendered template leaves it
-		"E2B_SNAPSHOT_SLOT_SCOPE_VM= ", // likewise
+		"E2B_SLOT_DISABLE_IPV6=",   // empty: the default, as a rendered template leaves it
+		"E2B_INPLACE_CHECKPOINT= ", // likewise
 	})
 	assert.Contains(t, set, "E2B_CACHE_META_SKIP_FSYNC=true")
 	assert.NotContains(t, strings.Join(set, " "), "secret")
 	assert.NotContains(t, strings.Join(set, " "), "E2B_SLOT_DISABLE_IPV6")
-	assert.NotContains(t, strings.Join(set, " "), "E2B_SNAPSHOT_SLOT_SCOPE_VM")
+	assert.NotContains(t, strings.Join(set, " "), "E2B_INPLACE_CHECKPOINT")
 	assert.Equal(t, []string{"E2B_CACHE_META_SKIP_FSYNCC"}, unknown)
 	assert.ElementsMatch(t, []string{
 		`E2B_FS_STORE_LINK="ture" is neither true nor false, so it is off`,
 		`SOCKET_WAIT_TIMEOUT_SECONDS="30s" is not an integer: the switch keeps its default`,
-		`MAX_STARTING_INSTANCES_SCOPE="node" is none of create, vm: the switch keeps its default`,
 	}, problems)
 	assert.Empty(t, renamed)
 }
@@ -46,6 +44,7 @@ func TestCheckSwitchesReportsRenamedAndRemoved(t *testing.T) {
 		"E2B_FC_SLIM_MOUNT_NS=1",
 		"E2B_FC_PREPARE_VM=", // empty: nothing to report
 		"E2B_VMM_PREPARE_VM=off",
+		"MAX_STARTING_INSTANCES_SCOPE=create",
 	})
 	assert.Empty(t, unknown)
 	assert.Equal(t, []string{
@@ -53,6 +52,7 @@ func TestCheckSwitchesReportsRenamedAndRemoved(t *testing.T) {
 		"E2B_FC_SPAWNER is ignored: E2B_VMM_SPAWNER is set",
 		"E2B_PAUSE_DEFER_FC_EXIT=true is ignored: the switch was removed, see docs/SWITCHES.md",
 		"E2B_VMM_PREPARE_VM=off is ignored: the switch was removed, see docs/SWITCHES.md",
+		"MAX_STARTING_INSTANCES_SCOPE=create is ignored: the switch was removed, see docs/SWITCHES.md",
 	}, renamed)
 	assert.Contains(t, set, "E2B_VMM_SPAWNER=2")
 	assert.NotContains(t, strings.Join(set, " "), "DEFER_VMM_EXIT")
