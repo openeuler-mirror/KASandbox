@@ -225,6 +225,11 @@ build_and_push_dockerfiles() {
     local filter="${2:-}"
     cd "$BIN_DIR"
     local dockerfile name version tag
+    # nerdctl 2.0 之前没有 --pull；基础镜像已在本地，不带它也不会拉取（buildkit 须使用 containerd 存储）
+    local -a pull_option=()
+    if $DOCKER_CMD build --help 2>&1 | grep -q -- '--pull'; then
+        pull_option=(--pull=false)
+    fi
     for dockerfile in *.Dockerfile; do
         # 无 Dockerfile 时 glob 返回字面量，跳过
         [ -e "$dockerfile" ] || continue
@@ -254,7 +259,7 @@ build_and_push_dockerfiles() {
                 step "镜像 $tag 已存在，跳过构建"
             else
                 step "构建镜像 $tag"
-                $DOCKER_CMD build --pull=false -t "$tag" -f "$dockerfile" .
+                $DOCKER_CMD build "${pull_option[@]}" -t "$tag" -f "$dockerfile" .
             fi
         fi
         use_image_tag "$name" "$version"
@@ -915,6 +920,8 @@ main() {
             kubectl -n e2b create secret generic e2b-api-key \
                 --from-literal=api-key="$api_key" >/dev/null
             kubectl -n e2b rollout restart deployment e2b-webhook >/dev/null
+            # 部署后的自检要求 e2b 命名空间的 Pod 全部就绪
+            kubectl -n e2b rollout status deployment e2b-webhook --timeout=120s >/dev/null || warn "e2b-webhook 重启后 120s 内未就绪"
             info "webhook restarted with new API key"
         fi
     fi
