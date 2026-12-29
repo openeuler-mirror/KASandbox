@@ -737,6 +737,26 @@ func TestChunker_CacheFileGone(t *testing.T) {
 	require.ErrorIs(t, err, os.ErrNotExist)
 }
 
+// TestChunker_CacheFileFault: a store to the mapping that has no block behind it (SIGBUS, as on a full disk) fails the
+// fetch, not the process, and a later fetch works.
+func TestChunker_CacheFileFault(t *testing.T) {
+	t.Parallel()
+
+	data := makeTestData(testFileSize)
+	ft, file := makeCompressedTestData(t, data)
+	c := newTestChunker(t, int64(len(data)))
+	defer c.Close()
+
+	require.NoError(t, os.Truncate(c.cache.filePath, 0))
+	_, err := c.Slice(t.Context(), 0, testBlockSize, file, ft)
+	require.ErrorContains(t, err, "fetch panicked")
+
+	require.NoError(t, os.Truncate(c.cache.filePath, int64(len(data))))
+	b, err := c.Slice(t.Context(), 0, testBlockSize, file, ft)
+	require.NoError(t, err)
+	require.Equal(t, data[:testBlockSize], b)
+}
+
 // TestChunker_BufferWaitTimesOut: a fetch that gets no buffer within the fetch timeout fails, and the next one works.
 //
 //nolint:paralleltest // takes every pwrite buffer

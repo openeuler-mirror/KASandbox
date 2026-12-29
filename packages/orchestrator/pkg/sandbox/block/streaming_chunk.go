@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"runtime/debug"
 	"sync"
 	"time"
 
@@ -236,6 +237,9 @@ func (c *Chunker) runFetch(ctx context.Context, s *fetchSession, upstream storag
 	)
 
 	defer c.releaseSession(s)
+
+	// A store to the mapping that needs a new block on a full disk is a SIGBUS, which ends the process unless it panics.
+	debug.SetPanicOnFault(true)
 
 	// Unconditionally terminate the session on exit so registerAndWait
 	// never blocks forever — whether the fetch succeeded, failed, or panicked.
