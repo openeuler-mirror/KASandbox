@@ -130,6 +130,13 @@ def _enter_raw() -> None:
         fd = sys.stdin.fileno()
         previous = termios.tcgetattr(fd)
         tty.setraw(fd, termios.TCSANOW)
+        # Keep output post-processing on while input stays raw. Every page
+        # writes frames with "\n"; with OPOST/ONLCR disabled a line feed only
+        # moves down and keeps the previous line's column, so each row starts
+        # where the last one ended and the whole layout drifts off-screen.
+        mode = termios.tcgetattr(fd)
+        mode[1] |= termios.OPOST | termios.ONLCR
+        termios.tcsetattr(fd, termios.TCSANOW, mode)
         _RAW_FD, _RAW_PREVIOUS = fd, previous
     _RAW_DEPTH += 1
     _install_sigterm()
