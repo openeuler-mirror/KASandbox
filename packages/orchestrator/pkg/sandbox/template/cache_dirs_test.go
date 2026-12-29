@@ -91,79 +91,113 @@ func TestGetTemplateOfACachedBuild(t *testing.T) {
 	assert.Equal(t, []string{tmpl.Files().CacheIdentifier}, entries(t, cacheDir))
 }
 
+// storedBuild writes the objects of a build of 4 huge pages and 8 disk blocks, of which it holds one each, and returns its
+// ID, its directory and a function that loads its template from the cache.
+func storedBuild(t *testing.T, c *Cache) (string, string, func() *storageTemplate) {
+	t.Helper()
+	buildID := uuid.New()
+	dir := t.TempDir()
+	provider, err := storage.NewProvider(t.Context(), storage.Spec{Provider: storage.LocalStorageProvider, BasePath: dir})
+	require.NoError(t, err)
+	c.persistence = provider
+	objects := filepath.Join(dir, buildID.String())
+	require.NoError(t, os.MkdirAll(objects, 0o755))
+	for _, o := range []struct {
+		name string
+		size uint64
+		page uint64
+	}{{storage.MemfileName, 4 * header.HugepageSize, header.HugepageSize}, {storage.RootfsName, 8 * header.PageSize, header.PageSize}} {
+		h, err := header.NewHeader(&header.Metadata{Version: 3, BuildId: buildID, BaseBuildId: buildID, Size: o.size, BlockSize: o.page, Generation: 1}, nil)
+		require.NoError(t, err)
+		b, err := header.SerializeHeader(h)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(filepath.Join(objects, o.name+storage.HeaderSuffix), b, 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(objects, o.name), make([]byte, o.page), 0o644))
+	}
+	writeFile(t, filepath.Join(objects, storage.SnapfileName))
+	require.NoError(t, metadata.V1TemplateVersion().ToFile(filepath.Join(objects, storage.MetadataName)))
+
+	return buildID.String(), objects, func() *storageTemplate {
+		got, err := c.GetTemplate(t.Context(), buildID.String(), true, false)
+		require.NoError(t, err)
+		tmpl := got.(*storageTemplate)
+		_, _ = tmpl.memfile.Wait()
+		_, _ = tmpl.rootfs.Wait()
+		_, _ = tmpl.snapfile.Wait()
+		_, _ = tmpl.metafile.Wait()
+
+		return tmpl
+	}
+}
+
 // TestDropFailedLoadsAgain: a template that could not be loaded completely stays failed in the cache until a start that
 // failed from it drops it.
 func TestDropFailedLoadsAgain(t *testing.T) {
 	t.Parallel()
+	for _, away := range []string{storage.SnapfileName, storage.MemfileName + storage.HeaderSuffix, storage.RootfsName + storage.HeaderSuffix} {
+		t.Run(away, func(t *testing.T) {
+			t.Parallel()
+			c, _ := newDirsTestCache(t)
+			buildID, objects, get := storedBuild(t, c)
+			loadErr := func(tmpl *storageTemplate) error {
+				_, snapfileErr := tmpl.snapfile.Result()
+				_, memfileErr := tmpl.memfile.Result()
+				_, rootfsErr := tmpl.rootfs.Result()
+
+				return errors.Join(snapfileErr, memfileErr, rootfsErr)
+			}
+			path := filepath.Join(objects, away)
+			require.NoError(t, os.Rename(path, path+".away"))
+			failed := get()
+			require.ErrorIs(t, loadErr(failed), storage.ErrObjectNotExist, "the object is not made up for")
+			require.NoError(t, os.Rename(path+".away", path))
+			assert.Same(t, failed, get(), "the failed template stays cached")
+			c.DropFailed(t.Context(), buildID, failed)
+			loaded := get()
+			assert.NotSame(t, failed, loaded)
+			require.NoError(t, loadErr(loaded), "loading again finds the object")
+			c.DropFailed(t.Context(), buildID, loaded)
+			assert.Same(t, loaded, get(), "a completely loaded template is kept")
+			c.DropFailed(t.Context(), buildID, failed)
+			assert.Same(t, loaded, get(), "a late failure of the dropped template leaves the new one")
+		})
+	}
+}
+
+// TestHeaderlessObjects: only a build with neither header and no metadata is a v1 template, whose objects are whole files.
+// Any other build without a header was not uploaded completely, and its object holds a diff.
+func TestHeaderlessObjects(t *testing.T) {
+	t.Parallel()
+	memfileHeader, rootfsHeader := storage.MemfileName+storage.HeaderSuffix, storage.RootfsName+storage.HeaderSuffix
 	for name, tc := range map[string]struct {
-		away  string
-		check func(*testing.T, *storageTemplate) bool
+		missing         []string
+		memfile, rootfs bool
 	}{
-		"object missing": {storage.SnapfileName, func(_ *testing.T, tmpl *storageTemplate) bool {
-			_, err := tmpl.Snapfile()
-
-			return err == nil
-		}},
-		"header missing, taken for a v1 template": {storage.MemfileName + storage.HeaderSuffix, func(t *testing.T, tmpl *storageTemplate) bool {
-			t.Helper()
-			memfile, err := tmpl.Memfile(t.Context())
-			require.NoError(t, err)
-			size, err := memfile.Size(t.Context())
-			require.NoError(t, err)
-
-			return size == 4*header.HugepageSize
-		}},
+		"v1 template":                     {[]string{memfileHeader, rootfsHeader, storage.MetadataName}, true, true},
+		"metadata but no header":          {[]string{memfileHeader, rootfsHeader}, false, false},
+		"rootfs header, metadata missing": {[]string{rootfsHeader, storage.MetadataName}, true, false},
+		"memory header, metadata missing": {[]string{memfileHeader, storage.MetadataName}, false, true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			c, _ := newDirsTestCache(t)
-			buildID := uuid.New()
-			dir := t.TempDir()
-			provider, err := storage.NewProvider(t.Context(), storage.Spec{Provider: storage.LocalStorageProvider, BasePath: dir})
-			require.NoError(t, err)
-			c.persistence = provider
-			objects := filepath.Join(dir, buildID.String())
-			require.NoError(t, os.MkdirAll(objects, 0o755))
-			for _, o := range []struct {
-				name string
-				size uint64
-				page uint64
-			}{{storage.MemfileName, 4 * header.HugepageSize, header.HugepageSize}, {storage.RootfsName, 8 * header.PageSize, header.PageSize}} {
-				h, err := header.NewHeader(&header.Metadata{Version: 3, BuildId: buildID, BaseBuildId: buildID, Size: o.size, BlockSize: o.page, Generation: 1}, nil)
-				require.NoError(t, err)
-				b, err := header.SerializeHeader(h)
-				require.NoError(t, err)
-				require.NoError(t, os.WriteFile(filepath.Join(objects, o.name+storage.HeaderSuffix), b, 0o644))
-				require.NoError(t, os.WriteFile(filepath.Join(objects, o.name), make([]byte, o.page), 0o644))
+			_, objects, get := storedBuild(t, c)
+			for _, m := range tc.missing {
+				require.NoError(t, os.Remove(filepath.Join(objects, m)))
 			}
-			writeFile(t, filepath.Join(objects, storage.SnapfileName))
-			require.NoError(t, metadata.V1TemplateVersion().ToFile(filepath.Join(objects, storage.MetadataName)))
-			away := filepath.Join(objects, tc.away)
-			require.NoError(t, os.Rename(away, away+".away"))
-
-			get := func() *storageTemplate {
-				got, err := c.GetTemplate(t.Context(), buildID.String(), true, false)
-				require.NoError(t, err)
-				tmpl := got.(*storageTemplate)
-				_, _ = tmpl.memfile.Wait()
-				_, _ = tmpl.rootfs.Wait()
-				_, _ = tmpl.snapfile.Wait()
-				_, _ = tmpl.metafile.Wait()
-
-				return tmpl
+			tmpl := get()
+			_, memfileErr := tmpl.memfile.Result()
+			_, rootfsErr := tmpl.rootfs.Result()
+			for _, r := range []struct {
+				ok  bool
+				err error
+			}{{tc.memfile, memfileErr}, {tc.rootfs, rootfsErr}} {
+				if r.ok {
+					assert.NoError(t, r.err)
+				} else {
+					assert.ErrorIs(t, r.err, storage.ErrObjectNotExist)
+				}
 			}
-			failed := get()
-			require.False(t, tc.check(t, failed))
-			require.NoError(t, os.Rename(away+".away", away))
-			assert.Same(t, failed, get(), "the failed template stays cached")
-			c.DropFailed(t.Context(), buildID.String(), failed)
-			loaded := get()
-			assert.NotSame(t, failed, loaded)
-			assert.True(t, tc.check(t, loaded), "loading again finds the object")
-			c.DropFailed(t.Context(), buildID.String(), loaded)
-			assert.Same(t, loaded, get(), "a completely loaded template is kept")
-			c.DropFailed(t.Context(), buildID.String(), failed)
-			assert.Same(t, loaded, get(), "a late failure of the dropped template leaves the new one")
 		})
 	}
 }

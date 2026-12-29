@@ -108,6 +108,27 @@ func (t *storageTemplate) Fetch(ctx context.Context, buildStore *build.DiffStore
 
 	var wg errgroup.Group
 
+	// metadataMissing is set before metafile resolves.
+	var metadataMissing atomic.Bool
+	// refuseUnfinished returns an error for a build without the header missing that has metadata or its other header: it
+	// is no v1 template but one whose upload did not finish, and the object is a diff, which would be read as the whole.
+	refuseUnfinished := func(missing, other string) error {
+		if _, err := t.metafile.WaitWithContext(ctx); err != nil {
+			return err
+		}
+		if metadataMissing.Load() {
+			_, _, err := header.LoadHeader(ctx, t.persistence, other)
+			if errors.Is(err, storage.ErrObjectNotExist) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+		}
+
+		return fmt.Errorf("%s: %w", missing, storage.ErrObjectNotExist)
+	}
+
 	wg.Go(func() error {
 		if t.localSnapfile != nil {
 			if err := t.setSnapfile(t.localSnapfile); err != nil {
@@ -172,6 +193,7 @@ func (t *storageTemplate) Fetch(ctx context.Context, buildStore *build.DiffStore
 				zap.Error(err),
 			)
 			t.assumedV1.Store(true)
+			metadataMissing.Store(true)
 			oldTemplateMetadata := metadata.V1TemplateVersion()
 			err := oldTemplateMetadata.ToFile(t.paths.CacheMetadata())
 			if err != nil {
@@ -219,6 +241,10 @@ func (t *storageTemplate) Fetch(ctx context.Context, buildStore *build.DiffStore
 			t.persistence,
 			t.metrics,
 		)
+		if memfileErr == nil && memfileStorage.headerless {
+			t.assumedV1.Store(true)
+			memfileErr = refuseUnfinished(t.paths.MemfileHeader(), t.paths.RootfsHeader())
+		}
 
 		if memfileErr != nil {
 			errMsg := fmt.Errorf("failed to create memfile storage: %w", memfileErr)
@@ -234,10 +260,6 @@ func (t *storageTemplate) Fetch(ctx context.Context, buildStore *build.DiffStore
 			}
 
 			return nil
-		}
-
-		if memfileStorage.headerless {
-			t.assumedV1.Store(true)
 		}
 
 		// Wire the durable header before publishing the device (SetValue), so no
@@ -275,6 +297,10 @@ func (t *storageTemplate) Fetch(ctx context.Context, buildStore *build.DiffStore
 			t.persistence,
 			t.metrics,
 		)
+		if rootfsErr == nil && rootfsStorage.headerless {
+			t.assumedV1.Store(true)
+			rootfsErr = refuseUnfinished(t.paths.RootfsHeader(), t.paths.MemfileHeader())
+		}
 		if rootfsErr != nil {
 			errMsg := fmt.Errorf("failed to create rootfs storage: %w", rootfsErr)
 
@@ -289,10 +315,6 @@ func (t *storageTemplate) Fetch(ctx context.Context, buildStore *build.DiffStore
 			}
 
 			return nil
-		}
-
-		if rootfsStorage.headerless {
-			t.assumedV1.Store(true)
 		}
 
 		if err := t.rootfs.SetValue(rootfsStorage); err != nil {
