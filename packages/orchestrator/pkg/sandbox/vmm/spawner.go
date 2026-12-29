@@ -758,7 +758,9 @@ func dedupEnv(env []string) []string {
 // StartCmd starts cmd through the shared spawner pool when configured,
 // falling back to cmd.Start if the spawner is unavailable before the request is sent.
 func StartCmd(ctx, execCtx context.Context, cmd *exec.Cmd) (*SpawnedCmd, error) {
-	if vmmSpawners > 0 {
+	// A spawner cannot put the child in a cgroup: the kernel refuses CLONE_INTO_CGROUP together with CLONE_PARENT.
+	intoCgroup := cmd.SysProcAttr != nil && cmd.SysProcAttr.UseCgroupFD
+	if vmmSpawners > 0 && !intoCgroup {
 		s, err := getSpawner()
 		if err == nil {
 			var sp *SpawnedCmd

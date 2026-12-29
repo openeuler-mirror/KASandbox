@@ -372,3 +372,21 @@ func TestFirecrackerGroupAndSessionOnBothStartPaths(t *testing.T) {
 		require.Equal(t, pid, sid, "spawners %d: Setsid makes the child lead a session of its own", spawners)
 	}
 }
+
+//nolint:paralleltest // replaces the package's spawners
+func TestStartIntoCgroupBypassesTheSpawners(t *testing.T) {
+	withSpawners(t, 1, func() (*spawnerClient, error) {
+		t.Error("a spawner was started for a child that has to join a cgroup")
+
+		return nil, errSpawnerGone
+	})
+	notCgroup, err := os.Open(t.TempDir())
+	require.NoError(t, err)
+	defer notCgroup.Close()
+	cmd := exec.Command("true")
+	cmd.SysProcAttr = &syscall.SysProcAttr{UseCgroupFD: true, CgroupFD: int(notCgroup.Fd())}
+	sp, err := StartCmd(t.Context(), t.Context(), cmd)
+	// The descriptor reached clone3, which refuses a directory that is not a cgroup.
+	require.Error(t, err)
+	require.Nil(t, sp)
+}
