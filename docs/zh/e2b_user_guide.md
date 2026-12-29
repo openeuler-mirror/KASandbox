@@ -80,6 +80,7 @@
   - [11.5 Template 启动失败](#115-template-启动失败)
   - [11.6 Harbor 镜像拉取失败](#116-harbor-镜像拉取失败)
   - [11.7 K8S 域名解析失败](#117-k8s-域名解析失败)
+  - [11.8 升级 e2b-infra 后找不到 Firecracker](#118-升级-e2b-infra-后找不到-firecracker)
 - [12. 命令速查](#12-命令速查)
 - [附录 A：环境变量全览](#附录-a环境变量全览)
 - [附录 B：组件端口与地址](#附录-b组件端口与地址)
@@ -216,13 +217,14 @@ rpm -ivh firecracker-1.14-*.aarch64.rpm e2b-infra-*.aarch64.rpm
 ### 2.2 Nomad 模式快速上手
 
 ```bash
-# 1. 安装 RPM 包（先 KASandbox，再 firecracker-1.14 与 e2b-infra，顺序不能反；或从源码构建，见第 1 章「源码编译」）
+# 1. 安装 RPM 包（要下载哪些包、从哪里下载见 4.1；先 KASandbox，再 firecracker-1.14 与 e2b-infra，顺序不能反；或从源码构建，见第 1 章「源码编译」）
 #    KASandbox：部署脚本、.env、helm、nomad、cri-multiplex、e2b-webhook
 #    e2b-infra：api/orchestrator/envd/client-proxy 等编排二进制、镜像配方、DB 迁移、/fc-kernels 与 /fc-busybox
-#    firecracker-1.14：/fc-versions 下的 Firecracker，e2b-infra 依赖它
+#    firecracker-1.14：/fc-versions 下的 Firecracker，e2b-infra 依赖它；2026.30-79 之前的 e2b-infra 自带 Firecracker，不用装
+#    mooncake、spdiag：KASandbox 的依赖；x86_64 没有 spdiag，去掉这一项即可
 #    KASandbox 与 e2b-infra 都落地 /opt/e2b-infra/，下述命令均在该目录执行
-rpm -ivh KASandbox-*.aarch64.rpm        # x86_64 机器选择对应 x86_64 包
-rpm -ivh firecracker-1.14-*.aarch64.rpm e2b-infra-*.aarch64.rpm  # Android / StratoVirt 场景改装 e2b-infra-android-*.aarch64.rpm，见 2.4
+dnf install ./KASandbox-*.aarch64.rpm ./mooncake-*.aarch64.rpm ./spdiag-*.aarch64.rpm   # x86_64 机器选择对应 x86_64 包
+dnf install ./firecracker-1.14-*.aarch64.rpm ./e2b-infra-*.aarch64.rpm   # Android / StratoVirt 场景改装 e2b-infra-android-*.aarch64.rpm，见 2.4
 
 # （可选）如需使用 StratoVirt 运行 Linux 沙箱，需配套 e2b-infra-android 变体（见 2.4），并在执行部署脚本前从 openEuler 24.03-LTS-SP3 update 源安装最新 stratovirt RPM
 ARCH=$(uname -m)
@@ -248,15 +250,18 @@ vi .env
 ./build.sh --start
 
 # 7. 按 7.1 手动准备 ubuntu:22.04-custom，再上传 Harbor（详见 7.2）
-docker login <SERVER_IP>:2900 -u admin
-docker tag ubuntu:22.04-custom <SERVER_IP>:2900/e2b-orchestration/ubuntu:22.04-custom
-docker push <SERVER_IP>:2900/e2b-orchestration/ubuntu:22.04-custom
+docker login <SERVER_IP>:30443 -u admin
+docker tag ubuntu:22.04-custom <SERVER_IP>:30443/e2b-orchestration/ubuntu:22.04-custom
+docker push <SERVER_IP>:30443/e2b-orchestration/ubuntu:22.04-custom
 
-# 8. 构建模板（--server-ip / --harbor-ip 与 .env 中 SERVER_IP 保持一致，
+# 8. 安装 Python SDK（RPM 包不带 SDK；也可按 4.4.5 从源码安装）
+python3 -m pip install e2b
+
+# 9. 构建模板（--server-ip / --harbor-ip 与 .env 中 SERVER_IP 保持一致，
 #    默认基于镜像 ubuntu:22.04-custom 构建，产出模板别名 ubuntu-22-04-custom-1）
 python3 create_template.py --server-ip <SERVER_IP> --harbor-ip <SERVER_IP>
 
-# 9. 创建沙箱（默认模板即上一步产出的 ubuntu-22-04-custom-1，可用 --template 指定其他别名）
+# 10. 创建沙箱（默认模板即上一步产出的 ubuntu-22-04-custom-1，可用 --template 指定其他别名）
 python3 create_sandbox.py --server-ip <SERVER_IP>
 ```
 
@@ -267,13 +272,14 @@ python3 create_sandbox.py --server-ip <SERVER_IP>
 **前提**：用户需自行安装并配置 Kubernetes 集群、containerd 和集群 CNI，使目标节点处于 `Ready` 状态，并在部署机器上安装 `kubectl`、配置可用的 kubeconfig。本文从已有集群上的 KASandbox 部署开始，集群检查见 [6.2](#62-已有集群检查)。
 
 ```bash
-# 1. 安装 RPM 包（先 KASandbox，再 firecracker-1.14 与 e2b-infra，顺序不能反；或从源码构建，见第 1 章「源码编译」）
+# 1. 安装 RPM 包（要下载哪些包、从哪里下载见 4.1；先 KASandbox，再 firecracker-1.14 与 e2b-infra，顺序不能反；或从源码构建，见第 1 章「源码编译」）
 #    KASandbox：部署脚本、.env、helm、nomad、cri-multiplex、e2b-webhook
 #    e2b-infra：api/orchestrator/envd/client-proxy 等编排二进制、镜像配方、DB 迁移、/fc-kernels 与 /fc-busybox
-#    firecracker-1.14：/fc-versions 下的 Firecracker，e2b-infra 依赖它
+#    firecracker-1.14：/fc-versions 下的 Firecracker，e2b-infra 依赖它；2026.30-79 之前的 e2b-infra 自带 Firecracker，不用装
+#    mooncake、spdiag：KASandbox 的依赖；x86_64 没有 spdiag，去掉这一项即可
 #    KASandbox 与 e2b-infra 都落地 /opt/e2b-infra/，下述命令均在该目录执行
-rpm -ivh KASandbox-*.aarch64.rpm        # x86_64 机器选择对应 x86_64 包
-rpm -ivh firecracker-1.14-*.aarch64.rpm e2b-infra-*.aarch64.rpm  # Android / StratoVirt 场景改装 e2b-infra-android-*.aarch64.rpm，见 2.4
+dnf install ./KASandbox-*.aarch64.rpm ./mooncake-*.aarch64.rpm ./spdiag-*.aarch64.rpm   # x86_64 机器选择对应 x86_64 包
+dnf install ./firecracker-1.14-*.aarch64.rpm ./e2b-infra-*.aarch64.rpm   # Android / StratoVirt 场景改装 e2b-infra-android-*.aarch64.rpm，见 2.4
 
 # （可选）如需使用 StratoVirt 运行 Linux 沙箱，需配套 e2b-infra-android 变体（见 2.4），并在执行部署脚本前从 openEuler 24.03-LTS-SP3 update 源安装最新 stratovirt RPM
 ARCH=$(uname -m)
@@ -302,11 +308,14 @@ docker login <SERVER_IP>:30443 -u admin
 docker tag ubuntu:22.04-custom <SERVER_IP>:30443/e2b-orchestration/ubuntu:22.04-custom
 docker push <SERVER_IP>:30443/e2b-orchestration/ubuntu:22.04-custom
 
-# 7. 构建模板（--server-ip / --harbor-ip 与 .env 中 SERVER_IP 保持一致，
+# 7. 安装 Python SDK（RPM 包不带 SDK；也可按 4.4.5 从源码安装）
+python3 -m pip install e2b
+
+# 8. 构建模板（--server-ip / --harbor-ip 与 .env 中 SERVER_IP 保持一致，
 #    默认基于镜像 ubuntu:22.04-custom 构建，产出模板别名 ubuntu-22-04-custom-1）
 python3 create_template.py --server-ip <SERVER_IP> --harbor-ip <SERVER_IP>
 
-# 8. 创建沙箱（默认模板即上一步产出的 ubuntu-22-04-custom-1，可用 --template 指定其他别名）
+# 9. 创建沙箱（默认模板即上一步产出的 ubuntu-22-04-custom-1，可用 --template 指定其他别名）
 python3 create_sandbox.py --server-ip <SERVER_IP>
 ```
 
@@ -327,11 +336,11 @@ KASandbox RPM 负责提供部署脚本与 cri-multiplex / e2b-webhook，两个�
 
 ```bash
 # 1. 安装 KASandbox（提供部署资产与 cri-multiplex / e2b-webhook）
-rpm -ivh KASandbox-*.aarch64.rpm
+dnf install ./KASandbox-*.aarch64.rpm ./mooncake-*.aarch64.rpm ./spdiag-*.aarch64.rpm
 cd /opt/e2b-infra
 
 # 2. 安装 e2b-infra-android 变体（替代标准 e2b-infra 包；若已装标准包先 rpm -e e2b-infra）
-rpm -Uvh --replacepkgs firecracker-1.14-*.aarch64.rpm e2b-infra-android-*.aarch64.rpm
+dnf install ./firecracker-1.14-*.aarch64.rpm ./e2b-infra-android-*.aarch64.rpm
 
 # 3. rsync 桥接：部署资产（deploy 脚本、systemd unit、helm、nomad）固定引用 /opt/e2b-infra，
 #    需要把 Android 变体运行栈同步到 /opt/e2b-infra/bin/ 后才生效
@@ -390,7 +399,7 @@ systemctl restart e2b-orchestrator cri-multiplex
 | Client Proxy（edge） | 3002 | 沙箱连接代理，配合 `*.e2b.app` 域名使用 |
 | Template Manager / Orchestrator | 5008 | 模板构建与沙箱生命周期管理 |
 | Nomad | 4646 | 调度器（Nomad 模式），Web UI |
-| Harbor | 2900（HTTP）/ 30443（HTTPS） | 镜像仓库，协议由 `HARBOR_PROTOCOL` 控制 |
+| Harbor | 2900（HTTP）/ 30443（HTTPS） | 镜像仓库，docker 登录、推送和拉取都用 30443 |
 | cri-multiplex | `/run/cri-multiplex.sock` | CRI gRPC 多路复用（K8S 模式可选） |
 | envd | 49983（沙箱内） | 沙箱内守护进程，供 SDK 操作沙箱 |
 | Checkpoint API | 49984（逻辑路由端口） | 由宿主 orchestrator 处理，经沙箱域名访问，见 [8.5](#85-checkpoint-创建与恢复) |
@@ -437,30 +446,60 @@ systemctl restart e2b-orchestrator cri-multiplex
 
 **安装 RPM 包（第一步）**
 
-部署所有组件前，必须先安装以下**三个** RPM 包，前两个共同铺满 `/opt/e2b-infra/`：
+部署所有组件前，必须先安装以下**三个** RPM 包及其依赖，前两个共同铺满 `/opt/e2b-infra/`：
 
 | 包 | 提供内容 | 安装顺序 |
 |---|---|---|
 | `KASandbox-*.rpm` | 部署脚本（`build.sh` / `deploy.sh` / `k8s-deploy.sh` 等）、`.env` 模板、`helm/`、`nomad/`、`dep/`、`cri-multiplex`、`e2b-webhook` | 先装 |
 | `e2b-infra-*.rpm` | `api` / `orchestrator` / `envd` / `client-proxy` / `migrator` / `seed-db` / `fc-netns-exec` 等编排二进制、`bin/*.Dockerfile`、PostgreSQL 与 ClickHouse 迁移、`/fc-kernels`、`/fc-busybox` | 后装 |
-| `firecracker-1.14-*.rpm` | `/fc-versions/v1.14.4/<arm64 或 amd64>/firecracker`，须为 1.14.4-7 或更新 | 与 e2b-infra 在同一条命令里安装 |
+| `firecracker-1.14-*.rpm` | `/fc-versions/v1.14.4/<arm64 或 amd64>/firecracker`，须为 1.14.4-7 或更新。是否需要安装见下表 | 与 e2b-infra 在同一条命令里安装 |
+
+**下载位置**
+
+所有包都从同一个构建目录下载，不要把不同目录的包混在一起安装。目录地址为 `http://121.36.84.172/dailybuild/<系统目录>/<日期目录>/EPOL/main/<aarch64 或 x86_64>/Packages/`，日期目录取最新的一个：
+
+| 系统目录 | 其中 e2b-infra 的版本 | 要下载的包 |
+|---|---|---|
+| `EBS-openEuler-24.03-LTS-Next` | 2026.30-79 或更新 | `KASandbox`、`e2b-infra`、`firecracker-1.14`、`mooncake`、`spdiag`（仅 aarch64） |
+| `EBS-openEuler-24.03-LTS-SP5` | 2026.30-64 | `KASandbox`、`e2b-infra`、`mooncake`、`spdiag`（仅 aarch64） |
+
+- **是否需要 `firecracker-1.14`**：以 e2b-infra 的版本为准。2026.30-79 及以后需要安装，更早的版本自带 Firecracker，不需要安装。
+- **不要选错包名**：同一目录里还有 `firecracker` 和 `firecracker-1.15`，这里只用 `firecracker-1.14`。
+- **`umdk-urma-lib`**：aarch64 的 e2b-infra 还依赖这个包，它在 SP5 的 everything 源里，SP5 系统配好 everything 源后会自动安装。Next 的源里目前没有，需要临时加上 SP5 的 everything 源，见下面的命令。
+
+**安装**
 
 ```bash
-# KASandbox 与 e2b-infra 从发布页取对应架构的版本，firecracker-1.14 从 openEuler EPOL 源获取：
-#   https://gitcode.com/src-openeuler/KASandbox/releases
-#   https://gitcode.com/src-openeuler/e2b-infra/releases
-rpm -ivh KASandbox-*.rpm
-rpm -ivh firecracker-1.14-*.rpm e2b-infra-*.rpm
+dnf install ./KASandbox-*.rpm ./mooncake-*.rpm ./spdiag-*.rpm      # x86_64 去掉 spdiag
+dnf install ./firecracker-1.14-*.rpm ./e2b-infra-*.rpm             # e2b-infra 早于 2026.30-79 时去掉 firecracker-1.14
+
+# 仅 Next 的 aarch64 系统：第二条命令改用下面这条，从 SP5 的 everything 源补上 umdk-urma-lib
+dnf install --repofrompath=sp5,http://121.36.84.172/dailybuild/EBS-openEuler-24.03-LTS-SP5/<日期目录>/everything/aarch64/ \
+    --setopt=sp5.gpgcheck=0 ./firecracker-1.14-*.rpm ./e2b-infra-*.rpm
 
 # 后续所有命令均在 /opt/e2b-infra/ 下执行
 cd /opt/e2b-infra
 ```
 
+安装后核对 Firecracker 是否就位：
+
+```bash
+rpm -q KASandbox e2b-infra firecracker-1.14
+/opt/e2b-infra/bin/firecracker --version      # 应输出 Firecracker v1.14.4
+```
+
+`--version` 这条命令提示找不到文件时，说明装的 `firecracker-1.14` 版本过旧，处理方法见 [11.8](#118-升级-e2b-infra-后找不到-firecracker)。
+
 > **为什么顺序不能反**：KASandbox 只铺脚本与 `cri-multiplex` / `e2b-webhook`，`bin/` 里的编排二进制由 e2b-infra 填入；e2b-infra 的 `%pre` 还会先删掉旧版 KASandbox 留在 `/opt/e2b-infra/bin/migrations` 的重复迁移（与 2026.30 自带的 `volumes`、`env deleted_at` 迁移冲突，会让 db-migrator 失败）。先装 e2b-infra 再装 KASandbox，这次清理就不会发生。
 >
 > **只装 KASandbox 会怎样**：`bin/` 里没有 `orchestrator` / `api` / `envd`，`./build.sh --install` 复制 `/usr/bin/orchestrator` 会失败，`deploy.sh` 也没有 `bin/*.Dockerfile` 可构建，集群起不来。
 >
-> **Firecracker 单独成包**：e2b-infra 从 2026.30-79 起不再自带 Firecracker，改为依赖 `firecracker-1.14`，`bin/firecracker` 和 `/fc-versions/v1.14.4_optimized` 只是指向它的链接。从更早的 e2b-infra 升级时，两个包要放在同一条 `rpm -Uvh` 命令里，分开安装会因文件冲突或缺少依赖而失败。`firecracker-1.14` 须为 1.14.4-7 或更新：更早的包也能装上，但程序不在 `/fc-versions` 下，沙箱无法启动。原来使用 `v1.14.4_optimized`、且 CPU 支持硬件脏页跟踪的节点（如鲲鹏 950），换用此包后会默认打开脏页跟踪，沙箱创建和恢复变慢；不需要增量 checkpoint 时，把 `FC_DIRTY_TRACKING` 设为 `off` 可保持原来的行为：`ORCHESTRATOR_TYPE=systemd` 时在 `.env` 中加 `export FC_DIRTY_TRACKING=off`；`ORCHESTRATOR_TYPE=nomad`（raw_exec）时 `.env` 里的这一行不会传给 orchestrator，须在 `nomad/template-manager.hcl` 的 `env` 块中加 `FC_DIRTY_TRACKING = "off"`，再重新部署 template-manager。
+> **Firecracker 单独成包**：e2b-infra 从 2026.30-79 起不再自带 Firecracker，改为依赖 `firecracker-1.14`，`bin/firecracker` 和 `/fc-versions/v1.14.4_optimized` 只是指向它的链接。从更早的 e2b-infra 升级时，两个包要放在同一条命令里，分开安装会因文件冲突或缺少依赖而失败。升级步骤和对沙箱的影响见 [10.9.5](#1095-升级-e2b-infra-的影响与步骤)。
+>
+> **鲲鹏 950 等支持硬件脏页跟踪的机器**：原来使用 `v1.14.4_optimized` 的节点换用 `firecracker-1.14` 后，会默认打开脏页跟踪，沙箱创建和恢复变慢。不需要增量 checkpoint 时，把 `FC_DIRTY_TRACKING` 设为 `off` 即可保持原来的行为：
+>
+> - `ORCHESTRATOR_TYPE=systemd`：在 `.env` 中加 `export FC_DIRTY_TRACKING=off`，再重启 `e2b-orchestrator`。
+> - `ORCHESTRATOR_TYPE=nomad`（raw_exec）：`.env` 里的这一行不会传给 orchestrator，须在 `nomad/template-manager.hcl` 的 `env` 块中加 `FC_DIRTY_TRACKING = "off"`，再重新部署 template-manager。
 >
 > Android / StratoVirt 场景把 e2b-infra 换成 `e2b-infra-android-*.rpm`，并需要 rsync 桥接，见 [2.4](#24-安装-e2b-infra-android-变体android-与-stratovirt-场景)。
 
@@ -479,6 +518,11 @@ export SERVER_IP="10.10.10.10"    # 改为本机 IP
 # 部署模式选择
 export DEPLOY_MODE=nomad          # nomad 或 k8s
 ```
+
+`.env` 默认由 systemd 管理 orchestrator（`ORCHESTRATOR_TYPE=systemd`），API 按 `ORCHESTRATOR_STATIC_NODES` 查找 orchestrator 节点：
+
+- Nomad 单机：可以留空，部署脚本自动使用“本机节点名=SERVER_IP”。KASandbox 1.1.6 及更早版本没有这个处理，留空时 `./build.sh --start` 会报错退出，需要填写 `export ORCHESTRATOR_STATIC_NODES="$(hostname -s)=$SERVER_IP"`。
+- Nomad 多节点与 K8S：必须填写完整清单，见 [4.7](#47-orchestrator-承载方式可选)。
 
 > 资源配额在 Nomad 与 K8S 两种模式下均生效（Nomad 任务资源限制 / K8S Deployment `resources`）。
 
@@ -578,9 +622,10 @@ K8S 模式包含 Nomad 模式的全部组件（除 Docker / Docker Compose 外�
 
 | 包 | 版本 | 安装命令 | 用途 |
 |-----|------|----------|------|
-| e2b | 本仓 `py-sdk/`（源码） | 按 [4.4.5](#445-python-sdk-源码安装) 源码安装 | 标准沙箱操作 |
+| e2b | PyPI 版本 | `python3 -m pip install e2b` | 创建、暂停、恢复沙箱等标准操作，构建模板 |
+| e2b | 本仓 `py-sdk/`（源码） | 按 [4.4.5](#445-python-sdk-源码安装) 源码安装 | 标准操作，另有 [8.5](#85-checkpoint-创建与恢复) 的 checkpoint 接口 |
 
-e2b 统一按 [4.4.5](#445-python-sdk-源码安装) 从本仓源码安装。
+两者选一个安装。RPM 包不带 SDK。
 
 **系统依赖**
 
@@ -769,7 +814,7 @@ export ORCHESTRATOR_TYPE=systemd
 export ORCHESTRATOR_STATIC_NODES="node1=10.0.0.11,node2=10.0.0.12"
 ```
 
-单机部署时同样需要填写清单，例如 `export ORCHESTRATOR_STATIC_NODES="nomad-node1=$SERVER_IP"`；先设置实际 `SERVER_IP`，并将 `nomad-node1` 替换为该节点的 `NODE_ID`：
+Nomad 单机可以留空，部署脚本自动使用“本机节点名=SERVER_IP”（设置了 `NODE_ID` 时以它为节点名）。其他情况需要填写清单，例如 `export ORCHESTRATOR_STATIC_NODES="nomad-node1=$SERVER_IP"`；先设置实际 `SERVER_IP`，并将 `nomad-node1` 替换为该节点的 `NODE_ID`：
 
 - Nomad 模式：未显式设置 `NODE_ID` 时，wrapper 查询本机 Nomad agent `/v1/agent/self` 的 `.config.NodeName`（不是 `.config.Name`），并携带配置的 `NOMAD_ACL_TOKEN`。可用下面的命令确认节点名。查询失败时回退到 `hostname -s` 并在服务日志中告警；此时清单 key 也须与回退值一致。
 - K8s 模式：使用 K8s Node 名。wrapper 默认使用 `hostname`；若 kubelet 配置了 `--hostname-override` 等导致两者不同，须在该节点 `.env` 中显式设置 `NODE_ID`。
@@ -784,8 +829,8 @@ curl -fsS -H "X-Nomad-Token: ${NOMAD_ACL_TOKEN:-}" \
 
 - 仓库 `.env` 预置 `systemd`。未设置该变量时，K8S 默认 `systemd`，Nomad 默认 `nomad`（raw_exec）；旧值 `k8s` 已移除，部署启动即校验并报错。
 - `DEPLOY_MODE` 与 `ORCHESTRATOR_TYPE` 组合仅支持 `k8s:systemd`、`nomad:nomad`、`nomad:systemd`。
-- systemd 模式由 `build.sh` 在节点安装并启动 `e2b-orchestrator.service`（崩溃自动拉起、SIGTERM 后 10 分钟排空沙箱、日志进 journald）；Nomad 不提交 template-manager job。K8S Chart 不再包含 orchestrator 工作负载。
-- systemd 模式部署 API 前必须配置 `ORCHESTRATOR_STATIC_NODES`，空值或仅空白会在构建、推送镜像及提交部署资源前报错退出。仅构建镜像、生成 API Key 或独立部署 webhook 不要求清单；K8s 的 `ENABLE_API=false` 不部署内置 API，也不要求填写（Nomad 的 API 不受此开关控制）。清单即节点真相，新增/下线节点后需手动更新该项并重跑 `./build.sh --deploy`。StaticDiscovery 默认周期 gRPC 探活（连续 2 次失败摘除、1 次成功加回，周期可通过 API 侧 `E2B_STATIC_DISCOVERY_INTERVAL` 调整；`E2B_STATIC_DISCOVERY_HEALTHCHECK=false` 时退化为纯静态模式不探活）。
+- systemd 模式由 `build.sh` 在节点安装并启动 `e2b-orchestrator.service`（崩溃自动拉起、日志进 journald）。停止或重启该服务会终止本节点正在运行的沙箱，需要保留的沙箱请先暂停，见 [10.9.5](#1095-升级-e2b-infra-的影响与步骤)；Nomad 不提交 template-manager job。K8S Chart 不再包含 orchestrator 工作负载。
+- systemd 模式下，K8S 部署 API 前必须配置 `ORCHESTRATOR_STATIC_NODES`，空值或仅空白会在构建、推送镜像及提交部署资源前报错退出。仅构建镜像、生成 API Key 或独立部署 webhook 不要求清单；K8s 的 `ENABLE_API=false` 不部署内置 API，也不要求填写（Nomad 的 API 不受此开关控制）。清单即节点真相，新增/下线节点后需手动更新该项并重跑 `./build.sh --deploy`。StaticDiscovery 默认周期 gRPC 探活（连续 2 次失败摘除、1 次成功加回，周期可通过 API 侧 `E2B_STATIC_DISCOVERY_INTERVAL` 调整；`E2B_STATIC_DISCOVERY_HEALTHCHECK=false` 时退化为纯静态模式不探活）。
 
 ### 4.8 模板存储压缩配置（可选）
 
@@ -979,6 +1024,8 @@ Nomad API 可使用 `nomad alloc exec -task start API_ALLOC_ID printenv E2B_USE_
 - Harbor 镜像仓库安装
 - Harbor SSL 证书生成（/etc/harbor/certs/）
 
+机器上没有 docker 时，这一步会自动安装。KASandbox 1.1.6 及更早版本会直接报“未检测到可用的容器运行时”并退出，需要先执行 `./build.sh --deploy docker`，再执行 `./build.sh --install`。
+
 ### 5.3 启动服务
 
 ```bash
@@ -1000,29 +1047,16 @@ Nomad API 可使用 `nomad alloc exec -task start API_ALLOC_ID printenv E2B_USE_
 
 ### 5.4 Harbor 协议配置
 
-Harbor 支持 HTTP、HTTPS、两者并存三种模式，通过环境变量 `HARBOR_PROTOCOL` 控制：
+Harbor 同时监听两个端口：
 
-| 值 | HTTP (2900) | HTTPS (30443) | 说明 |
-|----|-------------|---------------|------|
-| `http` | 启用 | 禁用 | 仅 HTTP，需配置 Docker insecure-registries |
-| `https` | 禁用 | 启用 | 仅 HTTPS，K8S 模式需配置 containerd 证书 |
-| `both` | 启用 | 启用 | 同时支持（默认） |
+| 端口 | 协议 | 用途 |
+|------|------|------|
+| `30443` | HTTPS | docker 登录、推送和拉取镜像。`./build.sh --start` 已为 docker 配好证书，可直接使用 |
+| `2900` | HTTP | 健康检查和网页访问 |
 
-```bash
-# 使用默认值 both（HTTP + HTTPS 同时启用）
-./build.sh --start
-
-# 仅 HTTP 模式
-HARBOR_PROTOCOL=http ./build.sh --start
-
-# 仅 HTTPS 模式
-HARBOR_PROTOCOL=https ./build.sh --start
-```
-
-HTTP 模式下需配置 Docker 信任（脚本自动完成）：
+docker 默认按 HTTPS 访问镜像仓库，直接向 2900 端口推送会报 `server gave HTTP response to HTTPS client`。部署脚本不会修改 docker 的信任配置，确实需要通过 2900 端口推送时，在 `/etc/docker/daemon.json` 中加入下面的内容并重启 docker：
 
 ```json
-// /etc/docker/daemon.json
 {
     "insecure-registries": ["<SERVER_IP>:2900"]
 }
@@ -1118,7 +1152,7 @@ kubectl get pods -n kube-system -o wide
 
 启动过程额外步骤（相比 Nomad 模式）：
 
-- Harbor 根据 `HARBOR_PROTOCOL` 配置协议（默认 both）
+- Harbor 同时监听 HTTP（2900）与 HTTPS（30443）
 - HTTPS 启用时配置 containerd 证书和仓库
 - Kubelet 重启应用大页配置
 - 为 API 和内置 PostgreSQL 设置节点调度标签（`ENABLE_POSTGRES=false` 时不打 postgres 标签）；orchestrator 节点通过静态清单发现
@@ -1642,7 +1676,7 @@ bash ./deploy.sh deploy-webhook
 
 **前置条件**
 
-- Harbor 已启动并可访问（Nomad 模式端口 2900/30443，K8S 模式端口 30443）
+- Harbor 已启动并可访问（端口 30443）
 - 已执行 `docker login` 或 containerd 已配置 Harbor 证书
 - 本地或镜像仓库中已有基础镜像（如 `ubuntu:22.04`）
 
@@ -1768,10 +1802,6 @@ docker push <SERVER_IP>:30443/e2b-orchestration/ubuntu:22.04
 **登录 Harbor**
 
 ```bash
-# Nomad 模式（HTTP 端口 2900）
-docker login <SERVER_IP>:2900 -u admin -p "${HARBOR_PASSWORD}"
-
-# K8S 模式（HTTPS 端口 30443）
 docker login <SERVER_IP>:30443 -u admin -p "${HARBOR_PASSWORD}"
 ```
 
@@ -1781,13 +1811,6 @@ docker login <SERVER_IP>:30443 -u admin -p "${HARBOR_PASSWORD}"
 # 以制作好的 ubuntu:22.04-custom 为例
 docker tag ubuntu:22.04-custom <SERVER_IP>:30443/e2b-orchestration/ubuntu:22.04-custom
 docker push <SERVER_IP>:30443/e2b-orchestration/ubuntu:22.04-custom
-```
-
-> Nomad 模式使用 HTTP 端口 2900：
-
-```bash
-docker tag ubuntu:22.04-custom <SERVER_IP>:2900/e2b-orchestration/ubuntu:22.04-custom
-docker push <SERVER_IP>:2900/e2b-orchestration/ubuntu:22.04-custom
 ```
 
 **验证镜像已上传**
@@ -1855,7 +1878,7 @@ from e2b import Template, default_build_logger, wait_for_port
 
 Template.build(
     Template().from_dockerfile(
-        'FROM <SERVER_IP>:2900/e2b-orchestration/ubuntu:22.04-custom'
+        'FROM <SERVER_IP>:30443/e2b-orchestration/ubuntu:22.04-custom'
     ),
     alias="my-template",
     cpu_count=2,
@@ -1899,7 +1922,7 @@ Template.build(
 #### 8.1.1 前提条件
 
 - API 服务已启动（见 [5. 部署：Nomad 模式（单机）](#5-部署nomad-模式单机) / [6. 部署：K8S 模式（生产）](#6-部署k8s-模式生产)）
-- 已安装 Python SDK：本仓 SDK 按 [4.4.5 源码安装](#445-python-sdk-源码安装) 操作
+- 已安装 Python SDK：执行 `python3 -m pip install e2b`，或按 [4.4.5 源码安装](#445-python-sdk-源码安装) 安装本仓 SDK
 - 认证信息已写入 `/root/.e2b/config.json`（部署时自动生成，见 [8.4 认证信息](#84-认证信息)）
 
 #### 8.1.2 一键脚本
@@ -1924,9 +1947,11 @@ python3 create_sandbox.py --server-ip <SERVER_IP> --template <模板别名>
 脚本内部流程：
 
 1. 读取 `/root/.e2b/config.json` 获取认证信息
-2. 设置环境变量（`E2B_API_URL`、`E2B_HTTP_SSL`、`E2B_DOMAIN`、`E2B_ACCESS_TOKEN`、`E2B_API_KEY`）
+2. 设置环境变量（`E2B_API_URL`、`E2B_HTTP_SSL`、`E2B_SANDBOX_URL`、`E2B_DOMAIN`、`E2B_ACCESS_TOKEN`、`E2B_API_KEY`）
 3. 调用 `Sandbox.create(<模板别名>)` 创建沙箱
 4. 输出沙箱 ID，并执行 `whoami` 验证
+
+> PyPI 上的 e2b 固定用 https 访问沙箱，而本地部署提供的是 http，因此要用 `E2B_SANDBOX_URL` 指定 edge 的地址，否则沙箱能创建，执行命令时会报 `Connection refused`。KASandbox 1.1.6 及更早版本的 `create_sandbox.py` 没有设置这个变量，运行前需要先执行 `export E2B_SANDBOX_URL=http://<SERVER_IP>:3002`。
 
 #### 8.1.3 Python SDK 完整示例
 
@@ -1937,6 +1962,7 @@ from e2b import Sandbox
 
 # 1. 设置环境变量
 os.environ["E2B_API_URL"] = "http://<SERVER_IP>:3000"
+os.environ["E2B_SANDBOX_URL"] = "http://<SERVER_IP>:3002"
 os.environ["E2B_HTTP_SSL"] = "false"
 os.environ["E2B_DOMAIN"] = "e2b.app"
 
@@ -2059,6 +2085,7 @@ kubectl get pod -l batch-sandbox.sandbox.opensandbox.io/pod-index \
 |------|------|------|
 | `E2B_API_URL` | E2B API 地址 | `http://<IP>:3000` |
 | `E2B_HTTP_SSL` | 是否启用 SSL | `false`（本地部署） |
+| `E2B_SANDBOX_URL` | SDK 访问沙箱的地址（edge） | `http://<SERVER_IP>:3002` |
 | `E2B_DOMAIN` | E2B 域名 | `e2b.app` |
 | `E2B_ACCESS_TOKEN` | 可选的访问令牌；部署仅提供 API Key 时不设置 | 从 `/root/.e2b/config.json` 获取非空的 `accessToken` |
 | `E2B_API_KEY` | 团队 API Key | 从 `/root/.e2b/config.json` 获取 |
@@ -2107,6 +2134,7 @@ TEMPLATE = "ubuntu-22-04-custom-1"
 CONFIG_PATH = "/root/.e2b/config.json"
 
 os.environ["E2B_API_URL"] = f"http://{SERVER_IP}:3000"
+os.environ["E2B_SANDBOX_URL"] = f"http://{SERVER_IP}:3002"
 os.environ["E2B_HTTP_SSL"] = "false"
 os.environ["E2B_DOMAIN"] = "e2b.app"
 with open(CONFIG_PATH, encoding="utf-8") as f:
@@ -2463,11 +2491,11 @@ cd /opt/e2b-infra
 ./build.sh --nomad-job deploy template-manager
 ./build.sh --nomad-job deploy redis
 
-# 全部任务一起更新（含镜像重建 + Token 重新生成）
+# 全部任务一起更新
 ./build.sh --deploy services
 ```
 
-> 说明：`--nomad-job deploy` 直接重跑 `rendered/<job>.hcl`，未重建镜像；如需使用新镜像，先执行 `./build.sh -i <name>` 构建（或 `./build.sh --deploy services` 一次完成构建 + 部署）。
+> 说明：两条命令都不会替换已有的镜像。`--nomad-job deploy` 只重跑 `rendered/<job>.hcl`；`--deploy services` 发现本机已有同名镜像时会跳过构建，任务定义没有变化时 Nomad 也不会重启容器。换用新版本的 e2b-infra 时，按 [10.9.5](#1095-升级-e2b-infra-的影响与步骤) 先删除旧镜像，再重启任务。
 
 **更新基础设施（docker / nomad / consul / postgres / harbor）**
 
@@ -2524,7 +2552,7 @@ curl --unix-socket /run/cri-multiplex.sock http://localhost/version
 **更新 Orchestrator（仅 systemd 承载模式，`ORCHESTRATOR_TYPE=systemd`）**
 
 ```bash
-# 推荐直接用新包升级（e2b-infra 提供 bin/orchestrator）
+# 推荐直接用新包升级（e2b-infra 提供 bin/orchestrator）；重启会终止本节点正在运行的沙箱，见 10.9.5
 rpm -Uvh --replacepkgs firecracker-1.14-*.aarch64.rpm e2b-infra-*.aarch64.rpm
 systemctl daemon-reload
 systemctl restart e2b-orchestrator.service
@@ -2545,7 +2573,6 @@ journalctl -u e2b-orchestrator.service -f              # 查看日志
 
 ```bash
 # 1. 按 7.1 手动准备新沙箱镜像，再按 7.2 上传 Harbor
-#    以下为 K8S 模式；Nomad 模式将端口改为 2900
 docker login <SERVER_IP>:30443 -u admin
 docker tag ubuntu:22.04-custom <SERVER_IP>:30443/e2b-orchestration/ubuntu:22.04-custom
 docker push <SERVER_IP>:30443/e2b-orchestration/ubuntu:22.04-custom
@@ -2564,13 +2591,49 @@ python3 create_sandbox.py --server-ip <SERVER_IP> --template <新模板别名>
 | api | `--nomad-job deploy api` | `--deploy services`（helm upgrade） | 否（滚动） |
 | edge | `--nomad-job deploy edge` | 同上 | 否（滚动） |
 | template-manager | `--nomad-job deploy template-manager` | `systemd` 模式见 10.9.2；k8s 模式由 helm 管理 | 否 |
-| orchestrator（systemd） | 同 template-manager | `systemctl restart e2b-orchestrator.service` | 短暂中断 |
+| orchestrator（systemd） | 同 template-manager | `systemctl restart e2b-orchestrator.service` | 是，正在运行的沙箱会被终止 |
 | e2b-webhook | 不支持 | `./deploy.sh deploy-webhook` | 否 |
 | cri-multiplex | 不支持 | `systemctl restart cri-multiplex` | 短暂中断 |
 | postgres / harbor / consul / nomad | `--deploy <name>` | `kubectl rollout restart` 或 helm upgrade | postgres/harbor 短暂 |
 | 沙箱镜像 / 模板 | `create_template.py` | 同左 | 否 |
 
 > **建议**：生产环境升级前先备份 postgres 数据（`docker exec postgres pg_dump -U postgres mydatabase > backup.sql` 或 `kubectl exec -n e2b deploy/postgres -- pg_dump ...`），再按上表顺序逐个升级，每升一级验证沙箱创建/连接正常。
+
+#### 10.9.5 升级 e2b-infra 的影响与步骤
+
+升级 e2b-infra 需要重启 orchestrator，对已有沙箱的影响如下：
+
+| 升级前的状态 | 升级后 |
+|---|---|
+| 正在运行的沙箱 | 重启 orchestrator 时被终止，不能恢复 |
+| 已暂停的沙箱 | 可以恢复，内存和磁盘内容不变，原有进程继续运行 |
+| 快照（checkpoint）与模板 | 可以继续用来创建沙箱 |
+
+以上结果在 aarch64、Nomad 模式下由 2026.30-64 升级到 2026.30-80（同时换用 `firecracker-1.14`）时测得，跨度更大的升级请先在测试环境验证。
+
+Nomad 模式的升级步骤：
+
+```bash
+# 1. 暂停需要保留的沙箱（SDK 的 pause()），其余沙箱在第 3 步会被终止
+
+# 2. 升级软件包，两个包放在同一条命令里（下载位置见 4.1）
+rpm -Uvh firecracker-1.14-*.rpm e2b-infra-*.rpm
+
+# 3. 重启 orchestrator
+systemctl daemon-reload
+systemctl restart e2b-orchestrator
+
+# 4. 删除旧镜像，用新包里的程序重新构建并推送
+cd /opt/e2b-infra
+docker rmi -f <SERVER_IP>:30443/e2b-orchestration/{api,client-proxy,db-migrator}
+./build.sh --deploy services
+
+# 5. 重启 api 与 edge，使新镜像生效（edge 在 Nomad 中的任务名是 client-proxy）
+./build.sh --nomad-job stop api && ./build.sh --nomad-job start api
+./build.sh --nomad-job stop client-proxy && ./build.sh --nomad-job start edge
+```
+
+第 4 步执行时提示 `No such image` 可以忽略。升级不会改变 `/root/.e2b/config.json` 中的 API Key。
 
 ---
 
@@ -2666,22 +2729,19 @@ export API_NODE_POOL=api
 
 ### 11.6 Harbor 镜像拉取失败
 
-根据 `HARBOR_PROTOCOL` 配置，检查对应协议。
+docker 登录、推送和拉取镜像都使用 30443 端口。报 `server gave HTTP response to HTTPS client` 时，说明用了 2900 端口，改为 30443 即可，原因见 [5.4](#54-harbor-协议配置)。
 
-**HTTP 模式（默认端口 2900）**：
+**Nomad 模式**：
 
 ```bash
-# 检查 Docker 信任配置
-cat /etc/docker/daemon.json | jq .
-
-# 检查 /etc/hosts
-grep harbor /etc/hosts
+# 检查 docker 是否信任 Harbor 证书
+ls /etc/docker/certs.d/<SERVER_IP>:30443/
 
 # 手动登录
-docker login <SERVER_IP>:2900 -u admin -p "${HARBOR_PASSWORD}"
+docker login <SERVER_IP>:30443 -u admin -p "${HARBOR_PASSWORD}"
 ```
 
-**HTTPS 模式（默认端口 30443，K8S 模式）**：
+**K8S 模式**：
 
 ```bash
 # 检查 containerd 证书
@@ -2693,8 +2753,6 @@ grep -A5 "<IP>:30443" /etc/containerd/config.toml
 # 手动登录
 nerdctl login <SERVER_IP>:30443 -u admin -p "${HARBOR_PASSWORD}"
 ```
-
-> 提示：使用 `HARBOR_PROTOCOL=both` 可同时支持两种协议，便于排查问题。
 
 ### 11.7 K8S 域名解析失败
 
@@ -2713,6 +2771,23 @@ kubectl describe ingress wildcard-e2b-app -n e2b
 kubectl get svc ingress-nginx-controller -n ingress-nginx
 ```
 
+### 11.8 升级 e2b-infra 后找不到 Firecracker
+
+**现象**：部署时报 `/opt/e2b-infra/bin/firecracker` 不存在，或创建沙箱失败；安装 e2b-infra 时也可能报 `/fc-versions/v1.14.4/arm64/firecracker is needed by e2b-infra`。
+
+**原因**：机器上的 `firecracker-1.14` 早于 1.14.4-7，没有把程序安装到 `/fc-versions`，`bin/firecracker` 成了空链接。
+
+**解决**：从 e2b-infra 所在的构建目录下载 `firecracker-1.14`，升级后重启 orchestrator：
+
+```bash
+rpm -q firecracker-1.14
+rpm -Uvh firecracker-1.14-*.rpm
+/opt/e2b-infra/bin/firecracker --version      # 应输出 Firecracker v1.14.4
+systemctl restart e2b-orchestrator
+```
+
+包版本正确但文件仍不存在时，说明 `/fc-versions` 下的文件被删除过，执行 `rpm -Uvh --replacepkgs firecracker-1.14-*.rpm` 重新安装。
+
 ---
 
 ## 12. 命令速查
@@ -2724,7 +2799,7 @@ kubectl get svc ingress-nginx-controller -n ingress-nginx
 | 启动 | `./build.sh --start` | `./build.sh --k8s <node> --start` |
 | 停止 | `./build.sh --stop` | `./build.sh --stop` |
 | 部署 Worker | - | `./deploy-worker.sh worker1` |
-| 上传镜像到 Harbor | `docker push <IP>:2900/...` | `docker push <IP>:30443/...` |
+| 上传镜像到 Harbor | `docker push <IP>:30443/...` | `docker push <IP>:30443/...` |
 | 构建模板 | `python3 create_template.py` | `python3 create_template.py` |
 | 创建沙箱（SDK） | `python3 create_sandbox.py --server-ip <IP>` | `python3 create_sandbox.py --server-ip <IP>` |
 | 创建沙箱（K8S Pod） | - | `kubectl apply -f sandbox-demo.yaml` |
@@ -2755,7 +2830,6 @@ kubectl get svc ingress-nginx-controller -n ingress-nginx
 
 | 变量 | 说明 | 默认值 |
 |------|------|--------|
-| `HARBOR_PROTOCOL` | Harbor 协议模式 | `both`（`http` / `https` / `both`） |
 | `HARBOR_HTTP_PORT` | Harbor HTTP 端口 | `2900` |
 | `HARBOR_HTTPS_PORT` | Harbor HTTPS 端口 | `30443` |
 | `HARBOR_USERNAME` | Harbor 登录用户名 | `admin` |
@@ -2808,7 +2882,7 @@ kubectl get svc ingress-nginx-controller -n ingress-nginx
 | 变量 | 说明 | 默认值 |
 |------|------|--------|
 | `ORCHESTRATOR_TYPE` | 宿主机 Orchestrator 的管理方式（`systemd` / `nomad` raw_exec）；K8S 仅支持 `systemd` | `.env` 预置 `systemd`；未设置时 K8S 为 `systemd`，Nomad 为 `nomad` |
-| `ORCHESTRATOR_STATIC_NODES` | systemd 模式静态发现清单，格式 `node1=ip1,node2=ip2` | 空（systemd 模式必填） |
+| `ORCHESTRATOR_STATIC_NODES` | systemd 模式静态发现清单，格式 `node1=ip1,node2=ip2` | 空（systemd 模式下，Nomad 单机可留空，其他情况必填） |
 
 **Mooncake（仅 `STORAGE_PROVIDER=MooncakeBucket` 时需要）**
 
@@ -2852,6 +2926,7 @@ kubectl get svc ingress-nginx-controller -n ingress-nginx
 |------|------|------|
 | `E2B_API_URL` | E2B API 地址 | `http://<IP>:3000` |
 | `E2B_HTTP_SSL` | 是否启用 SSL | `false` |
+| `E2B_SANDBOX_URL` | SDK 访问沙箱的地址（edge） | `http://<SERVER_IP>:3002` |
 | `E2B_DOMAIN` | E2B 域名 | `e2b.app` |
 | `E2B_ACCESS_TOKEN` | 访问令牌 | 取自 `/root/.e2b/config.json` |
 | `E2B_API_KEY` | 团队 API Key | 取自 `/root/.e2b/config.json` |
@@ -2872,8 +2947,8 @@ kubectl get svc ingress-nginx-controller -n ingress-nginx
 | Nomad | `4646` | Nomad | 调度器，Web UI（`NOMAD_PORT`） |
 | Consul HTTP | `8500` | Nomad | Consul 服务发现（`CONSUL_HTTP_PORT`） |
 | Consul DNS | `8600` | Nomad | dnsmasq 通过 `server=/consul/127.0.0.1#8600` 解析 consul 域 |
-| Harbor HTTP | `2900` | 通用 | `HARBOR_PROTOCOL=http` 时启用（`HARBOR_HTTP_PORT`） |
-| Harbor HTTPS | `30443` | 通用 | `HARBOR_PROTOCOL=https` 时启用（`HARBOR_HTTPS_PORT`） |
+| Harbor HTTP | `2900` | 通用 | 健康检查与网页访问（`HARBOR_HTTP_PORT`） |
+| Harbor HTTPS | `30443` | 通用 | docker 登录、推送和拉取镜像（`HARBOR_HTTPS_PORT`） |
 | PostgreSQL | `5432` | 通用 | 元数据存储（`POSTGRES_PORT`） |
 | Redis | `6379` | 通用 | 缓存 / 会话存储（`REDIS_PORT`） |
 | docker-reverse-proxy | `5000` | 通用 | Harbor 镜像代理（`DOCKER_REVERSE_PROXY_PORT`） |
