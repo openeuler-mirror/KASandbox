@@ -1369,3 +1369,29 @@ func TestAllocateFile(t *testing.T) {
 	require.GreaterOrEqual(t, st.Blocks*512, int64(size))
 	require.Equal(t, int64(size), st.Size)
 }
+
+// A full disk under the live cache fails the fold of a sealed layer, not the process.
+func TestFillMissingFromFault(t *testing.T) {
+	t.Parallel()
+
+	const bs = 4096
+	older, err := NewCache(4*bs, bs, filepath.Join(t.TempDir(), "older"), false)
+	require.NoError(t, err)
+	defer older.Close()
+	_, err = older.WriteAt(bytes.Repeat([]byte{7}, bs), bs)
+	require.NoError(t, err)
+	live, err := NewCache(4*bs, bs, filepath.Join(t.TempDir(), "live"), false)
+	require.NoError(t, err)
+	defer live.Close()
+
+	require.NoError(t, os.Truncate(live.filePath, 0))
+	var fault *MemoryFaultError
+	require.ErrorAs(t, live.FillMissingFrom(older), &fault)
+
+	require.NoError(t, os.Truncate(live.filePath, 4*bs))
+	require.NoError(t, live.FillMissingFrom(older), "the lock is free and the block is not marked present")
+	b := make([]byte, bs)
+	_, err = live.ReadAt(b, bs)
+	require.NoError(t, err)
+	require.Equal(t, bytes.Repeat([]byte{7}, bs), b)
+}
