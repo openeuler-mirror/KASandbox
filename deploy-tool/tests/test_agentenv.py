@@ -15,7 +15,7 @@ from dataclasses import asdict, replace
 from io import BytesIO, StringIO
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 from kasandbox_deploy.actions import command_install, command_uninstall
 from kasandbox_deploy.core import env
@@ -97,12 +97,12 @@ class AgentEnvBundleTests(unittest.TestCase):
 
     def test_directory_and_archive_use_agentenv_identity(self):
         self.assertEqual(
-            resolve_bundle(self.root, StateStore(), product="agentenv"), self.root
+            resolve_bundle(self.root, product="agentenv"), self.root
         )
         archive = self.root.parent / "agentenv-offline.tar.gz"
         with tarfile.open(archive, "w:gz") as tar:
             tar.add(self.root, arcname="offline")
-        extracted = resolve_bundle(archive, StateStore(), product="agentenv")
+        extracted = resolve_bundle(archive, product="agentenv")
         self.assertEqual(
             agentenv.verified_bundle(extracted), agentenv.verified_bundle(self.root)
         )
@@ -128,14 +128,16 @@ class AgentEnvBundleTests(unittest.TestCase):
             self.assertTrue(request.config.is_file())
 
     def test_missing_default_bundle_reports_the_package_path(self):
-        state = StateStore()
-        state.product("agentenv")["bundle"] = str(self.root / "not-a-bundle")
+        missing = self.root / "kasandbox-package" / "agentenv"
         with (
             chdir(self.root.parent),
             patch.dict("os.environ", {"KASANDBOX_BUNDLE": ""}),
+            patch(
+                "kasandbox_deploy.core.bundle.AGENTENV_DEFAULT_BUNDLE", str(missing)
+            ),
             self.assertRaisesRegex(CliError, r"kasandbox-package.agentenv.*--bundle"),
         ):
-            resolve_bundle(None, state, product="agentenv")
+            resolve_bundle(None, product="agentenv")
 
     def test_explicit_sibling_config(self):
         bundle = self.root.rename(self.root.parent / "agentenv-offline")
@@ -1773,6 +1775,19 @@ class AgentEnvClusterTests(unittest.TestCase):
             ["helm_revision", "webhook_ca", "secret_uid"],
         )
 
+    def test_restore_runtime_class_is_bound_to_the_cluster_instance(self):
+        self.adapter.changes["runtimeclass_uid"] = "uid-1"
+        with patch.object(
+            self.adapter,
+            "get",
+            return_value={"metadata": {"uid": "uid-1"}},
+        ):
+            self.adapter.restore_runtime_class()
+        self.assertNotIn("runtimeclass_uid", self.flow.changes)
+        command = self.flow.command.call_args.args[0]
+        self.assertIn("delete", command)
+        self.assertIn(cluster.RUNTIME, command)
+
     def test_helm_failure_can_restore_earlier_revision_without_old_secret(self):
         self.adapter.changes["helm_revision"] = 7
         with (
@@ -2035,6 +2050,62 @@ class AgentEnvUninstallRebuildTests(unittest.TestCase):
         self.assertNotIn("files", self.record["changes"])
         self.assertNotIn("runtimeclass_uid", self.record["changes"])
         self.assertNotIn("node_label", self.record["changes"])
+
+    def _restore_after_activation(self, *, rpm: str, native_started: bool = False):
+        self.run.changes.clear()
+        self.run.changes["runtime_activation"] = True
+        if native_started:
+            self.run.changes["native_started"] = True
+        self.run.require_no_sandbox = Mock()
+        self.run.release_vm_pool = Mock(return_value=None)
+        self.run.host = Mock()
+        self.run.host.active.return_value = False
+        self.run.cluster = Mock()
+        self.run.cluster.cleanup_webhook_leftovers.return_value = []
+        self.run.command = Mock(side_effect=["0.2.4-cri.22", "native"])
+        with patch.object(agentenv, "rpm_query", return_value=rpm):
+            self.run.restore()
+        return self.run.host
+
+    def test_restore_restarts_native_service_after_deactivation(self):
+        mock_host = self._restore_after_activation(
+            rpm="agentenv-0.2.4-9.aarch64"
+        )
+        mock_host.stop_runtime_service.assert_called_once_with()
+        mock_host.with_credentials.assert_called_once_with(
+            [host.CONTROL, "deactivate", "--drained"]
+        )
+        mock_host.start_service.assert_called_once_with(restart=True)
+
+    def test_restore_repairs_retry_after_rpm_removed(self):
+        mock_host = self._restore_after_activation(rpm="missing")
+        mock_host.stop_runtime_service.assert_not_called()
+        mock_host.with_credentials.assert_not_called()
+        mock_host.start_service.assert_called_once_with(restart=True)
+
+    def test_restore_keeps_originally_stopped_service_stopped(self):
+        mock_host = self._restore_after_activation(
+            rpm="missing", native_started=True
+        )
+        mock_host.start_service.assert_not_called()
+
+    def test_release_vm_pool_accepts_native_health_after_restart(self):
+        from subprocess import CompletedProcess
+
+        flow = object.__new__(agentenv.AgentEnvRun)
+        flow.changes = {}
+        flow.command = Mock()
+        flow.host = Mock()
+        flow.host.config_path.return_value = self.root / "missing.toml"
+        flow.host.active.side_effect = [True, True, False]
+        with patch.object(
+            agentenv,
+            "run",
+            return_value=CompletedProcess([], 1, ""),
+        ):
+            note = flow.release_vm_pool()
+        self.assertEqual(note, ("预热池", "已释放"))
+        flow.host.health.assert_called_once_with()
 
     def _uninstall(self):
         self.state.save()
@@ -2708,7 +2779,7 @@ class CliCredentialsTests(unittest.TestCase):
 class AgentEnvEmptyListTests(unittest.TestCase):
     """没配置/没模板时列表应为空，而不是 ERROR 行。"""
 
-    def test_auth_failure_is_empty(self) -> None:
+    def test_auth_failure_raises(self) -> None:
         from unittest.mock import patch
 
         from kasandbox_deploy.engine import template_agentenv as engine
@@ -2718,9 +2789,14 @@ class AgentEnvEmptyListTests(unittest.TestCase):
                       "stdout": "Error: authentication failed (HTTP 401 Unauthorized); run `aenv auth` to update your API key",
                       "stderr": ""},
         )()
-        with patch.object(engine, "run", return_value=failed):
-            self.assertEqual(engine.list_template_records(), [])
-            self.assertEqual(engine.list_templates(), "")
+        with patch.object(engine, "run", return_value=failed) as run:
+            with self.assertRaises(CliError) as records_error:
+                engine.list_template_records()
+            with self.assertRaises(CliError) as list_error:
+                engine.list_templates()
+        self.assertIn("authentication failed", str(records_error.exception))
+        self.assertIn("401", str(list_error.exception))
+        self.assertFalse(run.call_args.kwargs["merge_stderr"])
 
     def test_other_failures_still_raise(self) -> None:
         from unittest.mock import patch

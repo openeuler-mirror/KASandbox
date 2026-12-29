@@ -19,6 +19,7 @@ from pathlib import Path
 
 import tomllib
 
+from ..core import certs as _certs
 from ..core.bundle_compat import bundle_compat_for
 from ..core.cri import cri_consumers as shared_cri_consumers
 from ..core.env import listener_pids, output, rpm_query, tcp_listener_rows
@@ -27,6 +28,9 @@ from ..core.exec import run
 from ..core.paths import AGENTENV_HTTP_PORT, E2B_DIR
 from ..style import warning
 from .agentenv_support import ChangeLedger, NetworkPlan
+
+# Re-exported for AgentENV callers/tests that patch ``agentenv_host.certificate_hosts``.
+certificate_hosts = _certs.certificate_hosts
 
 HOME = Path("/var/lib/aenv")
 AENV_ENV = Path("/etc/default/aenv")
@@ -75,28 +79,6 @@ TimeoutStopSec=30
 [Install]
 WantedBy=multi-user.target
 """
-
-
-def certificate_hosts(host: str, port: str) -> set[str]:
-    """Return the IP/DNS names in the SAN of the ``host:port`` certificate."""
-
-    try:
-        result = run(
-            [
-                "bash",
-                "-c",
-                f"timeout 5 bash -c 'echo | openssl s_client -connect {host}:{port}"
-                f" -servername {host} 2>/dev/null | openssl x509 -noout -text 2>/dev/null'",
-            ],
-            timeout=10,
-        )
-    except (OSError, CliError):
-        return set()
-    if result.returncode != 0 or not result.stdout:
-        return set()
-    ips = set(re.findall(r"IP Address:([0-9.]+)", result.stdout))
-    names = set(re.findall(r"DNS:([^,\s]+)", result.stdout))
-    return ips | names
 
 
 def systemd_arguments(args: list[str]) -> str:

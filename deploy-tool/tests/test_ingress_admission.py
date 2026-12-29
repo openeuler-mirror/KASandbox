@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 import unittest
 from subprocess import CompletedProcess
-from unittest.mock import MagicMock
 
 from kasandbox_deploy.core.errors import CliError
 from kasandbox_deploy.engine.ingress_admission import relocate_ingress_admission_port

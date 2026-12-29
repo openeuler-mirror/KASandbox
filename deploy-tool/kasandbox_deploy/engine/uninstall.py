@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import datetime as dt
-import json
 import os
 import re
 import shutil
@@ -25,9 +24,7 @@ from ..core.env import (
 )
 from ..core.errors import CliError
 from ..core.cri import cri_consumers as shared_cri_consumers
-from ..core.cri import has_live_sandboxes as shared_has_live_sandboxes
-from ..core.cri import kubelet_cri_endpoint as shared_kubelet_cri_endpoint
-from ..core.exec import CommandRunner, run
+from ..core.exec import CommandRunner, run, run_json
 from ..core.k8s import foreign_e2b_webhook, k8s_json, local_k8s_node
 from ..translations import tr
 from ..core.paths import (
@@ -51,6 +48,7 @@ from ..core.paths import (
     E2B_ORCHESTRATOR_UNIT,
     E2B_REDIS_PORT,
     E2B_WEBHOOK_RELEASE,
+    HARBOR_HTTPS_PORT,
     INGRESS_HTTP_PORT,
     backup_root,
     log_dir,
@@ -94,26 +92,498 @@ class UninstallPlan:
         return "e2b" in self.scope
 
 
+def _command_text(result) -> str:
+    """Return stdout + stderr of a ``CompletedProcess``-like result."""
+
+    stdout = getattr(result, "stdout", "") or ""
+    stderr = getattr(result, "stderr", "") or ""
+    return (stdout + "\n" + stderr).strip()
+
+
+def _backup_target_missing(result) -> bool:
+    """Return whether a failed backup command failed because the target is absent.
+
+    ``helm get manifest`` reports a missing release as ``release: not found``;
+    ``kubectl`` reports a missing namespace as ``NotFound``. Anything else is
+    a real command failure and must abort the uninstall before anything is
+    deleted.
+    """
+
+    text = _command_text(result).lower()
+    return (
+        "release: not found" in text
+        or "notfound" in text
+        or ("namespace" in text and "not found" in text)
+    )
+
+
+class HarborController:
+    """Harbor stop / remove / keep policy for one uninstall run."""
+
+    def __init__(self, flow: "UninstallFlow") -> None:
+        self.flow = flow
+
+    def https_port(self) -> int:
+        """Harbor HTTPS port from ``.env`` (falls back to the preset)."""
+
+        try:
+            raw = read_env_file(E2B_ENV).get("HARBOR_HTTPS_PORT", "").strip()
+            port = int(raw) if raw else HARBOR_HTTPS_PORT
+        except (OSError, ValueError):
+            return HARBOR_HTTPS_PORT
+        return port if 1 <= port <= 65535 else HARBOR_HTTPS_PORT
+
+    @staticmethod
+    def compose_command(compose: Path) -> list[str]:
+        """Return a compose command, supporting both binary and plugin."""
+
+        binary = shutil.which("docker-compose")
+        if binary:
+            return [binary, "-f", str(compose)]
+        docker = shutil.which("docker")
+        if docker:
+            return [docker, "compose", "-f", str(compose)]
+        raise CliError(
+            tr(
+                "未找到 docker-compose 或 docker compose 插件，无法停止/移除 Harbor 容器",
+                "Neither docker-compose nor the docker compose plugin is available; "
+                "cannot stop/remove Harbor containers",
+            )
+        )
+
+    def check(self) -> bool:
+        flow = self.flow
+        if flow.harbor == "keep" or flow.foreign_webhook:
+            return True
+        # Both stop and remove must actually release the configured HTTPS
+        # port; otherwise the next install would conflict with a leftover
+        # Harbor process.  Do not hard-code the preset port: .env can override it.
+        return not port_is_listening(self.https_port())
+
+    def stop(self) -> list[tuple[str, str]]:
+        flow = self.flow
+        if flow.foreign_webhook:
+            return [("Harbor", tr("保留运行，供共享部署继续使用", "kept running for shared deployments"))]
+        compose = E2B_DIR / "harbor" / "docker-compose.yml"
+        if flow.harbor == "keep":
+            return [
+                ("Harbor", tr("保留运行", "kept running")),
+                (tr("持久化数据", "Persistent data"), tr("/data 保留", "/data kept")),
+            ]
+        command = self.compose_command(compose) if compose.is_file() else []
+        if flow.harbor == "stop":
+            # Keep data and images; stop containers to release ports for the next install.
+            if compose.is_file():
+                flow.command([*command, "stop"], timeout=180, check=True)
+                state = tr("已停止，数据保留", "stopped, data kept")
+            else:
+                state = tr("未找到 compose，数据保留", "compose not found, data kept")
+            return [("Harbor", state), (tr("持久化数据", "Persistent data"), tr("/data 保留", "/data kept"))]
+        if compose.is_file():
+            flow.command([*command, "down", "--remove-orphans"], timeout=180, check=True)
+            state = tr("已停止", "stopped")
+        else:
+            state = tr("未找到 compose", "compose not found")
+        return [("Harbor", state), (tr("持久化数据", "Persistent data"), tr("/data 保留", "/data kept"))]
+
+
+class HostResourceCleaner:
+    """Release host resources registered at install: port 80, DNS, hosts, units."""
+
+    def __init__(self, flow: "UninstallFlow") -> None:
+        self.flow = flow
+
+    def stop_stale_processes(self) -> None:
+        """Stop processes left behind by E2B workloads on the E2B host ports."""
+
+        flow = self.flow
+        listeners = output(["ss", "-ltnp"], timeout=10)
+        product_names = {"api", "client-proxy", "orchestrator", "envd"}
+        stopped: set[int] = set()
+        for line in listeners.splitlines():
+            match = re.search(
+                r":(" + "|".join(str(port) for port in flow.e2b_host_ports()) + r")\s",
+                line,
+            )
+            if not match:
+                continue
+            for pid_text in re.findall(r"pid=(\d+)", line):
+                pid = int(pid_text)
+                if pid in stopped:
+                    continue
+                try:
+                    executable = Path(f"/proc/{pid}/exe").resolve().name
+                    cgroup = Path(f"/proc/{pid}/cgroup").read_text(encoding="utf-8")
+                except OSError:
+                    continue
+                if executable not in product_names:
+                    continue
+                container_match = re.search(r"cri-containerd-([0-9a-f]{12,64})\.scope", cgroup)
+                if container_match:
+                    flow.command(
+                        ["crictl", "stop", container_match.group(1)],
+                        timeout=60,
+                        check=False,
+                    )
+                for sig, delay in ((signal.SIGTERM, 2), (signal.SIGKILL, 0)):
+                    try:
+                        os.kill(pid, sig)
+                    except ProcessLookupError:
+                        break
+                    if delay:
+                        time.sleep(delay)
+                stopped.add(pid)
+
+    def release(self) -> list[tuple[str, str]]:
+        flow = self.flow
+        notes: list[tuple[str, str]] = []
+        flow.released_ports = getattr(flow, "released_ports", [])
+
+        # Port 80: local nginx entry fallback.
+        if E2B_EDGE_HTTP_ENTRY_PID.is_file():
+            nginx = shutil.which("nginx")
+            if nginx:
+                flow.command(
+                    [
+                        nginx, "-p", str(E2B_EDGE_HTTP_ENTRY_DIR),
+                        "-c", str(E2B_EDGE_HTTP_ENTRY_CONF), "-s", "stop",
+                    ],
+                    timeout=20,
+                    check=False,
+                )
+            E2B_EDGE_HTTP_ENTRY_PID.unlink(missing_ok=True)
+            flow.released_ports.append(INGRESS_HTTP_PORT)
+            notes.append((tr("入口 nginx", "nginx entry"), tr(f"{INGRESS_HTTP_PORT} 已释放", f"{INGRESS_HTTP_PORT} released")))
+
+        # Port 80: socat entry unit fallback, including orphaned processes.
+        edge_unit = E2B_EDGE_HTTP_ENTRY_UNIT
+        edge_active = output(["systemctl", "is-active", "e2b-edge-http-entry"], timeout=10) == "active"
+        if edge_unit.is_file() or edge_active:
+            if edge_unit.is_file():
+                flow.command(
+                    ["systemctl", "disable", "--now", "e2b-edge-http-entry"],
+                    timeout=30,
+                    check=False,
+                )
+                edge_unit.unlink(missing_ok=True)
+                flow.command(["systemctl", "daemon-reload"], timeout=30, check=False)
+            else:
+                flow.command(
+                    ["systemctl", "stop", "e2b-edge-http-entry"],
+                    timeout=30,
+                    check=False,
+                )
+                if output(["systemctl", "is-active", "e2b-edge-http-entry"], timeout=10) == "active":
+                    pid = output(
+                        ["systemctl", "show", "-p", "MainPID", "--value", "e2b-edge-http-entry"],
+                        timeout=10,
+                    )
+                    if pid.isdigit() and int(pid) > 0:
+                        flow.command(["kill", pid], timeout=10, check=False)
+                flow.command(
+                    ["systemctl", "reset-failed", "e2b-edge-http-entry"],
+                    timeout=20,
+                    check=False,
+                    quiet=True,
+                )
+            if INGRESS_HTTP_PORT not in flow.released_ports:
+                flow.released_ports.append(INGRESS_HTTP_PORT)
+            notes.append((tr("入口 socat", "socat entry"), tr(f"{INGRESS_HTTP_PORT} 已释放", f"{INGRESS_HTTP_PORT} released")))
+
+        # Preserve host DNS rules and services shared with other workloads.
+        resolver = E2B_DNSMASQ_CONF.with_name("resolv.conf")
+        for path in (resolver, E2B_DNSMASQ_CONF):
+            if not path.is_file() or path.is_symlink():
+                continue
+            text = path.read_text(encoding="utf-8")
+            kept = "".join(line for line in text.splitlines(keepends=True) if E2B_DNS_MARKER not in line)
+            if kept == text:
+                continue
+            path.write_text(kept, encoding="utf-8")
+            notes.append((path.name, tr("已移除 E2B 解析配置", "removed E2B resolver config")))
+            if path == E2B_DNSMASQ_CONF and output(["systemctl", "is-active", "dnsmasq"]) == "active":
+                flow.command(["systemctl", "restart", "dnsmasq"])
+
+        # Remove resolver entries added to /etc/hosts during install.
+        hosts = E2B_HOSTS_FILE
+        if hosts.is_file():
+            original = hosts.read_text(encoding="utf-8")
+            kept = [line for line in original.splitlines() if E2B_HOSTS_MARKER not in line]
+            if len(kept) != len(original.splitlines()):
+                hosts.write_text("\n".join(kept) + "\n", encoding="utf-8")
+                notes.append((tr("hosts 解析", "hosts entry"), tr("已移除 test.e2b.app", "removed test.e2b.app")))
+
+        # systemd unit registered at runtime (not owned by the RPM).
+        if E2B_ORCHESTRATOR_UNIT.is_file():
+            # Stop before deleting; otherwise the process keeps running and verify fails.
+            flow.command(["systemctl", "stop", "e2b-orchestrator"], check=False)
+            flow.command(["systemctl", "disable", "e2b-orchestrator"], check=False)
+            E2B_ORCHESTRATOR_UNIT.unlink()
+            flow.command(["systemctl", "reset-failed", "e2b-orchestrator"], check=False)
+            flow.command(["systemctl", "daemon-reload"], check=False)
+            notes.append((tr("systemd 单元", "systemd unit"), tr("已停止并移除 e2b-orchestrator", "stopped and removed e2b-orchestrator")))
+
+        notes.extend(flow.release_leftover_units())
+
+        if not notes:
+            notes.append((tr("系统资源", "Host resources"), tr("无需释放", "nothing to release")))
+        return notes
+
+
+class CriMultiplexCleaner:
+    """Keep the shared cri-multiplex healthy while removing leftover units."""
+
+    def __init__(self, flow: "UninstallFlow") -> None:
+        self.flow = flow
+
+    def consumers(self) -> list[str]:
+        """Return components that still depend on the shared cri-multiplex."""
+
+        flow = self.flow
+        return shared_cri_consumers(
+            rpm_query=rpm_query,
+            output=output,
+            kubelet_endpoint=flow._kubelet_cri_endpoint,
+            has_live_sandboxes=flow._has_live_sandboxes,
+        )
+
+    def release_leftover_units(self) -> list[tuple[str, str]]:
+        """Stop and remove install-time units and leftover sockets, preserving shared ones."""
+
+        flow = self.flow
+        notes: list[tuple[str, str]] = []
+        units: list[tuple[str, Path]] = []
+
+        consumers = flow.cri_consumers()
+        # If kubelet still points at the mux, switch it back to containerd before removing RPMs.
+        others = [reason for reason in consumers if "kubelet" not in reason.lower()]
+        # If the mux is unusable, revert kubelet even if another product is registered.
+        mux_unusable = not CRI_MULTIPLEX_UNIT.is_file() or not (
+            E2B_DIR / "bin" / "cri-multiplex"
+        ).is_file()
+        if any("kubelet" in reason.lower() for reason in consumers) and (not others or mux_unusable):
+            reverted = flow.revert_kubelet_endpoint()
+            if reverted:
+                notes.append(reverted)
+            consumers = []
+        if CRI_MULTIPLEX_UNIT.is_file():
+            if consumers:
+                notes.append(
+                    ("cri-multiplex", tr("保留：", "kept: ") + tr("、", ", ").join(consumers))
+                )
+            else:
+                units.append(("cri-multiplex", CRI_MULTIPLEX_UNIT))
+        # Keep aenv.service while native AgentENV files remain.
+        native_gone = not flow.native_agentenv_installed()
+        if AGENTENV_UNIT.is_file() and rpm_query("agentenv") == "missing" and native_gone:
+            units.append(("aenv", AGENTENV_UNIT))
+
+        for name, unit in units:
+            flow.command(["systemctl", "stop", name], check=False)
+            flow.command(["systemctl", "disable", name], check=False)
+            unit.unlink(missing_ok=True)
+            dropin = unit.with_name(unit.name + ".d")
+            if dropin.is_dir():
+                shutil.rmtree(dropin, ignore_errors=True)
+            flow.command(["systemctl", "reset-failed", name], check=False)
+            notes.append((tr("systemd 单元", "systemd unit"), tr(f"已停止并移除 {name}", f"stopped and removed {name}")))
+        if units:
+            flow.command(["systemctl", "daemon-reload"], check=False)
+
+        # Remove the E2B CNI drop-in so the shared mux does not keep E2B's config.
+        cni_dropin = MUX_CNI_DROPIN
+        if cni_dropin.is_file():
+            cni_dropin.unlink(missing_ok=True)
+            notes.append((tr("E2B CNI 配置", "E2B CNI drop-in"), tr(f"已移除 {cni_dropin}", f"removed {cni_dropin}")))
+            flow.command(["systemctl", "daemon-reload"], check=False)
+
+        # Do not delete runtime sockets while the service is alive; the process keeps the old inode.
+        aenv_alive = output(["systemctl", "is-active", "aenv"]).strip() == "active"
+        mux_result = flow.command(["systemctl", "is-active", "cri-multiplex"], check=False)
+        mux_alive = getattr(mux_result, "stdout", "").strip() == "active"
+        for path, label in (
+            (CRI_MULTIPLEX_SOCKET, "cri-multiplex.sock"),
+            (AGENTENV_RUNTIME_DIR, "aenv/"),
+        ):
+            if path == CRI_MULTIPLEX_SOCKET and mux_alive:
+                notes.append(("/run/cri-multiplex.sock", tr("保留：cri-multiplex 仍在运行", "kept: cri-multiplex is still running")))
+                continue
+            if path == AGENTENV_RUNTIME_DIR and aenv_alive:
+                notes.append(("/run/aenv", tr("保留：aenv 仍在运行", "kept: aenv is still running")))
+                continue
+            if not path.exists():
+                continue
+            if path.is_dir():
+                shutil.rmtree(path, ignore_errors=True)
+            else:
+                path.unlink(missing_ok=True)
+            if path.exists():
+                notes.append((f"/run/{label}", tr("删除失败，仍被占用", "remove failed; still in use")))
+            else:
+                notes.append((f"/run/{label}", tr("已删除", "removed")))
+        return notes
+
+    def kubelet_cri_endpoint(self) -> str:
+        flow = self.flow
+        try:
+            args = Path(f"/proc/{flow._kubelet_pid()}/cmdline").read_bytes().split(b"\0")
+        except (OSError, ValueError):
+            return ""
+        # kubelet's argv uses --container-runtime-endpoint=... (double dash).
+        for arg in args:
+            text = arg.lstrip(b"-").decode(errors="replace")
+            if text.startswith("container-runtime-endpoint="):
+                return text[len("container-runtime-endpoint="):]
+        return ""
+
+    def has_live_sandboxes(self) -> bool:
+        """Return whether AgentENV or Cube still has live sandboxes."""
+
+        if shutil.which("aenv") is not None:
+            try:
+                # stderr must stay separate: a warning on stdout used to turn
+                # valid JSON into "no sandboxes" and allowed the shared mux to
+                # be removed.  Any failure/unknown shape is treated as "still
+                # in use" (conservative).
+                payload = run_json(
+                    ["aenv", "list", "--output", "json"],
+                    timeout=30,
+                    check=True,
+                )
+            except (CliError, OSError, ValueError):
+                return True  # cannot verify: stay conservative and keep the shared mux
+            items = payload
+            if isinstance(items, dict):
+                items = items.get("sandboxes") or items.get("items") or items.get("data")
+            if isinstance(items, list):
+                if items:
+                    return True
+            else:
+                return True
+        if shutil.which("cubeopscli") is not None:
+            try:
+                result = run(
+                    ["cubeopscli", "sandbox", "list"],
+                    timeout=30,
+                    merge_stderr=False,
+                )
+            except (CliError, OSError):
+                return True
+            if result.returncode != 0:
+                return True
+            if (result.stdout or "").strip():
+                lines = [
+                    line
+                    for line in (result.stdout or "").splitlines()[1:]
+                    if line.strip()
+                ]
+                if lines:
+                    return True
+        return False
+
+    @staticmethod
+    def kubelet_pid() -> int:
+        pids = output(["pgrep", "-x", "kubelet"]).split()
+        return int(pids[0]) if pids and pids[0].isdigit() else 0
+
+    def revert_kubelet_endpoint(
+        self, candidates: list[Path] | None = None
+    ) -> tuple[str, str] | None:
+        """Point kubelet back from cri-multiplex to containerd."""
+
+        flow = self.flow
+        marker = "unix:///run/cri-multiplex.sock"
+        target = "unix:///run/containerd/containerd.sock"
+        if candidates is None:
+            candidates = [
+                Path("/var/lib/kubelet/kubeadm-flags.env"),
+                Path("/var/lib/kubelet/config.yaml"),
+                *sorted(Path("/etc/systemd/system/kubelet.service.d").glob("*.conf")),
+            ]
+        changed: list[str] = []
+        for path in candidates:
+            if not path.is_file():
+                continue
+            text = path.read_text(encoding="utf-8", errors="replace")
+            if marker not in text:
+                continue
+            backup = path.with_name(path.name + ".bak-kasandbox")
+            if not backup.exists():
+                backup.write_text(text, encoding="utf-8")
+            path.write_text(text.replace(marker, target), encoding="utf-8")
+            changed.append(str(path))
+        if not changed:
+            return None
+        flow.command(["systemctl", "daemon-reload"], check=False)
+        flow.command(["systemctl", "restart", "kubelet"], check=False)
+        ready = flow.wait_node_ready()
+        suffix = tr("，节点已就绪", ", node is ready") if ready else tr("，节点未在 120 秒内回到就绪", ", node did not return to ready within 120s")
+        return (
+            tr("kubelet 端点", "kubelet endpoint"),
+            tr("已回退到 containerd，修改文件：", "switched back to containerd; changed files: ")
+            + ", ".join(changed)
+            + suffix,
+        )
+
+    def wait_node_ready(self, timeout: float = 120) -> bool:
+        """Wait for the local node to return to Ready (other nodes are ignored)."""
+
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                node = local_k8s_node()
+            except OSError:
+                return False          # Do not block when kubectl is unavailable.
+            except CliError:
+                if not shutil.which("kubectl"):
+                    return False
+                node = {}
+            if node.get("ready") == "Ready":
+                return True
+            time.sleep(5)
+        return False
+
+
 class UninstallFlow:
     """Execute one uninstall plan against the deployed stack."""
 
     def __init__(self, request, plan: UninstallPlan) -> None:
-        # keep_harbor defaults to True via UninstallRequest; never override it downward.
+        # ``harbor`` is the authoritative three-state mode; older callers that
+        # only set ``keep_harbor`` keep their previous stop/remove behaviour.
         self.request = request
         self.plan = plan
         self.state: StateStore = request.state
-        self.keep_harbor = request.keep_harbor
+        #: Harbor mode: ``stop`` (default, data kept), ``remove`` (down), ``keep`` (untouched).
+        harbor = getattr(request, "harbor", None)
+        if harbor not in ("stop", "remove", "keep"):
+            harbor = "remove" if not getattr(request, "keep_harbor", True) else "stop"
+        self.harbor = harbor
+        self.harbor_mode = harbor
+        # Historical flag: only ``remove`` drops Harbor data / moves the runtime tree.
+        self.keep_harbor = harbor != "remove"
         self.purge_runtime_data = request.purge_runtime_data
         self.runner = CommandRunner(log_name="uninstall", verbose=getattr(request, "verbose", False))
         self.backup_dir: Path | None = None
         self.preserved_paths: list[Path] = []
+        self.released_ports: list[int] = []
         self.foreign_webhook = ""
         self.redis_port = E2B_REDIS_PORT
+        self.harbor_controller = HarborController(self)
+        self.cri = CriMultiplexCleaner(self)
+        self.cri_cleaner = self.cri
+        self.host = HostResourceCleaner(self)
+        self.host_cleaner = self.host
 
     # Shared machinery
 
-    def command(self, args, *, timeout=None, cwd=None, check=True, quiet=False):
-        return self.runner.run(args, timeout=timeout, cwd=cwd, check=check, quiet=quiet)
+    def command(
+        self, args, *, timeout=None, cwd=None, check=True, quiet=False,
+        merge_stderr=True,
+    ):
+        return self.runner.run(
+            args, timeout=timeout, cwd=cwd, check=check, quiet=quiet,
+            merge_stderr=merge_stderr,
+        )
 
     def _steps(self) -> list[Step]:
         functions = {
@@ -144,9 +614,7 @@ class UninstallFlow:
         return len(pods) == 0
 
     def _check_harbor(self) -> bool:
-        if self.keep_harbor or self.foreign_webhook:
-            return True
-        return not port_is_listening(30443)
+        return self.harbor_controller.check()
 
     def _check_rpms(self) -> bool:
         return all(rpm_query(name) == "missing" for name in self.plan.remove_rpms)
@@ -156,14 +624,15 @@ class UninstallFlow:
 
         if not E2B_DIR.exists():
             return True
-        needs_move = self.plan.removes_kasandbox and not self.keep_harbor
+        needs_move = self.plan.removes_kasandbox and self.harbor == "remove"
         return not needs_move
 
     def _check_verify(self) -> bool:
-        if output(["systemctl", "is-active", "e2b-orchestrator"]) == "active":
-            return False
-        if any(port_is_listening(port) for port in self.e2b_host_ports()):
-            return False
+        if self.plan.removes_e2b:
+            if output(["systemctl", "is-active", "e2b-orchestrator"]) == "active":
+                return False
+            if any(port_is_listening(port) for port in self.e2b_host_ports()):
+                return False
         if local_k8s_node().get("ready") != "Ready":
             return False
         return all(path.exists() for path in self.preserved_paths)
@@ -176,11 +645,19 @@ class UninstallFlow:
                 self.foreign_webhook, _ = foreign_e2b_webhook(AGENTENV_WEBHOOK_NAME)
             if self.foreign_webhook and (self.plan.removes_kasandbox or self.purge_runtime_data):
                 raise CliError(
-                    f"Webhook 由 {self.foreign_webhook} 管理，请使用仅卸载 E2B 且保留运行时数据的模式"
+                    tr(
+                        f"Webhook 由 {self.foreign_webhook} 管理，请使用仅卸载 E2B 且保留运行时数据的模式",
+                        f"Webhook is managed by {self.foreign_webhook}; uninstall only E2B and keep runtime data",
+                    )
                 )
         for name in self.plan.require_absent:
             if rpm_query(name) != "missing":
-                raise CliError(f"RPM {name} 仍安装，请先卸载对应产品后再重试")
+                raise CliError(
+                    tr(
+                        f"RPM {name} 仍安装，请先卸载对应产品后再重试",
+                        f"RPM {name} is still installed; uninstall that product first and retry",
+                    )
+                )
 
         record = self.state.uninstall()
         record.update(
@@ -210,7 +687,7 @@ class UninstallFlow:
             product_record["status"] = "uninstalled"
             self.state.reset_product_steps(product_id)
         self.state.save()
-        print(accent(f"\n  {self.plan.label} 卸载完成", bold=True))
+        print(accent(tr(f"\n  {self.plan.label} 卸载完成", f"\n  {self.plan.label} uninstalled"), bold=True))
         summary = [
             (tr("日志目录", "Log directory"), str(log_dir())),
             (tr("备份目录", "Backup directory"), str(self.backup_dir)),
@@ -268,16 +745,34 @@ class UninstallFlow:
             ["helm", "get", "manifest", "e2b-api", "-n", "e2b"],
             timeout=30,
             check=False,
+            merge_stderr=False,
         )
         if helm_manifest.returncode == 0:
             (backup / "helm-e2b-api.yaml").write_text(helm_manifest.stdout, encoding="utf-8")
+        elif not _backup_target_missing(helm_manifest):
+            detail = _command_text(helm_manifest)
+            raise CliError(
+                tr(
+                    f"备份 Helm release e2b-api 失败（退出码 {helm_manifest.returncode}）：{detail or '无输出'}",
+                    f"Failed to back up Helm release e2b-api (exit {helm_manifest.returncode}): {detail or 'no output'}",
+                )
+            )
         k8s_state = self.command(
             ["kubectl", "get", "all,configmap,secret", "-n", "e2b", "-o", "yaml"],
             timeout=60,
             check=False,
+            merge_stderr=False,
         )
         if k8s_state.returncode == 0:
             (backup / "kubernetes-e2b.yaml").write_text(k8s_state.stdout, encoding="utf-8")
+        elif not _backup_target_missing(k8s_state):
+            detail = _command_text(k8s_state)
+            raise CliError(
+                tr(
+                    f"备份 Kubernetes 资源失败（退出码 {k8s_state.returncode}）：{detail or '无输出'}",
+                    f"Failed to back up Kubernetes resources (exit {k8s_state.returncode}): {detail or 'no output'}",
+                )
+            )
 
         self.preserved_paths = [
             path
@@ -305,16 +800,25 @@ class UninstallFlow:
         return notes
 
     def e2b_helm_releases(self) -> list[str]:
-        result = self.command(
+        payload = self.runner.run_json(
             ["helm", "list", "--all", "-n", "e2b", "--filter",
              f"^(e2b-api|{E2B_WEBHOOK_RELEASE})$", "-o", "json"],
             timeout=20,
         )
-        return [release["name"] for release in json.loads(result.stdout)]
+        if not isinstance(payload, list):
+            return []
+        return [
+            str(release["name"])
+            for release in payload
+            if isinstance(release, dict) and release.get("name")
+        ]
 
     def remove_workload(self) -> list[tuple[str, str]]:
         if not self.plan.removes_e2b:
-            return [("工作负载", "KASandbox 无独立 Kubernetes 工作负载")]
+            return [(
+                tr("工作负载", "Workloads"),
+                tr("KASandbox 无独立 Kubernetes 工作负载", "KASandbox has no standalone Kubernetes workload"),
+            )]
         self.command(["systemctl", "disable", "--now", "e2b-orchestrator"], check=False)
         self.command(["systemctl", "reset-failed", "e2b-orchestrator"], check=False, quiet=True)
         releases = self.e2b_helm_releases()
@@ -417,244 +921,16 @@ class UninstallFlow:
         return tuple(self.redis_port if port == E2B_REDIS_PORT else port for port in E2B_HOST_PORTS)
 
     def stop_stale_product_processes(self) -> None:
-        listeners = output(["ss", "-ltnp"], timeout=10)
-        product_names = {"api", "client-proxy", "orchestrator", "envd"}
-        stopped: set[int] = set()
-        for line in listeners.splitlines():
-            match = re.search(
-                r":(" + "|".join(str(port) for port in self.e2b_host_ports()) + r")\s",
-                line,
-            )
-            if not match:
-                continue
-            for pid_text in re.findall(r"pid=(\d+)", line):
-                pid = int(pid_text)
-                if pid in stopped:
-                    continue
-                try:
-                    executable = Path(f"/proc/{pid}/exe").resolve().name
-                    cgroup = Path(f"/proc/{pid}/cgroup").read_text(encoding="utf-8")
-                except OSError:
-                    continue
-                if executable not in product_names:
-                    continue
-                container_match = re.search(r"cri-containerd-([0-9a-f]{12,64})\.scope", cgroup)
-                if container_match:
-                    self.command(
-                        ["crictl", "stop", container_match.group(1)],
-                        timeout=60,
-                        check=False,
-                    )
-                for sig, delay in ((signal.SIGTERM, 2), (signal.SIGKILL, 0)):
-                    try:
-                        os.kill(pid, sig)
-                    except ProcessLookupError:
-                        break
-                    if delay:
-                        time.sleep(delay)
-                stopped.add(pid)
+        self.host.stop_stale_processes()
 
     def stop_harbor(self) -> list[tuple[str, str]]:
-        if self.foreign_webhook:
-            return [("Harbor", tr("保留运行，供共享部署继续使用", "kept running for shared deployments"))]
-        compose = E2B_DIR / "harbor" / "docker-compose.yml"
-        if self.keep_harbor:
-            # Keep data and images; stop containers to release ports for the next install.
-            if compose.is_file() and shutil.which("docker-compose"):
-                result = self.command(
-                    ["docker-compose", "-f", str(compose), "stop"],
-                    timeout=180,
-                    check=False,
-                )
-                state = (
-                    tr("已停止，数据保留", "stopped, data kept")
-                    if result.returncode == 0
-                    else tr("停止失败，数据保留", "stop failed, data kept")
-                )
-            else:
-                state = tr("未找到 compose，数据保留", "compose not found, data kept")
-            return [("Harbor", state), (tr("持久化数据", "Persistent data"), tr("/data 保留", "/data kept"))]
-        if compose.is_file() and shutil.which("docker-compose"):
-            result = self.command(
-                ["docker-compose", "-f", str(compose), "down", "--remove-orphans"],
-                timeout=180,
-                check=False,
-            )
-            state = tr("已停止", "stopped") if result.returncode == 0 else tr("已跳过", "skipped")
-        else:
-            state = tr("未找到 compose", "compose not found")
-        return [("Harbor", state), (tr("持久化数据", "Persistent data"), tr("/data 保留", "/data kept"))]
+        return self.harbor_controller.stop()
 
     def release_host_resources(self) -> list[tuple[str, str]]:
-        """Release host resources registered during install: port 80, DNS, hosts, unit."""
-
-        notes: list[tuple[str, str]] = []
-        self.released_ports: list[int] = getattr(self, "released_ports", [])
-
-        # Port 80: local nginx entry fallback.
-        if E2B_EDGE_HTTP_ENTRY_PID.is_file():
-            nginx = shutil.which("nginx")
-            if nginx:
-                self.command(
-                    [
-                        nginx, "-p", str(E2B_EDGE_HTTP_ENTRY_DIR),
-                        "-c", str(E2B_EDGE_HTTP_ENTRY_CONF), "-s", "stop",
-                    ],
-                    timeout=20,
-                    check=False,
-                )
-            E2B_EDGE_HTTP_ENTRY_PID.unlink(missing_ok=True)
-            self.released_ports.append(INGRESS_HTTP_PORT)
-            notes.append((tr("入口 nginx", "nginx entry"), tr(f"{INGRESS_HTTP_PORT} 已释放", f"{INGRESS_HTTP_PORT} released")))
-
-        # Port 80: socat entry unit fallback, including orphaned processes.
-        edge_unit = E2B_EDGE_HTTP_ENTRY_UNIT
-        edge_active = output(["systemctl", "is-active", "e2b-edge-http-entry"], timeout=10) == "active"
-        if edge_unit.is_file() or edge_active:
-            if edge_unit.is_file():
-                self.command(
-                    ["systemctl", "disable", "--now", "e2b-edge-http-entry"],
-                    timeout=30,
-                    check=False,
-                )
-                edge_unit.unlink(missing_ok=True)
-                self.command(["systemctl", "daemon-reload"], timeout=30, check=False)
-            else:
-                self.command(
-                    ["systemctl", "stop", "e2b-edge-http-entry"],
-                    timeout=30,
-                    check=False,
-                )
-                if output(["systemctl", "is-active", "e2b-edge-http-entry"], timeout=10) == "active":
-                    pid = output(
-                        ["systemctl", "show", "-p", "MainPID", "--value", "e2b-edge-http-entry"],
-                        timeout=10,
-                    )
-                    if pid.isdigit() and int(pid) > 0:
-                        self.command(["kill", pid], timeout=10, check=False)
-                self.command(
-                    ["systemctl", "reset-failed", "e2b-edge-http-entry"],
-                    timeout=20,
-                    check=False,
-                    quiet=True,
-                )
-            if INGRESS_HTTP_PORT not in self.released_ports:
-                self.released_ports.append(INGRESS_HTTP_PORT)
-            notes.append((tr("入口 socat", "socat entry"), tr(f"{INGRESS_HTTP_PORT} 已释放", f"{INGRESS_HTTP_PORT} released")))
-
-        # Preserve host DNS rules and services shared with other workloads.
-        resolver = E2B_DNSMASQ_CONF.with_name("resolv.conf")
-        for path in (resolver, E2B_DNSMASQ_CONF):
-            if not path.is_file() or path.is_symlink():
-                continue
-            text = path.read_text(encoding="utf-8")
-            kept = "".join(line for line in text.splitlines(keepends=True) if E2B_DNS_MARKER not in line)
-            if kept == text:
-                continue
-            path.write_text(kept, encoding="utf-8")
-            notes.append((path.name, tr("已移除 E2B 解析配置", "removed E2B resolver config")))
-            if path == E2B_DNSMASQ_CONF and output(["systemctl", "is-active", "dnsmasq"]) == "active":
-                self.command(["systemctl", "restart", "dnsmasq"])
-
-        # Remove resolver entries added to /etc/hosts during install.
-        hosts = E2B_HOSTS_FILE
-        if hosts.is_file():
-            original = hosts.read_text(encoding="utf-8")
-            kept = [line for line in original.splitlines() if E2B_HOSTS_MARKER not in line]
-            if len(kept) != len(original.splitlines()):
-                hosts.write_text("\n".join(kept) + "\n", encoding="utf-8")
-                notes.append((tr("hosts 解析", "hosts entry"), tr("已移除 test.e2b.app", "removed test.e2b.app")))
-
-        # systemd unit registered at runtime (not owned by the RPM).
-        if E2B_ORCHESTRATOR_UNIT.is_file():
-            # Stop before deleting; otherwise the process keeps running and verify fails.
-            self.command(["systemctl", "stop", "e2b-orchestrator"], check=False)
-            self.command(["systemctl", "disable", "e2b-orchestrator"], check=False)
-            E2B_ORCHESTRATOR_UNIT.unlink()
-            self.command(["systemctl", "reset-failed", "e2b-orchestrator"], check=False)
-            self.command(["systemctl", "daemon-reload"], check=False)
-            notes.append((tr("systemd 单元", "systemd unit"), tr("已停止并移除 e2b-orchestrator", "stopped and removed e2b-orchestrator")))
-
-        notes.extend(self.release_leftover_units())
-
-        if not notes:
-            notes.append((tr("系统资源", "Host resources"), tr("无需释放", "nothing to release")))
-        return notes
+        return self.host.release()
 
     def release_leftover_units(self) -> list[tuple[str, str]]:
-        """Stop and remove install-time units and leftover sockets, preserving shared ones."""
-
-        notes: list[tuple[str, str]] = []
-        units: list[tuple[str, Path]] = []
-
-        consumers = self.cri_consumers()
-        # If kubelet still points at the mux, switch it back to containerd before removing RPMs.
-        others = [reason for reason in consumers if reason != "kubelet 已接入该 CRI"]
-        # If the mux is unusable, revert kubelet even if another product is registered.
-        mux_unusable = not CRI_MULTIPLEX_UNIT.is_file() or not (
-            E2B_DIR / "bin" / "cri-multiplex"
-        ).is_file()
-        if "kubelet 已接入该 CRI" in consumers and (not others or mux_unusable):
-            reverted = self.revert_kubelet_endpoint()
-            if reverted:
-                notes.append(reverted)
-            consumers = []
-        if CRI_MULTIPLEX_UNIT.is_file():
-            if consumers:
-                notes.append(
-                    ("cri-multiplex", tr("保留：", "kept: ") + "、".join(consumers))
-                )
-            else:
-                units.append(("cri-multiplex", CRI_MULTIPLEX_UNIT))
-        # Keep aenv.service while native AgentENV files remain.
-        native_gone = not self.native_agentenv_installed()
-        if AGENTENV_UNIT.is_file() and rpm_query("agentenv") == "missing" and native_gone:
-            units.append(("aenv", AGENTENV_UNIT))
-
-        for name, unit in units:
-            self.command(["systemctl", "stop", name], check=False)
-            self.command(["systemctl", "disable", name], check=False)
-            unit.unlink(missing_ok=True)
-            dropin = unit.with_name(unit.name + ".d")
-            if dropin.is_dir():
-                shutil.rmtree(dropin, ignore_errors=True)
-            self.command(["systemctl", "reset-failed", name], check=False)
-            notes.append((tr("systemd 单元", "systemd unit"), tr(f"已停止并移除 {name}", f"stopped and removed {name}")))
-        if units:
-            self.command(["systemctl", "daemon-reload"], check=False)
-
-        # Remove the E2B CNI drop-in so the shared mux does not keep E2B's config.
-        cni_dropin = MUX_CNI_DROPIN
-        if cni_dropin.is_file():
-            cni_dropin.unlink(missing_ok=True)
-            notes.append((tr("E2B CNI 配置", "E2B CNI drop-in"), tr(f"已移除 {cni_dropin}", f"removed {cni_dropin}")))
-            self.command(["systemctl", "daemon-reload"], check=False)
-
-        # Do not delete runtime sockets while the service is alive; the process keeps the old inode.
-        aenv_alive = output(["systemctl", "is-active", "aenv"]).strip() == "active"
-        mux_result = self.command(["systemctl", "is-active", "cri-multiplex"], check=False)
-        mux_alive = getattr(mux_result, "stdout", "").strip() == "active"
-        for path, label in (
-            (CRI_MULTIPLEX_SOCKET, "cri-multiplex.sock"),
-            (AGENTENV_RUNTIME_DIR, "aenv/"),
-        ):
-            if path == CRI_MULTIPLEX_SOCKET and mux_alive:
-                notes.append(("/run/cri-multiplex.sock", tr("保留：cri-multiplex 仍在运行", "kept: cri-multiplex is still running")))
-                continue
-            if path == AGENTENV_RUNTIME_DIR and aenv_alive:
-                notes.append(("/run/aenv", tr("保留：aenv 仍在运行", "kept: aenv is still running")))
-                continue
-            if not path.exists():
-                continue
-            if path.is_dir():
-                shutil.rmtree(path, ignore_errors=True)
-            else:
-                path.unlink(missing_ok=True)
-            if path.exists():
-                notes.append((f"/run/{label}", tr("删除失败，仍被占用", "remove failed; still in use")))
-            else:
-                notes.append((f"/run/{label}", tr("已删除", "removed")))
-        return notes
+        return self.cri.release_leftover_units()
 
     @staticmethod
     def native_agentenv_installed() -> bool:
@@ -669,75 +945,28 @@ class UninstallFlow:
             )
         )
 
+    # The shared cleanup machinery lives in ``CriMultiplexCleaner``; these
+    # delegating methods keep the historical UninstallFlow surface intact.
     def cri_consumers(self) -> list[str]:
-        """Return components that still depend on the shared cri-multiplex."""
-
-        return shared_cri_consumers(
-            rpm_query=rpm_query,
-            output=output,
-            kubelet_endpoint=self._kubelet_cri_endpoint,
-            has_live_sandboxes=self._has_live_sandboxes,
-        )
+        return self.cri.consumers()
 
     def _kubelet_cri_endpoint(self) -> str:
-        return shared_kubelet_cri_endpoint()
+        return self.cri.kubelet_cri_endpoint()
 
     def _has_live_sandboxes(self) -> bool:
-        return shared_has_live_sandboxes()
+        return self.cri.has_live_sandboxes()
+
+    @staticmethod
+    def _kubelet_pid() -> int:
+        return CriMultiplexCleaner.kubelet_pid()
 
     def revert_kubelet_endpoint(
         self, candidates: list[Path] | None = None
     ) -> tuple[str, str] | None:
-        """Point kubelet back from cri-multiplex to containerd."""
-
-        marker = "unix:///run/cri-multiplex.sock"
-        target = "unix:///run/containerd/containerd.sock"
-        if candidates is None:
-            candidates = [
-                Path("/var/lib/kubelet/kubeadm-flags.env"),
-                Path("/var/lib/kubelet/config.yaml"),
-                *sorted(Path("/etc/systemd/system/kubelet.service.d").glob("*.conf")),
-            ]
-        changed: list[str] = []
-        for path in candidates:
-            if not path.is_file():
-                continue
-            text = path.read_text(encoding="utf-8", errors="replace")
-            if marker not in text:
-                continue
-            backup = path.with_name(path.name + ".bak-kasandbox")
-            if not backup.exists():
-                backup.write_text(text, encoding="utf-8")
-            path.write_text(text.replace(marker, target), encoding="utf-8")
-            changed.append(str(path))
-        if not changed:
-            return None
-        self.command(["systemctl", "daemon-reload"], check=False)
-        self.command(["systemctl", "restart", "kubelet"], check=False)
-        ready = self.wait_node_ready()
-        suffix = tr("，节点已就绪", ", node is ready") if ready else tr("，节点未在 120 秒内回到就绪", ", node did not return to ready within 120s")
-        return (
-            tr("kubelet 端点", "kubelet endpoint"),
-            tr("已回退到 containerd，修改文件：", "switched back to containerd; changed files: ")
-            + ", ".join(changed)
-            + suffix,
-        )
+        return self.cri.revert_kubelet_endpoint(candidates)
 
     def wait_node_ready(self, timeout: float = 120) -> bool:
-        """Wait for the local node to return to Ready."""
-
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            try:
-                result = run(["kubectl", "get", "nodes", "--no-headers"], timeout=15)
-            except OSError:
-                return False          # Do not block when kubectl is unavailable.
-            if result.returncode == 0:
-                text = result.stdout or ""
-                if text and all(" Ready " in f" {line} " for line in text.splitlines()):
-                    return True
-            time.sleep(5)
-        return False
+        return self.cri.wait_node_ready(timeout)
 
     def shared_files(self, package: str) -> list[tuple[Path, bytes, int]]:
         """Return files shared with other installed packages (uninstall would delete them).
@@ -785,20 +1014,42 @@ class UninstallFlow:
         preserved: list[tuple[Path, bytes, int]] = []
         for package in packages:
             preserved.extend(self.shared_files(package))
-        if packages:
-            remove_packages(self.runner, packages, timeout=600)
+        removal_error: BaseException | None = None
         restored = 0
-        for path, payload, mode in preserved:
-            try:
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(payload)
-                path.chmod(mode & 0o7777)
-                restored += 1
-            except OSError:
-                continue
+        restore_failures: list[str] = []
+        try:
+            if packages:
+                remove_packages(self.runner, packages, timeout=600)
+        except BaseException as exc:  # noqa: BLE001 - still restore shared files below
+            removal_error = exc
+        finally:
+            # Files owned by several packages are deleted by rpm -e; put them
+            # back even when the RPM transaction itself failed.
+            for path, payload, mode in preserved:
+                try:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(payload)
+                    path.chmod(mode & 0o7777)
+                    restored += 1
+                except OSError as exc:
+                    restore_failures.append(f"{path}: {exc}")
+        if restore_failures:
+            raise CliError(
+                tr(
+                    "恢复共享文件失败: " + "; ".join(restore_failures),
+                    "Failed to restore shared files: " + "; ".join(restore_failures),
+                )
+            ) from removal_error
+        if removal_error is not None:
+            raise removal_error
         remaining = [name for name in self.plan.remove_rpms if rpm_query(name) != "missing"]
         if remaining:
-            raise CliError(f"RPM 卸载后仍存在: {', '.join(remaining)}")
+            raise CliError(
+                tr(
+                    f"RPM 卸载后仍存在: {', '.join(remaining)}",
+                    f"RPM still installed after removal: {', '.join(remaining)}",
+                )
+            )
         notes = [(tr("已卸载", "Removed"), ", ".join(packages) if packages else tr("无 RPM", "no RPM"))]
         if restored:
             notes.append((
@@ -815,7 +1066,10 @@ class UninstallFlow:
             if result.returncode != 0 or path.is_mount():
                 detail = (result.stdout or result.stderr or "").strip()
                 raise CliError(
-                    f"无法卸载运行时目录 {path}: {detail[-200:] or '仍处于挂载状态'}"
+                    tr(
+                        f"无法卸载运行时目录 {path}: {detail[-200:] or '仍处于挂载状态'}",
+                        f"Cannot unmount runtime directory {path}: {detail[-200:] or 'still mounted'}",
+                    )
                 )
         shutil.rmtree(path)
 
@@ -824,7 +1078,7 @@ class UninstallFlow:
         if E2B_DIR.exists():
             if self.plan.removes_e2b and not self.plan.removes_kasandbox:
                 notes.append((tr("KASandbox 文件", "KASandbox files"), tr(f"{E2B_DIR} 保留", f"{E2B_DIR} kept")))
-            elif not self.keep_harbor and self.backup_dir:
+            elif self.harbor == "remove" and self.backup_dir:
                 destination = self.backup_dir / "runtime-tree"
                 shutil.move(str(E2B_DIR), destination)
                 notes.append((tr("残留运行目录", "Runtime directory"), tr(f"移至 {destination}", f"moved to {destination}")))
@@ -855,7 +1109,7 @@ class UninstallFlow:
                         rows = [str(exc)]
                     details.extend(rows)
                 ports_text = ", ".join(map(str, occupied))
-                detail = "；".join(details) or "未获取到 TCP 监听进程"
+                detail = tr("；", "; ").join(details) or tr("未获取到 TCP 监听进程", "no TCP listener details available")
                 raise CliError(
                     tr(
                         f"卸载后端口 {ports_text} 仍在监听，等待上限 {timeout} 秒。{detail}",
@@ -863,7 +1117,7 @@ class UninstallFlow:
                     )
                 )
             if not waiting:
-                print("  等待 E2B 端口释放")
+                print(tr("  等待 E2B 端口释放", "  Waiting for E2B ports to be released"))
                 waiting = True
             time.sleep(min(2, remaining))
 
@@ -871,37 +1125,62 @@ class UninstallFlow:
         expected_absent = self.plan.remove_rpms
         remaining = [name for name in expected_absent if rpm_query(name) != "missing"]
         if remaining:
-            raise CliError(f"仍安装: {', '.join(remaining)}")
+            raise CliError(
+                tr(f"仍安装: {', '.join(remaining)}", f"Still installed: {', '.join(remaining)}")
+            )
         for name in self.plan.expect_present:
             if rpm_query(name) == "missing":
-                raise CliError(f"卸载 {self.plan.label} 时不应移除 {name}")
-        if output(["systemctl", "is-active", "e2b-orchestrator"]) == "active":
-            raise CliError("e2b-orchestrator 仍在运行")
-        self.verify_e2b_port_release(self.e2b_host_ports())
-        for port in getattr(self, "released_ports", []):
-            if port_is_listening(port, "127.0.0.1") or port_is_listening(port):
-                raise CliError(f"卸载后端口 {port} 仍被占用")
-        if self.plan.removes_e2b and self.e2b_helm_releases():
-            raise CliError("E2B Helm release 仍存在")
-        pod_count = 0
-        deadline = time.monotonic() + 30
-        while not self.foreign_webhook and time.monotonic() < deadline:
-            pod_count = len(k8s_json(["get", "pods", "-n", "e2b"]).get("items", []))
-            if pod_count == 0:
-                break
-            time.sleep(1)
-        if pod_count:
-            raise CliError(f"e2b 命名空间仍有 {pod_count} 个 Pod")
+                raise CliError(
+                    tr(
+                        f"卸载 {self.plan.label} 时不应移除 {name}",
+                        f"{name} must not be removed when uninstalling {self.plan.label}",
+                    )
+                )
+        if self.plan.removes_e2b:
+            # Port and workload checks only belong to an E2B uninstall; a
+            # KASandbox-only uninstall leaves those services running.
+            if output(["systemctl", "is-active", "e2b-orchestrator"]) == "active":
+                raise CliError(tr("e2b-orchestrator 仍在运行", "e2b-orchestrator is still running"))
+            self.verify_e2b_port_release(self.e2b_host_ports())
+            for port in self.released_ports:
+                if port_is_listening(port, "127.0.0.1") or port_is_listening(port):
+                    raise CliError(
+                        tr(
+                            f"卸载后端口 {port} 仍被占用",
+                            f"port {port} is still in use after uninstall",
+                        )
+                    )
+            if self.e2b_helm_releases():
+                raise CliError(tr("E2B Helm release 仍存在", "E2B Helm release still exists"))
+            pod_count = 0
+            deadline = time.monotonic() + 30
+            while not self.foreign_webhook and time.monotonic() < deadline:
+                pod_count = len(k8s_json(["get", "pods", "-n", "e2b"]).get("items", []))
+                if pod_count == 0:
+                    break
+                time.sleep(1)
+            if pod_count:
+                raise CliError(
+                    tr(
+                        f"e2b 命名空间仍有 {pod_count} 个 Pod",
+                        f"e2b namespace still has {pod_count} pods",
+                    )
+                )
         node = local_k8s_node()
         if node.get("ready") != "Ready":
             # Wait out the NotReady window after kubelet restarts before failing.
             self.wait_node_ready(timeout=60)
             node = local_k8s_node()
         if node.get("ready") != "Ready":
-            raise CliError("Kubernetes 节点未保持 Ready")
+            raise CliError(tr("Kubernetes 节点未保持 Ready", "Kubernetes node is not Ready"))
         missing = [str(path) for path in self.preserved_paths if not path.exists()]
         if missing:
-            raise CliError(f"持久化路径被意外删除: {', '.join(missing)}")
+            raise CliError(
+                tr(
+                    f"持久化路径被意外删除: {', '.join(missing)}",
+                    f"persistent paths were removed: {', '.join(missing)}",
+                )
+            )
         notes = [
             (tr("产品 RPM", "Product RPM"), tr("已全部卸载", "all removed")),
             (tr("产品服务/端口", "Product services/ports"), tr("已停止", "stopped")),
@@ -912,7 +1191,7 @@ class UninstallFlow:
             )
         notes.extend(
             [
-                ("Kubernetes", f"{node['name']} 已就绪"),
+                ("Kubernetes", tr(f"{node['name']} 已就绪", f"{node['name']} is ready")),
                 (
                     tr("持久化数据", "Persistent data"),
                     tr(

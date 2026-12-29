@@ -21,7 +21,7 @@ def setUpModule() -> None:
 
 class ListenPortParsingTests(unittest.TestCase):
     def test_parse_listen_ports(self) -> None:
-        from kasandbox_deploy.core.env import parse_listen_ports
+        from kasandbox_deploy.core.env import parse_listeners
 
         text = (
             "State  Recv-Q Send-Q Local Address:Port  Peer Address:Port\n"
@@ -29,7 +29,12 @@ class ListenPortParsingTests(unittest.TestCase):
             "LISTEN 0      4096   [::]:30443           [::]:*\n"
             "LISTEN 0      511    127.0.0.1:8082      0.0.0.0:*\n"
         )
-        self.assertEqual(parse_listen_ports(text), {80, 30443, 8082})
+        listeners = parse_listeners(text)
+        self.assertEqual({port for _address, port in listeners}, {80, 30443, 8082})
+        self.assertEqual(
+            listeners,
+            {("0.0.0.0", 80), ("::", 30443), ("127.0.0.1", 8082)},
+        )
 
 
 class ListenerAddressTests(unittest.TestCase):
@@ -300,11 +305,14 @@ class HarborMovedToKasandboxTests(unittest.TestCase):
             kas = root / "kasandbox"
             kas.mkdir()
             (root / "e2b" / "harbor").mkdir(parents=True)
+            from kasandbox_deploy.products.e2b_harbor import HarborDeployer
+
             run_obj = object.__new__(KasandboxInstallRun)
             run_obj.bundle = kas
             run_obj.runner = None
-            shim = run_obj._harbor_boot()
-        self.assertEqual(shim.bundle, root / "e2b")
+            harbor = run_obj._harbor()
+        self.assertIsInstance(harbor, HarborDeployer)
+        self.assertEqual(harbor.bundle, root / "e2b")
 
 
 class CubeCriToolsStepTests(unittest.TestCase):
@@ -384,7 +392,7 @@ class ProductRegistryTests(unittest.TestCase):
 
     def test_product_order(self) -> None:
         self.assertEqual(
-            product_ids(include_all=True),
+            product_ids(),
             ["kasandbox", "e2b", "cube", "agentenv", "templates"],
         )
 
@@ -698,7 +706,7 @@ class ProductRegistryTests(unittest.TestCase):
                 self.assertTrue(line.startswith(f"S{position} "), line)
 
     def test_every_product_declares_scope(self) -> None:
-        for product_id in product_ids(include_all=True):
+        for product_id in product_ids():
             installer = get_product(product_id)
             self.assertIsInstance(installer.scope, frozenset)
             self.assertTrue(installer.scope)
@@ -913,7 +921,6 @@ class CubeEnvPortParsingTests(unittest.TestCase):
         from pathlib import Path as P
         from unittest.mock import MagicMock, patch
 
-        from kasandbox_deploy.core.errors import CliError
         from kasandbox_deploy.core.state import StateStore
         from kasandbox_deploy.products import InstallRequest
         from kasandbox_deploy.products import cube as module

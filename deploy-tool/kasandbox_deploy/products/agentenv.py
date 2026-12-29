@@ -1121,7 +1121,9 @@ class AgentEnvRun(InstallRunBase):
             if was_active and not self.host.active("aenv"):
                 try:
                     self.command(["systemctl", "start", "aenv"], timeout=180)
-                    self.host.health(runtime=True)
+                    # The CRI Runtime socket is absent after a retry that
+                    # already deactivated back to native AgentENV.
+                    self.host.health()
                 except BaseException as restart_error:
                     if failure is None:
                         raise
@@ -1170,6 +1172,15 @@ class AgentEnvRun(InstallRunBase):
             self.host.stop_runtime_service()
             self.host.with_credentials([host.CONTROL, "deactivate", "--drained"])
             self.command([host.CONTROL, "status"], expected="native")
+        if (
+            self.changes.get("runtime_activation")
+            and not self.changes.get("native_started")
+            and not self.host.active("aenv")
+        ):
+            # Deactivation stops aenv to replace its runtime binary. Restore a
+            # previously running native service before verification; this also
+            # repairs a retry after the RPM was already removed by a later step.
+            self.host.start_service(restart=True)
         notes = [("接入", "已恢复")]
         if pool_note:
             notes.insert(0, pool_note)

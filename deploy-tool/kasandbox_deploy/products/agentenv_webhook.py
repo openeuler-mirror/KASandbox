@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-import base64
 import json
 import tempfile
 import uuid
 from pathlib import Path
 
 from ..core.bundle_compat import bundle_compat_for
+from ..core.certs import self_signed_certificate
 from ..core.errors import CliError
 from ..core.exec import run
 from ..core.paths import AGENTENV_WEBHOOK_NAME as DEDICATED_WEBHOOK
@@ -155,31 +155,9 @@ class WebhookRelease:
         return deployment, name, labels, tls_name
 
     def _create_webhook_cert(self, work: Path, name: str):
-        cert, private_key = work / "tls.crt", work / "tls.key"
         fqdn = f"{name}.{NAMESPACE}.svc"
-        self.cluster.command(
-            [
-                "openssl",
-                "req",
-                "-x509",
-                "-newkey",
-                "rsa:2048",
-                "-nodes",
-                "-days",
-                "365",
-                "-keyout",
-                str(private_key),
-                "-out",
-                str(cert),
-                "-subj",
-                f"/CN={fqdn}",
-                "-addext",
-                f"subjectAltName=DNS:{fqdn},DNS:{fqdn}.cluster.local",
-            ],
-            timeout=30,
-        )
-        ca = base64.b64encode(cert.read_bytes()).decode("ascii")
-        return private_key, ca
+        ca, key = self_signed_certificate(self.cluster.command, work, fqdn)
+        return key, ca
 
     def _webhook_manifests(
         self,
@@ -188,7 +166,7 @@ class WebhookRelease:
         labels: dict,
         tls_name: str,
         ca: str,
-        private_key: Path,
+        tls_key: str,
     ) -> tuple:
         metadata = {"name": name, "namespace": NAMESPACE}
         return (
@@ -236,7 +214,7 @@ class WebhookRelease:
                 "type": "kubernetes.io/tls",
                 "data": {
                     "tls.crt": ca,
-                    "tls.key": base64.b64encode(private_key.read_bytes()).decode("ascii"),
+                    "tls.key": tls_key,
                 },
             },
         )
@@ -285,9 +263,9 @@ class WebhookRelease:
         deployment, name, labels, tls_name = self._dedicated_deployment(chart)
         with tempfile.TemporaryDirectory(prefix="agentenv-webhook-") as directory:
             work = Path(directory)
-            private_key, ca = self._create_webhook_cert(work, name)
+            tls_key, ca = self._create_webhook_cert(work, name)
             manifests = self._webhook_manifests(
-                deployment, name, labels, tls_name, ca, private_key
+                deployment, name, labels, tls_name, ca, tls_key
             )
             self._write_webhook_chart(work, name, manifests)
             self._install_created_release(work, key)
