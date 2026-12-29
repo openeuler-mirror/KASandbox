@@ -1424,7 +1424,8 @@ harbor_wait_healthy() {
             -o /tmp/harbor-health.json -w "%{http_code}" \
             "${harbor_url}/api/v2.0/health" 2>/dev/null)
         health_json=$(set +e; cat /tmp/harbor-health.json 2>/dev/null)
-        if echo "$health_json" | grep -q '"status":"healthy"'; then
+        # 连接失败时 curl 不改写文件，里面可能是上次部署留下的结果，须同时检查状态码
+        if [ "$http_code" = 200 ] && echo "$health_json" | grep -q '"status":"healthy"'; then
             info "Harbor 已就绪（${elapsed}s）"
             local comp
             for comp in core database jobservice portal redis registry registryctl; do
