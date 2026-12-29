@@ -2,6 +2,7 @@ package e2b
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -11,7 +12,6 @@ import (
 	"time"
 
 	"github.com/cri-multiplex/pkg/engine/util"
-	"github.com/vishvananda/netns"
 	runtime "k8s.io/cri-api/pkg/apis/runtime/v1"
 )
 
@@ -125,7 +125,7 @@ func (e *Engine) cniPoolWarmLoop(size int) {
 		case <-e.cniPoolStop:
 			// 关停与预热完成撞车：释放刚预热好的 entry，避免泄漏
 			e.unmarkPendingNetNS(rec.NetNSName)
-			if err := e.cniManager.Del(context.Background(), rec, cniPoolPodConfig); err != nil {
+			if err := e.delCNI(rec, cniPoolPodConfig); err != nil {
 				log.Printf("[GrpcE2BEngine] WARNING: CNI pool drain on stop failed netns=%s: %v", rec.NetNSName, err)
 			}
 			return
@@ -153,6 +153,18 @@ func (e *Engine) warmCNIPoolEntry() (*util.CNIRecord, error) {
 	return rec, nil
 }
 
+// delCNI 执行一次不受请求期限约束的 CNI DEL。没有时限的话，插件卡住会一直占着沙箱的锁。
+// 失败或超时后留下的租约由对账补 DEL（见 CleanupManager.reconcileCNILeases）。
+func (e *Engine) delCNI(rec *util.CNIRecord, podCfg *runtime.PodSandboxConfig) error {
+	ctx, cancel := context.WithTimeout(context.Background(), util.CNIDelTimeout)
+	defer cancel()
+	err := e.cniManager.Del(ctx, rec, podCfg)
+	if err != nil && ctx.Err() != nil {
+		err = fmt.Errorf("%w: %w", ctx.Err(), err)
+	}
+	return err
+}
+
 // acquireCNIFromPool 非阻塞地从池中取一个预热好的 entry；池空或未启用返回 nil。
 // 取出的 entry 仍带 pending 标记，由调用方（RunPodSandbox）在使用完毕后解除。
 func (e *Engine) acquireCNIFromPool() *util.CNIRecord {
@@ -178,7 +190,7 @@ func (e *Engine) stopCNIPool() {
 		select {
 		case rec := <-e.cniPoolReady:
 			e.unmarkPendingNetNS(rec.NetNSName)
-			if err := e.cniManager.Del(context.Background(), rec, cniPoolPodConfig); err != nil {
+			if err := e.delCNI(rec, cniPoolPodConfig); err != nil {
 				log.Printf("[GrpcE2BEngine] WARNING: CNI pool drain failed netns=%s: %v", rec.NetNSName, err)
 			}
 		default:
@@ -236,15 +248,19 @@ func (e *Engine) cleanupStaleCNIPool() {
 				NetNSName: name,
 				NetNSPath: filepath.Join(e.cniConfig.NetNSDir, name),
 			}
-			if err := e.cniManager.Del(context.Background(), rec, cniPoolPodConfig); err != nil {
+			if err := e.delCNI(rec, cniPoolPodConfig); err != nil {
 				log.Printf("[GrpcE2BEngine] WARNING: stale CNI pool entry cleanup failed netns=%s: %v", name, err)
+				if errors.Is(err, context.DeadlineExceeded) {
+					// 插件卡住时不逐个等超时，进程要先起来；剩下的由对账回收。
+					return
+				}
 				continue
 			}
 			log.Printf("[GrpcE2BEngine] stale CNI pool entry cleaned: netns=%s", name)
 			continue
 		}
 		// 旧命名：warmID 不可还原，仅删 netns
-		if err := netns.DeleteNamed(name); err != nil && !isCleanupNotFound(err) && !os.IsNotExist(err) {
+		if err := util.DeleteNamedNetNS(name); err != nil && !isCleanupNotFound(err) && !os.IsNotExist(err) {
 			log.Printf("[GrpcE2BEngine] WARNING: stale CNI pool netns delete failed netns=%s: %v", name, err)
 			continue
 		}

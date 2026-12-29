@@ -7,8 +7,6 @@ import (
 	"os/exec"
 	"regexp"
 	"strings"
-
-	"github.com/vishvananda/netns"
 )
 
 type HostResourceOps struct {
@@ -67,7 +65,7 @@ func DefaultHostResourceOps() HostResourceOps {
 			}
 			return nil
 		},
-		DeleteNamedNetNS: netns.DeleteNamed,
+		DeleteNamedNetNS: DeleteNamedNetNS,
 	}
 }
 

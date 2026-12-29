@@ -1935,7 +1935,7 @@ func (e *Engine) cleanupStalePodResources(pod *podInfo) {
 		e.hostPortManager.ReleasePorts(pod.sandboxID, ports)
 	}
 	if pod.cniRecord != nil && e.cniManager != nil {
-		if err := e.cniManager.Del(context.Background(), pod.cniRecord, pod.toPodSandboxConfig()); err != nil && !isCleanupNotFound(err) {
+		if err := e.delCNI(pod.cniRecord, pod.toPodSandboxConfig()); err != nil && !isCleanupNotFound(err) {
 			log.Printf("[GrpcE2BEngine] WARNING: stale CNI DEL failed for %s: %v", pod.sandboxID, err)
 		}
 	}

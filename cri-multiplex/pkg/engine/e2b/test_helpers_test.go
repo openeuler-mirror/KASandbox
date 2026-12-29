@@ -31,6 +31,7 @@ type fakeCNIManager struct {
 	addIDs    []string
 	delIDs    []string
 	delCtxErr error
+	unbounded int // DELs without a deadline
 }
 
 func (f *fakeCNIManager) Add(ctx context.Context, sandboxID string, podCfg *runtime.PodSandboxConfig) (*util.CNIRecord, error) {
@@ -64,6 +65,9 @@ func (f *fakeCNIManager) NetNSName(sandboxID string) string {
 func (f *fakeCNIManager) Del(ctx context.Context, rec *util.CNIRecord, podCfg *runtime.PodSandboxConfig) error {
 	f.delCalls++
 	f.delCtxErr = ctx.Err()
+	if _, ok := ctx.Deadline(); !ok {
+		f.unbounded++
+	}
 	if rec != nil {
 		f.delIDs = append(f.delIDs, rec.SandboxID)
 	}

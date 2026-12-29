@@ -78,8 +78,8 @@ func TestGRPCE2BNeighborFailureRollsBackWithoutCanceledContext(t *testing.T) {
 			if _, err := e.RunPodSandbox(ctx, e2bRunReq("uid-a")); status.Code(err) != codes.Unavailable {
 				t.Fatalf("error=%v, want Unavailable", err)
 			}
-			if client.createCalls != 0 || cni.delCalls != 1 || cni.delIDs[0] != rec.SandboxID || cni.delCtxErr != nil {
-				t.Fatalf("rollback: create=%d del=%d IDs=%v context=%v", client.createCalls, cni.delCalls, cni.delIDs, cni.delCtxErr)
+			if client.createCalls != 0 || cni.delCalls != 1 || cni.delIDs[0] != rec.SandboxID || cni.delCtxErr != nil || cni.unbounded != 0 {
+				t.Fatalf("rollback: create=%d del=%d IDs=%v context=%v without a deadline=%d", client.createCalls, cni.delCalls, cni.delIDs, cni.delCtxErr, cni.unbounded)
 			}
 			if _, ok := e.tracker.Get("uid-a"); ok || e.isPendingNetNS(rec.NetNSName) {
 				t.Fatal("failed sandbox left tracked or pending")
