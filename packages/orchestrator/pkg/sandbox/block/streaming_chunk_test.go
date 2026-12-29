@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/metric/noop"
 	"golang.org/x/sync/errgroup"
@@ -735,6 +736,36 @@ func TestChunker_CacheFileGone(t *testing.T) {
 	require.NoError(t, os.Remove(c.cache.filePath))
 	_, err := c.Slice(t.Context(), 0, testBlockSize, &fakeSeekable{data: data}, nil)
 	require.ErrorIs(t, err, os.ErrNotExist)
+}
+
+// TestChunker_PastTheEnd: a read past the end of an object shorter than its header says ends, short or with an error.
+func TestChunker_PastTheEnd(t *testing.T) {
+	t.Parallel()
+
+	data := makeTestData(testFileSize)[:testFileSize-testBlockSize]
+	size := int64(len(data))
+	for _, tc := range []struct{ off, want int64 }{
+		{size - testBlockSize, testBlockSize}, {size, 0}, {size + testBlockSize, 0}, {size + 3*testFileSize, 0},
+	} {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			c := newTestChunker(t, size)
+			defer c.Close()
+			n, err := c.ReadAt(context.Background(), make([]byte, 2*testBlockSize), tc.off, &fakeSeekable{data: data}, nil)
+			assert.Equal(t, tc.want, int64(n), "bytes read at %d", tc.off)
+			if tc.off > size {
+				assert.ErrorIs(t, err, io.ErrUnexpectedEOF, "at %d", tc.off)
+			} else {
+				assert.NoError(t, err, "at %d", tc.off)
+			}
+		}()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("a read at %d of %d bytes does not end", tc.off, size)
+		}
+	}
 }
 
 // TestChunker_CacheFileFault: a store to the mapping that has no block behind it (SIGBUS, as on a full disk) fails the
