@@ -831,7 +831,7 @@ curl -fsS -H "X-Nomad-Token: ${NOMAD_ACL_TOKEN:-}" \
 
 - 仓库 `.env` 预置 `systemd`。未设置该变量时，K8S 默认 `systemd`，Nomad 默认 `nomad`（raw_exec）；旧值 `k8s` 已移除，部署启动即校验并报错。
 - `DEPLOY_MODE` 与 `ORCHESTRATOR_TYPE` 组合仅支持 `k8s:systemd`、`nomad:nomad`、`nomad:systemd`。
-- systemd 模式由 `build.sh` 在节点安装并启动 `e2b-orchestrator.service`（崩溃自动拉起、日志进 journald）。停止或重启该服务会终止本节点正在运行的沙箱，需要保留的沙箱请先暂停，见 [10.9.5](#1095-升级-e2b-infra-的影响与步骤)；Nomad 不提交 template-manager job。K8S Chart 不再包含 orchestrator 工作负载。
+- systemd 模式由 `build.sh` 在节点安装并启动 `e2b-orchestrator.service`（崩溃自动拉起、日志进 journald）。停止或重启该服务时，本节点不再接收新沙箱，并最多等待 10 分钟让正在运行的沙箱结束，到时仍在运行的沙箱会被终止，见 [10.9.5](#1095-升级-e2b-infra-的影响与步骤)；Nomad 不提交 template-manager job。K8S Chart 不再包含 orchestrator 工作负载。
 - systemd 模式下，K8S 部署 API 前必须配置 `ORCHESTRATOR_STATIC_NODES`，空值或仅空白会在构建、推送镜像及提交部署资源前报错退出。仅构建镜像、生成 API Key 或独立部署 webhook 不要求清单；K8s 的 `ENABLE_API=false` 不部署内置 API，也不要求填写（Nomad 的 API 不受此开关控制）。清单即节点真相，新增/下线节点后需手动更新该项并重跑 `./build.sh --deploy`。StaticDiscovery 默认周期 gRPC 探活（连续 2 次失败摘除、1 次成功加回，周期可通过 API 侧 `E2B_STATIC_DISCOVERY_INTERVAL` 调整；`E2B_STATIC_DISCOVERY_HEALTHCHECK=false` 时退化为纯静态模式不探活）。
 
 ### 4.8 模板存储压缩配置（可选）
@@ -2497,7 +2497,7 @@ cd /opt/e2b-infra
 ./build.sh --deploy services
 ```
 
-> 说明：两条命令都不会替换已有的镜像。`--nomad-job deploy` 只重跑 `rendered/<job>.hcl`；`--deploy services` 发现本机已有同名镜像时会跳过构建，任务定义没有变化时 Nomad 也不会重启容器。换用新版本的 e2b-infra 时，按 [10.9.5](#1095-升级-e2b-infra-的影响与步骤) 先删除旧镜像，再重启任务。
+> 说明：`--nomad-job deploy` 只重跑 `rendered/<job>.hcl`，不构建镜像。`--deploy services` 用镜像内容的哈希作标签：程序有变化时构建新镜像并更换容器，没有变化时跳过构建，容器也不会重启。`.env` 中的镜像变量（如 `API_DOCKER_IMAGE`）自行写了标签时，以自行指定的镜像为准。
 
 **更新基础设施（docker / nomad / consul / postgres / harbor）**
 
@@ -2554,7 +2554,7 @@ curl --unix-socket /run/cri-multiplex.sock http://localhost/version
 **更新 Orchestrator（仅 systemd 承载模式，`ORCHESTRATOR_TYPE=systemd`）**
 
 ```bash
-# 推荐直接用新包升级（e2b-infra 提供 bin/orchestrator）；重启会终止本节点正在运行的沙箱，见 10.9.5
+# 推荐直接用新包升级（e2b-infra 提供 bin/orchestrator）；重启对正在运行的沙箱的影响见 10.9.5
 rpm -Uvh --replacepkgs firecracker-1.14-*.aarch64.rpm e2b-infra-*.aarch64.rpm
 systemctl daemon-reload
 systemctl restart e2b-orchestrator.service
@@ -2593,7 +2593,7 @@ python3 create_sandbox.py --server-ip <SERVER_IP> --template <新模板别名>
 | api | `--nomad-job deploy api` | `--deploy services`（helm upgrade） | 否（滚动） |
 | edge | `--nomad-job deploy edge` | 同上 | 否（滚动） |
 | template-manager | `--nomad-job deploy template-manager` | `systemd` 模式见 10.9.2；k8s 模式由 helm 管理 | 否 |
-| orchestrator（systemd） | 同 template-manager | `systemctl restart e2b-orchestrator.service` | 是，正在运行的沙箱会被终止 |
+| orchestrator（systemd） | 同 template-manager | `systemctl restart e2b-orchestrator.service` | 短暂中断，对沙箱的影响见 10.9.5 |
 | e2b-webhook | 不支持 | `./deploy.sh deploy-webhook` | 否 |
 | cri-multiplex | 不支持 | `systemctl restart cri-multiplex` | 短暂中断 |
 | postgres / harbor / consul / nomad | `--deploy <name>` | `kubectl rollout restart` 或 helm upgrade | postgres/harbor 短暂 |
@@ -2605,37 +2605,40 @@ python3 create_sandbox.py --server-ip <SERVER_IP> --template <新模板别名>
 
 升级 e2b-infra 需要重启 orchestrator，对已有沙箱的影响如下：
 
-| 升级前的状态 | 升级后 |
+| 重启前的状态 | 重启期间和重启后 |
 |---|---|
-| 正在运行的沙箱 | 重启 orchestrator 时被终止，不能恢复 |
-| 已暂停的沙箱 | 可以恢复，内存和磁盘内容不变，原有进程继续运行 |
-| 快照（checkpoint）与模板 | 可以继续用来创建沙箱 |
+| 正在运行的沙箱 | 最多等待 10 分钟，期间可以正常使用，也可以暂停；到时仍在运行的会被终止，不能恢复 |
+| 已暂停的沙箱 | 重启后可以恢复，内存和磁盘内容不变，原有进程继续运行 |
+| 快照（checkpoint）与模板 | 重启后可以继续用来创建沙箱 |
 
-以上结果在 aarch64、Nomad 模式下由 2026.30-64 升级到 2026.30-80（同时换用 `firecracker-1.14`）时测得，跨度更大的升级请先在测试环境验证。
+重启期间本节点不接收新沙箱，重启后还需约 30 秒才会重新接收，这段时间创建沙箱可能返回 503。没有沙箱在运行时，重启只需几秒。
 
-Nomad 模式的升级步骤：
+以上结果在 aarch64、Nomad 模式下由 2026.30-64 升级到 2026.30-80（同时换用 `firecracker-1.14`）时测得，跨度更大的升级请先在测试环境验证。K8S 模式的步骤相同，尚未实测。
+
+升级步骤：
 
 ```bash
-# 1. 暂停需要保留的沙箱（SDK 的 pause()），其余沙箱在第 3 步会被终止
+# 1. 暂停需要保留的沙箱（SDK 的 pause()）
 
 # 2. 升级软件包，两个包放在同一条命令里（下载位置见 4.1）
 rpm -Uvh firecracker-1.14-*.rpm e2b-infra-*.rpm
 
-# 3. 重启 orchestrator
+# 3. 更新服务文件并重启 orchestrator，有沙箱在运行时最多等待 10 分钟
+cd /opt/e2b-infra
+install -m 644 e2b-orchestrator.service /etc/systemd/system/
 systemctl daemon-reload
 systemctl restart e2b-orchestrator
 
-# 4. 删除旧镜像，用新包里的程序重新构建并推送
-cd /opt/e2b-infra
-docker rmi -f <SERVER_IP>:30443/e2b-orchestration/{api,client-proxy,db-migrator}
+# 4. 更新 api 与 edge
 ./build.sh --deploy services
-
-# 5. 重启 api 与 edge，使新镜像生效（edge 在 Nomad 中的任务名是 client-proxy）
-./build.sh --nomad-job stop api && ./build.sh --nomad-job start api
-./build.sh --nomad-job stop client-proxy && ./build.sh --nomad-job start edge
 ```
 
-第 4 步执行时提示 `No such image` 可以忽略。升级不会改变 `/root/.e2b/config.json` 中的 API Key。
+升级不会改变 `/root/.e2b/config.json` 中的 API Key。
+
+> **KASandbox 1.1.6 及更早版本**有两点不同，建议先升级 KASandbox（会覆盖 `.env`，请先备份）：
+>
+> - 重启 orchestrator 会立即终止正在运行的沙箱，不等待。
+> - `./build.sh --deploy services` 发现同名镜像就跳过构建，api 与 edge 仍是旧程序。需要先执行 `docker rmi -f <SERVER_IP>:30443/e2b-orchestration/{api,client-proxy,db-migrator}`，再执行第 4 步，最后用 `./build.sh --nomad-job stop` 和 `start` 重启 `api`、`edge` 两个任务（停止 edge 时任务名写 `client-proxy`）。
 
 ---
 

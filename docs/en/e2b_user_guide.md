@@ -758,7 +758,7 @@ Key points:
 
 - The repository `.env` presets `systemd`. If this variable is not set, Kubernetes defaults to `systemd` and Nomad defaults to `nomad` (raw_exec). The old value `k8s` has been removed and is rejected with an error during deployment startup validation.
 - The only supported `DEPLOY_MODE` and `ORCHESTRATOR_TYPE` combinations are `k8s:systemd`, `nomad:nomad`, and `nomad:systemd`.
-- In systemd mode, `build.sh` installs and starts `e2b-orchestrator.service` on the node (automatic restart on crash, logs written to journald). Stopping or restarting this service terminates the sandboxes running on the node, so pause the ones you need to keep first, see [10.9.5](#1095-upgrading-e2b-infra-effects-and-steps). Nomad does not submit a template-manager job. The Kubernetes chart no longer includes orchestrator workloads.
+- In systemd mode, `build.sh` installs and starts `e2b-orchestrator.service` on the node (automatic restart on crash, logs written to journald). When this service is stopped or restarted, the node takes no new sandboxes and waits up to 10 minutes for the running ones to end. Those still running then are terminated, see [10.9.5](#1095-upgrading-e2b-infra-effects-and-steps). Nomad does not submit a template-manager job. The Kubernetes chart no longer includes orchestrator workloads.
 - In systemd mode, `ORCHESTRATOR_STATIC_NODES` must be configured before deploying the API in Kubernetes mode. An empty or whitespace-only value causes an error exit before building images, pushing images, or submitting deployment resources. Building images only, generating an API key, or deploying the webhook independently does not require the list. With `ENABLE_API=false` in Kubernetes, the built-in API is not deployed and the list is not required (the Nomad API is not controlled by this switch). The list is the source of truth for nodes. After adding or removing a node, update it manually and rerun `./build.sh --deploy`. StaticDiscovery performs periodic gRPC health checks by default: a node is removed after 2 consecutive failures and added back after 1 success. The interval is adjusted by `E2B_STATIC_DISCOVERY_INTERVAL` on the API side. When `E2B_STATIC_DISCOVERY_HEALTHCHECK=false`, it degrades to pure static mode without health checks.
 
 ### 4.8 Template Storage Compression Configuration (Optional)
@@ -2434,7 +2434,7 @@ cd /opt/e2b-infra
 ./build.sh --deploy services
 ```
 
-> Note: Neither command replaces an existing image. `--nomad-job deploy` only re-runs `rendered/<job>.hcl`. `--deploy services` skips the build when an image of the same name exists on the machine, and Nomad does not restart a container whose job definition has not changed. To move to a new e2b-infra version, delete the old images first and then restart the jobs, as described in [10.9.5](#1095-upgrading-e2b-infra-effects-and-steps).
+> Note: `--nomad-job deploy` only re-runs `rendered/<job>.hcl` and builds no image. `--deploy services` tags images with a hash of their contents: a changed binary gets a new image and its container is replaced, an unchanged one is neither rebuilt nor restarted. An image variable in `.env` (such as `API_DOCKER_IMAGE`) that already carries a tag is used as it is.
 
 **Updating infrastructure (docker / nomad / consul / postgres / harbor)**
 
@@ -2491,7 +2491,7 @@ curl --unix-socket /run/cri-multiplex.sock http://localhost/version
 **Updating Orchestrator (systemd hosting mode only, `ORCHESTRATOR_TYPE=systemd`)**
 
 ```bash
-# Recommended: upgrade directly with the new package (e2b-infra provides bin/orchestrator). The restart terminates the sandboxes running on this node, see 10.9.5.
+# Recommended: upgrade directly with the new package (e2b-infra provides bin/orchestrator). See 10.9.5 for what the restart does to running sandboxes.
 rpm -Uvh --replacepkgs firecracker-1.14-*.aarch64.rpm e2b-infra-*.aarch64.rpm
 systemctl daemon-reload
 systemctl restart e2b-orchestrator.service
@@ -2530,7 +2530,7 @@ python3 create_sandbox.py --server-ip <SERVER_IP> --template <new_template_alias
 | api | `--nomad-job deploy api` | `--deploy services` (helm upgrade) | No (rolling) |
 | edge | `--nomad-job deploy edge` | Same as above | No (rolling) |
 | template-manager | `--nomad-job deploy template-manager` | In `systemd` mode, see 10.9.2. In Kubernetes mode, Helm manages it | No |
-| orchestrator (systemd) | Same as template-manager | `systemctl restart e2b-orchestrator.service` | Yes, running sandboxes are terminated |
+| orchestrator (systemd) | Same as template-manager | `systemctl restart e2b-orchestrator.service` | Brief interruption, see 10.9.5 for the effect on sandboxes |
 | e2b-webhook | Not supported | `./deploy.sh deploy-webhook` | No |
 | cri-multiplex | Not supported | `systemctl restart cri-multiplex` | Brief interruption |
 | postgres / harbor / consul / nomad | `--deploy <name>` | `kubectl rollout restart` or helm upgrade | Brief for postgres/harbor |
@@ -2542,37 +2542,40 @@ python3 create_sandbox.py --server-ip <SERVER_IP> --template <new_template_alias
 
 Upgrading e2b-infra requires a restart of the orchestrator. The effect on what already exists:
 
-| State before the upgrade | After the upgrade |
+| State before the restart | During and after the restart |
 |---|---|
-| Running sandbox | Terminated when the orchestrator restarts. It cannot be recovered |
-| Paused sandbox | Can be resumed. Memory and disk contents are unchanged and its processes go on |
-| Snapshots (checkpoints) and templates | Can still be used to create sandboxes |
+| Running sandbox | The restart waits up to 10 minutes. Until then the sandbox works as usual and can be paused. If it is still running after that, it is terminated and cannot be recovered |
+| Paused sandbox | Can be resumed after the restart. Memory and disk contents are unchanged and its processes go on |
+| Snapshots (checkpoints) and templates | Can still be used to create sandboxes after the restart |
 
-This was measured on aarch64 in Nomad mode, upgrading from 2026.30-64 to 2026.30-80 together with `firecracker-1.14`. For larger version steps, try the upgrade in a test environment first.
+The node takes no new sandboxes during the restart and for about 30 seconds after it, so creating one may return 503 in that time. With no sandbox running, the restart takes a few seconds.
 
-Steps in Nomad mode:
+This was measured on aarch64 in Nomad mode, upgrading from 2026.30-64 to 2026.30-80 together with `firecracker-1.14`. For larger version steps, try the upgrade in a test environment first. The steps are the same in Kubernetes mode but have not been tested there.
+
+Steps:
 
 ```bash
-# 1. Pause the sandboxes you need to keep (pause() of the SDK). Step 3 terminates the others.
+# 1. Pause the sandboxes you need to keep (pause() of the SDK).
 
 # 2. Upgrade both packages in one command (see 4.1 for where to download them).
 rpm -Uvh firecracker-1.14-*.rpm e2b-infra-*.rpm
 
-# 3. Restart the orchestrator.
+# 3. Update the unit file and restart the orchestrator. This waits up to 10 minutes if sandboxes are running.
+cd /opt/e2b-infra
+install -m 644 e2b-orchestrator.service /etc/systemd/system/
 systemctl daemon-reload
 systemctl restart e2b-orchestrator
 
-# 4. Delete the old images, then build and push new ones from the binaries of the new package.
-cd /opt/e2b-infra
-docker rmi -f <SERVER_IP>:30443/e2b-orchestration/{api,client-proxy,db-migrator}
+# 4. Update api and edge.
 ./build.sh --deploy services
-
-# 5. Restart api and edge so that they use the new images (edge is called client-proxy in Nomad).
-./build.sh --nomad-job stop api && ./build.sh --nomad-job start api
-./build.sh --nomad-job stop client-proxy && ./build.sh --nomad-job start edge
 ```
 
-`No such image` in step 4 can be ignored. The upgrade does not change the API Key in `/root/.e2b/config.json`.
+The upgrade does not change the API Key in `/root/.e2b/config.json`.
+
+> **KASandbox 1.1.6 and earlier** differ in two points. Upgrading KASandbox first is recommended (it overwrites `.env`, so back that up):
+>
+> - A restart of the orchestrator terminates running sandboxes at once, without waiting.
+> - `./build.sh --deploy services` skips the build when an image of the same name exists, which leaves api and edge on the old binaries. Run `docker rmi -f <SERVER_IP>:30443/e2b-orchestration/{api,client-proxy,db-migrator}` before step 4, and afterwards restart the jobs `api` and `edge` with `./build.sh --nomad-job stop` and `start` (the name to stop edge is `client-proxy`).
 
 ---
 
