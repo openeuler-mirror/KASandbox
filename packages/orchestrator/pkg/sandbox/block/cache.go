@@ -525,6 +525,11 @@ func (c *Cache) Slice(off, length int64) ([]byte, error) {
 		return nil, nil
 	}
 
+	// isCached holds for a range past the end: it covers no block.
+	if off < 0 || off >= c.size {
+		return nil, BytesNotAvailableError{}
+	}
+
 	if c.dirtyFile || c.isCached(off, length) {
 		end := min(off+length, c.size)
 

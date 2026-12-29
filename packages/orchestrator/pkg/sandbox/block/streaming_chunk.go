@@ -115,7 +115,7 @@ func (c *Chunker) Slice(ctx context.Context, off, length int64, upstream storage
 
 	// Fetch every chunk the range spans (one fetch session per chunk).
 	var src storage.Source
-	end := off + length
+	end := min(off+length, c.size) // no chunk goes further, so cur would never get past it
 	for cur := off; cur < end; {
 		chunkOff, chunkLen, lerr := c.locateChunk(cur, ft)
 		if lerr != nil {

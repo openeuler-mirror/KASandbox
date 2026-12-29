@@ -227,6 +227,28 @@ func TestSliceDirectOutOfBoundsReturnsBytesNotAvailable(t *testing.T) {
 	require.ErrorIs(t, err, BytesNotAvailableError{})
 }
 
+func TestSliceOutOfBoundsReturnsBytesNotAvailable(t *testing.T) {
+	t.Parallel()
+
+	for _, dirtyFile := range []bool{false, true} {
+		for _, size := range []int64{16, 18} {
+			cache, err := NewCache(size, 4, t.TempDir()+"/cache", dirtyFile)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = cache.Close() })
+			cache.setIsCached(0, size)
+
+			for _, off := range []int64{-4, size, 20, 24, 64} {
+				require.NotPanics(t, func() { _, err = cache.Slice(off, 4) }, "offset %d of %d", off, size)
+				require.ErrorIs(t, err, BytesNotAvailableError{}, "offset %d of %d", off, size)
+			}
+
+			view, err := cache.Slice(12, 8)
+			require.NoError(t, err)
+			require.Len(t, view, int(size-12), "a read across the end gets what is there")
+		}
+	}
+}
+
 func TestEmptyRanges(t *testing.T) {
 	t.Parallel()
 

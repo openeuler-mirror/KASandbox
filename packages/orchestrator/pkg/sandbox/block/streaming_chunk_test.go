@@ -415,6 +415,61 @@ func TestChunker_ErrorKeepsPartialData(t *testing.T) {
 	require.Equal(t, data[:testBlockSize], slice)
 }
 
+// TestChunker_TruncatedLayer reads around the end of a layer whose object was truncated, which can be anywhere in a
+// block. The reads end: with what is there up to the end, or with an error past it.
+func TestChunker_TruncatedLayer(t *testing.T) {
+	t.Parallel()
+
+	for _, size := range []int64{2*testBlockSize + 100, 3 * testBlockSize, storage.MemoryChunkSize} {
+		blocksEnd := (size + testBlockSize - 1) / testBlockSize * testBlockSize
+		data := makeTestData(int(blocksEnd))
+		for _, cached := range []bool{false, true} {
+			for _, tc := range []struct {
+				name        string
+				off, length int64
+			}{
+				{"last block", blocksEnd - testBlockSize, testBlockSize},
+				{"across the end", blocksEnd - testBlockSize, 2 * testBlockSize},
+				{"block after the end", blocksEnd, testBlockSize},
+				{"blocks further on", blocksEnd + testBlockSize, 2 * testBlockSize},
+				{"another chunk", 2 * storage.MemoryChunkSize, testBlockSize},
+			} {
+				t.Run(fmt.Sprintf("%s of %d bytes, cached=%t", tc.name, size, cached), func(t *testing.T) {
+					t.Parallel()
+
+					chunker := newTestChunker(t, size)
+					defer chunker.Close()
+					if cached {
+						_, err := chunker.cache.WriteAt(data, 0)
+						require.NoError(t, err)
+					}
+
+					var view []byte
+					var err error
+					done := make(chan any, 1)
+					go func() {
+						defer func() { done <- recover() }()
+						view, err = chunker.Slice(t.Context(), tc.off, tc.length, &fakeSeekable{data: data[:size]}, nil)
+					}()
+					select {
+					case p := <-done:
+						require.Nil(t, p, "panic")
+					case <-time.After(5 * time.Second):
+						t.Fatal("the read does not end")
+					}
+
+					if tc.off < size {
+						require.NoError(t, err)
+						require.Equal(t, data[tc.off:size], view)
+					} else {
+						require.ErrorIs(t, err, BytesNotAvailableError{})
+					}
+				})
+			}
+		}
+	}
+}
+
 // TestChunker_ContextCancellation verifies that a cancelled caller context
 // doesn't kill the background fetch — another caller can still get data.
 func TestChunker_ContextCancellation(t *testing.T) {
