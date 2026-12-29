@@ -217,7 +217,10 @@ Key mechanisms (all under `pkg/sandbox/`):
   touched pages are read. An optional prefetcher warms known-hot pages. With the `use-memfd`
   flag (off by default), huge page guest memory is backed by a memfd, which a pause exports
   without reading the Firecracker process. The Firecracker build and the kernel the flag needs,
-  and the switches that tune it, are in [SWITCHES.md](SWITCHES.md).
+  and the switches that tune it, are in [SWITCHES.md](SWITCHES.md). On a machine with several NUMA
+  nodes each sandbox has a home node (`packages/shared/pkg/numaspread`): the prefetch takes the
+  pages it installs from there, and while other nodes copy too, the copies a request waits for run
+  on the CPUs of that node.
 - **Copy-on-write rootfs** (`rootfs/`, `nbd/`, `block/`): the template rootfs stays read-only;
   writes go to a per-sandbox COW cache exposed to Firecracker as an NBD block device served by
   an in-process userspace NBD server. On pause, the dirty blocks are exported as a diff.

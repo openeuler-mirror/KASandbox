@@ -16,8 +16,6 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/unix"
-
-	"github.com/e2b-dev/infra/packages/shared/pkg/env"
 )
 
 // Home is the home node of a sandbox; the zero value names no node.
@@ -78,17 +76,14 @@ type placement struct {
 
 var (
 	setupOnce sync.Once
-	// active is nil while spreading is off; set once before the first home is handed out, read-only after.
+	// active is nil on a machine with nothing to spread over; set once before the first home is handed out, read-only after.
 	active *placement
 )
 
-// get reads the switch and the topology on the first call, from HomeFor on a thread no Pin has narrowed (every
+// get reads the topology on the first call, from HomeFor on a thread no Pin has narrowed (every
 // Pin restores the mask before it lets go of the thread), so the affinity it reads is the process's.
 func get() *placement {
 	setupOnce.Do(func() {
-		if !env.SwitchOn("E2B_NUMA_SPREAD_WORKERS") {
-			return
-		}
 		var allowed unix.CPUSet
 		if err := unix.SchedGetaffinity(0, &allowed); err != nil {
 			fmt.Fprintf(os.Stderr, "numa spread workers: off, reading the CPU affinity: %v\n", err)
