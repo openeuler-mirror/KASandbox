@@ -539,6 +539,9 @@ start_orchestrator_systemd() {
     fi
     systemctl daemon-reload
     systemctl enable e2b-orchestrator || error "启用 e2b-orchestrator 服务失败"
+    if pgrep -x firecracker >/dev/null 2>&1; then
+        warn "本机有正在运行的沙箱，重启 e2b-orchestrator 最多等待 10 分钟，到时仍未结束的沙箱会被终止"
+    fi
     systemctl restart e2b-orchestrator || error "重启 e2b-orchestrator 服务失败"
 }
 
@@ -1853,7 +1856,7 @@ stop() {
 
     else
         helm uninstall e2b-api -n e2b 2>/dev/null || true
-        # 停止 orchestrator systemd 服务（SIGTERM 后等待沙箱排空，TimeoutStopSec=600）
+        # 停止 orchestrator systemd 服务（最多等待 10 分钟让沙箱结束，见 unit 的 ExecStop）
         systemctl stop e2b-orchestrator 2>/dev/null || true
         # 清理 e2b-webhook 手动创建的 Secret（helm uninstall 不管理这些）
         info "清理 e2b-webhook Secret 资源..."
