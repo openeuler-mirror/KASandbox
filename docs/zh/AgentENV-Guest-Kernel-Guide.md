@@ -67,7 +67,7 @@ image_path = "/opt/agentenv/kernels/oe-6.6.0-145.3.34/Image"
 damon_reclaim.enabled=Y damon_reclaim.skip_anon=Y
 ```
 
-如果启动脚本会自动生成 TOML，请修改生成配置的源文件。按现有启动方式选择以下一种操作。
+如果启动脚本会自动生成 TOML，请修改生成配置的源文件。并重启agentenv。
 
 ## 4. 验证新内核
 
