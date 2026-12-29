@@ -44,6 +44,7 @@ from ..engine.runner import Step, StepRunner
 from ..style import accent, kv_line, section_rule, terminal_width, warning
 from . import agentenv_cluster as cluster
 from . import agentenv_host as host
+from .agentenv_support import ChangeLedger
 from .base import (
     InstallRequest,
     InstallRunBase,
@@ -71,7 +72,6 @@ UNINSTALL = (
 )
 #: Firecracker warm-pool processes are not Sandboxes (hidden from ``aenv list``)
 #: but trip the deactivate pgrep check.
-AENV_CONFIG = Path("/var/lib/aenv/config/config.toml")
 FIRECRACKER_PATTERN = "^/var/lib/aenv/deps/firecracker/"
 POOL_DRAIN_TIMEOUT = 120
 POOL_DRAIN_INTERVAL = 5
@@ -113,15 +113,6 @@ def normalize_image_config(config: Config, path: Path | None) -> tuple[Config, s
     if path is not None and rewrite_config_image(path, fixed):
         note += f"，已写回 {Path(path)}"
     return replace(config, image=fixed), note
-
-
-def _docker_has_image(ref: str) -> bool:
-    """Whether the local docker already has this image (exact Repository:Tag match)."""
-
-    listed = output(
-        ["docker", "images", "--format", "{{.Repository}}:{{.Tag}}"], timeout=20
-    )
-    return ref in {line.strip() for line in listed.splitlines()}
 
 
 def bundled_template_image(bundle: Path | None = None) -> str:
@@ -361,12 +352,31 @@ class AgentEnvRun(InstallRunBase):
         self.config = config
         self.record = self.state.product("agentenv")
         self.changes = self.record.setdefault("changes", {})
-        self.host = host.AgentEnvHost(self)
-        self.cluster = cluster.AgentEnvCluster(self)
+        self.ledger = ChangeLedger(self.changes, self.save)
         self.packages: dict[str, tuple[Path, str]] = {}
         self.template_id = ""
         self.bundle_fingerprint = ""
         self.compat = load_bundle_compat(self.bundle)
+        self.host = host.AgentEnvHost(
+            ledger=self.ledger,
+            runner=self.runner,
+            config=self.config,
+            bundle=self.bundle,
+            record=self.record,
+            state=self.state,
+            command=self.command,
+            compat=self.compat,
+        )
+        self.cluster = cluster.AgentEnvCluster(
+            ledger=self.ledger,
+            runner=self.runner,
+            config=self.config,
+            command=self.command,
+            bundle=self.bundle,
+            record=self.record,
+            host=self.host,
+            compat=self.compat,
+        )
 
     def bundle_checksum(self) -> str:
         if not self.bundle_fingerprint:
@@ -428,12 +438,10 @@ class AgentEnvRun(InstallRunBase):
         self.state.save()
 
     def remember(self, name: str, value) -> None:
-        self.changes[name] = value
-        self.save()
+        self.ledger.remember(name, value)
 
     def forget(self, name: str) -> None:
-        self.changes.pop(name, None)
-        self.save()
+        self.ledger.forget(name)
 
     # -- Change ledger rebuild -------------------------------------------------------
     def _baseline(self) -> dict:
@@ -564,24 +572,12 @@ class AgentEnvRun(InstallRunBase):
         notes.append(("未纳入", "RuntimeClass / 节点标签 / 共享 cri-multiplex unit 保持不动"))
         return notes
 
-    def preflight(self) -> list[tuple[str, str]]:
+    def _check_host_prerequisites(self) -> set[str]:
         check_platform()
         for command in (
-            "dnf",
-            "rpm",
-            "systemctl",
-            "kubectl",
-            "crictl",
-            "helm",
-            "modinfo",
-            "modprobe",
-            "curl",
-            "jq",
-            "ss",
-            "runuser",
-            "install",
-            "getent",
-            "chown",
+            "dnf", "rpm", "systemctl", "kubectl", "crictl", "helm",
+            "modinfo", "modprobe", "curl", "jq", "ss", "runuser",
+            "install", "getent", "chown",
         ):
             if not shutil.which(command):
                 raise CliError(f"缺少节点前置命令: {command}")
@@ -609,19 +605,22 @@ class AgentEnvRun(InstallRunBase):
             node_addresses & current_addresses
         ):
             raise CliError("目标 Kubernetes 节点与当前宿主机不匹配")
+        return current_addresses
+
+    def _check_bundle_packages(self) -> str:
         fingerprint = self.bundle_checksum()
-        if (self.bundle / bundle_compat_for(self).agentenv_webhook_image_tar).is_file() and not shutil.which("ctr"):
+        if (
+            (self.bundle / bundle_compat_for(self).agentenv_webhook_image_tar).is_file()
+            and not shutil.which("ctr")
+        ):
             raise CliError("导入离线 Webhook 镜像需要节点上的 ctr 命令")
         for name in ("agentenv", "KASandbox"):
             matched = []
             for path in repo_rpms(self.repo, name):
                 fields = self.command(
                     [
-                        "rpm",
-                        "-qp",
-                        "--qf",
-                        "%{NAME}|%{VERSION}-%{RELEASE}.%{ARCH}",
-                        str(path),
+                        "rpm", "-qp", "--qf",
+                        "%{NAME}|%{VERSION}-%{RELEASE}.%{ARCH}", str(path),
                     ]
                 )
                 rpm_name, _, version = fields.partition("|")
@@ -654,19 +653,22 @@ class AgentEnvRun(InstallRunBase):
         stored = self.record.get("config")
         if self.changes and stored is not None and stored != asdict(self.config):
             raise CliError("部署配置已变化，请先使用原配置卸载")
+        return fingerprint
+
+    def _remember_network_plan(self) -> None:
         self.host.preflight()
         network_plan = self.host.check_network(self.cluster.network_allocations())
-        if network_plan:
-            # The bundle can't be edited; record the plan and apply it after S4 extracts config/config.toml.
-            self.remember("agentenv_networks", network_plan)
-            print(
-                warning(
-                    "AgentENV 默认网段与现有网络重叠，将在「准备原生 AgentENV」时改用："
-                    f"{network_plan['host_interaction_cidr']} / "
-                    f"{network_plan['veth_cidr']}"
-                )
+        if not network_plan:
+            return
+        self.remember("agentenv_networks", network_plan)
+        print(
+            warning(
+                "AgentENV 默认网段与现有网络重叠，将在「准备原生 AgentENV」时改用："
+                f"{network_plan['host_interaction_cidr']} / {network_plan['veth_cidr']}"
             )
-        cluster_identity = self.cluster.preflight()
+        )
+
+    def _check_runtime_state(self, current_addresses: set[str]) -> None:
         self.check_helm_chart()
         if self.host.active("aenv"):
             self.require_no_sandbox()
@@ -684,36 +686,13 @@ class AgentEnvRun(InstallRunBase):
                     "api_url 指向节点 IP，但 bind 仅监听 127.0.0.1:8000。"
                     "同节点 Webhook 可使用 http://127.0.0.1:8000"
                 )
-        if (
-            self.record.get("backup_dir")
-            and not (Path(self.record["backup_dir"]) / "baseline.json").exists()
-        ):
-            baseline = {}
-            for unit in ("aenv", "cri-multiplex", "kubelet"):
-                baseline[unit] = self.command(
-                    [
-                        "systemctl",
-                        "show",
-                        unit,
-                        "-p",
-                        "FragmentPath",
-                        "-p",
-                        "DropInPaths",
-                        "-p",
-                        "ExecStart",
-                        "-p",
-                        "ActiveState",
-                    ]
-                )
-            baseline["kubelet_endpoint"] = self.host.check_kubelet()
-            release = self.cluster.webhook_release()
-            baseline["helm_revision"] = int(release["revision"]) if release else None
-            baseline["packages"] = {name: rpm_query(name) for name in self.packages}
-            host.atomic_write(
-                Path(self.record["backup_dir"]) / "baseline.json",
-                json.dumps(baseline, ensure_ascii=False, indent=2).encode(),
-                0o600,
-            )
+
+    def preflight(self) -> list[tuple[str, str]]:
+        current_addresses = self._check_host_prerequisites()
+        fingerprint = self._check_bundle_packages()
+        self._remember_network_plan()
+        cluster_identity = self.cluster.preflight()
+        self._check_runtime_state(current_addresses)
         self.record.update(
             bundle_sha256=fingerprint,
             config=asdict(self.config),
@@ -743,7 +722,41 @@ class AgentEnvRun(InstallRunBase):
                 "离线 Helm chart 必须与已部署 release 的 chart 名称和版本一致"
             )
 
+    def capture_baseline(self) -> None:
+        """Write the pre-change baseline snapshot (first mutating step, not preflight)."""
+
+        backup_dir = self.record.get("backup_dir")
+        if not backup_dir or (Path(backup_dir) / "baseline.json").exists():
+            return
+        baseline = {}
+        for unit in ("aenv", "cri-multiplex", "kubelet"):
+            baseline[unit] = self.command(
+                [
+                    "systemctl",
+                    "show",
+                    unit,
+                    "-p",
+                    "FragmentPath",
+                    "-p",
+                    "DropInPaths",
+                    "-p",
+                    "ExecStart",
+                    "-p",
+                    "ActiveState",
+                ]
+            )
+        baseline["kubelet_endpoint"] = self.host.check_kubelet()
+        release = self.cluster.webhook_release()
+        baseline["helm_revision"] = int(release["revision"]) if release else None
+        baseline["packages"] = {name: rpm_query(name) for name in self.packages}
+        host.atomic_write(
+            Path(backup_dir) / "baseline.json",
+            json.dumps(baseline, ensure_ascii=False, indent=2).encode(),
+            0o600,
+        )
+
     def install_packages(self) -> list[tuple[str, str]]:
+        self.capture_baseline()
         args = [
             name
             for name, commands in NATIVE_DEPENDENCIES.items()
@@ -807,9 +820,8 @@ class AgentEnvRun(InstallRunBase):
         ]
 
     def native(self) -> list[tuple[str, str]]:
-        self.host.native(self.bundle)
+        applied = self.host.native(self.bundle)
         notes: list[tuple[str, str]] = [("原生 HTTP", "HTTP 204")]
-        applied = self.host.apply_network_plan(self.changes.get("agentenv_networks"))
         if applied:
             notes.insert(0, ("内部网段", applied))
         return notes
@@ -876,12 +888,13 @@ class AgentEnvRun(InstallRunBase):
         if actual:
             configured_host = ref.split("/", 1)[0]
             local_host = local_harbor_host()
-            configured_port = configured_host.partition(":")[2] or "443"
+            host_only, _, configured_port = configured_host.partition(":")
+            configured_port = configured_port or "443"
             use_local = _is_placeholder_host(configured_host)
             if not use_local and local_host and configured_host != local_host:
                 try:
                     reachable = bool(
-                        host.certificate_hosts(configured_host, configured_port)
+                        host.certificate_hosts(host_only, configured_port)
                     )
                 except Exception:
                     reachable = False
@@ -898,17 +911,12 @@ class AgentEnvRun(InstallRunBase):
             else:
                 aligned = align_template_image(ref, actual)
         if aligned != ref:
-            path = getattr(getattr(self, "request", None), "config", None)
-            changed = rewrite_config_image(path, aligned)
+            changed = rewrite_config_image(self.request.config, aligned)
             self.config = replace(self.config, image=aligned)
-            record = getattr(self, "record", None)
-            if isinstance(record, dict):
-                stored = record.get("config")
-                if isinstance(stored, dict):
-                    stored["image"] = aligned
-            save = getattr(self, "save", None)
-            if callable(save):
-                save()
+            stored = self.record.get("config")
+            if isinstance(stored, dict):
+                stored["image"] = aligned
+            self.save()
             notes.append(
                 (
                     "模板镜像配置",
@@ -918,9 +926,6 @@ class AgentEnvRun(InstallRunBase):
             )
             ref = aligned
 
-        if _docker_has_image(ref):
-            notes.append(("模板底包", f"{ref} 已就绪"))
-            return notes
         if not tar.is_file():
             notes.append(("模板底包", "离线包未提供底包，跳过；需 Harbor 已有该镜像"))
             return notes
@@ -1046,6 +1051,7 @@ class AgentEnvRun(InstallRunBase):
         return [("统一 Webhook", "AgentENV 准入已就绪")]
 
     def verify(self) -> list[tuple[str, str]]:
+        self.cluster.ensure_namespace()
         self.host.health(runtime=True)
         # Reinstalling restores config.toml defaults (p2p_enabled = true); confirm again.
         p2p = self.host.disable_unavailable_p2p()
@@ -1075,16 +1081,19 @@ class AgentEnvRun(InstallRunBase):
     def release_vm_pool(self) -> tuple[str, str] | None:
         """Disable the warm pool and wait for Firecracker processes to exit; restart aenv to drain."""
 
-        if not AENV_CONFIG.is_file() and not self.host.active("aenv"):
+        config_path = self.host.config_path()
+        was_active = self.host.active("aenv")
+        if not config_path.is_file() and not was_active:
             return None
         backup: Path | None = None
-        if AENV_CONFIG.is_file():
-            text = AENV_CONFIG.read_text(encoding="utf-8")
+        if config_path.is_file():
+            text = config_path.read_text(encoding="utf-8")
             patched = self._pool_disabled(text)
             if patched != text:
-                backup = AENV_CONFIG.with_suffix(".toml.pool-bak")
+                backup = config_path.with_name(config_path.name + ".pool-bak")
                 backup.write_text(text, encoding="utf-8")
-                AENV_CONFIG.write_text(patched, encoding="utf-8")
+                config_path.write_text(patched, encoding="utf-8")
+        failure: BaseException | None = None
         try:
             if self.host.active("aenv"):
                 # Restart first so the old instance drains the pool; the new one starts no prewarmed VMs.
@@ -1102,10 +1111,21 @@ class AgentEnvRun(InstallRunBase):
                     f"预热池在 {POOL_DRAIN_TIMEOUT}s 内未清空；"
                     "请手工确认 pgrep -f '^/var/lib/aenv/deps/firecracker/' 后重试"
                 )
+        except BaseException as exc:
+            failure = exc
+            raise
         finally:
             if backup is not None:
-                AENV_CONFIG.write_text(backup.read_text(encoding="utf-8"), encoding="utf-8")
+                config_path.write_text(backup.read_text(encoding="utf-8"), encoding="utf-8")
                 backup.unlink()
+            if was_active and not self.host.active("aenv"):
+                try:
+                    self.command(["systemctl", "start", "aenv"], timeout=180)
+                    self.host.health(runtime=True)
+                except BaseException as restart_error:
+                    if failure is None:
+                        raise
+                    print(warning(f"恢复原生 AgentENV 服务失败: {restart_error}"))
         return ("预热池", "已释放")
 
     @staticmethod
@@ -1183,6 +1203,8 @@ class AgentEnvRun(InstallRunBase):
             self.host.health()
             if self.changes.get("native_started"):
                 self.command(["systemctl", "stop", "aenv"])
+        elif not self.changes.get("native_started"):
+            raise CliError("原生 AgentENV 服务未运行，无法核验")
         self.cluster.wait_node()
         self.host.check_kubelet()
         return [("原生服务、Kubernetes 和 CRI", "已核验")]
@@ -1234,10 +1256,10 @@ class AgentEnvProduct:
                 and not record.get("failed_step")
                 and bool(flow.changes.get("mux_endpoint"))
             )
-            if (
-                record.get("status") in ("running", "rollback-required")
-                and flow.changes
-            ):
+            pending_ledger = set(flow.changes) & {
+                "runtime_activation", "files", "rpm_added", "native_started"
+            }
+            if pending_ledger and not previous_complete:
                 raise CliError("检测到未回退的 AgentENV 安装，请先卸载再重试")
             tools.enter_context(flow.offline_tools())
             if previous_complete:
@@ -1275,9 +1297,11 @@ class AgentEnvProduct:
                 runner.execute(
                     [Step(*step, fn) for step, fn in zip(STEPS, functions, strict=True)]
                 )
-            except (Exception, KeyboardInterrupt) as exc:
+            except BaseException as exc:  # noqa: BLE001 - includes Ctrl-C during rollback
                 touched = set(flow.changes) - set(inherited)
                 if touched & {"runtime_activation", "files", "rpm_added", "native_started"}:
+                    flow.record["status"] = "rollback-required"
+                    flow.save()
                     try:
                         if touched & {"runtime_activation", "files"}:
                             flow.restore()
@@ -1290,7 +1314,7 @@ class AgentEnvProduct:
                             flow.changes.pop(key, None)
                         if pending:
                             flow.changes["native_pending"] = True
-                    except Exception as rollback_error:  # noqa: BLE001 - persist any rollback failure
+                    except BaseException as rollback_error:  # noqa: BLE001 - persist any rollback failure
                         flow.record["status"] = "rollback-required"
                         flow.save()
                         raise CliError(
@@ -1299,6 +1323,8 @@ class AgentEnvProduct:
                 flow.record["status"] = "failed"
                 flow.save()
                 if isinstance(exc, KeyboardInterrupt):
+                    raise
+                if not isinstance(exc, Exception):
                     raise
                 raise CliError(str(exc)) from exc
         finish_install(self.spec.label, indent=2)

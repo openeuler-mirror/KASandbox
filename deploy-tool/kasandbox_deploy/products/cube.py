@@ -75,10 +75,12 @@ CUBE_UNITS = (
     "cube-sandbox-cube-lifecycle-manager",
     "cube-sandbox-cube-templatecenter",
     "cube-sandbox-coredns",
+    "cube-sandbox-dns",
     "cube-sandbox-webui",
     "cube-sandbox-mysql",
     "cube-sandbox-redis",
     "cube-sandbox-minio",
+    "cube-sandbox-s3lvol",
     "cube-sandbox-control.target",
     "cube-sandbox-compute.target",
 )
@@ -257,6 +259,40 @@ def _cube_proxy_active() -> bool:
     return output(["systemctl", "is-active", "cube-sandbox-cube-proxy"]) == "active"
 
 
+def _cube_proxy_owns_port(port: int) -> bool:
+    """Whether the listener on port is the cube-proxy unit itself."""
+
+    pid = output(
+        ["systemctl", "show", "cube-sandbox-cube-proxy", "--property=MainPID", "--value"],
+        timeout=10,
+    ).strip()
+    if not pid.isdigit() or pid == "0":
+        return False
+    rows = output(["ss", "-Hltnp", "sport", "=", f":{port}"], timeout=5)
+    return f"pid={pid}," in rows
+
+
+def _cube_proxy_port_usable(port: int) -> bool:
+    return not port_is_listening(port) or _cube_proxy_owns_port(port)
+
+
+def _pick_cube_proxy_port(preferred: int | None = None) -> int:
+    """One port-selection policy for pre-install and post-install repair."""
+
+    if (
+        preferred is not None
+        and preferred != INGRESS_HTTP_PORT
+        and _cube_proxy_port_usable(preferred)
+    ):
+        return preferred
+    if _cube_proxy_port_usable(INGRESS_HTTP_PORT):
+        return INGRESS_HTTP_PORT
+    for candidate in (CUBE_PROXY_HTTP_PORT, *range(8081, 8091)):
+        if _cube_proxy_port_usable(candidate):
+            return candidate
+    raise CliError("80 端口被占用，且找不到可用的 cube-proxy 端口")
+
+
 def _configured_cube_proxy_ports() -> tuple[int, int]:
     """Read effective cube-proxy ports from .one-click.env."""
 
@@ -300,15 +336,19 @@ def ensure_cube_proxy_ports(runner: CommandRunner, *, repair: bool = False) -> s
         configured_http, configured_https = _configured_cube_proxy_ports()
         if port_is_listening(configured_http) and _cube_proxy_active():
             return f"{configured_http}/{configured_https}"
-        # install.sh may merge ports back to 80/443; restore 18080/18443 if ingress holds 80.
-        if port_is_listening(INGRESS_HTTP_PORT) and (
-            configured_http == INGRESS_HTTP_PORT
-            or not port_is_listening(configured_http)
-        ):
-            update_env_file(CUBE_ENV_FILE, cube_proxy_port_updates())
-            configured_http, configured_https = CUBE_PROXY_HTTP_PORT, CUBE_PROXY_HTTPS_PORT
+        # install.sh may merge ports back to 80/443; pick a usable port before restarting.
+        chosen = _pick_cube_proxy_port(configured_http)
+        if chosen != configured_http:
+            update_env_file(
+                CUBE_ENV_FILE,
+                {
+                    "CUBE_PROXY_HTTP_PORT": str(chosen),
+                    "CUBE_PROXY_HTTPS_PORT": str(CUBE_PROXY_HTTPS_PORT),
+                },
+            )
+            configured_http, configured_https = chosen, CUBE_PROXY_HTTPS_PORT
         return _restart_cube_proxy(runner, configured_http, configured_https)
-    if port_is_listening(CUBE_PROXY_HTTP_PORT):
+    if port_is_listening(CUBE_PROXY_HTTP_PORT) and _cube_proxy_owns_port(CUBE_PROXY_HTTP_PORT):
         return f"{CUBE_PROXY_HTTP_PORT}/{CUBE_PROXY_HTTPS_PORT}"
     if not port_is_listening(INGRESS_HTTP_PORT):
         return "80 空闲，Cube 保持 80"
@@ -453,7 +493,8 @@ class CubeInstallRun(InstallRunBase):
         rpms = sorted(self.bundle.glob("rpms/product/cubesandbox-*.rpm"))
         if not rpms:
             raise CliError(f"离线包缺少 cubesandbox RPM: {self.bundle}")
-        # One-click install tree overlaps the RPM, so allow overwriting unpackaged files.
+        # --replacefiles also overwrites files owned by other RPMs and can hide a real
+        # package conflict; it is kept only for the vendor one-click tree overlap.
         self.runner.run(
             ["rpm", "-Uvh", "--replacepkgs", "--replacefiles", str(rpms[-1])], timeout=300
         )
@@ -488,11 +529,11 @@ class CubeInstallRun(InstallRunBase):
         if not CUBE_ENV_FILE.is_file():
             return None
         updates = cube_port_updates()
-        current = CUBE_ENV_FILE.read_text(encoding="utf-8")
+        current = read_env_file(CUBE_ENV_FILE)
         changed = [
             f"{key}={value}"
             for key, value in updates.items()
-            if f"{key}={value}" not in current
+            if current.get(key, "").strip() != str(value)
         ]
         if not changed:
             return None
@@ -507,21 +548,18 @@ class CubeInstallRun(InstallRunBase):
         if not port_is_listening(INGRESS_HTTP_PORT):
             return None
         current = read_env_file(CUBE_ENV_FILE).get("CUBE_PROXY_HTTP_PORT", "").strip()
-        if current and current != "80" and current.isdigit() and not port_is_listening(int(current)):
-            return current
-        candidates = (CUBE_PROXY_HTTP_PORT, *range(8081, 8091))
-        for candidate in candidates:
-            if port_is_listening(candidate):
-                continue
-            update_env_file(
-                CUBE_ENV_FILE,
-                {
-                    "CUBE_PROXY_HTTP_PORT": str(candidate),
-                    "CUBE_PROXY_HTTPS_PORT": str(CUBE_PROXY_HTTPS_PORT),
-                },
-            )
-            return str(candidate)
-        raise CliError("80 端口被占用，且找不到可用的 cube-proxy 端口")
+        current_port = int(current) if current.isdigit() else None
+        chosen = _pick_cube_proxy_port(current_port)
+        if chosen == current_port:
+            return str(chosen)
+        update_env_file(
+            CUBE_ENV_FILE,
+            {
+                "CUBE_PROXY_HTTP_PORT": str(chosen),
+                "CUBE_PROXY_HTTPS_PORT": str(CUBE_PROXY_HTTPS_PORT),
+            },
+        )
+        return str(chosen)
 
     def _ensure_dns_mode(self) -> str | None:
         """Use standalone dnsmasq when E2B owns 127.0.0.1:53; drop loopback from listen-address."""
@@ -545,15 +583,24 @@ class CubeInstallRun(InstallRunBase):
             mode_note = "standalone"
         if CUBE_DNS_SCRIPT.is_file():
             text = CUBE_DNS_SCRIPT.read_text(encoding="utf-8")
+            listen_target = "listen-address=${RESOLVED_COREDNS_BIND_ADDR}"
             patched = text.replace(
                 "listen-address=127.0.0.1,${RESOLVED_COREDNS_BIND_ADDR}",
-                "listen-address=${RESOLVED_COREDNS_BIND_ADDR}",
+                listen_target,
             )
             # Cube rewrites resolv.conf on every start; mirror only the managed E2B zone.
             anchor = "server=/cube.app/${COREDNS_BIND_ADDR}#53"
             rule = '$(grep -F "  # kasandbox-e2b-domain" /etc/dnsmasq.conf | grep -E "^(address|local)=/\\.?e2b\\.app/" || true)'
-            if anchor in patched and rule not in patched:
+            if anchor not in patched:
+                raise CliError(
+                    f"Cube DNS 脚本缺少预期锚点，无法安全加入 E2B 域名规则: {CUBE_DNS_SCRIPT}"
+                )
+            if rule not in patched:
                 patched = patched.replace(anchor, anchor + "\n" + rule, 1)
+            if listen_target not in patched or rule not in patched:
+                raise CliError(
+                    f"Cube DNS 脚本替换后未达到预期内容: {CUBE_DNS_SCRIPT}"
+                )
             if patched != text:
                 backup = CUBE_DNS_SCRIPT.with_suffix(".sh.orig")
                 if not backup.exists():
@@ -643,14 +690,14 @@ class CubeInstallRun(InstallRunBase):
         finally:
             if staged_env is not None:
                 staged_env.unlink(missing_ok=True)
-        if result.returncode != 0:
+        install_failed = result.returncode != 0
+        if install_failed:
             print(
                 warning(
                     f"install.sh 退出码 {result.returncode}，"
                     "正在尝试恢复 cubelet :9998 与 egress"
                 )
             )
-            notes.append(("install.sh", f"退出码 {result.returncode}"))
         else:
             notes.append(("install.sh", "完成"))
         cubelet_status = ensure_cubelet_ready(self.runner)
@@ -661,6 +708,34 @@ class CubeInstallRun(InstallRunBase):
         if re.fullmatch(r"\d+/\d+", proxy_note):
             proxy_note = f"端口 {proxy_note}"
         notes.append(("cube-proxy", proxy_note))
+        if install_failed:
+            # Control-plane units checked by the offline package's
+            # scripts/one-click/quickcheck.sh for the default local install.
+            required_units = (
+                "cube-sandbox-cubelet",
+                "cube-sandbox-mysql",
+                "cube-sandbox-redis",
+                "cube-sandbox-minio",
+                "cube-sandbox-cubemaster",
+                "cube-sandbox-cube-templatecenter",
+                "cube-sandbox-cube-api",
+                "cube-sandbox-cubeops",
+                "cube-sandbox-cube-proxy",
+                "cube-sandbox-coredns",
+                "cube-sandbox-dns",
+                "cube-sandbox-webui",
+            )
+            inactive = []
+            for unit in required_units:
+                state = output(["systemctl", "is-active", unit]).strip()
+                if state != "active":
+                    inactive.append(f"{unit}={state or 'unknown'}")
+            if inactive:
+                raise CliError(
+                    f"install.sh 退出码 {result.returncode}，必需单元未就绪: "
+                    + ", ".join(inactive)
+                )
+            notes.append(("install.sh", f"退出码 {result.returncode}，必需单元已核对"))
         return notes
 
     def verify_install(self) -> list[tuple[str, str]]:
@@ -839,7 +914,8 @@ class CubeUninstallRun(InstallRunBase):
                 path.unlink(missing_ok=True)
                 removed += 1
         self.runner.run(["systemctl", "daemon-reload"], timeout=60, check=False)
-        self.runner.run(["systemctl", "reset-failed"], timeout=30, check=False)
+        for unit in CUBE_UNITS:
+            self.runner.run(["systemctl", "reset-failed", unit], timeout=30, check=False)
         return removed
 
     def stop_control_plane(self) -> list[tuple[str, str]]:

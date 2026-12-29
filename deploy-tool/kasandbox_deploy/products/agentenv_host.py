@@ -20,11 +20,13 @@ from pathlib import Path
 import tomllib
 
 from ..core.bundle_compat import bundle_compat_for
-from ..core.env import listener_pids, tcp_listener_rows
+from ..core.cri import cri_consumers as shared_cri_consumers
+from ..core.env import listener_pids, output, rpm_query, tcp_listener_rows
 from ..core.errors import CliError
 from ..core.exec import run
 from ..core.paths import AGENTENV_HTTP_PORT, E2B_DIR
 from ..style import warning
+from .agentenv_support import ChangeLedger, NetworkPlan
 
 HOME = Path("/var/lib/aenv")
 AENV_ENV = Path("/etc/default/aenv")
@@ -44,10 +46,8 @@ MUX = "unix:///run/cri-multiplex.sock"
 CONTAINERD = "unix:///run/containerd/containerd.sock"
 STATE_DIR = "/var/lib/cri-multiplex/state"
 CONTROL = "agentenv-runtime-package"
-ASSETS = ("aenv-linux-aarch64.tar.gz", "aenv-server-linux-aarch64.tar.gz")
 LOCAL_REGISTRY = "127.0.0.1:4991"
 REGISTRY_BINARY = "tools/registry"
-TEMPLATE_IMAGE = "images/agentenv-demo-base-arm64.tar"
 
 AENV_SERVICE = """[Unit]
 Description=AgentENV Server
@@ -161,10 +161,76 @@ def use_local_registry(bundle: Path, image: str) -> bool:
 
 
 class AgentEnvHost:
-    def __init__(self, flow):
-        self.flow = flow
-        self.command = flow.command
-        self.changes = flow.changes
+    def __init__(
+        self,
+        flow=None,
+        *,
+        ledger: ChangeLedger | None = None,
+        runner=None,
+        config=None,
+        bundle=None,
+        record=None,
+        state=None,
+        command=None,
+        compat=None,
+    ):
+        if flow is not None:
+            ledger = ledger or ChangeLedger(
+                flow.changes,
+                getattr(flow, "save", None),
+                on_remember=getattr(flow, "remember", None),
+                on_forget=getattr(flow, "forget", None),
+            )
+            runner = runner or getattr(flow, "runner", None)
+            config = config if config is not None else getattr(flow, "config", None)
+            bundle = bundle if bundle is not None else getattr(flow, "bundle", None)
+            record = record if record is not None else getattr(flow, "record", None)
+            state = state if state is not None else getattr(flow, "state", None)
+            command = command or getattr(flow, "command", None)
+            compat = compat if compat is not None else getattr(flow, "compat", None)
+        self.ledger = ledger if ledger is not None else ChangeLedger({})
+        self.changes = self.ledger.data
+        self.runner = runner
+        self.config = config
+        self.bundle = bundle
+        self.record = record if record is not None else {}
+        self.state = state
+        self.command = command
+        if compat is not None:
+            self.compat = compat
+        self.network_plan = NetworkPlan(self)
+
+    def _ledger(self) -> ChangeLedger:
+        """Lazily wrap ``changes`` for test doubles built via object.__new__."""
+
+        ledger = getattr(self, "ledger", None)
+        if ledger is None:
+            ledger = ChangeLedger(self.changes)
+            self.ledger = ledger
+        return ledger
+
+    def config_path(self) -> Path:
+        """Single source of truth for the AgentENV config.toml path."""
+
+        override = os.environ.get("AENV_CONFIG_PATH")
+        if override:
+            return Path(override)
+        return HOME / "config" / "config.toml"
+
+    def recover_pool_backup(self) -> str:
+        """Restore a config.toml left half-patched by an interrupted pool drain."""
+
+        config = self.config_path()
+        backup = config.with_name(config.name + ".pool-bak")
+        if not backup.is_file():
+            return ""
+        if config.is_file():
+            config.write_text(backup.read_text(encoding="utf-8"), encoding="utf-8")
+        else:
+            config.parent.mkdir(parents=True, exist_ok=True)
+            config.write_bytes(backup.read_bytes())
+        backup.unlink()
+        return f"已恢复中断残留的预热池配置备份: {config}"
 
     def property(self, unit: str, name: str) -> str:
         return self.command(["systemctl", "show", unit, "--property", name, "--value"])
@@ -177,7 +243,7 @@ class AgentEnvHost:
         if active:
             bind = "127.0.0.1"
         elif fresh or self.changes.get("native_pending"):
-            bind = self.flow.config.bind.rsplit(":", 1)[0]
+            bind = self.config.bind.rsplit(":", 1)[0]
         else:
             # Reuse the listening config of an installed service; when stopped, check all addresses.
             bind = "0.0.0.0"
@@ -269,11 +335,11 @@ class AgentEnvHost:
                 raise CliError(
                     "aenv.service 的 AENV_CONFIG_PATH 必须为绝对路径才能预检网段"
                 )
-            path = Path(configured) if configured else HOME / "config/config.toml"
+            path = Path(configured) if configured else self.config_path()
             if configured or path.exists():
                 return tomllib.loads(path.read_text(encoding="utf-8")), str(path)
-            assets = bundle_compat_for(self.flow).agentenv_native_assets
-            archive = self.flow.bundle / "native" / assets[1]
+            assets = bundle_compat_for(self).agentenv_native_assets
+            archive = self.bundle / "native" / assets[1]
             with tarfile.open(archive, "r:gz") as tar:
                 member = next(
                     member
@@ -290,14 +356,10 @@ class AgentEnvHost:
                 "无法读取 aenv.service 或离线包中的 AgentENV 网络配置"
             ) from exc
 
-    #: Fresh installs read default.toml from the bundle;
-    #: rewriting waits until after S4 extraction.
-    BUNDLE_TEMPLATE_SUFFIX = ":default.toml"
-
     def check_network(
         self, cluster_networks: list[tuple[str, str]]
     ) -> dict[str, str]:
-        """Validate internal networks; return a relocation plan when the config is not on disk."""
+        """Validate internal networks read-only; return a relocation plan or empty dict."""
 
         config, source = self.runtime_network_config()
         configured = config.get("network", {})
@@ -364,24 +426,11 @@ class AgentEnvHost:
                 if network.overlaps(subnet):
                     conflicts.append((name, network, owner))
         if not conflicts:
-            return
+            return {}
 
-        # E2B and others use the same default 10.11/10.12 ranges, so relocate AgentENV on conflict.
-        if not source.endswith(self.BUNDLE_TEMPLATE_SUFFIX):
-            # Config on disk: rewrite directly if writable; otherwise report the error instead of editing.
-            relocated = self.relocate_networks(
-                source, settings, networks, occupied, cluster_networks
-            )
-            if relocated:
-                print(warning(relocated))
-                return {}
-            name, network, owner = conflicts[0]
-            raise CliError(
-                f"AgentENV 网段冲突: {source} 的 network.internal.{name}={network} "
-                f"与 {owner} 重叠，请为 AgentENV 配置独立网段"
-            )
-        # Config not on disk yet (bundled default.toml): decide here and write after S4 extraction.
-        plan = self.plan_network_pool(occupied, cluster_networks)
+        # E2B and others use the same default 10.11/10.12 ranges, so plan a free pair.
+        # This method is read-only; the plan is written by apply_network_plan() later.
+        plan = self.network_plan.plan_network_pool(occupied, cluster_networks)
         if plan:
             return plan
         name, network, owner = conflicts[0]
@@ -390,180 +439,8 @@ class AgentEnvHost:
             f"与 {owner} 重叠，且候选池已耗尽，请为 AgentENV 配置独立网段"
         )
 
-    #: Candidate /16 pairs: 10.21/10.22, 10.31/10.32, ...
-    NETWORK_POOL_BASES = tuple(range(21, 250, 10))
-    #: Fallback pairs after 10.x is exhausted: 172.20/172.21, ..., 172.30/172.31.
-    NETWORK_POOL_FALLBACK = tuple(range(20, 31))
-    #: Fixed VM link; internal networks must not overlap it.
-    VM_TAP_LINK = ipaddress.IPv4Network("169.254.0.20/30")
-
-    def candidate_pairs(self) -> list[tuple[str, str]]:
-        """Return candidate internal network pairs; both pools stay in the same range."""
-
-        pairs = [
-            (f"10.{base}.0.0/16", f"10.{base + 1}.0.0/16")
-            for base in self.NETWORK_POOL_BASES
-        ]
-        pairs.extend(
-            (f"172.{base}.0.0/16", f"172.{base + 1}.0.0/16")
-            for base in self.NETWORK_POOL_FALLBACK
-        )
-        return pairs
-
-    def plan_network_pool(
-        self,
-        occupied: list[tuple[str, str]],
-        cluster_networks: list[tuple[str, str]],
-    ) -> dict[str, str]:
-        """Pick a non-overlapping internal network pair; empty dict if none is found."""
-
-        taken = []
-        for value, _owner in [*occupied, *cluster_networks]:
-            if "/" not in value:
-                continue
-            try:
-                taken.append(ipaddress.ip_network(value, strict=False))
-            except ValueError:
-                continue
-        for host_cidr, veth_cidr in self.candidate_pairs():
-            host = ipaddress.IPv4Network(host_cidr)
-            veth = ipaddress.IPv4Network(veth_cidr)
-            if host.overlaps(veth) or host.overlaps(self.VM_TAP_LINK) or veth.overlaps(
-                self.VM_TAP_LINK
-            ):
-                continue
-            if any(host.overlaps(item) or veth.overlaps(item) for item in taken):
-                continue
-            return {
-                "host_interaction_cidr": host_cidr,
-                "veth_cidr": veth_cidr,
-            }
-        return {}
-
     def apply_network_plan(self, plan: dict[str, str] | None) -> str:
-        """Write the S2 network plan into the extracted ``config/config.toml``."""
-
-        if not plan:
-            return ""
-        path = HOME / "config/config.toml"
-        if not path.is_file():
-            return ""
-        original = path.read_text(encoding="utf-8")
-        text = original
-        changes: list[str] = []
-        for name in ("host_interaction_cidr", "veth_cidr"):
-            want = plan.get(name)
-            if not want:
-                continue
-            match = re.search(rf'(?m)^{name}\s*=\s*"([^"]*)"', text)
-            if match is None:
-                raise CliError(f"AgentENV 配置缺少 network.internal.{name}: {path}")
-            if match.group(1) == want:
-                continue
-            text = re.sub(
-                rf'(?m)^{name}\s*=\s*"[^"]*"', f'{name} = "{want}"', text
-            )
-            changes.append(f"{name} {match.group(1)} → {want}")
-        if not changes:
-            return ""
-        backup = path.with_name(path.name + ".bak-kasandbox")
-        if not backup.exists():
-            backup.write_text(original, encoding="utf-8")
-        path.write_text(text, encoding="utf-8")
-        reloaded = tomllib.loads(path.read_text(encoding="utf-8"))
-        internal = (reloaded.get("network") or {}).get("internal") or {}
-        for name in ("host_interaction_cidr", "veth_cidr"):
-            want = plan.get(name)
-            if want and internal.get(name) != want:
-                raise CliError(
-                    f"AgentENV 网段写入失败：{path} 的 {name} 仍为 {internal.get(name)}"
-                )
-        if self.active("aenv"):
-            # Config is read only at startup; restart for the new networks to take effect.
-            self.command(["systemctl", "restart", "aenv"])
-            # Wait for health so the next step's `aenv list` does not hit the startup window.
-            self.health()
-        return f"{path}：" + "；".join(changes)
-
-    #: /16 candidates in order, avoiding E2B 10.11/10.12 and K8s 10.96/10.244.
-    RELOCATION_CANDIDATES = (
-        "10.21.0.0/16",
-        "10.22.0.0/16",
-        "10.23.0.0/16",
-        "10.24.0.0/16",
-        "172.20.0.0/16",
-        "172.21.0.0/16",
-    )
-
-    def relocate_networks(
-        self,
-        source: str,
-        settings: tuple[tuple[str, str, int], ...],
-        networks: list[ipaddress.IPv4Network],
-        occupied: list[tuple[str, str]],
-        cluster_networks: list[tuple[str, str]],
-    ) -> str:
-        """Move conflicting networks to free ones and rewrite the config; empty string if not writable."""
-
-        path = Path(source)
-        if not path.is_file() or not os.access(path, os.W_OK):
-            return ""
-        taken = [
-            ipaddress.ip_network(value, strict=False)
-            for value, _ in occupied
-            if "/" in value
-        ] + [
-            ipaddress.ip_network(value, strict=False)
-            for value, _ in cluster_networks
-            if "/" in value
-        ]
-        text = path.read_text(encoding="utf-8")
-        changes: list[str] = []
-        chosen: list[ipaddress.IPv4Network] = []
-        for name, _, _ in settings:
-            current = next(
-                (network for key, network in zip((s[0] for s in settings), networks) if key == name),
-                None,
-            )
-            if current is None:
-                continue
-            clashes = any(current.overlaps(item) for item in taken) or any(
-                current.overlaps(item) for item in chosen
-            )
-            if not clashes:
-                chosen.append(current)
-                continue
-            replacement = next(
-                (
-                    ipaddress.IPv4Network(candidate)
-                    for candidate in self.RELOCATION_CANDIDATES
-                    if not any(
-                        ipaddress.IPv4Network(candidate).overlaps(item)
-                        for item in [*taken, *chosen]
-                    )
-                ),
-                None,
-            )
-            if replacement is None:
-                return ""
-            text = re.sub(
-                rf'(?m)^{name}\s*=\s*"[^"]*"',
-                f'{name} = "{replacement}"',
-                text,
-            )
-            chosen.append(replacement)
-            changes.append(f"{name} {current} → {replacement}")
-        if not changes:
-            return ""
-        backup = path.with_name(path.name + ".bak-kasandbox")
-        if not backup.exists():
-            backup.write_text(path.read_text(encoding="utf-8"), encoding="utf-8")
-        path.write_text(text, encoding="utf-8")
-        return (
-            f"AgentENV 默认网段与现有路由冲突，已改为独立网段：{path}；"
-            + "；".join(changes)
-            + f"；原文件备份为 {backup.name}"
-        )
+        return self.network_plan.apply(plan)
 
     def native_leftovers(self) -> list[str]:
         """Native install files left behind when aenv.service is not registered."""
@@ -577,7 +454,10 @@ class AgentEnvHost:
     def _adopt_own_leftovers(self) -> bool:
         """Whether leftover native files come from a previous install by this tool."""
 
-        state = getattr(self.flow, "state", None)
+        state = getattr(self, "state", None)
+        if state is None:
+            # Compatibility for older test doubles that only set a flow stub.
+            state = getattr(getattr(self, "flow", None), "state", None)
         record = {}
         if state is not None:
             record = ((state.data.get("products") or {}).get("agentenv")) or {}
@@ -640,7 +520,7 @@ class AgentEnvHost:
                 f"当前 kubelet endpoint 不属于本流程支持的 containerd/mux: {current}"
             )
 
-    def native(self, bundle: Path) -> None:
+    def native(self, bundle: Path) -> str:
         if not device("/dev/ublk-control"):
             self.command(["modprobe", "ublk_drv"])
             if shutil.which("udevadm"):
@@ -650,132 +530,160 @@ class AgentEnvHost:
         fresh = self.property("aenv", "LoadState") == "not-found"
         if fresh or self.changes.get("native_pending"):
             self.install_native(bundle)
+        recovered = self.recover_pool_backup()
+        if recovered:
+            print(warning(recovered))
+        # Apply the planned CIDR change before the first service start so a conflicted
+        # default network is never brought up.
+        applied = self.apply_network_plan(self.changes.get("agentenv_networks"))
+        if applied:
+            self._ledger().remember("network_plan_applied", applied)
         if not self.active("aenv"):
             self.check_api_port(fresh=fresh)
             if not fresh and not self.changes.get("native_started"):
-                self.flow.remember("native_started", True)
+                self._ledger().remember("native_started", True)
             self.command(["systemctl", "start", "aenv"])
         self.health()
-        self.flow.remember("native_pending", False)
+        self._ledger().remember("native_pending", False)
         user = self.property("aenv", "User") or "root"
         for node in ("/dev/kvm", "/dev/ublk-control"):
             for permission in ("-r", "-w"):
                 self.command(["runuser", "-u", user, "--", "test", permission, node])
+        return applied
+
+    def _extract_native_assets(self, bundle: Path, work: Path) -> tuple[Path, Path]:
+        cli, server = work / "cli", work / "server"
+        assets = bundle_compat_for(self).agentenv_native_assets
+        for archive, stage in zip(assets, (cli, server), strict=True):
+            stage.mkdir()
+            with tarfile.open(bundle / "native" / archive, "r:gz") as tar:
+                try:
+                    tar.extractall(stage, filter="data")
+                except (tarfile.TarError, OSError) as exc:
+                    raise CliError(f"无法安全解包 {archive}: {exc}") from exc
+        required = (
+            cli / "aenv",
+            cli / "aenv-buildctl",
+            server / "server",
+            server / "ublk/uvm-ublk-daemon",
+            server / "default.toml",
+        )
+        if not all(path.is_file() and not path.is_symlink() for path in required):
+            raise CliError(
+                "原生 AgentENV 离线归档缺少 CLI、server、配置或 ublk daemon"
+            )
+        deps = server / "deps"
+        for name in ("firecracker", "kernel", "tools", "overlaybd", "regctl"):
+            if not (deps / name).is_dir() or not any((deps / name).iterdir()):
+                raise CliError(f"原生 AgentENV 归档缺少离线运行依赖: {name}")
+        return cli, server
+
+    def _ensure_native_user(self) -> None:
+        if run(["getent", "group", "aenv"], timeout=10).returncode:
+            self.command(["groupadd", "--system", "aenv"])
+        if run(["id", "-u", "aenv"], timeout=10).returncode:
+            self.command(
+                [
+                    "useradd",
+                    "--system",
+                    "--gid",
+                    "aenv",
+                    "--home-dir",
+                    str(HOME),
+                    "--no-create-home",
+                    "--shell",
+                    "/usr/sbin/nologin",
+                    "aenv",
+                ]
+            )
+
+    def _install_native_files(self, cli: Path, server: Path) -> Path:
+        for source, dest in (
+            (cli / "aenv", BIN / "aenv"),
+            (cli / "aenv-buildctl", BIN / "aenv-buildctl"),
+            (server / "server", BIN / "server"),
+            (server / "ublk/uvm-ublk-daemon", HOME / "ublk/uvm-ublk-daemon"),
+        ):
+            self.command(["install", "-D", "-m0755", str(source), str(dest)])
+        deps = server / "deps"
+        shutil.copytree(deps, HOME / "deps", dirs_exist_ok=True)
+        self.command(["chown", "-R", "aenv:aenv", str(HOME / "deps")])
+        self.command(["chown", "aenv:aenv", str(HOME)])
+        HOME.chmod(0o750)
+        config = self.config_path()
+        if not config.exists():
+            self.command(
+                [
+                    "install",
+                    "-D",
+                    "-m0640",
+                    "-o",
+                    "root",
+                    "-g",
+                    "aenv",
+                    str(server / "default.toml"),
+                    str(config),
+                ]
+            )
+        return config
+
+    def _write_native_env(self, bundle: Path, config: Path) -> None:
+        env = AENV_ENV
+        if env.exists():
+            return
+        registry_env = ""
+        if use_local_registry(bundle, self.config.image):
+            regctl_config = HOME / "config/installer-regctl.json"
+            atomic_write(
+                regctl_config,
+                json.dumps(
+                    {"version": 1, "hosts": {LOCAL_REGISTRY: {"tls": "disabled"}}}
+                ).encode(),
+            )
+            registry_env = f"REGCTL_CONFIG={regctl_config}\n"
+        atomic_write(
+            env,
+            (
+                f"API_ADDR={self.config.bind}\nAENV_CONFIG_PATH={config}\n"
+                f"AENV_HOME_PATH={HOME}\nAENV_RUNTIME_PATH=/run/aenv\n"
+                "AENV_VIRTUALIZATION_MODE=kvm\n"
+                f"{registry_env}"
+            ).encode(),
+            0o640,
+        )
+
+    def _setup_native_host(self, config: Path) -> None:
+        self.command(
+            [
+                "env",
+                f"AENV_CONFIG_PATH={config}",
+                f"AENV_HOME_PATH={HOME}",
+                "AENV_VIRTUALIZATION_MODE=kvm",
+                str(BIN / "server"),
+                "--setup-host",
+                "--runtime-user",
+                "aenv",
+                "--runtime-group",
+                "aenv",
+            ],
+            timeout=120,
+        )
+        if not AENV_UNIT.exists():
+            atomic_write(AENV_UNIT, AENV_SERVICE.encode())
+        self.command(["systemctl", "daemon-reload"])
+        self.command(["systemctl", "enable", "aenv"])
 
     def install_native(self, bundle: Path) -> None:
         with tempfile.TemporaryDirectory(prefix="kasandbox-aenv-") as temporary:
-            cli, server = (Path(temporary) / name for name in ("cli", "server"))
-            assets = bundle_compat_for(self.flow).agentenv_native_assets
-            for archive, stage in zip(assets, (cli, server), strict=True):
-                stage.mkdir()
-                with tarfile.open(bundle / "native" / archive, "r:gz") as tar:
-                    try:
-                        tar.extractall(stage, filter="data")
-                    except (tarfile.TarError, OSError) as exc:
-                        raise CliError(f"无法安全解包 {archive}: {exc}") from exc
-            required = (
-                cli / "aenv",
-                cli / "aenv-buildctl",
-                server / "server",
-                server / "ublk/uvm-ublk-daemon",
-                server / "default.toml",
-            )
-            if not all(path.is_file() and not path.is_symlink() for path in required):
-                raise CliError(
-                    "原生 AgentENV 离线归档缺少 CLI、server、配置或 ublk daemon"
-                )
-            deps = server / "deps"
-            for name in ("firecracker", "kernel", "tools", "overlaybd", "regctl"):
-                if not (deps / name).is_dir() or not any((deps / name).iterdir()):
-                    raise CliError(f"原生 AgentENV 归档缺少离线运行依赖: {name}")
-            self.flow.remember("native_pending", True)
-            if run(["getent", "group", "aenv"], timeout=10).returncode:
-                self.command(["groupadd", "--system", "aenv"])
-            if run(["id", "-u", "aenv"], timeout=10).returncode:
-                self.command(
-                    [
-                        "useradd",
-                        "--system",
-                        "--gid",
-                        "aenv",
-                        "--home-dir",
-                        str(HOME),
-                        "--no-create-home",
-                        "--shell",
-                        "/usr/sbin/nologin",
-                        "aenv",
-                    ]
-                )
-            for source, dest in (
-                (cli / "aenv", BIN / "aenv"),
-                (cli / "aenv-buildctl", BIN / "aenv-buildctl"),
-                (server / "server", BIN / "server"),
-                (server / "ublk/uvm-ublk-daemon", HOME / "ublk/uvm-ublk-daemon"),
-            ):
-                self.command(["install", "-D", "-m0755", str(source), str(dest)])
-            shutil.copytree(deps, HOME / "deps", dirs_exist_ok=True)
-            self.command(["chown", "-R", "aenv:aenv", str(HOME / "deps")])
-            self.command(["chown", "aenv:aenv", str(HOME)])
-            HOME.chmod(0o750)
-            config = HOME / "config/config.toml"
-            if not config.exists():
-                self.command(
-                    [
-                        "install",
-                        "-D",
-                        "-m0640",
-                        "-o",
-                        "root",
-                        "-g",
-                        "aenv",
-                        str(server / "default.toml"),
-                        str(config),
-                    ]
-                )
-            env = AENV_ENV
-            if not env.exists():
-                registry_env = ""
-                if use_local_registry(bundle, self.flow.config.image):
-                    regctl_config = HOME / "config/installer-regctl.json"
-                    atomic_write(
-                        regctl_config,
-                        json.dumps(
-                            {"version": 1, "hosts": {LOCAL_REGISTRY: {"tls": "disabled"}}}
-                        ).encode(),
-                    )
-                    registry_env = f"REGCTL_CONFIG={regctl_config}\n"
-                atomic_write(
-                    env,
-                    (
-                        f"API_ADDR={self.flow.config.bind}\nAENV_CONFIG_PATH={config}\n"
-                        f"AENV_HOME_PATH={HOME}\nAENV_RUNTIME_PATH=/run/aenv\n"
-                        "AENV_VIRTUALIZATION_MODE=kvm\n"
-                        f"{registry_env}"
-                    ).encode(),
-                    0o640,
-                )
-            self.command(
-                [
-                    "env",
-                    f"AENV_CONFIG_PATH={config}",
-                    f"AENV_HOME_PATH={HOME}",
-                    "AENV_VIRTUALIZATION_MODE=kvm",
-                    str(BIN / "server"),
-                    "--setup-host",
-                    "--runtime-user",
-                    "aenv",
-                    "--runtime-group",
-                    "aenv",
-                ],
-                timeout=120,
-            )
-            if not AENV_UNIT.exists():
-                atomic_write(AENV_UNIT, AENV_SERVICE.encode())
-            self.command(["systemctl", "daemon-reload"])
-            self.command(["systemctl", "enable", "aenv"])
+            cli, server = self._extract_native_assets(bundle, Path(temporary))
+            self._ledger().remember("native_pending", True)
+            self._ensure_native_user()
+            config = self._install_native_files(cli, server)
+            self._write_native_env(bundle, config)
+            self._setup_native_host(config)
 
     def key(self) -> bytes:
-        source = self.flow.config.key_file or HOME / "secrets/api-key"
+        source = self.config.key_file or HOME / "secrets/api-key"
         try:
             info = source.stat()
             if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o007:
@@ -837,12 +745,22 @@ class AgentEnvHost:
             and image.rsplit("/", 1)[-1].split(":", 1)[0] == repository
         )
 
+    def containerd_image_is_arm64(self, image: str) -> bool:
+        """Whether containerd's image list reports a linux/arm64 platform for image."""
+
+        ctr = ["ctr", "--address", CONTAINERD.removeprefix("unix://"), "-n", "k8s.io"]
+        for line in self.command([*ctr, "images", "ls"]).splitlines():
+            fields = line.split()
+            if fields and fields[0] == image:
+                return "linux/arm64" in " ".join(fields[1:])
+        return False
+
     @contextmanager
     def local_registry(self, bundle: Path):
         if tcp_listener_rows(4991, "127.0.0.1"):
             raise CliError(f"{LOCAL_REGISTRY} 已被占用，无法启动离线验收 Registry")
         with tempfile.TemporaryDirectory(
-            prefix="kasandbox-agentenv-registry-", dir=self.flow.record["backup_dir"]
+            prefix="kasandbox-agentenv-registry-", dir=self.record["backup_dir"]
         ) as directory:
             stage = Path(directory)
             binary = stage / "registry"
@@ -902,7 +820,7 @@ class AgentEnvHost:
                     raise CliError(f"离线验收 Registry 未就绪，请查看 journalctl -u {unit}")
                 yield
             finally:
-                stopped = self.flow.runner.run(
+                stopped = self.runner.run(
                     ["systemctl", "stop", unit], timeout=20, check=False
                 )
                 if stopped.returncode and self.active(unit):
@@ -927,7 +845,7 @@ class AgentEnvHost:
             "--format", r'{{ printf "%s/%s\n" .OS .Architecture }}',
             image,
         ]
-        result = self.flow.runner.run(inspect, timeout=90, check=False)
+        result = self.runner.run(inspect, timeout=90, check=False)
         if result.returncode:
             self.command([*command, "image", "import", image, str(archive)], timeout=1800)
             raw = self.command(inspect, timeout=90)
@@ -1008,29 +926,49 @@ class AgentEnvHost:
             busy = self.runtime_busy()
         return "运行时二进制空闲" if not busy else f"仍被占用: {busy}"
 
-    #: AgentENV config file (written under /var/lib/aenv/config).
-    CONFIG = Path(os.environ.get("AENV_CONFIG_PATH") or "/var/lib/aenv/config/config.toml")
-
     def disable_unavailable_p2p(self) -> str:
         """Disable snapshot P2P without a scheduler endpoint; otherwise sandbox creation returns 500."""
 
-        config = self.CONFIG
+        config = self.config_path()
         if not config.is_file():
             return "未找到 config.toml，跳过 P2P 检查"
         text = config.read_text(encoding="utf-8")
-        if "p2p_enabled = true" not in text:
+        try:
+            parsed = tomllib.loads(text)
+        except tomllib.TOMLDecodeError as exc:
+            raise CliError(f"AgentENV 配置不是有效 TOML: {config}: {exc}") from exc
+        snapshot = parsed.get("snapshot") or {}
+        if snapshot.get("p2p_enabled") is not True:
             return "快照 P2P 未启用"
-        if any(
-            line.strip().startswith("scheduler_endpoint") and "=" in line
-            for line in text.splitlines()
-        ):
+        cluster = parsed.get("cluster") or {}
+        if cluster.get("scheduler_endpoint"):
             return "配置了调度的 P2P 集群，保留启用"
+        section = ""
+        out: list[str] = []
+        changed = False
+        for line in text.splitlines():
+            heading = re.match(r"^\s*\[([^\]]+)\]", line)
+            if heading:
+                section = heading.group(1).strip()
+            stripped = line.strip()
+            if section == "snapshot" and re.match(r"p2p_enabled\s*=\s*true\b", stripped):
+                indent = line[: len(line) - len(line.lstrip())]
+                line = f"{indent}p2p_enabled = false"
+                changed = True
+            out.append(line)
+        if not changed:
+            return "快照 P2P 未启用"
+        patched = "\n".join(out) + "\n"
+        try:
+            checked = tomllib.loads(patched)
+        except tomllib.TOMLDecodeError as exc:
+            raise CliError(f"修改快照 P2P 配置后无法解析，请检查 {config}: {exc}") from exc
+        if (checked.get("snapshot") or {}).get("p2p_enabled") is not False:
+            raise CliError(f"修改快照 P2P 配置失败: {config}")
         backup = config.with_name(config.name + ".bak-p2p")
         if not backup.exists():
             backup.write_text(text, encoding="utf-8")
-        config.write_text(
-            text.replace("p2p_enabled = true", "p2p_enabled = false"), encoding="utf-8"
-        )
+        config.write_text(patched, encoding="utf-8")
         run(["systemctl", "restart", "aenv"], timeout=180)
         self.health(runtime=True)
         return "已禁用快照 P2P（单机无 P2P 集群）"
@@ -1058,7 +996,7 @@ class AgentEnvHost:
                     raise CliError(detail or f"{CONTROL} 执行失败")
                 shown = " ".join(args[:2])
                 if detail:
-                    self.flow.runner.log(shown, detail)
+                    self.runner.log(shown, detail)
                 reason = f"\n{detail.splitlines()[-1][:500]}" if detail else ""
                 raise CliError(f"AgentENV CLI 执行失败: {shown}{reason}")
             return result.stdout.strip()
@@ -1073,13 +1011,19 @@ class AgentEnvHost:
             if arg
         ]
 
-    def check_kubelet(self) -> str:
+    def kubelet_endpoint(self) -> str:
+        """Read kubelet's configured CRI endpoint without probing it."""
+
         _, flags = split_flags(
             self.service_args("kubelet")[1:], {"container-runtime-endpoint"}
         )
         endpoint = flags.get("container-runtime-endpoint")
         if not endpoint or not endpoint.startswith("unix:///"):
             raise CliError("无法从 kubelet 当前进程确认 Unix CRI endpoint")
+        return endpoint
+
+    def check_kubelet(self) -> str:
+        endpoint = self.kubelet_endpoint()
         # kubelet may point at a missing mux socket; give an actionable hint instead of a raw crictl error.
         probe = run(["crictl", "--runtime-endpoint", endpoint, "version"], timeout=20)
         if probe.returncode:
@@ -1128,7 +1072,7 @@ class AgentEnvHost:
                 return
             raise CliError(f"发现已有或被更改的配置: {path}")
         files[str(path)] = expected
-        self.flow.save()
+        self._ledger().save()
         atomic_write(path, payload)
 
     def check_managed_files(self) -> None:
@@ -1160,7 +1104,7 @@ class AgentEnvHost:
             self.changes.get("files", {}).pop(name, None)
             print(warning(f"已被其他操作接管，保留现状：{name}"))
         if drifted:
-            self.flow.save()
+            self._ledger().save()
         return drifted
 
     def remove_file(self, path: Path, *, keep_on_drift: bool = False) -> bool:
@@ -1207,7 +1151,7 @@ class AgentEnvHost:
         state = Path(addresses.get("state-dir", STATE_DIR)) / "state.json"
         if not state.is_absolute() or not mux_endpoint.startswith("unix:///"):
             raise CliError("cri-multiplex 的 socket 和 state-dir 需要绝对路径")
-        self.flow.remember("mux_endpoint", mux_endpoint)
+        self._ledger().remember("mux_endpoint", mux_endpoint)
         if (
             prior.get("agentenv-enabled") == "true"
             and prior.get("agentenv-runtime-address") == RUNTIME
@@ -1285,7 +1229,7 @@ class AgentEnvHost:
         )
         if endpoints.get("container-runtime-endpoint") != previous:
             raise CliError("kubeadm flags 与 kubelet 实际运行参数不一致")
-        self.flow.remember("previous_endpoint", previous)
+        self._ledger().remember("previous_endpoint", previous)
         self.managed_file(
             KUBELET_OVERRIDE, f'KUBELET_KUBEADM_ARGS="{updated}"\n'.encode()
         )
@@ -1297,15 +1241,48 @@ class AgentEnvHost:
         if self.check_kubelet() != endpoint:
             raise CliError("kubelet 切换后没有使用预期 CRI endpoint")
 
+    def _strip_agentenv_mux_args(self) -> None:
+        """Drop only the two AgentENV flags from a unit this installer wrote."""
+
+        text = MUX_UNIT.read_text(encoding="utf-8")
+        encoded = systemd_arguments(
+            ["--agentenv-enabled=true", f"--agentenv-runtime-address={RUNTIME}"]
+        )
+        if " " + encoded in text:
+            text = text.replace(" " + encoded, "")
+            atomic_write(MUX_UNIT, text.encode(), 0o644)
+            files = self.changes.setdefault("files", {})
+            files[str(MUX_UNIT)] = encode(text.encode())
+            self._ledger().save()
+            self.command(["systemctl", "daemon-reload"])
+            self.command(["systemctl", "restart", "cri-multiplex"])
+            if self.changes.get("mux_endpoint"):
+                self.wait_cri(self.changes["mux_endpoint"])
+
     def restore_cri(self) -> None:
         """Roll CRI integration back to its pre-install form, keeping files changed by others."""
 
         files = self.changes.get("files", {})
+        reasons = shared_cri_consumers(
+            exclude_packages=frozenset({"agentenv"}),
+            rpm_query=rpm_query,
+            output=output,
+            kubelet_endpoint=self.kubelet_endpoint,
+        )
+        keep_mux = any(reason != "kubelet 已接入该 CRI" for reason in reasons)
         kubelet_changed = False
         if str(KUBELET_DROPIN) in files:
             if self.file_drifted(KUBELET_DROPIN):
                 print(warning(f"已被其他操作接管，保留现状: {KUBELET_DROPIN}"))
                 files.pop(str(KUBELET_DROPIN), None)
+            elif keep_mux:
+                print(
+                    warning(
+                        "kubelet 的 mux 接入仍被其他组件使用（"
+                        + "、".join(reasons)
+                        + "），保留 kubelet 配置"
+                    )
+                )
             else:
                 self.remove_file(KUBELET_DROPIN)
                 self.remove_file(KUBELET_OVERRIDE, keep_on_drift=True)
@@ -1314,20 +1291,28 @@ class AgentEnvHost:
             self.command(["systemctl", "daemon-reload"])
             self.command(["systemctl", "restart", "kubelet"])
             expected = self.changes["previous_endpoint"]
-            actual = self.check_kubelet()
+            actual = self.kubelet_endpoint()
             if actual != expected:
-                # Don't restore a mux endpoint if mux is gone; the node would go NotReady.
-                if "cri-multiplex.sock" in expected and not self.mux_usable():
+                if "cri-multiplex.sock" in actual:
+                    # Another kubelet drop-in still points at the shared mux.
+                    print(warning("kubelet 仍指向 cri-multiplex，保留共享 mux"))
+                    keep_mux = True
+                elif "cri-multiplex.sock" in expected and not self.mux_usable():
                     note = self.force_kubelet_containerd()
                     print(warning(f"原 endpoint 已不可用，改为 {note}"))
                 else:
                     raise CliError("kubelet 未回到原 endpoint")
+        if "cri-multiplex.sock" in self.kubelet_endpoint():
+            keep_mux = True
 
         if str(MUX_UNIT) in files:
             if self.file_drifted(MUX_UNIT):
                 # Unit rewritten by E2B or similar; stopping it would stop another product's runtime.
                 print(warning(f"已被其他操作接管，保留现状：{MUX_UNIT}"))
                 files.pop(str(MUX_UNIT), None)
+            elif keep_mux:
+                print(warning("cri-multiplex 仍被其他组件使用，只去掉 AgentENV 参数并重启"))
+                self._strip_agentenv_mux_args()
             else:
                 if MUX_UNIT.exists():
                     self.command(["systemctl", "disable", "--now", "cri-multiplex"])
@@ -1340,8 +1325,6 @@ class AgentEnvHost:
                 if self.changes.get("mux_endpoint"):
                     self.wait_cri(self.changes["mux_endpoint"])
             else:
-                # Mux binary is gone: restarting would crash-loop and CRI wait would time out.
                 print(warning("cri-multiplex 不可用，缺少单元或二进制，跳过重启与等待"))
-                if "cri-multiplex.sock" in self.check_kubelet():
+                if "cri-multiplex.sock" in self.kubelet_endpoint():
                     print(warning(f"kubelet 仍指向 mux，改为 {self.force_kubelet_containerd()}"))
-

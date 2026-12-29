@@ -22,26 +22,23 @@ from ..core.exec import run
 from ..core.k8s import registers_e2b_admission
 from ..core.paths import AGENTENV_WEBHOOK_NAME as DEDICATED_WEBHOOK
 from ..core.paths import E2B_WEBHOOK_RELEASE
-
-NODE_LABEL = "sandbox.cri/agentenv"
-RUNTIME = "agentenv"
-WEBHOOK = "e2b-webhook"
-SECRET = "agentenv-api-key"
-NAMESPACE = "e2b"
-POD_WEBHOOK = "pod.e2b-webhook.e2b.dev"
-RUNTIME_MATCH = (
-    "has(object.spec.runtimeClassName) && object.spec.runtimeClassName == 'agentenv'"
+from .agentenv_support import (
+    NAMESPACE,
+    NODE_LABEL,
+    POD_CREATE,
+    POD_WEBHOOK,
+    PROBE_CLEANUP_POLL,
+    PROBE_CLEANUP_TIMEOUT,
+    RUNTIME,
+    RUNTIME_MATCH,
+    SECRET,
+    WEBHOOK,
+    ChangeLedger,
+    api_is_loopback,
+    redacted_tail,
 )
-POD_CREATE = {
-    "apiGroups": [""],
-    "apiVersions": ["v1"],
-    "resources": ["pods"],
-    "operations": ["CREATE"],
-}
-# Covers kubelet's 60s GC plus the mux 120s grace and 60s scan cycle.
-PROBE_CLEANUP_TIMEOUT = 210
-PROBE_CLEANUP_POLL = 5
-
+from .agentenv_probe import PodProbe
+from .agentenv_webhook import WebhookRelease
 
 def tcp_host_ports(pod_spec: dict) -> set[tuple[str, int]]:
     ports = set()
@@ -78,20 +75,68 @@ def pid_in_pods(pid: str, pod_uids: set[str]) -> bool:
     )
 
 
-def api_is_loopback(url: str) -> bool:
-    hostname = urlsplit(url).hostname
-    try:
-        return ipaddress.ip_address(hostname).is_loopback
-    except ValueError:
-        return hostname == "localhost"
-
-
 class AgentEnvCluster:
-    def __init__(self, flow):
-        self.flow = flow
-        self.command = flow.command
-        self.config = flow.config
-        self.changes = flow.changes
+    def __init__(
+        self,
+        flow=None,
+        *,
+        ledger: ChangeLedger | None = None,
+        runner=None,
+        config=None,
+        command=None,
+        bundle=None,
+        record=None,
+        host=None,
+        compat=None,
+    ):
+        if flow is not None:
+            ledger = ledger or ChangeLedger(
+                flow.changes,
+                getattr(flow, "save", None),
+                on_remember=getattr(flow, "remember", None),
+                on_forget=getattr(flow, "forget", None),
+            )
+            runner = runner or getattr(flow, "runner", None)
+            config = config if config is not None else getattr(flow, "config", None)
+            command = command or getattr(flow, "command", None)
+            bundle = bundle if bundle is not None else getattr(flow, "bundle", None)
+            record = record if record is not None else getattr(flow, "record", None)
+            host = host if host is not None else getattr(flow, "host", None)
+            compat = compat if compat is not None else getattr(flow, "compat", None)
+        self.ledger = ledger if ledger is not None else ChangeLedger({})
+        self.changes = self.ledger.data
+        self.command = command
+        self.config = config
+        self.runner = runner
+        self.bundle = bundle
+        self.record = record if record is not None else {}
+        self.host = host
+        if compat is not None:
+            self.compat = compat
+        self.pod_probe = PodProbe(
+            self,
+            runtime=RUNTIME,
+            namespace=NAMESPACE,
+            cleanup_timeout=PROBE_CLEANUP_TIMEOUT,
+            cleanup_poll=PROBE_CLEANUP_POLL,
+        )
+        self.webhooks = WebhookRelease(self)
+
+    def __getattr__(self, name: str):
+        """Expose service helpers (webhooks/pod_probe) without wrapper boilerplate."""
+
+        if name.startswith("__"):
+            raise AttributeError(name)
+        for key in ("webhooks", "pod_probe"):
+            service = self.__dict__.get(key)
+            if service is not None and hasattr(service, name):
+                return getattr(service, name)
+        raise AttributeError(name)
+
+    def run(self, *args, **kwargs):
+        """Module-level run helper kept as a method for existing test patches."""
+
+        return run(*args, **kwargs)
 
     def kubectl(self, *args: str) -> list[str]:
         return ["kubectl", "--context", self.config.context, *args]
@@ -224,7 +269,6 @@ class AgentEnvCluster:
             for c in node.get("status", {}).get("conditions", [])
         ):
             raise CliError("目标 Kubernetes 节点不是 Ready")
-        self.ensure_namespace()
         self.check_webhook_release(self.webhook_release())
         self.check_runtime_class()
         self.require_drained()
@@ -346,7 +390,7 @@ class AgentEnvCluster:
         if selector.get(NODE_LABEL) == "true" and labels.get(NODE_LABEL) != "true":
             if NODE_LABEL in labels:
                 raise CliError("现有 AgentENV 节点标签有不同值，请先人工确认")
-            self.flow.remember("node_label", True)
+            self.ledger.remember("node_label", True)
             self.command(
                 self.kubectl(
                     "label",
@@ -367,7 +411,7 @@ class AgentEnvCluster:
                     "scheduling": {"nodeSelector": {NODE_LABEL: "true"}},
                 }
             )
-            self.flow.remember("runtimeclass_uid", created["metadata"]["uid"])
+            self.ledger.remember("runtimeclass_uid", created["metadata"]["uid"])
 
     def existing_secret(self) -> dict:
         # Bypass the logging executor: Secret responses contain credentials.
@@ -385,7 +429,9 @@ class AgentEnvCluster:
             timeout=30,
         )
         if result.returncode:
-            raise CliError("无法检查统一 Webhook 的 AgentENV Secret")
+            raise CliError(
+                f"无法检查统一 Webhook 的 AgentENV Secret: {redacted_tail(result)}"
+            )
         return json.loads(result.stdout) if result.stdout.strip() else {}
 
     def rendered_webhook(
@@ -400,7 +446,9 @@ class AgentEnvCluster:
             check=False,
         )
         if preview.returncode:
-            raise CliError("AgentENV Webhook Helm 预演失败")
+            raise CliError(
+                f"AgentENV Webhook Helm 预演失败: {redacted_tail(preview)}"
+            )
         manifest = (
             preview.stdout if creating else json.loads(preview.stdout).get("manifest")
         )
@@ -425,7 +473,9 @@ class AgentEnvCluster:
             check=False,
         )
         if parsed.returncode:
-            raise CliError("无法解析 Helm 预演生成的 Kubernetes 资源")
+            raise CliError(
+                f"无法解析 Helm 预演生成的 Kubernetes 资源: {redacted_tail(parsed)}"
+            )
         decoder = json.JSONDecoder()
         stream = parsed.stdout.lstrip()
         deployments = []
@@ -582,70 +632,7 @@ class AgentEnvCluster:
             expected="204",
         )
 
-    def webhook(self, chart: Path, key: bytes) -> None:
-        self.check_api_health()
-        release = self.webhook_release()
-        resources, admission_enabled = self.check_webhook_release(release)
-        if not release:
-            self.create_webhook(chart, key)
-            self.verify_webhook()
-            return
-        if self.changes.get("helm_created"):
-            self.verify_webhook()
-            return
-        values = run(
-            self.helm("get", "values", self.config.release, "-o", "json"), timeout=60
-        )
-        if values.returncode:
-            raise CliError("无法查询现有 Helm release 的 Webhook 配置")
-        webhook = (json.loads(values.stdout) or {}).get("webhook", {})
-        if webhook.get("agentenvApiURL") not in (None, "", self.config.api_url):
-            raise CliError("统一 Webhook 已使用不同的 AgentENV API URL，请先协调")
-        needs_upgrade = (
-            webhook.get("agentenvApiURL") != self.config.api_url
-            or webhook.get("enabled") is not True
-            or not all(resources.values())
-            or not admission_enabled
-            or not self.webhook_ca().get(POD_WEBHOOK)
-        )
-        upgrade = self.helm(
-            "upgrade",
-            self.config.release,
-            str(chart),
-            "--reuse-values",
-            "--set",
-            "webhook.enabled=true",
-            "--set-string",
-            f"webhook.agentenvApiURL={self.config.api_url}",
-        )
-        previous_ca = {}
-        target_ca = {}
-        if needs_upgrade:
-            deployment, registration = self.rendered_webhook(upgrade)
-            self.check_webhook_separation(registration)
-            if self.config.release != "e2b-api":
-                self.check_agentenv_registration(registration)
-            self.check_webhook_ports(deployment)
-            previous_ca = self.webhook_ca()
-            target_ca = self.registration_ca(registration) | {
-                name: ca for name, ca in previous_ca.items() if ca
-            }
-            if not target_ca.get(POD_WEBHOOK):
-                target_ca[POD_WEBHOOK] = self.webhook_tls_ca(deployment)
-            self.prepare_webhook_image(chart, deployment)
-        self.ensure_webhook_secret(key)
-        if needs_upgrade:
-            previous = self.revision()
-            if previous != int(release["revision"]):
-                raise CliError("AgentENV Webhook Helm release 已有其他变更，请重试")
-            self.flow.remember("webhook_ca", previous_ca)
-            self.flow.remember("helm_revision", previous)
-            self.command(
-                [*upgrade, "--wait", "--timeout", "5m"],
-                timeout=330,
-            )
-            self.apply_webhook_ca(target_ca)
-        self.verify_webhook()
+
 
     def ensure_webhook_secret(self, key: bytes) -> None:
         secret = self.existing_secret()
@@ -670,186 +657,16 @@ class AgentEnvCluster:
                 check=False,
             )
             if result.returncode or not result.stdout.strip():
-                raise CliError("创建 AgentENV Webhook Secret 失败")
-            self.flow.remember("secret_uid", result.stdout.strip())
-
-    def create_webhook(self, chart: Path, key: bytes) -> None:
-        args = self.helm(
-            "template",
-            self.config.release,
-            str(chart),
-            "--set",
-            "webhook.enabled=true",
-            "--set-string",
-            f"webhook.agentenvApiURL={self.config.api_url}",
-        )
-        deployment, _ = self.rendered_webhook(args, creating=True)
-        name = DEDICATED_WEBHOOK
-        spec = deployment["spec"]
-        pod = spec["template"]
-        pod_spec = pod["spec"]
-        labels = {"app.kubernetes.io/name": name}
-        deployment["metadata"] = {
-            "name": name,
-            "namespace": NAMESPACE,
-            "labels": labels,
-        }
-        spec.update(
-            replicas=1, selector={"matchLabels": labels}, strategy={"type": "Recreate"}
-        )
-        pod.setdefault("metadata", {})["labels"] = labels
-        pod_spec["nodeName"] = self.config.node
-        pod_spec.pop("serviceAccountName", None)
-        pod_spec["automountServiceAccountToken"] = False
-        if api_is_loopback(self.config.api_url):
-            pod_spec.update(hostNetwork=True, dnsPolicy="ClusterFirstWithHostNet")
-        tls_name = f"{name}-tls"
-        volumes = [v for v in pod_spec.get("volumes", []) if v.get("name") == "tls"]
-        agents = [
-            c
-            for c in pod_spec.get("containers", [])
-            if any(env.get("name") == "AGENTENV_API_URL" for env in c.get("env", []))
-        ]
-        if (
-            len(volumes) != 1
-            or len(agents) != 1
-            or not any(p.get("name") == "webhook" for p in agents[0].get("ports", []))
-        ):
-            raise CliError(
-                "离线 Helm chart 缺少支持 AgentENV 的 Webhook 容器、端口或 TLS 卷"
-            )
-        volumes[0]["secret"] = {"secretName": tls_name}
-        api_refs = [
-            env for env in agents[0]["env"] if env.get("name") == "AGENTENV_API_KEY"
-        ]
-        if len(api_refs) != 1:
-            raise CliError("离线 Helm chart 缺少 AgentENV API Key 的 Secret 引用")
-        api_refs[0]["valueFrom"] = {
-            "secretKeyRef": {"name": f"{name}-api-key", "key": "api-key"}
-        }
-        api_refs[0].pop("value", None)
-        agents[0]["imagePullPolicy"] = "IfNotPresent"
-        self.check_webhook_ports(deployment, name)
-        self.prepare_webhook_image(chart, deployment)
-
-        with tempfile.TemporaryDirectory(prefix="agentenv-webhook-") as directory:
-            work = Path(directory)
-            cert, private_key = work / "tls.crt", work / "tls.key"
-            fqdn = f"{name}.{NAMESPACE}.svc"
-            self.command(
-                [
-                    "openssl",
-                    "req",
-                    "-x509",
-                    "-newkey",
-                    "rsa:2048",
-                    "-nodes",
-                    "-days",
-                    "365",
-                    "-keyout",
-                    str(private_key),
-                    "-out",
-                    str(cert),
-                    "-subj",
-                    f"/CN={fqdn}",
-                    "-addext",
-                    f"subjectAltName=DNS:{fqdn},DNS:{fqdn}.cluster.local",
-                ],
-                timeout=30,
-            )
-            ca = base64.b64encode(cert.read_bytes()).decode("ascii")
-            metadata = {"name": name, "namespace": NAMESPACE}
-            manifests = (
-                deployment,
-                {
-                    "apiVersion": "v1",
-                    "kind": "Service",
-                    "metadata": metadata,
-                    "spec": {
-                        "selector": labels,
-                        "ports": [
-                            {"name": "webhook", "port": 443, "targetPort": "webhook"}
-                        ],
-                    },
-                },
-                {
-                    "apiVersion": "admissionregistration.k8s.io/v1",
-                    "kind": "MutatingWebhookConfiguration",
-                    "metadata": {"name": name},
-                    "webhooks": [
-                        {
-                            "name": f"pod.{name}.e2b.dev",
-                            "admissionReviewVersions": ["v1"],
-                            "sideEffects": "None",
-                            "failurePolicy": "Fail",
-                            "timeoutSeconds": 5,
-                            "rules": [POD_CREATE],
-                            "matchConditions": [
-                                {
-                                    "name": "agentenv-runtime",
-                                    "expression": RUNTIME_MATCH,
-                                }
-                            ],
-                            "clientConfig": {
-                                "service": {**metadata, "path": "/mutate", "port": 443},
-                                "caBundle": ca,
-                            },
-                        }
-                    ],
-                },
-                {
-                    "apiVersion": "v1",
-                    "kind": "Secret",
-                    "metadata": {**metadata, "name": tls_name},
-                    "type": "kubernetes.io/tls",
-                    "data": {
-                        "tls.crt": ca,
-                        "tls.key": base64.b64encode(private_key.read_bytes()).decode(
-                            "ascii"
-                        ),
-                    },
-                },
-            )
-            chart_version = bundle_compat_for(self.flow).agentenv_cluster_chart_version
-            (work / "Chart.yaml").write_text(
-                f"apiVersion: v2\nname: {name}\nversion: {chart_version}\n",
-                encoding="utf-8",
-            )
-            (work / "templates").mkdir()
-            (work / "templates/webhook.yaml").write_text(
-                '{{ .Files.Get "resources.yaml" }}\n', encoding="utf-8"
-            )
-            (work / "resources.yaml").write_text(
-                "\n---\n".join(map(json.dumps, manifests)), encoding="utf-8"
-            )
-            if not self.get("namespace", NAMESPACE):
-                self.submit(
-                    {
-                        "apiVersion": "v1",
-                        "kind": "Namespace",
-                        "metadata": {"name": NAMESPACE},
-                    }
+                raise CliError(
+                    f"创建 AgentENV Webhook Secret 失败: {redacted_tail(result, (encoded,))}"
                 )
-            marker = uuid.uuid4().hex
-            self.flow.remember("helm_created", marker)
-            self.ensure_webhook_secret(key)
-            self.command(
-                self.helm(
-                    "install",
-                    self.config.release,
-                    str(work),
-                    "--set-string",
-                    f"installerOwner={marker}",
-                    "--atomic",
-                    "--timeout",
-                    "5m",
-                ),
-                timeout=330,
-            )
+            self.ledger.remember("secret_uid", result.stdout.strip())
+
+
 
     def prepare_webhook_image(self, chart: Path, deployment: dict) -> None:
-        webhook_tar = bundle_compat_for(self.flow).agentenv_webhook_image_tar
-        flow_bundle = getattr(self.flow, "bundle", None)
+        webhook_tar = bundle_compat_for(self).agentenv_webhook_image_tar
+        flow_bundle = self.bundle
         bundle = Path(flow_bundle) if isinstance(flow_bundle, (str, Path)) else chart.parent
         archive = bundle / webhook_tar
         pod_spec = deployment["spec"]["template"]["spec"]
@@ -869,19 +686,28 @@ class AgentEnvCluster:
         if archive.is_file():
             if pod_spec.get("nodeName") != self.config.node:
                 raise CliError("随包导入 Webhook 镜像需要固定到目标节点的专用 Webhook 和本地镜像拉取策略")
-            self.flow.host.load_webhook_image(archive, image)
+            self.host.load_webhook_image(archive, image)
             return
         # Missing tar: auto-tag from an existing webhook image; fail fast to avoid ImagePullBackOff.
-        images = self.flow.host.containerd_images()
+        images = self.host.containerd_images()
         if image in images:
             return
-        candidates = self.flow.host.webhook_image_candidates(images, image)
+        candidates = self.host.webhook_image_candidates(images, image)
         if not candidates:
             raise CliError(
                 f"缺少 Webhook 镜像归档 {archive}，且 containerd 中没有可补 tag 的 "
                 f"webhook 镜像（需要 {image}）；请重新获取离线包或先导入镜像"
             )
-        self.flow.host.tag_containerd_image(candidates[0], image)
+        if len(candidates) != 1:
+            raise CliError(
+                f"缺少 Webhook 镜像归档 {archive}，containerd 中有多个同名候选无法确定来源: "
+                + ", ".join(candidates)
+            )
+        if not self.host.containerd_image_is_arm64(candidates[0]):
+            raise CliError(
+                f"Webhook 镜像候选 {candidates[0]} 缺少 linux/arm64 平台，无法补 tag: {image}"
+            )
+        self.host.tag_containerd_image(candidates[0], image)
 
     def webhook_ca(self) -> dict[str, str]:
         return self.registration_ca(
@@ -918,18 +744,8 @@ class AgentEnvCluster:
         """Clean up unified Webhooks left by failed or unrecorded installs."""
 
         notes: list[tuple[str, str]] = []
-        releases = run(self.helm("list", "-A", "-o", "json"), timeout=30)
-        try:
-            items = json.loads(releases.stdout or "[]")
-        except json.JSONDecodeError:
-            items = []
-        for item in items if isinstance(items, list) else []:
-            if not isinstance(item, dict) or item.get("name") != self.config.release:
-                continue
-            namespace = item.get("namespace") or NAMESPACE
-            self.command(self.helm("uninstall", self.config.release, "-n", namespace), timeout=300)
-            notes.append(("Helm 发布", f"{self.config.release}，已清理"))
-
+        # Only uninstalls created by this installer are removed by restore_webhook()
+        # after verifying installerOwner; never uninstall a same-named user release here.
         registrations = self.get("mutatingwebhookconfigurations")
         for registration in registrations.get("items", []):
             name = registration.get("metadata", {}).get("name", "")
@@ -991,387 +807,17 @@ class AgentEnvCluster:
                 )
             )
 
-    def verify_webhook(self) -> None:
-        resources = self.check_webhook_ownership(
-            self.webhook_name, existing_release=True
-        )
-        self.check_api_route(resources["deployment"])
-        self.command(
-            self.kubectl(
-                "rollout",
-                "status",
-                f"deployment/{self.webhook_name}",
-                "-n",
-                NAMESPACE,
-                "--timeout=180s",
-            ),
-            timeout=190,
-        )
-        if not resources["service"]:
-            raise CliError("统一 Webhook Service 不存在")
-        registration = resources["mutatingwebhookconfiguration"]
-        if self.config.release != "e2b-api":
-            self.check_agentenv_registration(registration)
-        hook_name = (
-            f"pod.{DEDICATED_WEBHOOK}.e2b.dev"
-            if self.changes.get("helm_created")
-            else POD_WEBHOOK
-        )
-        rules = [w for w in registration.get("webhooks", []) if w["name"] == hook_name]
-        if not any(
-            w["clientConfig"].get("caBundle")
-            and any(
-                "agentenv" in c.get("expression", "")
-                for c in w.get("matchConditions", [])
-            )
-            for w in rules
-        ):
-            raise CliError("统一 Webhook 缺少 AgentENV 准入规则或 CA")
 
-    def probe(self, template: str, endpoint: str, state_file: Path, key: bytes) -> None:
-        pod_name = f"agentenv-probe-{uuid.uuid4().hex[:12]}"
-        manifest = {
-            "apiVersion": "v1",
-            "kind": "Pod",
-            "metadata": {
-                "name": pod_name,
-                "namespace": self.config.namespace,
-                "annotations": {"sandbox.cri/template": template},
-            },
-            "spec": {
-                "nodeName": self.config.node,
-                "runtimeClassName": RUNTIME,
-                "restartPolicy": "Never",
-                "terminationGracePeriodSeconds": 5,
-                "containers": [
-                    {
-                        "name": "app",
-                        "image": "agentenv.dev/app:v1",
-                        "imagePullPolicy": "Never",
-                    }
-                ],
-            },
-        }
-        dry = self.submit(manifest, "--dry-run=server")
-        if dry["metadata"]["annotations"].get("sandbox.cri/template") != template:
-            raise CliError("准入改写了现有 AgentENV 模板注解")
-        # Use a separate Pod name to prove the missing template reaches the AgentENV Provider.
-        missing_pod = f"agentenv-miss-{uuid.uuid4().hex[:12]}"
-        manifest["metadata"]["name"] = missing_pod
-        manifest["metadata"]["annotations"]["sandbox.cri/template"] = (
-            f"missing-{uuid.uuid4().hex}"
-        )
-        failed = subprocess.run(
-            self.kubectl("create", "--dry-run=server", "-f", "-"),
-            input=json.dumps(manifest),
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
-        )
-        if failed.returncode == 0:
-            if not self.template_miss_logged(missing_pod):
-                raise CliError("未找到 AgentENV Webhook 查询无效模板的日志")
-        elif not all(
-            text in failed.stderr.lower()
-            for text in ("webhook", "denied the request", "agentenv", "template")
-        ):
-            raise CliError("无效模板 dry-run 未得到 AgentENV Webhook 的预期结果")
-        manifest["metadata"]["name"] = pod_name
-        manifest["metadata"]["annotations"]["sandbox.cri/template"] = template
-        uid = None
-        failure = None
-        try:
-            pod = self.submit(manifest)
-            uid = pod["metadata"]["uid"]
-            self.command(
-                self.kubectl(
-                    "wait",
-                    "-n",
-                    self.config.namespace,
-                    f"pod/{pod_name}",
-                    "--for=condition=Ready",
-                    "--timeout=180s",
-                ),
-                timeout=190,
-            )
-            cri = ["crictl", "--runtime-endpoint", endpoint]
-            status = json.loads(self.command([*cri, "inspectp", "-o", "json", uid]))
-            if status.get("status", {}).get("state") != "SANDBOX_READY":
-                raise CliError("CRI Sandbox 未进入 READY")
-            pod_status = self.get("pod", pod_name, "-n", self.config.namespace)[
-                "status"
-            ]
-            cid = pod_status["containerStatuses"][0]["containerID"].split("://", 1)[-1]
-            container = json.loads(self.command([*cri, "inspect", "-o", "json", cid]))
-            log_path = Path(container.get("status", {}).get("logPath") or "")
-            if log_path.parent != Path(
-                "/var/log/agentenv/containers"
-            ) or not log_path.name.endswith(".log"):
-                raise CliError("AgentENV 容器没有返回预期的绝对日志路径")
-            state = json.loads(state_file.read_text(encoding="utf-8"))
-            pods = state.get("agentenv", {}).get("pods", {}).get("pods", [])
-            native = next(
-                (
-                    p["native_sandbox_id"]
-                    for p in pods
-                    if p.get("cri_sandbox_id") == uid
-                ),
-                "",
-            )
-            if not native:
-                raise CliError("无法通过 Pod UID 查到 AgentENV 原生 Sandbox ID")
-            self.sdk_probe(
-                native, key, self.flow.record.get("sdk_python", sys.executable)
-            )
-        except (Exception, KeyboardInterrupt) as exc:
-            failure = exc
-            if isinstance(exc, Exception):
-                diagnostic = self.probe_failure(pod_name, uid, endpoint)
-                if diagnostic:
-                    failure = CliError(f"{exc}\n{diagnostic}")
-                    raise failure from exc
-            raise
-        finally:
-            try:
-                # A timed-out create may still have created this uniquely named Pod.
-                if not uid:
-                    orphan = self.get("pod", pod_name, "-n", self.config.namespace)
-                    uid = orphan.get("metadata", {}).get("uid")
-                if uid:
-                    self.command(
-                        self.kubectl(
-                            "delete",
-                            "pod",
-                            pod_name,
-                            "-n",
-                            self.config.namespace,
-                            "--ignore-not-found",
-                            "--wait=true",
-                            "--timeout=120s",
-                        ),
-                        timeout=130,
-                    )
-                    self.wait_removed(endpoint, uid)
-            except Exception as exc:
-                if failure is None:
-                    raise
-                self.flow.runner.log(f"清理测试 Pod {pod_name}", str(exc))
 
-    def probe_failure(self, pod_name: str, uid: str | None, endpoint: str) -> str:
-        """Preserve this verification Pod's warning events and Sandbox state before deleting it."""
-        latest = ""
-        selector = (
-            f"involvedObject.uid={uid}" if uid else f"involvedObject.name={pod_name}"
-        )
-        try:
-            events = self.get(
-                "events",
-                "-n",
-                self.config.namespace,
-                "--field-selector",
-                f"{selector},type=Warning",
-            )
-            for event in sorted(
-                events.get("items", []),
-                key=lambda e: (
-                    e.get("lastTimestamp")
-                    or e.get("eventTime")
-                    or e.get("metadata", {}).get("creationTimestamp", "")
-                ),
-            )[-5:]:
-                latest = f"{event.get('reason', 'Warning')}: {event.get('message', '')}"
-                self.flow.runner.log(f"测试 Pod {pod_name}", latest)
-        except (CliError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
-            self.flow.runner.log(f"查询测试 Pod {pod_name} 事件", str(exc))
-        if uid:
-            try:
-                result = run(
-                    [
-                        "crictl",
-                        "--runtime-endpoint",
-                        endpoint,
-                        "inspectp",
-                        "-o",
-                        "json",
-                        uid,
-                    ],
-                    timeout=8,
-                )
-                detail = (
-                    result.stdout.strip()
-                    if result.returncode
-                    else json.loads(result.stdout)
-                    .get("status", {})
-                    .get("state", "状态未知")
-                )
-                self.flow.runner.log(f"测试 CRI Sandbox {uid}", detail)
-            except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
-                self.flow.runner.log(f"查询测试 CRI Sandbox {uid}", str(exc))
-        return latest
 
-    def template_miss_logged(self, pod_name: str) -> bool:
-        deployment = self.get("deployment", self.webhook_name, "-n", NAMESPACE)
-        labels = deployment.get("spec", {}).get("selector", {}).get("matchLabels", {})
-        if not labels:
-            return False
-        selector = ",".join(f"{key}={value}" for key, value in sorted(labels.items()))
-        # Match only this probe's 404 so unrelated logs stay out of the install log.
-        logs = run(
-            self.kubectl(
-                "logs", "-n", NAMESPACE, "-l", selector, "--since=90s", "--tail=200"
-            ),
-            timeout=25,
-        )
-        marker = f"provider agentenv failed to resolve Pod {self.config.namespace}/{pod_name}: template API returned HTTP 404"
-        return logs.returncode == 0 and any(
-            marker in line for line in logs.stdout.splitlines()
-        )
 
-    def wait_removed(self, endpoint: str, uid: str) -> None:
-        deadline = time.monotonic() + PROBE_CLEANUP_TIMEOUT
-        while True:
-            cri_present = bool(
-                self.command(
-                    [
-                        "crictl",
-                        "--runtime-endpoint",
-                        endpoint,
-                        "pods",
-                        "-q",
-                        "--id",
-                        uid,
-                    ],
-                    timeout=15,
-                )
-            )
-            if not cri_present:
-                remaining = json.loads(
-                    self.flow.host.with_credentials(
-                        ["aenv", "list", "--output", "json"], timeout=15
-                    )
-                )
-                if isinstance(remaining, list) and not remaining:
-                    self.flow.host.health(runtime=True)
-                    return
-            budget = deadline - time.monotonic()
-            if budget <= 0:
-                break
-            time.sleep(min(PROBE_CLEANUP_POLL, budget))
-        if cri_present:
-            raise CliError(
-                f"测试 Pod 已删除，{PROBE_CLEANUP_TIMEOUT} 秒内 kubelet/mux "
-                f"未移除 CRI Sandbox 记录 {uid}"
-            )
-        raise CliError(
-            f"CRI Sandbox 记录 {uid} 已移除，"
-            f"{PROBE_CLEANUP_TIMEOUT} 秒内未确认 AgentENV 原生 Sandbox 已排空"
-        )
+
 
     @staticmethod
-    def sdk_probe(native: str, key: bytes, python: str) -> None:
-        script = """import sys
-from e2b import Sandbox
 
-value = sys.stdin.read()
-sandbox = Sandbox.connect(sys.argv[1], api_key=value,
-    api_url='http://127.0.0.1:8000', sandbox_url='http://127.0.0.1:8000/proxy',
-    headers={'E2b-Sandbox-Id': sys.argv[1], 'E2b-Sandbox-Port': '49983'}, request_timeout=30)
-assert sandbox.commands.run('printf agentenv-ok', timeout=30).stdout == 'agentenv-ok'
-"""
-        env = {
-            k: v
-            for k, v in os.environ.items()
-            if k.lower() not in ("http_proxy", "https_proxy", "all_proxy")
-        }
-        result = subprocess.run(
-            [python, "-c", script, native],
-            input=key.decode("ascii"),
-            capture_output=True,
-            text=True,
-            env=env,
-            timeout=70,
-            check=False,
-        )
-        if result.returncode:
-            raise CliError(
-                "SDK 验收命令执行失败，请检查 AgentENV proxy 和 Sandbox 日志"
-            )
 
-    def restore_webhook(self) -> None:
-        created = self.changes.get("helm_created")
-        if created and (release := self.webhook_release()):
-            values = run(
-                self.helm("get", "values", self.config.release, "-o", "json"),
-                timeout=60,
-            )
-            if (
-                values.returncode
-                or (json.loads(values.stdout) or {}).get("installerOwner") != created
-                or int(release["revision"]) != 1
-            ):
-                raise CliError(
-                    "AgentENV Webhook Helm release 已有其他变更，请人工核对后再回退"
-                )
-            self.check_webhook_ownership(self.webhook_name, existing_release=True)
-            self.command(
-                self.helm(
-                    "uninstall", self.config.release, "--wait", "--timeout", "5m"
-                ),
-                timeout=330,
-            )
-        previous = self.changes.get("helm_revision")
-        if previous is not None:
-            latest = max(self.helm_history(), key=lambda row: int(row["revision"]))
-            revision = int(latest["revision"])
-            if revision == previous + 1:
-                self.command(
-                    self.helm(
-                        "rollback",
-                        self.config.release,
-                        str(previous),
-                        "--wait",
-                        "--timeout",
-                        "5m",
-                    ),
-                    timeout=330,
-                )
-                self.restore_webhook_ca()
-            elif (
-                revision == previous + 2
-                and latest.get("status") == "deployed"
-                and latest.get("description") == f"Rollback to {previous}"
-            ):
-                # Helm already rolled back and the record may be unpersisted; still check CA and Secret.
-                self.restore_webhook_ca()
-            elif revision != previous:
-                raise CliError("Helm release 已有其他变更，请人工核对 AgentENV 配置")
-            self.flow.forget("helm_revision")
-            self.flow.forget("webhook_ca")
-        secret = self.existing_secret() if self.changes.get("secret_uid") else {}
-        if (
-            secret.get("metadata", {}).get("uid") == self.changes.get("secret_uid")
-            and secret
-        ):
-            self.command(
-                self.kubectl("delete", "secret", self.secret_name, "-n", NAMESPACE)
-            )
-        self.flow.forget("secret_uid")
-        if created:
-            self.flow.forget("helm_created")
 
-    def check_restore(self) -> None:
-        if (
-            self.changes.get("runtimeclass_uid")
-            or self.changes.get("helm_revision") is not None
-            or self.changes.get("helm_created")
-        ):
-            other_nodes = self.get("nodes", "-l", f"{NODE_LABEL}=true").get("items", [])
-            if any(n["metadata"]["name"] != self.config.node for n in other_nodes):
-                raise CliError("其他节点仍在使用共享 AgentENV 配置，请先协调")
-            pods = self.get("pods", "-A").get("items", [])
-            if any(p.get("spec", {}).get("runtimeClassName") == RUNTIME for p in pods):
-                raise CliError("集群仍有 AgentENV Pod，请先排空再移除 RuntimeClass")
+
 
     def restore_runtime_class(self) -> None:
         if self.changes.get("runtimeclass_uid"):
@@ -1381,7 +827,7 @@ assert sandbox.commands.run('printf agentenv-ok', timeout=30).stdout == 'agenten
                 == self.changes["runtimeclass_uid"]
             ):
                 self.command(self.kubectl("delete", "runtimeclass", RUNTIME))
-            self.flow.forget("runtimeclass_uid")
+            self.ledger.forget("runtimeclass_uid")
         if self.changes.get("node_label"):
             node = self.get("node", self.config.node)
             if node.get("metadata", {}).get("labels", {}).get(NODE_LABEL) == "true":
@@ -1395,4 +841,4 @@ assert sandbox.commands.run('printf agentenv-ok', timeout=30).stdout == 'agenten
                         node["metadata"]["resourceVersion"],
                     )
                 )
-            self.flow.forget("node_label")
+            self.ledger.forget("node_label")
