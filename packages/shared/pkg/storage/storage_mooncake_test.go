@@ -593,3 +593,86 @@ func TestMooncakeStoreFileWaitsForUploadSlot(t *testing.T) {
 		release()
 	}
 }
+
+// lazyRemoveMooncake mimics how the Mooncake master removes a key: the key is
+// gone at once, but puts of it report success without storing anything until
+// the removal has completed.
+type lazyRemoveMooncake struct {
+	*fakeMooncakeKV
+
+	mu       sync.Mutex
+	removing map[string]int // puts still lost per key
+	lost     int
+}
+
+func (l *lazyRemoveMooncake) Put(key string, value []byte) error {
+	return putUntilStored(key, int64(len(value)), func() error {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+
+		if l.removing[key] > 0 {
+			l.removing[key]--
+			l.lost++
+
+			return nil
+		}
+		if exists, _ := l.Exists(key); exists {
+			return nil
+		}
+
+		return l.fakeMooncakeKV.Put(key, value)
+	}, func() (int64, error) { return l.GetSize(key) })
+}
+
+func (l *lazyRemoveMooncake) Remove(key string) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if exists, _ := l.Exists(key); exists {
+		l.removing[key] = 3
+	}
+
+	return l.fakeMooncakeKV.Remove(key)
+}
+
+func TestMooncakeRewriteWhileKeyIsBeingRemoved(t *testing.T) {
+	t.Parallel()
+
+	kv := &lazyRemoveMooncake{fakeMooncakeKV: newFakeMooncakeKV(), removing: map[string]int{}}
+	s := newMooncakeStorageWithKV(kv, nil, "bucket", "", nil)
+
+	// metadata.json is written by the layer upload and again by the optimize
+	// phase; a chunked object is rewritten when an upload is retried.
+	for _, size := range []int{100, 2*mooncakeChunkSize + 1} {
+		blob, err := s.OpenBlob(t.Context(), fmt.Sprintf("build/%d", size))
+		require.NoError(t, err)
+
+		require.NoError(t, blob.Put(t.Context(), bytes.Repeat([]byte("a"), size)))
+		kv.lost = 0
+		second := bytes.Repeat([]byte("b"), size)
+		require.NoError(t, blob.Put(t.Context(), second))
+		assert.Positive(t, kv.lost)
+
+		var got bytes.Buffer
+		_, err = blob.WriteTo(t.Context(), &got)
+		require.NoError(t, err)
+		assert.True(t, bytes.Equal(second, got.Bytes()))
+	}
+}
+
+func TestMooncakePutUntilStored(t *testing.T) {
+	t.Parallel()
+
+	put := func() error { return nil }
+
+	err := putUntilStored("key", 3, put, func() (int64, error) { return 5, nil })
+	require.ErrorContains(t, err, "already holds a value of 5 bytes")
+
+	start := time.Now()
+	err = putUntilStored("key", 3, put, func() (int64, error) { return 0, ErrObjectNotExist })
+	require.ErrorIs(t, err, ErrObjectNotExist)
+	assert.InDelta(t, mooncakePutTimeout, time.Since(start), float64(time.Second))
+
+	injected := errors.New("no space")
+	require.ErrorIs(t, putUntilStored("key", 3, func() error { return injected }, nil), injected)
+}

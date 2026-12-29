@@ -105,6 +105,37 @@ func (s *mooncakeStorage) GetDetails() string {
 	return fmt.Sprintf("[Mooncake Storage, bucket set to %s]", s.bucket)
 }
 
+const (
+	mooncakePutRetryDelay    = 5 * time.Millisecond
+	mooncakePutMaxRetryDelay = 100 * time.Millisecond
+	mooncakePutTimeout       = 5 * time.Second
+)
+
+// putUntilStored puts a value and checks that it is there. The Mooncake master
+// drops a removed key in the background, within about 50 ms; until then the key
+// does not exist, yet a put of it returns success and stores nothing. A key
+// that holds another value is left alone as well, also with success.
+func putUntilStored(key string, size int64, put func() error, getSize func() (int64, error)) error {
+	deadline := time.Now().Add(mooncakePutTimeout)
+	for delay := mooncakePutRetryDelay; ; delay = min(2*delay, mooncakePutMaxRetryDelay) {
+		if err := put(); err != nil {
+			return fmt.Errorf("mooncake put %s: %w", key, err)
+		}
+
+		stored, err := getSize()
+		if err == nil && stored == size {
+			return nil
+		}
+		if err == nil {
+			return fmt.Errorf("mooncake put %s: the key already holds a value of %d bytes", key, stored)
+		}
+		if time.Now().Add(delay).After(deadline) {
+			return fmt.Errorf("mooncake put %s: not stored after %s: %w", key, mooncakePutTimeout, err)
+		}
+		time.Sleep(delay)
+	}
+}
+
 func (o *mooncakeObject) writeMeta(meta *mooncakeObjectMeta) error {
 	data, err := json.Marshal(meta)
 	if err != nil {
