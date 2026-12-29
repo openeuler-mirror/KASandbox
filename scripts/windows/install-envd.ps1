@@ -48,7 +48,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Could not run envd.exe --version.' }
 $action = New-ScheduledTaskAction -Execute $exe -Argument '-port 49983' -WorkingDirectory $installDir
 $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
 $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Highest
-$settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
+$settings = New-ScheduledTaskSettingsSet -Priority 3 -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
 Register-ScheduledTask -TaskPath '\' -TaskName $taskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
 if ($rule) {
     Set-NetFirewallRule -Name $ruleName -Direction Inbound -Protocol TCP -LocalPort 49983 -Action Allow -Enabled True | Out-Null
