@@ -1389,6 +1389,7 @@ class BenchmarkSession:
     def run(self) -> None:
         """Main benchmark loop: poll, dispatch keys, and repaint."""
 
+        self.draw()
         while True:
             self._supervise_latency()
             if self.exit_after_cleanup and self.latency is None:
@@ -1433,15 +1434,35 @@ class BenchmarkSession:
 
 
 # ---------------------------------------------------------------- main ----
+def _pick_setup(
+    default_stack: str = "cube", session: BenchmarkSession | None = None
+) -> tuple[str, TestItem] | None:
+    """Compatibility wrapper: choose one item with the session state machine."""
+
+    session = session or BenchmarkSession(default_stack)
+    item = session.select()
+    if item is None:
+        return None
+    return session.stack, item
+
+
 def run_benchmark_panel(default_stack: str = "cube") -> None:
     """Show existing sandboxes, run the selected item, and poll until q."""
 
     session = BenchmarkSession(default_stack)
     # Reentrant when called from interactive_loop, which already holds the session.
     with alternate_screen():
-        chosen = session.select()
+        chosen = _pick_setup(default_stack, session)
         if chosen is None:
             return
-        if not session.begin(chosen):
+        stack, item = chosen
+        if session.stack != stack or not session.items:
+            session.stack = stack
+            session._load_setup(stack)
+        session.index = next(
+            (i for i, candidate in enumerate(session.items) if candidate.key == item.key),
+            session.index,
+        )
+        if not session.begin(item):
             return
         session.run()

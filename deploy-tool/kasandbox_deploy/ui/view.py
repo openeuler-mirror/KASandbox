@@ -387,7 +387,7 @@ class HomeView:
                     "manage": home.selected_manage,
                     "actions": data.selected_index,
                     "environment": home.detail_offset,
-                }.get(home.focus, data.selected_product)
+                }.get(home.focus, data.selected_index)
                 room = max(1, budget - 2)
                 max_start = max(0, len(body) - room)
                 if home.focus == "environment":
