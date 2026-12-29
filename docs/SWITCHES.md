@@ -34,8 +34,8 @@ Unless a row says otherwise:
   `E2B_NBD_FAIL_FAST`, `E2B_NBD_QUIET_DISCONNECT`, `E2B_VMM_EXIT_NETPOLL`
   (`E2B_FC_EXIT_NETPOLL`), `E2B_VMM_SETPGID` (`E2B_FC_SETPGID`), `E2B_MEMFD_COPY_PWRITE`,
   `E2B_HARVEST_FAULT_ONLY`, `E2B_INHERIT_PREFETCH`, `E2B_PAUSE_DEFER_VMM_EXIT`
-  (`E2B_PAUSE_DEFER_FC_EXIT`), `E2B_FW_KEEPER_CLOSE`, `E2B_NUMA_SPREAD_WORKERS` and
-  `E2B_THROWAWAY_SLOT_RETURN_NOW` were removed: what they turned on is
+  (`E2B_PAUSE_DEFER_FC_EXIT`), `E2B_FW_KEEPER_CLOSE`, `E2B_NUMA_SPREAD_WORKERS`,
+  `E2B_THROWAWAY_SLOT_RETURN_NOW` and `E2B_CHECKPOINT_EXPEDITE_EXPORT` were removed: what they turned on is
   always on, for `E2B_INHERIT_PREFETCH` what `all` did.
   Setting one has no effect, and the same warning asks to remove it.
 - `E2B_UFFD_MINOR_MAX_STARTING` and the flag `uffd-minor` were removed with the
@@ -52,10 +52,9 @@ The "Needs" column names what a switch has no effect without.
 
 At start the orchestrator checks its environment against the switches of this
 page. It logs an error `switch misconfigured` for each value a switch does not
-take (such as `E2B_FS_STORE_LINK=ture`, which leaves it off) and for each switch that
-is on without one it needs, a warning naming the `E2B_` variables that are no
-switch (a misspelled name), and one line `effective switches` with every
-switch set. An empty value counts as unset, as deployment templates render a
+take (such as `E2B_FS_STORE_LINK=ture`, which leaves it off), a warning naming the
+`E2B_` variables that are no switch (a misspelled name), and one line `effective
+switches` with every switch set. An empty value counts as unset, as deployment templates render a
 variable left out of `.env` empty.
 
 ## Start limits
@@ -109,7 +108,6 @@ take different mutexes, which can hang vCPUs for good under load.
 | `FC_PREGROW_STACK_KB` | off | KiB, up to 4096 | Read by Firecracker: before a snapshot load maps guest memory, the main thread's stack is grown by this much, so that restoring the devices does not grow it page by page under the write side of the process mmap_lock while the uffd handler's `UFFDIO_COPY` calls hold the read side. | |
 | `E2B_FS_STORE_LINK` | off | `true` | The local storage backend stores the memory diff of a snapshot (the `memfile` object) as a hard link to its file in the node-local cache instead of a copy: linked under a temporary name and renamed over the object, so an existing object is replaced, never written through. It takes effect only when the storage directory (`LOCAL_TEMPLATE_STORAGE_BASE_PATH`) and the cache directory are on one file system; otherwise, and on any other failure, the file is copied as before. Relies on nothing writing a cache file once its export has ended. The cache file's data is written back (fsync) in the background 5 s after the kernel's own write-back age (`vm.dirty_expire_centisecs`, read at start; 35 s with the default 30 s) has passed since the link, once the kernel has written most of it back on its own, so that the write-back does not slow the snapshots that follow: the file is first marked with the host's boot ID (xattr `user.e2b.unsynced`), and the mark is removed once its data is on disk. The next start of the orchestrator writes back the objects still marked with its own boot ID and removes those marked with another one, so that a host crash leaves no object rather than one that reads zeros where the data had not reached the disk; it loses the objects linked within that delay. Where the file system keeps no user xattrs the data is written back before the link, which holds a snapshot until it is done. A graceful stop does not wait out the delay: it writes the waiting objects back at once. The disk-pressure eviction of the cache passes over a diff whose file is linked this way, since deleting it frees no space. | local storage |
 | `E2B_INPLACE_CHECKPOINT` | off | `true` | A checkpoint pauses the VM, exports its memory synchronously and resumes the same Firecracker, also without `use_sync_wp`, the `in-place-checkpoint` flag and the Firecracker release gate. Each export covers every page written since the template was loaded. Such a checkpoint starts no VM and takes no starting slot. Its snapshot starts with the startup prefetch list of the template (`server/sandboxes.go`). The switch also has the synchronous export of an in-place checkpoint leave out the blocks that still match the template, as `memfd-export-skip-unchanged` does for a pause (`sandbox/sandbox.go`). The guest stays paused for that copy, so fewer blocks shorten its freeze. | `defer-memory-export` off; `use-memfd` and `memfd-export-skip-unchanged` for the skip |
-| `E2B_CHECKPOINT_EXPEDITE_EXPORT` | off | `true` | A checkpoint that resumes a fresh sandbox from its new snapshot moves the background comparison of that snapshot's export from the slots of `E2B_SKIP_UNCHANGED_MAX_BLOCKS` to a pool of its own of the same size, shared by the expedited comparisons, as the resume waits for it; it does not stop comparing. Pauses keep the bound. | `E2B_SKIP_UNCHANGED_MAX_BLOCKS` |
 
 ## Feature flags without LaunchDarkly
 
@@ -155,9 +153,6 @@ starts.
   Pauses wait for their uploads. Wait until the outstanding work the node reports is 0 (it
   includes the background teardowns and deferred cleanups), then restart; the
   job's `kill_timeout` of 3 minutes bounds the uploads still running.
-- Turn a switch off together with the switches that need it (the "Needs"
-  column): the start check logs `switch misconfigured` for any switch left on
-  without one it needs.
 
 ### What to watch
 

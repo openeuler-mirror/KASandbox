@@ -16,8 +16,6 @@ func TestCheckSwitches(t *testing.T) {
 	set, problems, unknown, renamed := checkSwitches([]string{
 		"PATH=/usr/bin",
 		"E2B_CACHE_META_SKIP_FSYNC=true",
-		"E2B_SKIP_UNCHANGED_MAX_BLOCKS=16",
-		"E2B_CHECKPOINT_EXPEDITE_EXPORT=1", // the one it needs is set
 		"SOCKET_WAIT_TIMEOUT_SECONDS=30s",
 		"MAX_STARTING_INSTANCES_SCOPE=node",
 		"E2B_CACHE_META_SKIP_FSYNCC=1",
@@ -37,13 +35,6 @@ func TestCheckSwitches(t *testing.T) {
 		`MAX_STARTING_INSTANCES_SCOPE="node" is none of create, vm: the switch keeps its default`,
 	}, problems)
 	assert.Empty(t, renamed)
-	_, problems, _, _ = checkSwitches([]string{
-		"E2B_SKIP_UNCHANGED_MAX_BLOCKS=0", // off, needs nothing
-		"E2B_CHECKPOINT_EXPEDITE_EXPORT=1",
-	})
-	assert.ElementsMatch(t, []string{
-		"E2B_CHECKPOINT_EXPEDITE_EXPORT is on but has no effect without E2B_SKIP_UNCHANGED_MAX_BLOCKS",
-	}, problems)
 }
 
 func TestCheckSwitchesReportsRenamedAndRemoved(t *testing.T) {
@@ -71,17 +62,6 @@ func TestCheckSwitchesReportsRenamedAndRemoved(t *testing.T) {
 	_, problems, _, renamed = checkSwitches([]string{"E2B_FC_SPAWNER=many"})
 	assert.Equal(t, []string{"E2B_FC_SPAWNER is read as E2B_VMM_SPAWNER; rename it"}, renamed)
 	assert.Equal(t, []string{`E2B_VMM_SPAWNER="many" is not an integer: the switch keeps its default`}, problems)
-}
-
-func TestSwitchOnTakesTrueAndOne(t *testing.T) {
-	t.Parallel()
-	for value, on := range map[string]bool{
-		"true": true, "TRUE": true, " true ": true, "1": true, "yes": true, "on": true,
-		"false": false, "0": false, "": false, "off": false, "ture": false, "2": false,
-	} {
-		assert.Equal(t, on, switchOn("E2B_SLOT_DISABLE_IPV6", value), "E2B_SLOT_DISABLE_IPV6=%q", value)
-		assert.Equal(t, on, switchOn("E2B_FS_STORE_LINK", value), "E2B_FS_STORE_LINK=%q", value)
-	}
 }
 
 func TestSwitchTableMatchesTheDocs(t *testing.T) {

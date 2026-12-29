@@ -1373,8 +1373,9 @@ func (s *Server) checkpointResumeFresh(ctx context.Context, sbx *sandbox.Sandbox
 		return nil, status.Errorf(codes.Internal, "error snapshotting sandbox '%s': %s", in.GetSandboxId(), err)
 	}
 
-	// The resume below waits for the memory export of this snapshot; see checkpointExpediteExport.
-	if checkpointExpediteExport && res.expediteMemoryExport != nil {
+	// The resume below waits for the diff header of this snapshot's memory export, so the export leaves the shared
+	// E2B_SKIP_UNCHANGED_MAX_BLOCKS bound, which would queue it behind every other comparison.
+	if res.expediteMemoryExport != nil {
 		res.expediteMemoryExport()
 	}
 	inheritedPrefetch := s.inheritParentPrefetch(ctx, sbx, in.GetBuildId())
@@ -2473,10 +2474,6 @@ func (s *Server) nodeLeaving() bool {
 		return false
 	}
 }
-
-// E2B_CHECKPOINT_EXPEDITE_EXPORT=1 expedites the export of a resume-fresh checkpoint's snapshot: the resume waits for
-// its diff header, so the shared E2B_SKIP_UNCHANGED_MAX_BLOCKS bound would queue it behind every other comparison.
-var checkpointExpediteExport = env.SwitchOn("E2B_CHECKPOINT_EXPEDITE_EXPORT")
 
 // pausedExports maps a paused build to its ExpediteExport until its upload ends: a resume of it here waits for the
 // memfile header holding a starting slot. The harvest's throwaway resume, after every pause, would undo the bound.

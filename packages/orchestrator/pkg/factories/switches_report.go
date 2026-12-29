@@ -29,8 +29,6 @@ const (
 type switchSpec struct {
 	kind   switchKind
 	values []string // kindEnum
-	// needs are the switches without which this one has no effect.
-	needs []string
 }
 
 var switchSpecs = map[string]switchSpec{
@@ -51,7 +49,6 @@ var switchSpecs = map[string]switchSpec{
 	"E2B_FS_STORE_LINK":             {kind: kindBool},
 	// Pause, checkpoint and resume
 	"E2B_INPLACE_CHECKPOINT":         {kind: kindBool},
-	"E2B_CHECKPOINT_EXPEDITE_EXPORT": {kind: kindBool, needs: []string{"E2B_SKIP_UNCHANGED_MAX_BLOCKS"}},
 	// Read by Firecracker
 	"FC_PREGROW_STACK_KB": {kind: kindInt},
 	// Feature flags without LaunchDarkly
@@ -86,6 +83,7 @@ var removedSwitches = []string{
 	"E2B_PAUSE_DEFER_VMM_EXIT", "E2B_PAUSE_DEFER_FC_EXIT", "E2B_FW_KEEPER_CLOSE",
 	"E2B_NUMA_SPREAD_WORKERS",
 	"E2B_THROWAWAY_SLOT_RETURN_NOW",
+	"E2B_CHECKPOINT_EXPEDITE_EXPORT",
 }
 
 // otherE2BVariables are the E2B_ variables that are no orchestrator switch: set by it for its helpers, or read by
@@ -98,24 +96,6 @@ var otherE2BVariables = []string{
 }
 
 var truthyOn, truthyOff = []string{"1", "true", "yes", "on"}, []string{"0", "false", "no", "off"}
-
-// switchOn reports whether value turns the switch on, as the code reading it takes it.
-func switchOn(name, value string) bool {
-	spec := switchSpecs[name]
-	v := strings.ToLower(strings.TrimSpace(value))
-	switch spec.kind {
-	case kindBool:
-		return env.SwitchValueOn(value)
-	case kindInt:
-		n, err := strconv.Atoi(v)
-
-		return err == nil && n > 0
-	case kindTruthy:
-		return slices.Contains(truthyOn, v)
-	default:
-		return v != ""
-	}
-}
 
 // valueProblem says what is wrong with value for a switch of spec, or "".
 func valueProblem(name, value string, spec switchSpec) string {
@@ -144,7 +124,7 @@ func valueProblem(name, value string, spec switchSpec) string {
 }
 
 // checkSwitches returns the switches set in environ as NAME=VALUE in name order, the problems (a value a switch does not
-// take, a switch on without one it needs), the names of the E2B_ variables that are no switch, and a note for each
+// take), the names of the E2B_ variables that are no switch, and a note for each
 // switch set under its former name (env.LegacySwitchNames), which is read as the switch unless the new name is set, and
 // for each removed one.
 func checkSwitches(environ []string) (set, problems, unknown, renamed []string) {
@@ -206,16 +186,6 @@ func checkSwitches(environ []string) (set, problems, unknown, renamed []string) 
 		set = append(set, name+"="+value)
 		if p := valueProblem(name, value, spec); p != "" {
 			problems = append(problems, p)
-
-			continue
-		}
-		if !switchOn(name, value) {
-			continue
-		}
-		for _, need := range spec.needs {
-			if !switchOn(need, values[need]) {
-				problems = append(problems, fmt.Sprintf("%s is on but has no effect without %s", name, need))
-			}
 		}
 	}
 	slices.Sort(unknown)
