@@ -23,6 +23,7 @@ from ..core.env import (
     tcp_listener_rows,
 )
 from ..core.errors import CliError
+from ..core.cri import cri_consumers as shared_cri_consumers
 from ..core.exec import CommandRunner, run, run_json
 from ..core.k8s import foreign_e2b_webhook, k8s_json, local_k8s_node
 from ..translations import tr
@@ -339,24 +340,12 @@ class CriMultiplexCleaner:
         """Return components that still depend on the shared cri-multiplex."""
 
         flow = self.flow
-        reasons: list[str] = []
-        for package, label, units in flow.CRI_CONSUMERS:
-            if rpm_query(package) != "missing":
-                reasons.append(tr(f"{label} 已安装", f"{label} installed"))
-                continue
-            if any(
-                output(["systemctl", "is-active", unit]).strip() == "active"
-                for unit in units
-            ):
-                reasons.append(tr(f"{label} 运行中", f"{label} running"))
-
-        endpoint = flow._kubelet_cri_endpoint()
-        if "cri-multiplex.sock" in endpoint:
-            reasons.append(tr("kubelet 已接入该 CRI", "kubelet uses this CRI"))
-
-        if flow._has_live_sandboxes():
-            reasons.append(tr("仍有沙箱在运行", "sandboxes still running"))
-        return reasons
+        return shared_cri_consumers(
+            rpm_query=rpm_query,
+            output=output,
+            kubelet_endpoint=flow._kubelet_cri_endpoint,
+            has_live_sandboxes=flow._has_live_sandboxes,
+        )
 
     def release_leftover_units(self) -> list[tuple[str, str]]:
         """Stop and remove install-time units and leftover sockets, preserving shared ones."""
@@ -942,12 +931,6 @@ class UninstallFlow:
 
     def release_leftover_units(self) -> list[tuple[str, str]]:
         return self.cri.release_leftover_units()
-
-    #: (package, label, units) pairs for components that may use the shared CRI.
-    CRI_CONSUMERS = (
-        ("agentenv", "AgentENV", ("aenv",)),
-        ("cubesandbox", "Cube", ("cube-sandbox-cubelet", "cube-sandbox-cubemaster")),
-    )
 
     @staticmethod
     def native_agentenv_installed() -> bool:

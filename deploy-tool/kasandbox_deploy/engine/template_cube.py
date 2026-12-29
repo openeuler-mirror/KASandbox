@@ -222,7 +222,7 @@ def validate_image_ref(image: str) -> str:
         )
     hostport = image.split("/", 1)[0]
     hostname = hostport.rsplit(":", 1)[0] if ":" in hostport else hostport
-    # Catch typos like AAA172.168.178.71:30443/...
+    # Catch typos like AAA192.0.2.12:30443/...
     if re.match(r"^[A-Za-z]+\d{1,3}(?:\.\d{1,3}){3}$", hostname):
         raise CliError(
             f"Invalid image host: {hostname!r} (no letters before the IP)."
