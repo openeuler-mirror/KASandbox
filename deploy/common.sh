@@ -45,7 +45,7 @@ validate_orchestrator_static_nodes() {
         if [ "$deploy_mode" = "nomad" ] && [ -n "${SERVER_IP:-}" ]; then
             # 节点名与 run-nomad.sh 写入的 Nomad 节点名、orchestrator-run.sh 的回退值一致
             export ORCHESTRATOR_STATIC_NODES="${NODE_ID:-$(hostname -s)}=$SERVER_IP"
-            info "ORCHESTRATOR_STATIC_NODES 未配置，按单机部署使用 $ORCHESTRATOR_STATIC_NODES；还有其他节点时，请在 .env 中填写完整清单"
+            warn "ORCHESTRATOR_STATIC_NODES 未配置，按单机部署使用 $ORCHESTRATOR_STATIC_NODES；还有其他节点时，请在 .env 中填写完整清单"
             return 0
         fi
         error "部署 systemd 模式 API 必须配置 ORCHESTRATOR_STATIC_NODES，格式：node1=192.0.2.1,node2=192.0.2.2（节点名须与 orchestrator 的 NODE_ID 一致）"

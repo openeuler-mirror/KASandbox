@@ -114,7 +114,7 @@ class StaticNodeDeploymentTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("deploy_k8s", self.calls.read_text())
 
-    def test_nomad_needs_nodes_even_when_enable_api_is_false(self):
+    def test_nomad_fills_in_nodes_even_when_enable_api_is_false(self):
         # ENABLE_API only gates the K8s chart; Nomad always submits the API job.
         self.configure(enable_api=False)
         result = self.run_deploy("nomad")

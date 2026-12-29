@@ -170,7 +170,7 @@ docker tag ubuntu:22.04-custom <SERVER_IP>:30443/e2b-orchestration/ubuntu:22.04-
 docker push <SERVER_IP>:30443/e2b-orchestration/ubuntu:22.04-custom
 
 # 8. Install the Python SDK (the RPM packages do not include it; you can also install it from source as described in 4.4.5).
-python3 -m pip install e2b
+python3 -m pip install e2b==2.50.0
 
 # 9. Build a template (--server-ip / --harbor-ip must match SERVER_IP in .env;
 #    the default base image is ubuntu:22.04-custom, and the resulting template alias is ubuntu-22-04-custom-1).
@@ -226,7 +226,7 @@ docker tag ubuntu:22.04-custom <SERVER_IP>:30443/e2b-orchestration/ubuntu:22.04-
 docker push <SERVER_IP>:30443/e2b-orchestration/ubuntu:22.04-custom
 
 # 7. Install the Python SDK (the RPM packages do not include it; you can also install it from source as described in 4.4.5).
-python3 -m pip install e2b
+python3 -m pip install e2b==2.50.0
 
 # 8. Build a template (--server-ip / --harbor-ip must match SERVER_IP in .env;
 #    the default base image is ubuntu:22.04-custom, and the resulting template alias is ubuntu-22-04-custom-1).
@@ -392,12 +392,14 @@ Download all packages from the same build directory. Do not mix packages from di
 **Installation**
 
 ```bash
+rpm -K ./*.rpm      # Check the signatures. Every package should show digests signatures OK.
 dnf install ./KASandbox-*.rpm ./mooncake-*.rpm ./spdiag-*.rpm      # Leave out spdiag on x86_64.
 dnf install ./firecracker-1.14-*.rpm ./e2b-infra-*.rpm             # Leave out firecracker-1.14 if e2b-infra is earlier than 2026.30-79.
 
 # Next on aarch64 only: use this instead of the second command, to get umdk-urma-lib from the SP5 everything repository.
 dnf install --repofrompath=sp5,http://121.36.84.172/dailybuild/EBS-openEuler-24.03-LTS-SP5/<date directory>/everything/aarch64/ \
-    --setopt=sp5.gpgcheck=0 ./firecracker-1.14-*.rpm ./e2b-infra-*.rpm
+    --setopt=sp5.gpgcheck=1 --setopt=sp5.gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-openEuler \
+    ./firecracker-1.14-*.rpm ./e2b-infra-*.rpm
 
 # Run all subsequent commands in /opt/e2b-infra/.
 cd /opt/e2b-infra
@@ -547,7 +549,7 @@ This image is required only when the webhook is enabled in Kubernetes mode (`ENA
 
 | Package | Version | Installation command | Purpose |
 |-----|------|----------|------|
-| e2b | PyPI release | `python3 -m pip install e2b` | Standard operations such as creating, pausing and resuming sandboxes, and building templates |
+| e2b | PyPI 2.50.0 (verified) | `python3 -m pip install e2b==2.50.0` | Standard operations such as creating, pausing and resuming sandboxes, and building templates |
 | e2b | `py-sdk/` in this repository (source) | Install from source as described in [4.4.5](#445-installing-the-python-sdk-from-source) | Standard operations plus the checkpoint interface in 8.5 |
 
 Install one of the two. The RPM packages do not include the SDK.
@@ -1855,7 +1857,7 @@ Sandboxes can be created in two ways:
 #### 8.1.1 Prerequisites
 
 - The API service is running (see [5. Deployment: Nomad Mode (Single-Node)](#5-deployment-nomad-mode-single-node) / [6. Deployment: Kubernetes Mode (Production)](#6-deployment-kubernetes-mode-production))
-- The Python SDK is installed: run `python3 -m pip install e2b`, or install the SDK of this repository as described in [4.4.5 Install from Source](#445-installing-the-python-sdk-from-source)
+- The Python SDK is installed: run `python3 -m pip install e2b==2.50.0`, or install the SDK of this repository as described in [4.4.5 Install from Source](#445-installing-the-python-sdk-from-source)
 - The authentication information has been written to `/root/.e2b/config.json` (generated automatically during deployment, see [8.4 Authentication Information](#84-authentication-information))
 
 #### 8.1.2 One-Click Script

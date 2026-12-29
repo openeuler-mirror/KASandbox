@@ -255,7 +255,7 @@ docker tag ubuntu:22.04-custom <SERVER_IP>:30443/e2b-orchestration/ubuntu:22.04-
 docker push <SERVER_IP>:30443/e2b-orchestration/ubuntu:22.04-custom
 
 # 8. 安装 Python SDK（RPM 包不带 SDK；也可按 4.4.5 从源码安装）
-python3 -m pip install e2b
+python3 -m pip install e2b==2.50.0
 
 # 9. 构建模板（--server-ip / --harbor-ip 与 .env 中 SERVER_IP 保持一致，
 #    默认基于镜像 ubuntu:22.04-custom 构建，产出模板别名 ubuntu-22-04-custom-1）
@@ -309,7 +309,7 @@ docker tag ubuntu:22.04-custom <SERVER_IP>:30443/e2b-orchestration/ubuntu:22.04-
 docker push <SERVER_IP>:30443/e2b-orchestration/ubuntu:22.04-custom
 
 # 7. 安装 Python SDK（RPM 包不带 SDK；也可按 4.4.5 从源码安装）
-python3 -m pip install e2b
+python3 -m pip install e2b==2.50.0
 
 # 8. 构建模板（--server-ip / --harbor-ip 与 .env 中 SERVER_IP 保持一致，
 #    默认基于镜像 ubuntu:22.04-custom 构建，产出模板别名 ubuntu-22-04-custom-1）
@@ -470,12 +470,14 @@ systemctl restart e2b-orchestrator cri-multiplex
 **安装**
 
 ```bash
+rpm -K ./*.rpm      # 核对签名，每个包都应显示 digests signatures OK
 dnf install ./KASandbox-*.rpm ./mooncake-*.rpm ./spdiag-*.rpm      # x86_64 去掉 spdiag
 dnf install ./firecracker-1.14-*.rpm ./e2b-infra-*.rpm             # e2b-infra 早于 2026.30-79 时去掉 firecracker-1.14
 
 # 仅 Next 的 aarch64 系统：第二条命令改用下面这条，从 SP5 的 everything 源补上 umdk-urma-lib
 dnf install --repofrompath=sp5,http://121.36.84.172/dailybuild/EBS-openEuler-24.03-LTS-SP5/<日期目录>/everything/aarch64/ \
-    --setopt=sp5.gpgcheck=0 ./firecracker-1.14-*.rpm ./e2b-infra-*.rpm
+    --setopt=sp5.gpgcheck=1 --setopt=sp5.gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-openEuler \
+    ./firecracker-1.14-*.rpm ./e2b-infra-*.rpm
 
 # 后续所有命令均在 /opt/e2b-infra/ 下执行
 cd /opt/e2b-infra
@@ -622,7 +624,7 @@ K8S 模式包含 Nomad 模式的全部组件（除 Docker / Docker Compose 外�
 
 | 包 | 版本 | 安装命令 | 用途 |
 |-----|------|----------|------|
-| e2b | PyPI 版本 | `python3 -m pip install e2b` | 创建、暂停、恢复沙箱等标准操作，构建模板 |
+| e2b | PyPI 2.50.0（已验证） | `python3 -m pip install e2b==2.50.0` | 创建、暂停、恢复沙箱等标准操作，构建模板 |
 | e2b | 本仓 `py-sdk/`（源码） | 按 [4.4.5](#445-python-sdk-源码安装) 源码安装 | 标准操作，另有 [8.5](#85-checkpoint-创建与恢复) 的 checkpoint 接口 |
 
 两者选一个安装。RPM 包不带 SDK。
@@ -1922,7 +1924,7 @@ Template.build(
 #### 8.1.1 前提条件
 
 - API 服务已启动（见 [5. 部署：Nomad 模式（单机）](#5-部署nomad-模式单机) / [6. 部署：K8S 模式（生产）](#6-部署k8s-模式生产)）
-- 已安装 Python SDK：执行 `python3 -m pip install e2b`，或按 [4.4.5 源码安装](#445-python-sdk-源码安装) 安装本仓 SDK
+- 已安装 Python SDK：执行 `python3 -m pip install e2b==2.50.0`，或按 [4.4.5 源码安装](#445-python-sdk-源码安装) 安装本仓 SDK
 - 认证信息已写入 `/root/.e2b/config.json`（部署时自动生成，见 [8.4 认证信息](#84-认证信息)）
 
 #### 8.1.2 一键脚本
