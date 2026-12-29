@@ -81,6 +81,11 @@ set_container_runtime() {
         DOCKER_CMD="nerdctl"
         DOCKER_COMPOSE_CMD="nerdctl compose"
         CONTAINERD_SERVICE="containerd"
+    elif [ "$ACTION_INSTALL" = true ] && [ "$DEPLOY_MODE" = "nomad" ]; then
+        # 全新机器：Nomad 模式的 install() 会先装 docker，之后才用到容器运行时
+        DOCKER_CMD="docker"
+        DOCKER_COMPOSE_CMD="docker-compose"
+        CONTAINERD_SERVICE="docker"
     else
         error "未检测到可用的容器运行时（docker/nerdctl）"
         exit 1

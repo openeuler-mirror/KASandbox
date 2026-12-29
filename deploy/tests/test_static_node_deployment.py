@@ -26,7 +26,7 @@ class StaticNodeDeploymentTests(unittest.TestCase):
         # Keep real CLI parsing, env loading and validation. Replace deployment
         # handlers so a regression cannot contact services or change the host.
         stubs = "\n".join(
-            f'{name}() {{ printf "%s %s\\n" "{name}" "$*" >> "$COMMAND_LOG"; }}'
+            f'{name}() {{ printf "%s %s nodes=%s\\n" "{name}" "$*" "$ORCHESTRATOR_STATIC_NODES" >> "$COMMAND_LOG"; }}'
             for name in ("set_container_runtime", "build_and_push_dockerfiles",
                          "push_prebuilt_images", "deploy_webhook", "init_database",
                          "deploy_k8s", "deploy_nomad")
@@ -51,16 +51,28 @@ class StaticNodeDeploymentTests(unittest.TestCase):
                               env=self.env, text=True, capture_output=True, timeout=10)
 
     def test_empty_static_nodes_fail_before_deployment_or_runtime_calls(self):
-        for mode in ("nomad", "k8s"):
-            for nodes in (None, "", " \t\n "):
-                with self.subTest(mode=mode, nodes=nodes):
+        for nodes in (None, "", " \t\n "):
+            with self.subTest(nodes=nodes):
+                self.configure(nodes=nodes)
+                result = self.run_deploy("k8s")
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("ORCHESTRATOR_STATIC_NODES", result.stdout)
+                self.assertIn("node1=192.0.2.1", result.stdout)
+                self.assertEqual(self.calls.read_text(), "")
+                self.assertNotIn("E2B Local deploy complete", result.stdout)
+
+    def test_nomad_without_static_nodes_uses_this_host(self):
+        short = subprocess.run(["hostname", "-s"], text=True, capture_output=True).stdout.strip()
+        for nodes in (None, "", " \t\n "):
+            for node_id in ("", "node-a"):
+                with self.subTest(nodes=nodes, node_id=node_id):
                     self.configure(nodes=nodes)
-                    result = self.run_deploy(mode)
-                    self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.env["NODE_ID"] = node_id
+                    result = self.run_deploy("nomad")
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                     self.assertIn("ORCHESTRATOR_STATIC_NODES", result.stdout)
-                    self.assertIn("node1=192.0.2.1", result.stdout)
-                    self.assertEqual(self.calls.read_text(), "")
-                    self.assertNotIn("E2B Local deploy complete", result.stdout)
+                    self.assertRegex(self.calls.read_text(),
+                                     rf"deploy_nomad .*nodes={node_id or short}=192\.0\.2\.1\n")
 
     def test_configured_systemd_nodes_allow_deployment(self):
         for mode in ("nomad", "k8s"):
@@ -102,13 +114,12 @@ class StaticNodeDeploymentTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("deploy_k8s", self.calls.read_text())
 
-    def test_nomad_still_requires_nodes_when_enable_api_is_false(self):
+    def test_nomad_needs_nodes_even_when_enable_api_is_false(self):
         # ENABLE_API only gates the K8s chart; Nomad always submits the API job.
         self.configure(enable_api=False)
         result = self.run_deploy("nomad")
-        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("ORCHESTRATOR_STATIC_NODES", result.stdout)
-        self.assertEqual(self.calls.read_text(), "")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertRegex(self.calls.read_text(), r"deploy_nomad .*nodes=\S+=192\.0\.2\.1\n")
 
 
 class OrchestratorNodeIdentityTests(unittest.TestCase):
