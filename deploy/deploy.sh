@@ -193,12 +193,38 @@ set_container_runtime() {
 }
 
 # ===================== 镜像构建与推送 =====================
+# 镜像配方及其 COPY 的文件的内容哈希，用作镜像标签：内容变了标签才变
+image_source_hash() {
+    local dockerfile="$1"
+    {
+        cat "$dockerfile"
+        awk '$1 == "COPY" && $2 !~ /^--/ { for (i = 2; i < NF; i++) print $i }' "$dockerfile" |
+            xargs -r -I{} find {} -type f | LC_ALL=C sort | xargs -r sha256sum
+    } | sha256sum | cut -c1-12
+}
+
+# 让 Nomad job / Helm values 引用带标签的镜像：升级后标签变化，调度器才会更换容器。
+# .env 中自行写了标签的镜像保持不变。
+use_image_tag() {
+    local name="$1" tag="$2" var
+    case "$name" in
+        api) var=API_DOCKER_IMAGE ;;
+        client-proxy) var=CLIENT_PROXY_DOCKER_IMAGE ;;
+        db-migrator) var=DB_MIGRATOR_DOCKER_IMAGE ;;
+        e2b-webhook) var=WEBHOOK_DOCKER_IMAGE ;;
+        *) return 0 ;;
+    esac
+    if [ "${!var:-}" = "$name" ]; then
+        export "$var=$name:$tag"
+    fi
+}
+
 # 构建 bin 目录下的 *.Dockerfile 并推送到 Harbor
 build_and_push_dockerfiles() {
     local push_images="${1:-true}"
     local filter="${2:-}"
     cd "$BIN_DIR"
-    local dockerfile name tag
+    local dockerfile name version tag
     for dockerfile in *.Dockerfile; do
         # 无 Dockerfile 时 glob 返回字面量，跳过
         [ -e "$dockerfile" ] || continue
@@ -212,17 +238,26 @@ build_and_push_dockerfiles() {
             step "orchestrator 直接运行宿主机二进制，跳过镜像构建与推送"
             continue
         fi
-        tag="${REGISTRY_URL}/${name,,}"
-        step "检查镜像 $tag 是否存在"
         if $DOCKER_CMD image inspect "$name" >/dev/null 2>&1; then
+            # 本机预先构建好的同名镜像，以镜像 ID 作标签
+            version=$($DOCKER_CMD image inspect --format '{{.Id}}' "$name")
+            version="${version#sha256:}"
+            version="${version:0:12}"
+            tag="${REGISTRY_URL}/${name,,}:$version"
             $DOCKER_CMD tag "$name" "$tag"
             step "镜像 $name 已存在，跳过构建"
-        elif $DOCKER_CMD image inspect "$tag" >/dev/null 2>&1; then
-            step "镜像 $tag 已存在，跳过构建"
         else
-            step "构建镜像 $tag"
-            $DOCKER_CMD build --pull=false -t "$tag" -f "$dockerfile" .
+            version=$(image_source_hash "$dockerfile")
+            tag="${REGISTRY_URL}/${name,,}:$version"
+            step "检查镜像 $tag 是否存在"
+            if $DOCKER_CMD image inspect "$tag" >/dev/null 2>&1; then
+                step "镜像 $tag 已存在，跳过构建"
+            else
+                step "构建镜像 $tag"
+                $DOCKER_CMD build --pull=false -t "$tag" -f "$dockerfile" .
+            fi
         fi
+        use_image_tag "$name" "$version"
         if [ "$push_images" = true ]; then
             step "推送镜像 $tag"
             $DOCKER_CMD push "$tag"
@@ -448,9 +483,10 @@ deploy_webhook() (
     info "deploy-webhook mode: 仅部署 e2b-webhook（不通过 helm，避免影响其它 Pod）"
 
     prepare_k8s_deployment
+    # 镜像标签由构建步骤确定，须在渲染 values 之前
+    build_and_push_dockerfiles true "e2b-webhook"
     render_helm_values
 
-    build_and_push_dockerfiles true "e2b-webhook"
     kubectl create namespace e2b --dry-run=client -o yaml | kubectl apply -f - >/dev/null
     setup_webhook_certificates
 
