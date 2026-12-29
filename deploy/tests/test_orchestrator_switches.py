@@ -31,7 +31,7 @@ def listed_switches():
 class OrchestratorSwitchDeploymentTests(unittest.TestCase):
     def test_env_leaves_every_switch_at_its_default(self):
         names = listed_switches()
-        self.assertEqual(17, len(names))
+        self.assertEqual(9, len(names))
         self.assertEqual(len(names), len(set(names)))
         text = (ROOT / "deploy/.env").read_text()
         for name in names:
@@ -65,7 +65,7 @@ class OrchestratorSwitchDeploymentTests(unittest.TestCase):
             shutil.copytree(ROOT / "deploy/nomad", work / "nomad")
             script = (ROOT / "deploy/deploy.sh").read_text()
             render = re.search(r"(?ms)^render_hcl_files\(\) \{.*?^\}", script).group(0)
-            env = dict(os.environ, SCRIPT_DIR=str(work), E2B_INPLACE_CHECKPOINT="true", E2B_VMM_SPAWNER="4",
+            env = dict(os.environ, SCRIPT_DIR=str(work), E2B_INPLACE_CHECKPOINT="true", FC_PREGROW_STACK_KB="0",
                        E2B_FF_OVERRIDES='{"use-memfd":true,"x":"a\\b"}', API_GOGC="100",
                        E2B_BUILD_KERNEL_CMDLINE_ARGS="initcall_blacklist=wg_mod_init")
             env.pop("E2B_UFFD_PREFETCH_COPIERS", None)
@@ -76,7 +76,7 @@ class OrchestratorSwitchDeploymentTests(unittest.TestCase):
         self.assertRegex(api, r'(?m)^\s+GOGC\s+= "100"$')
         self.assertRegex(out, r'(?m)^\s+E2B_BUILD_KERNEL_CMDLINE_ARGS\s+= "initcall_blacklist=wg_mod_init"$')
         self.assertRegex(out, r'(?m)^\s+E2B_INPLACE_CHECKPOINT\s+= "true"$')
-        self.assertRegex(out, r'(?m)^\s+E2B_VMM_SPAWNER\s+= "4"$')
+        self.assertRegex(out, r'(?m)^\s+FC_PREGROW_STACK_KB\s+= "0"$')
         self.assertRegex(out, r'(?m)^\s+E2B_UFFD_PREFETCH_COPIERS\s+= ""$')
         # The JSON {"use-memfd":true,"x":"a\b"} as an HCL string: quotes and the backslash escaped.
         self.assertIn(r'E2B_FF_OVERRIDES                 = "{\"use-memfd\":true,\"x\":\"a\\b\"}"', out)
