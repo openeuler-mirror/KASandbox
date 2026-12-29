@@ -19,8 +19,6 @@ import (
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/rootfs"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
-
-	"github.com/e2b-dev/infra/packages/shared/pkg/env"
 )
 
 type Cleanup struct {
@@ -31,7 +29,7 @@ type Cleanup struct {
 
 	hasRun atomic.Bool
 	mu     sync.Mutex
-	// VMM exit gate (E2B_PAUSE_DEFER_VMM_EXIT): armed by a stop that does not wait for the VMM exit, open once it has
+	// VMM exit gate: armed by a stop, which does not wait for the VMM exit, open once it has
 	// exited and uffd stopped. While armed, cleanups that need FC gone (cgroup, network slot, NBD device) wait for it.
 	fcExitArmed atomic.Bool
 	fcExitDone  chan struct{}
@@ -97,16 +95,12 @@ func (c *Cleanup) deferUntilFCExit(ctx context.Context, f func(ctx context.Conte
 	return nil
 }
 
-// E2B_PAUSE_DEFER_VMM_EXIT=true (legacy E2B_PAUSE_DEFER_FC_EXIT) stops a sandbox without waiting for the VMM exit (two RCU expedited grace periods).
-// A CNI slot is still torn down at the stop: the container runtime may delete its namespace once the stop returns.
-// The switch also turns on the tap hold (network/tap_keeper.go) and leaves BLKFLSBUF out of the rootfs close
-// (nbd/path_direct.go).
-var deferFCExit = env.SwitchOn("E2B_PAUSE_DEFER_VMM_EXIT")
-
-// stopFC stops FC and reports whether it left the wait for the exit to the background. The caller then kills no cgroup:
-// that would SIGKILL FC right after the SIGTERM, and removing the cgroup after the exit kills what is left.
+// stopFC stops FC without waiting for its exit (two RCU expedited grace periods) and reports whether it left the wait
+// to the background. The caller then kills no cgroup: that would SIGKILL FC right after the SIGTERM, and removing the
+// cgroup after the exit kills what is left. A CNI slot is still torn down at the stop: the container runtime may delete
+// its namespace once the stop returns.
 func (s *Sandbox) stopFC(ctx context.Context) (deferred bool, err error) {
-	if !deferFCExit || s.cleanup == nil {
+	if s.cleanup == nil {
 		return false, s.process.Stop(ctx)
 	}
 	s.cleanup.armFCExit(s.Runtime.SandboxID)

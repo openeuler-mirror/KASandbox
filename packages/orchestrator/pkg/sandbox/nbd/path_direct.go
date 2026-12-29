@@ -34,8 +34,6 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
 	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
-
-	"github.com/e2b-dev/infra/packages/shared/pkg/env"
 )
 
 const (
@@ -584,7 +582,7 @@ func (d *DirectPathMount) Flush(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
-// SyncDevice writes the device back without dropping its cache, for the rootfs close under E2B_PAUSE_DEFER_VMM_EXIT.
+// SyncDevice writes the device back without dropping its cache, for the rootfs close (see quiesce).
 func (d *DirectPathMount) SyncDevice(_ context.Context) error {
 	if d.deviceFile == nil {
 		return errors.New("no NBD device open to flush")
@@ -673,13 +671,8 @@ func (d *DirectPathMount) quiesce(ctx context.Context) error {
 			errs = append(errs, fmt.Errorf("sync NBD device: %w", syncErr))
 		}
 
-		if !skipFlushBuf {
-			stage.Store("invalidate")
-			if invalidateErr := invalidateDevice(d.deviceFile); invalidateErr != nil {
-				errs = append(errs, fmt.Errorf("flush NBD device buffers: %w", invalidateErr))
-			}
-		}
-
+		// No BLKFLSBUF, which drains the LRU caches of every CPU: nbd_config_put drops the device cache when the last
+		// reference goes, and no new connection attaches to the device before, so nothing reads this sandbox's pages.
 		stage.Store("descriptor_close")
 		telemetry.ReportEvent(ctx, "closing NBD device descriptor")
 		if err := d.deviceFile.Close(); err != nil {
@@ -1005,15 +998,6 @@ func (d *DirectPathMount) disconnectDead(ctx context.Context, idx uint32) {
 	d.disconnectSent = true
 	logger.L().Warn(ctx, "no NBD connection of the device is served, disconnected it",
 		zap.Uint32("device_index", idx))
-}
-
-// skipFlushBuf leaves BLKFLSBUF out of the rootfs close; on with E2B_PAUSE_DEFER_VMM_EXIT. Safe: nbd_config_put drops
-// the device cache when the last reference goes, and no new connection attaches to the device before, so nothing reads
-// the previous sandbox's pages.
-var skipFlushBuf = env.SwitchOn("E2B_PAUSE_DEFER_VMM_EXIT")
-
-func SkipFlushBuf() bool {
-	return skipFlushBuf
 }
 
 // nbd genetlink numbers of include/uapi/linux/nbd-netlink.h, as in nbdnl.

@@ -20,14 +20,6 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// setKeeperClose sets fwKeeperClose for one test, which must not run in parallel.
-func setKeeperClose(t *testing.T, on bool) {
-	t.Helper()
-	saved := fwKeeperClose
-	fwKeeperClose = on
-	t.Cleanup(func() { fwKeeperClose = saved })
-}
-
 // fakeConn is what the fake behind one opened conn has seen.
 type fakeConn struct {
 	conn                     *nftables.Conn
@@ -46,7 +38,6 @@ type fakeNftConns struct {
 // fakeFirewall returns a firewall built through fake conns, the first of which is conn 0, without the keeper close.
 func fakeFirewall(t *testing.T) (*fakeNftConns, *Firewall) {
 	t.Helper()
-	setKeeperClose(t, false)
 	f := &fakeNftConns{}
 	saved := newNftConn
 	newNftConn = func(opts ...nftables.ConnOption) (*nftables.Conn, error) {
@@ -393,8 +384,7 @@ func newRealStickyConn(t *testing.T) (*nftables.Conn, *netlink.Conn, uint64) {
 // maxPassedFDsForTest mirrors maxPassedFDs of vmm-netns-exec's tap keeper.
 const maxPassedFDsForTest = 8
 
-func TestCloseGate_WaitsForTheKeeperToCloseTheSocket(t *testing.T) { //nolint:paralleltest // sets a package switch and the keeper
-	setKeeperClose(t, true)
+func TestCloseGate_WaitsForTheKeeperToCloseTheSocket(t *testing.T) { //nolint:paralleltest // sets the keeper
 	closeKeeper := make(chan struct{})
 	received := installFakeKeeper(t, maxPassedFDsForTest, closeKeeper)
 	conn, nl, ino := newRealStickyConn(t)
@@ -415,8 +405,7 @@ func TestCloseGate_WaitsForTheKeeperToCloseTheSocket(t *testing.T) { //nolint:pa
 }
 
 // A keeper from before "R" fails the request, and the kernel drops the descriptors it has no room for.
-func TestCloseGate_WithoutAWorkingKeeper(t *testing.T) { //nolint:paralleltest // sets a package switch and the keeper
-	setKeeperClose(t, true)
+func TestCloseGate_WithoutAWorkingKeeper(t *testing.T) { //nolint:paralleltest // sets the keeper
 	received := installFakeKeeper(t, 0, nil)
 	conn, nl, ino := newRealStickyConn(t)
 	done := releaseLasting(conn, nl, true, nil)
@@ -435,8 +424,7 @@ func TestCloseGate_WithoutAWorkingKeeper(t *testing.T) { //nolint:paralleltest /
 	require.Eventually(t, func() bool { return socketCopies(t, ino) == 0 }, 2*time.Second, 10*time.Millisecond)
 }
 
-func TestCloseGate_DoesNotHangOnAKeeperThatTakesOneDescriptor(t *testing.T) { //nolint:paralleltest // sets a package switch and the keeper
-	setKeeperClose(t, true)
+func TestCloseGate_DoesNotHangOnAKeeperThatTakesOneDescriptor(t *testing.T) { //nolint:paralleltest // sets the keeper
 	closeKeeper := make(chan struct{})
 	received := installFakeKeeper(t, 1, closeKeeper)
 	defer close(closeKeeper)

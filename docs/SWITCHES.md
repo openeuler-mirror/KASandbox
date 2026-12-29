@@ -26,16 +26,16 @@ Unless a row says otherwise:
   `yes`/`no` and `on`/`off` are taken too, in any case and with surrounding
   spaces ignored. Any other value leaves it off; so does none, or an empty one.
 - `E2B_VMM_SPAWNER` was named `E2B_FC_SPAWNER` before the start chain was shared with
-  StratoVirt, and `E2B_PAUSE_DEFER_VMM_EXIT` was named `E2B_PAUSE_DEFER_FC_EXIT`. The former
-  name is still read while the new one is unset or empty, and the start check logs a
-  warning `switches renamed or removed` asking to rename it.
+  StratoVirt. The former name is still read while the new one is unset or empty, and the
+  start check logs a warning `switches renamed or removed` asking to rename it.
 - `E2B_VMM_PREPARE_VM` (`E2B_FC_PREPARE_VM`), `E2B_VMM_DIRECT_HELPER`
   (`E2B_FC_DIRECT_HELPER`), `E2B_VMM_SLIM_MOUNT_NS` (`E2B_FC_SLIM_MOUNT_NS`),
   `E2B_FW_STICKY_CONN`, `E2B_NBD_ASYNC_TEARDOWN`, `E2B_NBD_WRITE_BUF_POOL`,
   `E2B_NBD_FAIL_FAST`, `E2B_NBD_QUIET_DISCONNECT`, `E2B_VMM_EXIT_NETPOLL`
   (`E2B_FC_EXIT_NETPOLL`), `E2B_VMM_SETPGID` (`E2B_FC_SETPGID`), `E2B_MEMFD_COPY_PWRITE`,
-  `E2B_HARVEST_FAULT_ONLY` and `E2B_INHERIT_PREFETCH` were removed: what they turned on is
-  always on, for the last one what `all` did.
+  `E2B_HARVEST_FAULT_ONLY`, `E2B_INHERIT_PREFETCH`, `E2B_PAUSE_DEFER_VMM_EXIT`
+  (`E2B_PAUSE_DEFER_FC_EXIT`) and `E2B_FW_KEEPER_CLOSE` were removed: what they turned on is
+  always on, for `E2B_INHERIT_PREFETCH` what `all` did.
   Setting one has no effect, and the same warning asks to remove it.
 - `E2B_UFFD_MINOR_MAX_STARTING` and the flag `uffd-minor` were removed with the
   minor-fault page install they tuned. The switch is reported in the same way; the
@@ -51,7 +51,7 @@ The "Needs" column names what a switch has no effect without.
 
 At start the orchestrator checks its environment against the switches of this
 page. It logs an error `switch misconfigured` for each value a switch does not
-take (such as `E2B_PAUSE_DEFER_VMM_EXIT=ture`, which leaves it off) and for each switch that
+take (such as `E2B_FS_STORE_LINK=ture`, which leaves it off) and for each switch that
 is on without one it needs, a warning naming the `E2B_` variables that are no
 switch (a misspelled name), and one line `effective switches` with every
 switch set. An empty value counts as unset, as deployment templates render a
@@ -78,7 +78,6 @@ variable left out of `.env` empty.
 | Variable | Default | Values | Effect | Needs |
 |---|---|---|---|---|
 | `E2B_SLOT_DISABLE_IPV6` | off | `true` | Turns IPv6 off in each slot's network namespace and on the host end of its veth, so slot interfaces add no link-local addresses and neighbour entries; attaching a tap scans the host-wide neighbour table under rtnl. Without it, raise the IPv6 `gc_thresh1` to `gc_thresh3` together with the IPv4 ones. | |
-| `E2B_FW_KEEPER_CLOSE` | off | `true` | Lasting firewall sockets are passed to the tap keeper, which closes them 1 s later, so a Firecracker forked in the meantime never runs the release; creating and deleting the slot table take the same route. | `E2B_PAUSE_DEFER_VMM_EXIT` |
 | `E2B_THROWAWAY_SLOT_RETURN_NOW` | off | `true` | The slot of a harvest throwaway returns to the pool as soon as its Firecracker has exited, instead of after `ReturnDelay`; a throwaway is not routed, so there is nothing to drain. | `pause-resume-prefetch-harvest` |
 
 ## Guest memory and the memfd export
@@ -107,7 +106,6 @@ take different mutexes, which can hang vCPUs for good under load.
 
 | Variable | Default | Values | Effect | Needs |
 |---|---|---|---|---|
-| `E2B_PAUSE_DEFER_VMM_EXIT` | off | `true` | Three things. A stop sends the signal and leaves the wait for the VMM exit and the uffd stop to the background (`sandbox/cleanup.go`); the cgroup, the network slot and the NBD device are released only after the exit. A slot in an external (CNI) network namespace is still torn down at the stop. If the VMM never exits, these stay held, as without the switch. This background teardown is counted in `outstanding_work` (`orchestrator.background.inflight{kind=deferred_cleanup}`), but the shutdown drain does not wait for it. One long-running `vmm-netns-exec --tap-keeper` process per node holds the tap queue of every slot, outside the orchestrator's descriptor table (`network/tap_keeper.go`). A VMM restored from a snapshot gets a copy of its slot's queue (`FC_TAP_FD` for Firecracker; `-netdev tap,id=netdev,fd=4` for StratoVirt) instead of opening the tap by name, so neither the restore nor the exit takes rtnl for the tap. A Firecracker binary that does not read `FC_TAP_FD` is detected and opens the tap by name. And the rootfs close only fsyncs, without `BLKFLSBUF`, which drains the LRU caches on every CPU (`nbd/path_direct.go`); the background disconnect drops the device cache before the device goes back to the pool. | a helper with `--tap-keeper` for the tap queues |
 | `E2B_CACHE_META_SKIP_FSYNC` | off | `true` | Two things. Snapshot metadata written to the node-local cache, and its directory on an atomic replace, is not fsynced (`template/metadata`). And the orchestrator sets `FC_SNAPSHOT_SKIP_FSYNC=1` in its environment at start, which every Firecracker it starts inherits, so the microVM state file a snapshot writes next to the metadata, in the directory of the same cache entry, is not fsynced either. Safe only while each orchestrator process writes into a directory of its own that is never reused. | |
 | `FC_PREGROW_STACK_KB` | off | KiB, up to 4096 | Read by Firecracker: before a snapshot load maps guest memory, the main thread's stack is grown by this much, so that restoring the devices does not grow it page by page under the write side of the process mmap_lock while the uffd handler's `UFFDIO_COPY` calls hold the read side. | |
 | `E2B_FS_STORE_LINK` | off | `true` | The local storage backend stores the memory diff of a snapshot (the `memfile` object) as a hard link to its file in the node-local cache instead of a copy: linked under a temporary name and renamed over the object, so an existing object is replaced, never written through. It takes effect only when the storage directory (`LOCAL_TEMPLATE_STORAGE_BASE_PATH`) and the cache directory are on one file system; otherwise, and on any other failure, the file is copied as before. Relies on nothing writing a cache file once its export has ended. The cache file's data is written back (fsync) in the background 5 s after the kernel's own write-back age (`vm.dirty_expire_centisecs`, read at start; 35 s with the default 30 s) has passed since the link, once the kernel has written most of it back on its own, so that the write-back does not slow the snapshots that follow: the file is first marked with the host's boot ID (xattr `user.e2b.unsynced`), and the mark is removed once its data is on disk. The next start of the orchestrator writes back the objects still marked with its own boot ID and removes those marked with another one, so that a host crash leaves no object rather than one that reads zeros where the data had not reached the disk; it loses the objects linked within that delay. Where the file system keeps no user xattrs the data is written back before the link, which holds a snapshot until it is done. A graceful stop does not wait out the delay: it writes the waiting objects back at once. The disk-pressure eviction of the cache passes over a diff whose file is linked this way, since deleting it frees no space. | local storage |
@@ -139,7 +137,7 @@ starts.
 |---|---|---|
 | `E2B_VMM_NETNS_FD` | `vmm-netns-exec` | The slot's network namespace is inherited as this descriptor. |
 | `FC_SNAPSHOT_SKIP_FSYNC` | Firecracker | `1` with `E2B_CACHE_META_SKIP_FSYNC` on, unset otherwise: a snapshot does not fsync the microVM state file. |
-| `FC_TAP_FD`, `FC_TAP_OFFLOAD` | Firecracker | The inherited tap queue and the offload flags already set on it (`E2B_PAUSE_DEFER_VMM_EXIT`). |
+| `FC_TAP_FD`, `FC_TAP_OFFLOAD` | Firecracker | The inherited tap queue and the offload flags already set on it, from the tap keeper. |
 | `GOMAXPROCS=1` | `vmm-netns-exec` | The helper on the start chain runs with one P. |
 
 ## Operations

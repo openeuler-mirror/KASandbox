@@ -35,7 +35,7 @@ var (
 )
 
 var keeperRestart struct {
-	// helper is the vmm-netns-exec path once StartTapKeeper ran with the switch on; nil means no keeper is ever started.
+	// helper is the vmm-netns-exec path once StartTapKeeper ran; nil means no keeper is ever started.
 	helper atomic.Pointer[string]
 
 	mu        sync.Mutex
@@ -172,7 +172,7 @@ func (k *tapKeeper) failed(op string, err error) error {
 	return fmt.Errorf("tap keeper %s: %w", op, err)
 }
 
-// The tap keeper's liveness, with E2B_PAUSE_DEFER_VMM_EXIT on: 1 while it runs.
+// The tap keeper's liveness: 1 while it runs.
 var _ = utils.Must(otel.Meter("github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/network").
 	Int64ObservableGauge("orchestrator.helper.alive",
 		metric.WithDescription("Helper processes that run: helper, and for the spawners also the places"),
