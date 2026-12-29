@@ -28,7 +28,7 @@ import (
 var tracer = otel.Tracer("github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/uffd/prefetch")
 
 // copySlots bounds the prefetch copy batches running at once in the process; nil means no bound.
-var copySlots = block.EnvSlots("E2B_UFFD_PREFETCH_COPIERS")
+var copySlots = block.EnvSlots("E2B_UFFD_PREFETCH_COPIERS", 48)
 
 // slotBatchPages bounds a batch under copySlots, so the slots pass between resumes, not stay with the longest queue.
 const slotBatchPages = 16

@@ -26,7 +26,7 @@ const (
 )
 
 type switchSpec struct {
-	kind   switchKind
+	kind switchKind
 }
 
 var switchSpecs = map[string]switchSpec{
@@ -36,14 +36,14 @@ var switchSpecs = map[string]switchSpec{
 	"E2B_VMM_NETNS_EXEC_HELPER":   {kind: kindAny},
 	"SOCKET_WAIT_TIMEOUT_SECONDS": {kind: kindInt},
 	// Network slots and firewall (the pool sizes are checked with the rest of the configuration)
-	"E2B_SLOT_DISABLE_IPV6":         {kind: kindBool},
+	"E2B_SLOT_DISABLE_IPV6": {kind: kindBool},
 	// Guest memory and the memfd export
 	"E2B_UFFD_PREFETCH_COPIERS":     {kind: kindInt},
 	"E2B_SKIP_UNCHANGED_MAX_BLOCKS": {kind: kindInt},
 	"E2B_CACHE_META_SKIP_FSYNC":     {kind: kindBool},
 	"E2B_FS_STORE_LINK":             {kind: kindBool},
 	// Pause, checkpoint and resume
-	"E2B_INPLACE_CHECKPOINT":         {kind: kindBool},
+	"E2B_INPLACE_CHECKPOINT": {kind: kindBool},
 	// Read by Firecracker
 	"FC_PREGROW_STACK_KB": {kind: kindInt},
 	// Feature flags without LaunchDarkly

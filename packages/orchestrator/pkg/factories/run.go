@@ -313,6 +313,15 @@ func Run(opts Options) bool {
 	return success
 }
 
+// passStackPregrowToFirecracker sets the default of FC_PREGROW_STACK_KB, which Firecracker reads from the environment it
+// inherits, so it has to run before the first Firecracker starts. 0 turns the growth off.
+func passStackPregrowToFirecracker() {
+	const name, kib = "FC_PREGROW_STACK_KB", "512"
+	if _, err := strconv.Atoi(strings.TrimSpace(os.Getenv(name))); err != nil {
+		_ = os.Setenv(name, kib)
+	}
+}
+
 func ensureDirs(c cfg.Config) error {
 	for _, dir := range []string{
 		c.DefaultCacheDir,
@@ -505,6 +514,7 @@ func run(config cfg.Config, opts Options) (success bool) {
 	logger.ReplaceGlobals(ctx, globalLogger)
 	ReportSwitches(ctx)
 	metadata.PassSkipFsyncToFirecracker()
+	passStackPregrowToFirecracker()
 
 	sbxLoggerInternal := sbxlogger.NewLogger(
 		ctx,
