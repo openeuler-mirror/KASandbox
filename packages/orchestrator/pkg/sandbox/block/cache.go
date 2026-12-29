@@ -461,7 +461,7 @@ func (c *Cache) Close() (e error) {
 		return NewErrCacheClosed(c.filePath)
 	}
 
-	err := unmapAfterViews(c.mmap)
+	err := unmapAfterViews(*c.mmap)
 	if err != nil {
 		e = errors.Join(e, fmt.Errorf("error unmapping mmap: %w", err))
 	}
@@ -480,10 +480,9 @@ func ViewMaxAge() time.Duration {
 	return viewGrace / 2
 }
 
-// unmapAfterViews replaces m with a PROT_NONE reservation for viewGrace, so a late read through a view faults.
-func unmapAfterViews(m *mmap.MMap) error {
-	b := []byte(*m)
-	*m = nil
+// unmapAfterViews replaces b with a PROT_NONE reservation for viewGrace, so a late read through a view faults. The cache
+// keeps b: Slice reads it without the lock, and one that already found the cache open would panic on a nil slice.
+func unmapAfterViews(b []byte) error {
 	if len(b) == 0 {
 		return nil
 	}
@@ -983,7 +982,7 @@ func (c *Cache) CloseKeepFile() error {
 		return NewErrCacheClosed(c.filePath)
 	}
 
-	return unmapAfterViews(c.mmap)
+	return unmapAfterViews(*c.mmap)
 }
 
 // MoveFile moves the cache's backing file to newPath. Within one filesystem
