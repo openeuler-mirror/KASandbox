@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"runtime"
 	"runtime/debug"
 	"sync"
 	"time"
@@ -27,10 +28,13 @@ const (
 	// pwriteBufSize bounds one read of a pwrite fetch. Smaller reads look sequential to the kernel, which then reads
 	// ahead past the end of the chunk.
 	pwriteBufSize = 2 << 20
-	// pwriteBufCount bounds the buffers, so their memory to 2 GB: when many templates start cold, thousands of fetches
-	// wait on the disk at once.
-	pwriteBufCount = 1024
 )
+
+// pwriteBufCount bounds the buffers, which are kept once made: when many templates start cold, thousands of fetches wait
+// on the disk at once. 8 for every CPU, so 128 MB with 8 CPUs, and at most 1024, or 2 GB.
+var pwriteBufCount = pwriteBufCountFor(runtime.NumCPU())
+
+func pwriteBufCountFor(cpus int) int { return min(max(8*cpus, 32), 1024) }
 
 var (
 	pwriteSlots = make(chan struct{}, pwriteBufCount)

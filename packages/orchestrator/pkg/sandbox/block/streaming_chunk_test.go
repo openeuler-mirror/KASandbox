@@ -848,3 +848,10 @@ func TestChunker_BuffersStayWithinSlots(t *testing.T) {
 	require.Positive(t, len(pwriteBufs))
 	require.LessOrEqual(t, len(pwriteBufs), free)
 }
+
+func TestPwriteBufCountFor(t *testing.T) {
+	t.Parallel()
+	for cpus, want := range map[int]int{1: 32, 4: 32, 8: 64, 16: 128, 128: 1024, 384: 1024} {
+		assert.Equal(t, want, pwriteBufCountFor(cpus), "%d CPUs", cpus)
+	}
+}
