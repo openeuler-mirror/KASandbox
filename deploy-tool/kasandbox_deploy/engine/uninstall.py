@@ -27,6 +27,7 @@ from ..core.cri import (
     cri_consumers as shared_cri_consumers,
     kubelet_config_path,
     kubelet_cri_endpoint as shared_kubelet_cri_endpoint,
+    has_live_sandboxes as shared_has_live_sandboxes,
 )
 from ..core.exec import CommandRunner, run, run_json
 from ..core.k8s import foreign_e2b_webhook, k8s_json, local_k8s_node
@@ -444,47 +445,13 @@ class CriMultiplexCleaner:
     def has_live_sandboxes(self) -> bool:
         """Return whether AgentENV or Cube still has live sandboxes."""
 
-        if shutil.which("aenv") is not None:
-            try:
-                # stderr must stay separate: a warning on stdout used to turn
-                # valid JSON into "no sandboxes" and allowed the shared mux to
-                # be removed.  Any failure/unknown shape is treated as "still
-                # in use" (conservative).
-                payload = run_json(
-                    ["aenv", "list", "--output", "json"],
-                    timeout=30,
-                    check=True,
-                )
-            except (CliError, OSError, ValueError):
-                return True  # cannot verify: stay conservative and keep the shared mux
-            items = payload
-            if isinstance(items, dict):
-                items = items.get("sandboxes") or items.get("items") or items.get("data")
-            if isinstance(items, list):
-                if items:
-                    return True
-            else:
-                return True
-        if shutil.which("cubeopscli") is not None:
-            try:
-                result = run(
-                    ["cubeopscli", "sandbox", "list"],
-                    timeout=30,
-                    merge_stderr=False,
-                )
-            except (CliError, OSError):
-                return True
-            if result.returncode != 0:
-                return True
-            if (result.stdout or "").strip():
-                lines = [
-                    line
-                    for line in (result.stdout or "").splitlines()[1:]
-                    if line.strip()
-                ]
-                if lines:
-                    return True
-        return False
+        return shared_has_live_sandboxes(
+            rpm_query=rpm_query,
+            output=output,
+            run_json=run_json,
+            run=run,
+            which=shutil.which,
+        )
 
     @staticmethod
     def kubelet_pid() -> int:

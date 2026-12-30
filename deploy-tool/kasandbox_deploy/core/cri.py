@@ -7,7 +7,6 @@ definition of "who still depends on cri-multiplex".
 
 from __future__ import annotations
 
-import json
 import re
 import shutil
 from pathlib import Path
@@ -15,7 +14,9 @@ from typing import Callable, Sequence
 
 from .env import output as default_output
 from .env import rpm_query as default_rpm_query
-from .exec import run
+from .errors import CliError
+from .exec import run as default_run
+from .exec import run_json as default_run_json
 
 #: (package, label, units) pairs for components that may use the shared CRI.
 CRI_CONSUMERS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
@@ -91,22 +92,65 @@ def kubelet_cri_endpoint(pid: int | None = None, *, config_path: Path | None = N
     return _config_endpoint(config_path)
 
 
-def has_live_sandboxes() -> bool:
-    """Return whether AgentENV or Cube still has live sandboxes."""
+def _agentenv_removed_and_inactive(
+    rpm_query: Callable[[str], str], output: Callable[..., str]
+) -> bool:
+    """Whether AgentENV is gone and its stopped CLI can no longer list sandboxes."""
 
-    if shutil.which("aenv") is not None:
-        result = run(["aenv", "list", "--output", "json"], timeout=30)
-        if result.returncode == 0:
-            text = (result.stdout or "").strip()
-            if text.startswith("[") and text not in ("[]", ""):
-                try:
-                    if json.loads(text):
-                        return True
-                except ValueError:
-                    pass
-    if shutil.which("cubeopscli") is not None:
-        result = run(["cubeopscli", "sandbox", "list"], timeout=30)
-        if result.returncode == 0 and (result.stdout or "").strip():
+    return (
+        rpm_query("agentenv") == "missing"
+        and output(["systemctl", "is-active", "aenv"]).strip() == "inactive"
+    )
+
+
+def has_live_sandboxes(
+    *,
+    rpm_query: Callable[[str], str] | None = None,
+    output: Callable[..., str] | None = None,
+    run_json: Callable[..., object] | None = None,
+    run: Callable[..., object] | None = None,
+    which: Callable[[str], str | None] | None = None,
+) -> bool:
+    """Return whether AgentENV or Cube still has live sandboxes.
+
+    Query failures mean "still in use" and keep the shared CRI, except when
+    AgentENV is confirmed uninstalled and its service is inactive: then the
+    retained ``aenv`` command cannot have live sandboxes to preserve.
+    """
+
+    rpm_query_cmd = rpm_query or default_rpm_query
+    output_cmd = output or default_output
+    run_json_cmd = run_json or default_run_json
+    run_cmd = run or default_run
+    which_cmd = which or shutil.which
+
+    if which_cmd("aenv") is not None:
+        try:
+            payload = run_json_cmd(
+                ["aenv", "list", "--output", "json"], timeout=30, check=True
+            )
+        except (CliError, OSError, ValueError):
+            if not _agentenv_removed_and_inactive(rpm_query_cmd, output_cmd):
+                return True
+        else:
+            items = payload
+            if isinstance(items, dict):
+                items = items.get("sandboxes") or items.get("items") or items.get("data")
+            if not isinstance(items, list):
+                if not _agentenv_removed_and_inactive(rpm_query_cmd, output_cmd):
+                    return True
+            elif items:
+                return True
+    if which_cmd("cubeopscli") is not None:
+        try:
+            result = run_cmd(
+                ["cubeopscli", "sandbox", "list"], timeout=30, merge_stderr=False
+            )
+        except (CliError, OSError):
+            return True
+        if result.returncode != 0:
+            return True
+        if (result.stdout or "").strip():
             lines = [
                 line
                 for line in (result.stdout or "").splitlines()[1:]
@@ -117,6 +161,9 @@ def has_live_sandboxes() -> bool:
     return False
 
 
+_default_has_live_sandboxes = has_live_sandboxes
+
+
 def cri_consumers(
     *,
     exclude_packages: frozenset[str] | set[str] = frozenset(),
@@ -124,7 +171,7 @@ def cri_consumers(
     rpm_query: Callable[[str], str] = default_rpm_query,
     output: Callable[..., str] = default_output,
     kubelet_endpoint: Callable[[], str] = kubelet_cri_endpoint,
-    has_live_sandboxes: Callable[[], bool] = has_live_sandboxes,
+    has_live_sandboxes: Callable[[], bool] | None = None,
 ) -> list[str]:
     """Return components that still depend on the shared cri-multiplex.
 
@@ -149,6 +196,9 @@ def cri_consumers(
     if "cri-multiplex.sock" in endpoint:
         reasons.append("kubelet 已接入该 CRI")
 
-    if has_live_sandboxes():
+    sandbox_check = has_live_sandboxes or (
+        lambda: _default_has_live_sandboxes(rpm_query=rpm_query, output=output)
+    )
+    if sandbox_check():
         reasons.append("仍有沙箱在运行")
     return reasons
