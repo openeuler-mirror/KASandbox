@@ -155,6 +155,7 @@ vi ./agentenv.toml
 | 定位安装失败 | 运行 `./kasandbox status`，按提示查看 `/var/log/kasandbox-installer/` 下的步骤日志 |
 | 从失败步骤重试 | 修复原因后，在原安装命令后加 `--resume-from <步骤ID>`。AgentENV 需重新执行完整安装命令 |
 | 查看命令参数 | `./kasandbox install --help`。自动化安装可用 `--yes` 跳过确认，排障可加 `--verbose` |
+| 升级时处理已有 `.env` 配置 | 交互安装会在 `env_migrate` 步骤询问是否迁移用户修改过的配置；自动化可用 `--env-migration=migrate` 或 `--env-migration=new`（`--yes` 未指定时默认 `migrate`） |
 | 卸载指定产品 | 例如 `./kasandbox uninstall --product e2b`。先备份配置与数据，确认卸载计划后再执行。默认会停止 Harbor 容器（保留数据）并删除 `e2b` 命名空间；Harbor 处理方式可用 `--harbor=stop\|remove\|keep` 选择。AgentENV 卸载也需排空后加 `--drained` |
 
 ### 卸载时的 Harbor 选项

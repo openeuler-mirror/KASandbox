@@ -419,6 +419,11 @@ def _execute_install(
     with _deployment_lock():
         preparation.state.reload()
         print(section_rule(tr("执行安装", "Running install"), terminal_width(), indent=indent), flush=True)
+        env_migration = options.env_migration
+        if options.yes and env_migration == "ask":
+            # Non-interactive installs keep the historical behaviour: migrate
+            # the user-modified keys only. Use --env-migration=new for a fresh env.
+            env_migration = "migrate"
         installer.install(
             InstallRequest(
                 bundle=preparation.bundle,
@@ -430,6 +435,7 @@ def _execute_install(
                 progress=ConsoleTaskPanel(steps, show_commands=options.verbose, indent=indent),
                 config=preparation.config,
                 drained=options.drained,
+                env_migration=env_migration,
             )
         )
 

@@ -20,6 +20,8 @@ class InstallOptions:
     optional: tuple[str, ...] = ()
     config: str | None = None
     drained: bool = False
+    #: Old .env policy: ask in a TTY, always migrate user edits, or use new defaults.
+    env_migration: str = "ask"
 
 
 @dataclass(frozen=True)

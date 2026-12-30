@@ -56,6 +56,7 @@ def _cmd_install(args: argparse.Namespace) -> int:
             verbose=args.verbose,
             config=args.config,
             drained=args.drained,
+            env_migration=args.env_migration,
             optional=tuple(
                 part.strip()
                 for item in args.optional
@@ -144,6 +145,12 @@ def build_parser() -> argparse.ArgumentParser:
     install.add_argument("--bundle", help="离线包目录或 tar.gz，默认 /home/kasandbox-package/<产品>")
     install.add_argument("--config", help=f"AgentENV 节点部署 TOML（默认 {AGENTENV_DEFAULT_CONFIG}）")
     install.add_argument("--drained", action="store_true", help="确认 AgentENV 已停投和排空，且处于维护窗口")
+    install.add_argument(
+        "--env-migration",
+        choices=("ask", "migrate", "new"),
+        default="ask",
+        help="旧 .env 处理：ask=交互询问（--yes 时默认 migrate），migrate=迁移用户修改项，new=使用新版默认 .env",
+    )
     install.add_argument("--yes", "-y", action="store_true", help="跳过交互确认")
     install.add_argument("--strict-disk", action="store_true")
     # Valid steps depend on --product; see command_install / StepRunner.
@@ -249,6 +256,7 @@ def usage() -> None:
     print("  --drained           (AgentENV maintenance)")
     print("  --yes, -y")
     print("  --strict-disk")
+    print("  --env-migration={ask,migrate,new}")
     print("  --resume-from STEP   (valid steps depend on --product)")
     print("  --verbose")
     print(f"  --product {{{','.join(product_ids())}}}")
