@@ -23,7 +23,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/jellydator/ttlcache/v3"
 	"github.com/launchdarkly/go-sdk-common/v3/ldvalue"
 	"github.com/launchdarkly/go-server-sdk/v7/testhelpers/ldtestdata"
 	"github.com/stretchr/testify/assert"
@@ -843,18 +842,4 @@ func TestScheduledDeleteSparesAnUploadPinnedDiff(t *testing.T) {
 	time.Sleep(300 * time.Millisecond)
 	require.True(t, store.Has(diff), "kept while the upload reads it")
 	require.False(t, store.isBeingDeleted(diff.CacheKey()), "eligible again once unpinned")
-}
-
-// TestDiffStoreCreateOutlivesItsCaller: the callers waiting for the same diff belong to different sandboxes, so the end
-// of the one that creates it must not fail the others.
-func TestDiffStoreCreateOutlivesItsCaller(t *testing.T) {
-	t.Parallel()
-	s := &DiffStore{cache: ttlcache.New[DiffStoreKey, Diff]()}
-	ctx, cancel := context.WithCancel(t.Context())
-	_, err := s.GetOrCreate(ctx, "k", func(ctx context.Context) (Diff, error) {
-		cancel()
-
-		return &NoDiff{}, ctx.Err()
-	})
-	require.NoError(t, err)
 }

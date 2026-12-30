@@ -161,8 +161,7 @@ func (s *DiffStore) Get(key DiffStoreKey) (Diff, bool) {
 // GetOrCreate returns the cached Diff for key, or calls create inside a
 // singleflight to construct + cache a new one. The create closure is invoked
 // at most once per key across concurrent callers; on success the returned Diff
-// is cached and its insertion time recorded. The callers may belong to different
-// sandboxes, so the end of the one that runs create does not cancel it.
+// is cached and its insertion time recorded.
 func (s *DiffStore) GetOrCreate(ctx context.Context, key DiffStoreKey, create func(context.Context) (Diff, error)) (Diff, error) {
 	s.resetDelete(key)
 
@@ -178,7 +177,7 @@ func (s *DiffStore) GetOrCreate(ctx context.Context, key DiffStoreKey, create fu
 
 		insertTime := time.Now()
 
-		diff, err := create(context.WithoutCancel(ctx))
+		diff, err := create(ctx)
 		if err != nil {
 			return nil, err
 		}
