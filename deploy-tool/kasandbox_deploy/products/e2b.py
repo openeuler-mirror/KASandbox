@@ -114,10 +114,11 @@ OPTIONAL_IMAGE_ARCHIVES: dict[str, str] = {
 # Step names carry no number; the display layer adds S1, S2, ... in order.
 PRODUCT_STEPS: tuple[tuple[str, str], ...] = (
     ("e2b_rpm", "安装 E2B Runtime RPM"),
+    # Migrate old settings first so Harbor starts with the operator's ports and credentials.
     ("env_migrate", "迁移已有配置"),
-    # Write .env first so SERVER_IP can come from the Harbor cert SAN, then confirm Harbor and project.
-    ("e2b_config", "配置 .env"),
+    # Start Harbor before writing .env so the config step can read its certificate SAN.
     ("harbor_start", "启动 Harbor"),
+    ("e2b_config", "配置 .env"),
     ("harbor_project", "创建 Harbor 项目"),
     ("e2b_images", "准备离线镜像"),
     ("e2b_workload", "部署 E2B 工作负载"),
@@ -601,7 +602,8 @@ class E2BInstallRun(InstallRunBase):
         """Write .env from the current node and Harbor SAN (k8s + systemd mode)."""
         if not E2B_ENV.is_file():
             raise CliError(f"缺少 E2B 配置文件: {E2B_ENV}")
-        # Start Harbor first so SERVER_IP/HARBOR_HOST can come from the certificate SAN.
+        # Harbor normally starts in the explicit step above; keep this check for
+        # direct or resumed runs so the certificate SAN can still choose SERVER_IP.
         self._ensure_harbor_ready()
         node = local_k8s_node()
         node_name = node["name"]
