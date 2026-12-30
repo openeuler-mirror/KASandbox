@@ -346,7 +346,8 @@ func (m *CNIManager) leaseDir() (string, bool) {
 // its address for good and eventually exhaust the pool.
 //
 // pending is checked before inUse is called: a sandbox counts as pending from before its ADD until after its state
-// is recorded, so every live owner is found by one of the two checks. The network is assumed to be used only by
+// is recorded, so every live owner is found by one of the two checks. It is checked again before the DEL, because a
+// sandbox can be created again under the ID of a removed one meanwhile. The network is assumed to be used only by
 // this process (the deployed configuration gives it its own name and dataDir).
 func (m *CNIManager) ReleaseStaleLeases(
 	ctx context.Context,
@@ -404,7 +405,7 @@ func (m *CNIManager) ReleaseStaleLeases(
 	released := 0
 	var errs []error
 	for _, l := range stale {
-		if live[l.containerID] {
+		if live[l.containerID] || pending(l.containerID) {
 			continue
 		}
 		if dryRun {

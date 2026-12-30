@@ -271,27 +271,11 @@ func (e *Engine) reconcileOrphanProcesses(ctx context.Context, opts engine.Recon
 	return errors.Join(errs...)
 }
 
-// reconcileOrphanNetNS 删除没有对应 sandbox 的 android netns，跳过活跃的与 pending 的。
+// reconcileOrphanNetNS 删除没有对应 sandbox 的 android netns，跳过有记录的与 pending 的。
 func (e *Engine) reconcileOrphanNetNS(opts engine.ReconcileOptions) error {
 	if !e.cfg.CNI.Enabled {
 		return nil
 	}
-	active := map[string]bool{}
-	if e.stateStore != nil {
-		pods, err := e.loadPods()
-		if err != nil {
-			return err
-		}
-		for _, pod := range pods {
-			if pod.CNIRecord == nil {
-				continue
-			}
-			active[pod.CNIRecord.NetNSName] = true
-			active[filepath.Base(pod.CNIRecord.NetNSPath)] = true
-		}
-	}
-
-	prefix := defaultString(e.cfg.CNI.NetNSPrefix, "android-")
 	entries, err := os.ReadDir(e.cfg.CNI.NetNSDir)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -299,11 +283,41 @@ func (e *Engine) reconcileOrphanNetNS(opts engine.ReconcileOptions) error {
 		}
 		return err
 	}
+	prefix := defaultString(e.cfg.CNI.NetNSPrefix, "android-")
+	var orphans []string
+	for _, entry := range entries {
+		if name := entry.Name(); strings.HasPrefix(name, prefix) && !e.isPendingNetNS(name) {
+			orphans = append(orphans, name)
+		}
+	}
+
+	// 创建先登记沙箱、后解除 pending，所以记录要在检查 pending 之后读，否则会漏掉恰好在中间建好的沙箱。
+	active := map[string]bool{}
+	addActive := func(rec *util.CNIRecord) {
+		if rec != nil {
+			active[rec.NetNSName] = true
+			active[filepath.Base(rec.NetNSPath)] = true
+		}
+	}
+	e.mu.Lock()
+	for _, rec := range e.pods {
+		addActive(rec.CNIRecord)
+	}
+	e.mu.Unlock()
+	if e.stateStore != nil {
+		pods, err := e.loadPods()
+		if err != nil {
+			return err
+		}
+		for _, pod := range pods {
+			addActive(pod.CNIRecord)
+		}
+	}
 
 	var errs []error
-	for _, entry := range entries {
-		name := entry.Name()
-		if !strings.HasPrefix(name, prefix) || active[name] || e.isPendingNetNS(name) {
+	for _, name := range orphans {
+		// 扫描期间旧沙箱可能已经删掉，又在用同一个 netns 名建新的。
+		if active[name] || e.isPendingNetNS(name) {
 			continue
 		}
 		if opts.DryRun {

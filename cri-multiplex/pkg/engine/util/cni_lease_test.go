@@ -107,6 +107,19 @@ func TestReleaseStaleLeasesChecksPendingFirst(t *testing.T) {
 	}
 }
 
+// A sandbox can be created again under the same container ID after its old lease was found.
+func TestReleaseStaleLeasesChecksPendingAgainBeforeDEL(t *testing.T) {
+	m, leaseDir := newLeaseTestManager(t)
+	writeLeases(t, leaseDir, map[string]string{"192.0.2.7": "again\r\neth0"})
+	creating := false
+	inUse := func() (map[string]bool, error) { creating = true; return nil, nil }
+
+	released, err := m.ReleaseStaleLeases(context.Background(), func(string) bool { return creating }, inUse, false)
+	if err != nil || released != 0 {
+		t.Fatalf("ReleaseStaleLeases() = %d, %v; want 0, nil", released, err)
+	}
+}
+
 func TestReleaseStaleLeasesDryRun(t *testing.T) {
 	m, leaseDir := newLeaseTestManager(t)
 	writeLeases(t, leaseDir, map[string]string{"10.0.0.4": "gone\r\neth0"})
