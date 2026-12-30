@@ -9,6 +9,7 @@ The rendering test requires envsubst.
 """
 
 from pathlib import Path
+import json
 import os
 import re
 import shutil
@@ -34,9 +35,19 @@ class OrchestratorSwitchDeploymentTests(unittest.TestCase):
         self.assertEqual(9, len(names))
         self.assertEqual(len(names), len(set(names)))
         text = (ROOT / "deploy/.env").read_text()
+        names.remove("E2B_FF_OVERRIDES")
         for name in names:
             value = re.search(rf"(?m)^export {name}=(\S*)", text).group(1)
             self.assertIn(value, ("false", "", "''"), f"{name} is not at its default")
+
+    def test_env_turns_the_recommended_flags_on(self):
+        out = subprocess.run(["bash", "-c", f"set -eu; . {ROOT}/deploy/.env > /dev/null; printf %s \"$E2B_FF_OVERRIDES\""],
+                             check=True, capture_output=True, text=True).stdout
+        flags = json.loads(out)
+        for name in ("defer-rootfs-export", "use-memfd", "memfd-background-copy", "memfd-export-skip-unchanged",
+                     "pause-resume-prefetch-harvest", "pause-resume-prefetch-consume"):
+            self.assertIs(flags[name], True, name)
+        self.assertEqual("both", flags["resume-prefetch-source"])
 
     def test_nomad_template_and_envsubst_list_carry_every_switch(self):
         hcl = (ROOT / "deploy/nomad/template-manager.hcl").read_text()
