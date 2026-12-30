@@ -5,8 +5,8 @@ from __future__ import annotations
 import datetime as dt
 import os
 import re
-import shlex
 import shutil
+import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -250,6 +250,39 @@ def preflight_checks(
     say(accent("  完成"))
 
 
+def _cpio_member(data: bytes, target: str) -> bytes | None:
+    """Return one file from a newc-format cpio archive, or None."""
+
+    target = target.lstrip("./")
+    offset = 0
+    while offset + 110 <= len(data):
+        magic = data[offset:offset + 6]
+        if magic not in (b"070701", b"070702"):
+            return None
+        try:
+            fields = [
+                int(data[offset + 6 + i * 8:offset + 6 + (i + 1) * 8], 16)
+                for i in range(13)
+            ]
+        except ValueError:
+            return None
+        filesize = fields[6]
+        namesize = fields[11]
+        name_start = offset + 110
+        name_bytes = data[name_start:name_start + namesize].rstrip(b"\0")
+        name = name_bytes.decode("utf-8", errors="replace")
+        data_start = (name_start + namesize + 3) & ~3
+        end = data_start + filesize
+        if end > len(data):
+            return None
+        if name.lstrip("./") == target:
+            return data[data_start:end]
+        if name == "TRAILER!!!":
+            return None
+        offset = (end + 3) & ~3
+    return None
+
+
 class InstallRunBase:
     """Shared state and generic steps for product install runs."""
 
@@ -344,17 +377,16 @@ class InstallRunBase:
                     destination.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(source, destination)
                     copied.append(destination)
-            for rpm_file in self.repo.glob("KASandbox-*.aarch64.rpm"):
-                if rpm_query_from_file(rpm_file) == current:
-                    shutil.copy2(rpm_file, backup / rpm_file.name)
-                    copied.append(backup / rpm_file.name)
-                    old_default_env = self._extract_rpm_env(rpm_file)
-                    if old_default_env is not None:
-                        (backup / "rpm-default.env").write_text(
-                            old_default_env, encoding="utf-8"
-                        )
-                        copied.append(backup / "rpm-default.env")
-                    break
+            rpm_file = self._find_old_kasandbox_rpm(current)
+            if rpm_file is not None:
+                shutil.copy2(rpm_file, backup / rpm_file.name)
+                copied.append(backup / rpm_file.name)
+                old_default_env = self._extract_rpm_env(rpm_file)
+                if old_default_env is not None:
+                    (backup / "rpm-default.env").write_text(
+                        old_default_env, encoding="utf-8"
+                    )
+                    copied.append(backup / "rpm-default.env")
         previous = ""
         for product_id in self.scope:
             candidate = str(self.state.product(product_id).get("backup_dir") or "")
@@ -391,25 +423,64 @@ class InstallRunBase:
         candidate = self.backup_dir / "rpm-default.env"
         return candidate if candidate.is_file() else None
 
+    def _find_old_kasandbox_rpm(self, current: str) -> Path | None:
+        """Find the KASandbox RPM matching the installed version.
+
+        An E2B bundle only carries ``e2b-infra`` in its own ``repo/``; the
+        matching KASandbox RPM normally lives in the sibling ``kasandbox``
+        bundle or the previous install bundle recorded in state.
+        """
+
+        roots: list[Path] = [self.repo, self.bundle.parent / "kasandbox" / "repo"]
+        previous_bundle = str(self.state.product("kasandbox").get("bundle") or "")
+        if previous_bundle:
+            roots.append(Path(previous_bundle) / "repo")
+        previous_backup = str(self.state.product("kasandbox").get("backup_dir") or "")
+        if previous_backup:
+            roots.append(Path(previous_backup))
+        roots.append(Path("/home/kasandbox-package/kasandbox/repo"))
+        for repo in sorted(self.bundle.parent.glob("*/repo")):
+            roots.append(repo)
+
+        seen: set[Path] = set()
+        for root in roots:
+            try:
+                root = root.resolve()
+            except OSError:
+                continue
+            if root in seen or not root.is_dir():
+                continue
+            seen.add(root)
+            for rpm_file in sorted(root.glob("KASandbox-*.rpm")):
+                try:
+                    if rpm_query_from_file(rpm_file) == current:
+                        return rpm_file
+                except (OSError, CliError):
+                    continue
+        return None
+
     def _extract_rpm_env(self, rpm_file: Path) -> str | None:
         """Extract ``/opt/e2b-infra/.env`` from an old KASandbox RPM."""
 
-        if not shutil.which("rpm2cpio") or not shutil.which("cpio"):
+        rpm2cpio = shutil.which("rpm2cpio")
+        if not rpm2cpio:
             return None
-        result = run(
-            [
-                "sh",
-                "-c",
-                "rpm2cpio "
-                + shlex.quote(str(rpm_file))
-                + " | cpio -i --to-stdout ./opt/e2b-infra/.env",
-            ],
-            timeout=30,
-            merge_stderr=False,
-        )
-        if result.returncode != 0 or not (result.stdout or "").strip():
+        try:
+            result = subprocess.run(
+                [rpm2cpio, str(rpm_file)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=30,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
             return None
-        return result.stdout
+        if result.returncode != 0:
+            return None
+        raw = _cpio_member(result.stdout, "opt/e2b-infra/.env")
+        if raw is None:
+            return None
+        return raw.decode("utf-8", errors="replace")
 
     _ENV_KEY = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$")
 
