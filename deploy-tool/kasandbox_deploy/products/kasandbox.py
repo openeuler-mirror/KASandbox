@@ -42,6 +42,7 @@ INSTALL_STEPS: tuple[tuple[str, str], ...] = (
     ("bundle", "校验 KASandbox 离线包"),
     ("backup", "备份旧安装"),
     ("rpms", "安装 KASandbox RPM"),
+    ("env_migrate", "迁移旧 .env 配置"),
     ("env", "配置 .env"),
     # Write .env first for SERVER_IP, then install and start Harbor for E2B to reuse.
     ("harbor_install", "安装 Harbor"),
@@ -66,6 +67,7 @@ class KasandboxInstallRun(InstallRunBase):
             "bundle": self.verify_bundle,
             "backup": self.backup,
             "rpms": self.install_rpms,
+            "env_migrate": self.migrate_env,
             "harbor_install": self.install_harbor,
             "harbor_start": self.start_harbor,
             "env": self.configure_env,
@@ -115,6 +117,9 @@ class KasandboxInstallRun(InstallRunBase):
                 (values.get("DEPLOY_MODE") or "").strip()
             )
 
+        def env_migrate_ok() -> bool:
+            return True
+
         def harbor_ok() -> bool:
             return self._harbor().reachable()
 
@@ -129,6 +134,7 @@ class KasandboxInstallRun(InstallRunBase):
             "bundle": bundle_ok,
             "backup": self.backup_ok,
             "rpms": rpms_ok,
+            "env_migrate": env_migrate_ok,
             "harbor_install": harbor_ok,
             "harbor_start": harbor_ok,
             "env": env_ok,
@@ -141,8 +147,8 @@ class KasandboxInstallRun(InstallRunBase):
 
         Before anything is removed the install transaction is replayed with
         ``--setopt=tsflags=test`` so a missing/conflicting package aborts while
-        the old installation is still usable.  After the real install the
-        user's old ``.env`` keys are merged back from the backup.
+        the old installation is still usable.  The old ``.env`` is restored
+        separately by the ``env_migrate`` step after the operator chooses.
         """
 
         e2b_current = rpm_query("e2b-infra")
@@ -188,11 +194,7 @@ class KasandboxInstallRun(InstallRunBase):
         installed = rpm_query("KASandbox")
         if installed == "missing":
             raise CliError("KASandbox RPM 安装后未找到")
-        notes: list[tuple[str, str]] = [("已安装", installed)]
-        restored = self.restore_backed_up_env()
-        if restored:
-            notes.append(("配置恢复", "已合并备份 .env 的用户配置"))
-        return notes
+        return [("已安装", installed)]
 
     def verify_install(self) -> list[tuple[str, str]]:
         """Verify KASandbox files, cri-multiplex executability and RPM integrity (ignoring .env)."""

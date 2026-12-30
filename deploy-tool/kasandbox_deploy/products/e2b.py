@@ -114,6 +114,7 @@ OPTIONAL_IMAGE_ARCHIVES: dict[str, str] = {
 # Step names carry no number; the display layer adds S1, S2, ... in order.
 PRODUCT_STEPS: tuple[tuple[str, str], ...] = (
     ("e2b_rpm", "安装 E2B Runtime RPM"),
+    ("env_migrate", "迁移旧 .env 配置"),
     # Write .env first so SERVER_IP can come from the Harbor cert SAN, then confirm Harbor and project.
     ("e2b_config", "配置 .env"),
     ("harbor_start", "启动 Harbor"),
@@ -378,6 +379,7 @@ class E2BInstallRun(InstallRunBase):
             "bundle": self.verify_bundle,
             "backup": self.backup,
             "e2b_rpm": self.install_e2b_runtime,
+            "env_migrate": self.migrate_env,
             # Harbor install is reused by the KASandbox install flow.
 
             "harbor_start": self.start_harbor,
@@ -408,6 +410,9 @@ class E2BInstallRun(InstallRunBase):
 
         def harbor_running_ok() -> bool:
             return self._harbor_reachable()
+
+        def env_migrate_ok() -> bool:
+            return True
 
         def config_ok() -> bool:
             values = read_env_file(E2B_ENV)
@@ -474,6 +479,7 @@ class E2BInstallRun(InstallRunBase):
             "bundle": bundle_ok,
             "backup": self.backup_ok,
             "e2b_rpm": rpm_ok,
+            "env_migrate": env_migrate_ok,
             "harbor_start": harbor_running_ok,
             "e2b_config": config_ok,
             "harbor_project": harbor_ok,
@@ -534,15 +540,11 @@ class E2BInstallRun(InstallRunBase):
         problems = self._rpm_verify("e2b-infra")
         if problems:
             raise CliError(f"e2b-infra RPM 校验失败: {problems[0]}")
-        notes = [
+        return [
             ("已安装", installed),
             ("运行时文件", f"{len(required)} 项通过"),
             ("RPM 校验", "通过"),
         ]
-        restored = self.restore_backed_up_env()
-        if restored:
-            notes.append(("配置恢复", "已合并备份 .env 的用户配置"))
-        return notes
 
     def _harbor_cert_hosts(self, port: str, node_ip: str) -> set[str]:
         """Return usable IP/DNS names from the Harbor certificate SAN."""

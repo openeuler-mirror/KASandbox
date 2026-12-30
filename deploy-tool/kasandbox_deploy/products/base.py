@@ -5,7 +5,9 @@ from __future__ import annotations
 import datetime as dt
 import os
 import re
+import shlex
 import shutil
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Protocol, Sequence, runtime_checkable
@@ -106,6 +108,8 @@ class InstallRequest:
     progress: StepProgress | None = None
     config: Path | None = None
     drained: bool = False
+    #: Old .env policy: ``ask`` (prompt in a TTY), ``migrate`` or ``new``.
+    env_migration: str = "ask"
 
 
 @dataclass(frozen=True)
@@ -344,6 +348,12 @@ class InstallRunBase:
                 if rpm_query_from_file(rpm_file) == current:
                     shutil.copy2(rpm_file, backup / rpm_file.name)
                     copied.append(backup / rpm_file.name)
+                    old_default_env = self._extract_rpm_env(rpm_file)
+                    if old_default_env is not None:
+                        (backup / "rpm-default.env").write_text(
+                            old_default_env, encoding="utf-8"
+                        )
+                        copied.append(backup / "rpm-default.env")
                     break
         previous = ""
         for product_id in self.scope:
@@ -373,56 +383,180 @@ class InstallRunBase:
         candidate = self.backup_dir / "files" / str(path).lstrip("/")
         return candidate if candidate.is_file() else None
 
+    def _backup_default_env(self) -> Path | None:
+        """Return the old RPM's bundled ``.env`` saved by :meth:`backup`."""
+
+        if self.backup_dir is None:
+            return None
+        candidate = self.backup_dir / "rpm-default.env"
+        return candidate if candidate.is_file() else None
+
+    def _extract_rpm_env(self, rpm_file: Path) -> str | None:
+        """Extract ``/opt/e2b-infra/.env`` from an old KASandbox RPM."""
+
+        if not shutil.which("rpm2cpio") or not shutil.which("cpio"):
+            return None
+        result = run(
+            [
+                "sh",
+                "-c",
+                "rpm2cpio "
+                + shlex.quote(str(rpm_file))
+                + " | cpio -i --to-stdout ./opt/e2b-infra/.env",
+            ],
+            timeout=30,
+            merge_stderr=False,
+        )
+        if result.returncode != 0 or not (result.stdout or "").strip():
+            return None
+        return result.stdout
+
     _ENV_KEY = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$")
 
     @classmethod
-    def _merge_env_text(cls, current: str, backup: str) -> str:
-        """Overlay every key from *backup* onto the fresh default *.env* text."""
+    def _env_entries(cls, text: str) -> dict[str, tuple[str, str]]:
+        """Return key -> (raw line, value) using the last assignment in *text*."""
 
-        saved: dict[str, str] = {}
-        order: list[str] = []
-        for line in backup.splitlines():
+        entries: dict[str, tuple[str, str]] = {}
+        for line in text.splitlines():
             match = cls._ENV_KEY.match(line)
             if not match:
                 continue
-            key = match.group(1)
-            if key not in saved:
-                order.append(key)
-            saved[key] = line
-        if not saved:
-            return current
+            value = match.group(2).strip()
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+                value = value[1:-1]
+            else:
+                value = re.split(r"\s+#", value, maxsplit=1)[0].strip()
+            entries[match.group(1)] = (line, value)
+        return entries
+
+    @classmethod
+    def _merge_env_text(
+        cls, current: str, backup: str, previous_default: str
+    ) -> tuple[str, list[str], list[str]]:
+        """Merge only user-changed old keys that still exist in the new .env.
+
+        Returns ``(merged_text, migrated_keys, removed_keys)``.  Old keys that
+        equal the old RPM defaults are left to the new version's defaults; old
+        keys removed from the new .env are reported but never appended.
+        """
+
+        old_user = cls._env_entries(backup)
+        old_default = cls._env_entries(previous_default)
+        new_entries = cls._env_entries(current)
+        changed = {
+            key: line
+            for key, (line, value) in old_user.items()
+            if key in new_entries and old_default.get(key, ("", None))[1] != value
+        }
+        removed = sorted(key for key in old_user if key not in new_entries)
         merged: list[str] = []
-        seen: set[str] = set()
         for line in current.splitlines():
             match = cls._ENV_KEY.match(line)
             key = match.group(1) if match else ""
-            if key and key in saved:
-                merged.append(saved[key])
-                seen.add(key)
-            else:
-                merged.append(line)
-        for key in order:
-            if key not in seen:
-                merged.append(saved[key])
-        return "\n".join(merged) + ("\n" if merged else "")
+            merged.append(changed.get(key, line))
+        return "\n".join(merged) + ("\n" if merged else ""), sorted(changed), removed
 
     def restore_backed_up_env(self) -> str | None:
-        """Merge user keys from the backed-up ``.env`` after a reinstall.
+        """Merge user-modified old .env keys into the newly installed .env.
 
-        Returns the backup file used, or ``None`` when there was no ``.env``
-        backup (fresh install or backup did not capture it).
+        Returns the backup file used, or ``None`` when there was no old .env
+        or the old RPM default .env is unavailable.
         """
 
         backup = self._backup_file(E2B_ENV)
         if backup is None:
             return None
+        old_default = self._backup_default_env()
+        if old_default is None:
+            print(warning(tr(
+                "未找到旧 RPM 默认 .env，无法区分用户修改；未迁移旧配置",
+                "The old RPM default .env was not found; cannot tell user edits apart; old settings were not migrated",
+            )))
+            return None
         try:
             current = E2B_ENV.read_text(encoding="utf-8")
         except OSError:
             current = ""
-        merged = self._merge_env_text(current, backup.read_text(encoding="utf-8"))
+        if not current.strip():
+            print(warning(tr(
+                "新版 .env 不存在或为空，未迁移旧配置",
+                "The new .env is missing or empty; old settings were not migrated",
+            )))
+            return None
+        merged, changed, removed = self._merge_env_text(
+            current,
+            backup.read_text(encoding="utf-8"),
+            old_default.read_text(encoding="utf-8"),
+        )
+        if removed:
+            print(warning(tr(
+                "新版 .env 已移除以下旧键，未自动恢复: " + ", ".join(removed),
+                "The new .env removed these old keys; they were not restored: " + ", ".join(removed),
+            )))
+        if not changed:
+            return None
         atomic_write(E2B_ENV, merged, 0o600)
         return str(backup)
+
+    def migrate_env(self) -> list[tuple[str, str]]:
+        """Let the operator decide whether to migrate user-modified old .env keys."""
+
+        backup = self._backup_file(E2B_ENV)
+        if backup is None:
+            return [("旧 .env", tr("没有可迁移的旧配置", "No old .env to migrate"))]
+        old_default = self._backup_default_env()
+        if old_default is None:
+            print(warning(tr(
+                "未找到旧 RPM 默认 .env，无法区分用户修改；未迁移旧配置",
+                "The old RPM default .env was not found; cannot tell user edits apart; old settings were not migrated",
+            )))
+            return [("旧 .env", tr("未迁移：缺少旧版本默认配置", "Not migrated: missing old default .env"))]
+        try:
+            current = E2B_ENV.read_text(encoding="utf-8")
+        except OSError:
+            current = ""
+        if not current.strip():
+            print(warning(tr(
+                "新版 .env 不存在或为空，未迁移旧配置",
+                "The new .env is missing or empty; old settings were not migrated",
+            )))
+            return [("旧 .env", tr("未迁移：新版 .env 不可用", "Not migrated: new .env unavailable"))]
+        merged, changed, removed = self._merge_env_text(
+            current,
+            backup.read_text(encoding="utf-8"),
+            old_default.read_text(encoding="utf-8"),
+        )
+        if removed:
+            print(warning(tr(
+                "新版 .env 已移除以下旧键，未自动恢复: " + ", ".join(removed),
+                "The new .env removed these old keys; they were not restored: " + ", ".join(removed),
+            )))
+        if not changed:
+            return [("旧 .env", tr("没有需要迁移的用户修改", "No user-modified .env keys to migrate"))]
+        choice = getattr(self.request, "env_migration", "ask")
+        if choice == "ask":
+            if sys.stdin.isatty():
+                print(tr(
+                    f"检测到 {len(changed)} 项用户修改过的旧 .env 配置，可迁移到新版 .env。",
+                    f"Found {len(changed)} user-modified old .env keys that can be migrated to the new .env.",
+                ))
+                shown = ", ".join(changed[:20])
+                if len(changed) > 20:
+                    shown += f" ... (+{len(changed) - 20})"
+                print(tr(f"可迁移键: {shown}", f"Keys to migrate: {shown}"))
+                print(tr("是否迁移这些配置？[Y/n] ", "Migrate these settings? [Y/n] "))
+                try:
+                    answer = input().strip().lower()
+                except EOFError:
+                    answer = "n"
+                choice = "migrate" if answer not in ("n", "no") else "new"
+            else:
+                choice = "migrate"
+        if choice != "migrate":
+            return [("旧 .env", tr("未迁移，使用新版默认配置", "Not migrated; using the new default .env"))]
+        atomic_write(E2B_ENV, merged, 0o600)
+        return [("旧 .env", tr(f"已迁移 {len(changed)} 项用户配置", f"Migrated {len(changed)} user settings"))]
 
     # -- success checks shared by all product installers -----------------------
 
