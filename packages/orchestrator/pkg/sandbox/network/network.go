@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -20,6 +21,7 @@ import (
 	"go.uber.org/zap"
 	"golang.org/x/sys/unix"
 
+	"github.com/e2b-dev/infra/packages/shared/pkg/hostkernel"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 
 	"github.com/e2b-dev/infra/packages/shared/pkg/env"
@@ -332,6 +334,21 @@ func (s *Slot) CreateNetwork(ctx context.Context) (retErr error) {
 		return fmt.Errorf("error initializing slot firewall: %w", err)
 	}
 
+	// The slot netns copies the host's IPv4 forwarding value when it is
+	// created, and nothing on this path enables forwarding in it. Once the host
+	// value went back to 0 (e.g. `sysctl --system` replaying an
+	// /etc/sysctl.conf that pins net.ipv4.ip_forward=0), every slot created
+	// afterwards dropped vpeer->tap traffic and every sandbox create failed on
+	// envd init (observed on a Kylin V10 Linux 4.19.90-89.11 host). Enable it
+	// explicitly and read it back. Scoped to Linux 4.19, where this was
+	// observed.
+	if hostkernel.IsLinux419() {
+		err = enableNamespaceIPv4Forwarding()
+		if err != nil {
+			return fmt.Errorf("error enabling ip_forward in namespace: %w", err)
+		}
+	}
+
 	// Go back to original namespace
 	err = netns.Set(hostNS)
 	if err != nil {
@@ -511,6 +528,72 @@ func (s *Slot) removeNetwork(deleteHostRules bool) error {
 	return errors.Join(errs...)
 }
 
+// enableNamespaceIPv4Forwarding turns on IPv4 forwarding in the network
+// namespace of the calling thread when it is off and reads the value back, so
+// a write that did not take effect fails slot creation instead of producing
+// sandboxes whose traffic is dropped. Nothing is written when forwarding is
+// already on.
+func enableNamespaceIPv4Forwarding() error {
+	const path = "/proc/sys/net/ipv4/ip_forward"
+
+	value, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("error reading %s: %w", path, err)
+	}
+
+	if strings.TrimSpace(string(value)) == "1" {
+		return nil
+	}
+
+	if err := os.WriteFile(path, []byte("1"), 0o644); err != nil {
+		return fmt.Errorf("error writing %s: %w", path, err)
+	}
+
+	value, err = os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("error reading back %s: %w", path, err)
+	}
+
+	if strings.TrimSpace(string(value)) != "1" {
+		return fmt.Errorf("%s reads back %q after writing 1", path, value)
+	}
+
+	return nil
+}
+
+// deleteIncompleteNeighbor deletes the IPv4 neighbor entry for ip on the named
+// link in the network namespace of the calling thread if it is INCOMPLETE. A
+// resolved entry is kept: deleting it while the guest is stalled would drop the
+// SYNs other connections then queue behind the new resolution.
+func deleteIncompleteNeighbor(linkName string, ip net.IP) error {
+	link, err := netlink.LinkByName(linkName)
+	if err != nil {
+		return fmt.Errorf("error finding %s: %w", linkName, err)
+	}
+
+	neighs, err := netlink.NeighList(link.Attrs().Index, netlink.FAMILY_V4)
+	if err != nil {
+		return fmt.Errorf("error listing neighbor entries on %s: %w", linkName, err)
+	}
+
+	if !slices.ContainsFunc(neighs, func(n netlink.Neigh) bool {
+		return n.State == netlink.NUD_INCOMPLETE && n.IP.Equal(ip)
+	}) {
+		return nil
+	}
+
+	err = netlink.NeighDel(&netlink.Neigh{
+		LinkIndex: link.Attrs().Index,
+		Family:    netlink.FAMILY_V4,
+		IP:        ip,
+	})
+	if err != nil && !errors.Is(err, unix.ENOENT) && !errors.Is(err, unix.ESRCH) {
+		return fmt.Errorf("error deleting neighbor entry for %s on %s: %w", ip, linkName, err)
+	}
+
+	return nil
+}
+
 // CreateExternalNetNSNetwork wires an external netns slot inside the netns
 // prepared by the CRI shim: the tap device for Firecracker, NAT between the
 // pod IP and the guest, forwarding between the pod interface and the tap, and
@@ -588,6 +671,8 @@ func (s *Slot) CreateExternalNetNSNetwork(ctx context.Context) (retErr error) {
 	if err = netlink.LinkSetUp(tapLink); err != nil {
 		return fmt.Errorf("error setting external netns tap device up: %w", err)
 	}
+
+	s.tuneTapNeighbor(ctx)
 
 	if err = s.createExtraTapExternal(); err != nil {
 		logger.L().Warn(ctx, "external netns cvd-mtap setup failed; continuing without the Android config_server tap", zap.Error(err))

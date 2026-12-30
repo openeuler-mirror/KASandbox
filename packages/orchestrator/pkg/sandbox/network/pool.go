@@ -67,6 +67,9 @@ type Config struct {
 	// unanswered neighbour is declared FAILED stays close to the kernel
 	// default of 3 x 1s (the kernel rounds the interval up to whole jiffies,
 	// so 190 x 10ms is about 2-3s).
+	// Linux 4.19 does not retransmit faster than every 500ms, so there the
+	// probe count is rescaled to keep about the same window (4 x 500ms with
+	// the defaults) instead of 190 x 500ms = 95s.
 	// Set either to 0 to keep the kernel defaults.
 	TapNeighRetransTimeMs int `env:"SANDBOX_TAP_NEIGH_RETRANS_TIME_MS" envDefault:"10"`
 	TapNeighProbes        int `env:"SANDBOX_TAP_NEIGH_PROBES"          envDefault:"190"`
@@ -499,6 +502,11 @@ func (p *Pool) configureSlot(ctx context.Context, slot *Slot, network *orchestra
 // before making the slot reusable to let inflight requests on the previous
 // sandbox drain.
 func (p *Pool) returnSlot(ctx context.Context, slot *Slot, releasedFn ReleaseNotify, returnDelay time.Duration) error {
+	// Stop accepting stale redial neighbor flushes for the departing sandbox
+	// and wait for any already-entered flush to finish before the slot can be
+	// recycled (even when returnDelay is 0 under E2B_THROWAWAY_SLOT_RETURN_NOW).
+	slot.AdvanceLeaseGeneration()
+
 	notifyNetworkRelease := sync.OnceFunc(func() {
 		releasedFn(ctx, slot.HostIPString())
 	})

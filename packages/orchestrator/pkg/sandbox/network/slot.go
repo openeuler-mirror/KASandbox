@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"sync"
 	"sync/atomic"
 
 	"github.com/containernetworking/plugins/pkg/ns"
@@ -38,7 +39,7 @@ const (
 	tapMask          = 30
 	tapInterfaceName = "tap0"
 	tapIp            = "169.254.0.22"
-	extraTapIp        = "192.168.97.1" // cvd-mtap ns-side host IP
+	extraTapIp       = "192.168.97.1" // cvd-mtap ns-side host IP
 	tapMAC           = "02:FC:00:00:00:05"
 	tapHostMAC       = "02:FC:00:00:00:06"
 )
@@ -97,6 +98,13 @@ type Slot struct {
 	// Not a synchronization point: callers need exclusive slot ownership,
 	// which the pool guarantees between Get and the recycle give-back.
 	egressDSCP atomic.Uint32
+
+	// neighborFlushMu serializes FlushGuestNeighborForLease calls against slot
+	// return and reuse so an in-flight redial hook from a departing sandbox
+	// finishes before the slot is recycled and any late hook with a stale lease
+	// generation is ignored.
+	neighborFlushMu  sync.Mutex
+	neighborLeaseGen uint64
 
 	tap heldTap
 
@@ -295,6 +303,61 @@ func (s *Slot) NamespaceID() string {
 	}
 
 	return fmt.Sprintf("ns-%d", s.Idx)
+}
+
+// LeaseGeneration returns the slot's current ownership generation. Callers
+// that run cancellable neighbor flushes pass this value to
+// FlushGuestNeighborForLease so a flush cannot outlive the sandbox's lease.
+func (s *Slot) LeaseGeneration() uint64 {
+	s.neighborFlushMu.Lock()
+	defer s.neighborFlushMu.Unlock()
+
+	return s.neighborLeaseGen
+}
+
+// AdvanceLeaseGeneration waits for any in-flight guest neighbor flush to
+// finish and invalidates hooks captured under the previous lease generation.
+// Called by the pool before a slot is returned and reused.
+func (s *Slot) AdvanceLeaseGeneration() {
+	s.neighborFlushMu.Lock()
+	s.neighborLeaseGen++
+	s.neighborFlushMu.Unlock()
+}
+
+// FlushGuestNeighborForLease deletes the slot tap's INCOMPLETE neighbor entry
+// for the guest IP only while the slot is still on expectedGen, holding
+// neighborFlushMu so slot recycling waits for an in-flight flush to finish.
+// Without such an entry it does nothing.
+func (s *Slot) FlushGuestNeighborForLease(expectedGen uint64) error {
+	return s.flushGuestNeighborForLease(expectedGen, s.flushGuestNeighborLocked)
+}
+
+func (s *Slot) flushGuestNeighborForLease(expectedGen uint64, fn func() error) error {
+	s.neighborFlushMu.Lock()
+	defer s.neighborFlushMu.Unlock()
+
+	if s.neighborLeaseGen != expectedGen {
+		return nil
+	}
+
+	return fn()
+}
+
+func (s *Slot) flushGuestNeighborLocked() error {
+	guestIP := net.ParseIP(s.NamespaceIP())
+	if guestIP == nil {
+		return fmt.Errorf("error parsing guest IP %q", s.NamespaceIP())
+	}
+
+	n, err := ns.GetNS(s.NamespacePath())
+	if err != nil {
+		return fmt.Errorf("failed to get slot network namespace '%s': %w", s.NamespaceID(), err)
+	}
+	defer n.Close()
+
+	return n.Do(func(_ ns.NetNS) error {
+		return deleteIncompleteNeighbor(s.TapName(), guestIP)
+	})
 }
 
 // NamespacePath is the slot's netns file: the CRI-provided path for an
