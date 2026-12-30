@@ -276,6 +276,20 @@ func readEnvdFrame(r io.Reader) ([]byte, error) {
 	return payload, nil
 }
 
+// parseEnvdStreamError 解析 Connect 流尾的错误帧。payload 不是错误帧时返回 nil。
+func parseEnvdStreamError(payload []byte) error {
+	var jsonErr struct {
+		Error struct {
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(payload, &jsonErr); err != nil || jsonErr.Error.Code == "" {
+		return nil
+	}
+	return fmt.Errorf("envd error: [%s] %s", jsonErr.Error.Code, jsonErr.Error.Message)
+}
+
 // writeGRPCFrameToBuf 把 protobuf payload 写入 gRPC 帧格式缓冲区。
 func writeGRPCFrameToBuf(payload []byte) []byte {
 	prefix := make([]byte, 5)
@@ -696,8 +710,7 @@ func (s *streamingSession) forwardEnvdToChannels(resp *http.Response, isStart bo
 	for {
 		framePayload, err := readEnvdFrame(resp.Body)
 		if err == io.EOF {
-			s.sendSuccess()
-			return
+			err = fmt.Errorf("envd stream closed without end event: %w", err)
 		}
 		if err != nil {
 			log.Printf("[streaming] read envd frame error: %v", err)
@@ -721,6 +734,11 @@ func (s *streamingSession) forwardEnvdToChannels(resp *http.Response, isStart bo
 			}
 		}
 		if event == nil {
+			if err := parseEnvdStreamError(framePayload); err != nil {
+				log.Printf("[streaming] %v", err)
+				s.sendError(err.Error())
+				return
+			}
 			continue
 		}
 

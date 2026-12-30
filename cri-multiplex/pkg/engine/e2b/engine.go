@@ -1336,17 +1336,15 @@ func (e *Engine) ExecSync(ctx context.Context, req *runtime.ExecSyncRequest) (*r
 	log.Printf("[GrpcE2BEngine] envd returned HTTP 200, content-type=%s", resp.Header.Get("Content-Type"))
 
 	var stdout, stderr bytes.Buffer
-	var exitCode int32 = -1
+	var end *process.ProcessEvent_EndEvent
+	var streamErr error
 	eventCount := 0
 
 	for {
 		compressed, framePayload, err := readGRPCFrame(resp.Body)
-		if err == io.EOF {
-			log.Printf("[GrpcE2BEngine] gRPC stream reached EOF after %d events", eventCount)
-			break
-		}
 		if err != nil {
-			log.Printf("[GrpcE2BEngine] gRPC frame read failed: %v", err)
+			log.Printf("[GrpcE2BEngine] gRPC stream stopped after %d events: %v", eventCount, err)
+			streamErr = err
 			break
 		}
 
@@ -1361,14 +1359,8 @@ func (e *Engine) ExecSync(ctx context.Context, req *runtime.ExecSyncRequest) (*r
 		if err := proto.Unmarshal(framePayload, &msg); err != nil {
 			log.Printf("[GrpcE2BEngine] failed to unmarshal StartResponse from gRPC frame: %v", err)
 
-			var jsonErr struct {
-				Error struct {
-					Code    string `json:"code"`
-					Message string `json:"message"`
-				} `json:"error"`
-			}
-			if err := json.Unmarshal(framePayload, &jsonErr); err == nil && jsonErr.Error.Code != "" {
-				return nil, status.Errorf(codes.Internal, "envd error: [%s] %s", jsonErr.Error.Code, jsonErr.Error.Message)
+			if err := parseEnvdStreamError(framePayload); err != nil {
+				return nil, status.Error(codes.Internal, err.Error())
 			}
 
 			var evt process.ProcessEvent
@@ -1400,10 +1392,9 @@ func (e *Engine) ExecSync(ctx context.Context, req *runtime.ExecSyncRequest) (*r
 			if len(stderrData) > 0 {
 				stderr.Write(stderrData)
 			}
-		} else if end := msg.Event.GetEnd(); end != nil {
+		} else if end = msg.Event.GetEnd(); end != nil {
 			eventCount++
-			exitCode = end.GetExitCode()
-			log.Printf("[GrpcE2BEngine] event #%d: End, exit_code=%d, error=%s", eventCount, exitCode, end.GetError())
+			log.Printf("[GrpcE2BEngine] event #%d: End, exit_code=%d, error=%s", eventCount, end.GetExitCode(), end.GetError())
 			break
 		} else if msg.Event.GetKeepalive() != nil {
 			log.Printf("[GrpcE2BEngine] event: Keepalive")
@@ -1412,21 +1403,21 @@ func (e *Engine) ExecSync(ctx context.Context, req *runtime.ExecSyncRequest) (*r
 		}
 	}
 
-	if exitCode == -1 {
-		if stdout.Len() > 0 || stderr.Len() > 0 || eventCount > 0 {
-			log.Printf("[GrpcE2BEngine] no End event received, but got output (%d bytes stdout, %d bytes stderr, %d events), assuming success",
-				stdout.Len(), stderr.Len(), eventCount)
-			exitCode = 0
-		} else {
-			return nil, status.Errorf(codes.Internal, "envd stream closed without end event (events=%d, stdout=%d, stderr=%d)",
-				eventCount, stdout.Len(), stderr.Len())
+	// 没有收到 End 就不知道命令的结果，已收到的输出也可能不完整，不能当成功返回。
+	// 命令可能已经执行过，这里也不重试。
+	if end == nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, status.Errorf(status.FromContextError(ctxErr).Code(), "exec sync stopped before the command ended: %v (events=%d, stdout=%d, stderr=%d)",
+				ctxErr, eventCount, stdout.Len(), stderr.Len())
 		}
+		return nil, status.Errorf(codes.Internal, "envd stream closed without end event: %v (events=%d, stdout=%d, stderr=%d)",
+			streamErr, eventCount, stdout.Len(), stderr.Len())
 	}
 
 	return &runtime.ExecSyncResponse{
 		Stdout:   stdout.Bytes(),
 		Stderr:   stderr.Bytes(),
-		ExitCode: exitCode,
+		ExitCode: end.GetExitCode(),
 	}, nil
 }
 
