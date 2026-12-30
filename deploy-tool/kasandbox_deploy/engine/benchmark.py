@@ -6,6 +6,7 @@ import json
 import re
 import threading
 import time
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 
@@ -76,7 +77,7 @@ class BenchItem:
     created_at: float = 0.0
     started_at: float = 0.0  # Create request send time.
     ready_at: float = 0.0  # First observed ready time.
-    owned: bool = True  # Created in this session; destroy targets only these.
+    owned: bool = True  # Created in this session (counted separately for destroy confirmation).
     backend: str = ""  # Source backend: e2b / cube / agentenv.
 
 
@@ -685,33 +686,27 @@ class BenchmarkRun:
         with self._lock:
             return sum(1 for item in self.items if item.state in ("creating", "starting"))
 
-    def destroy_async(self, on_progress=None, workers: int = DESTROY_WORKERS) -> bool:
-        """Destroy in the background; refresh() removes squares as sandboxes disappear."""
+    def destroy_async(self, ids: Sequence[str], on_progress=None, workers: int = DESTROY_WORKERS) -> bool:
+        """Destroy confirmed sandbox IDs in the background.
 
-        should_log = False
+        ``ids`` must contain only the IDs shown in the UI confirmation; never
+        expand it by querying the backend's live sandbox list.
+        """
+
+        confirmed = list(dict.fromkeys(item for item in ids if item))
+        should_log = ""
         with self._lock:
             if self._destroying:
                 return False
-            has_items = any(
-                item.sandbox_id or item.state == "failed" for item in self.items
-            )
-        live: list[str] = []
-        if not has_items:
-            # No tracked instances: fall back to the backend's actual list.
-            live = backend_sandbox_ids(self.stack)
-        with self._lock:
-            targets = [
-                item for item in self.items if item.sandbox_id or item.state == "failed"
-            ]
             if self.stack not in ("e2b", "cube", "agentenv"):
                 should_log = "unsupported"
-            elif not targets and not live:
+            elif not confirmed and not any(item.state == "failed" for item in self.items):
                 should_log = "empty"
             else:
-                should_log = ""
                 self._destroying = True
-                for item in targets:
-                    if item.state != "failed":
+                targets = set(confirmed)
+                for item in self.items:
+                    if item.sandbox_id in targets and item.state != "failed":
                         item.state = "destroying"
         if should_log:
             # Do not call _log while holding the lock (non-reentrant deadlock).
@@ -722,39 +717,53 @@ class BenchmarkRun:
             return False
         thread = threading.Thread(
             target=self.destroy,
-            kwargs={"on_progress": on_progress, "workers": workers},
+            kwargs={"ids": confirmed, "on_progress": on_progress, "workers": workers},
             daemon=True,
         )
         thread.start()
         return True
 
-    def destroy(self, on_progress=None, workers: int = DESTROY_WORKERS) -> str:
-        """Destroy sandboxes concurrently and report progress."""
+    def destroy(
+        self,
+        on_progress=None,
+        workers: int = DESTROY_WORKERS,
+        *,
+        ids: Sequence[str] | None = None,
+    ) -> str:
+        """Destroy confirmed sandboxes concurrently and report progress."""
 
         try:
-            return self._destroy_locked_core(workers=workers or DESTROY_WORKERS, on_progress=on_progress)
+            return self._destroy_locked_core(
+                ids=ids, workers=workers or DESTROY_WORKERS, on_progress=on_progress
+            )
         finally:
             self._destroying = False
 
-    def _destroy_locked_core(self, *, workers: int, on_progress=None) -> str:
+    def _destroy_locked_core(
+        self,
+        *,
+        ids: Sequence[str] | None = None,
+        workers: int,
+        on_progress=None,
+    ) -> str:
         if self.stack not in ("e2b", "cube", "agentenv"):
             return f"{self.stack.upper()} does not support destroy yet"
-        ids = [item.sandbox_id for item in self.items if item.sandbox_id]
+        if ids is None:
+            requested = [item.sandbox_id for item in self.items if item.sandbox_id]
+        else:
+            requested = list(dict.fromkeys(item for item in ids if item))
         failed_count = sum(1 for item in self.items if item.state == "failed")
         # Remove failed placeholders immediately; they have no real sandbox.
         if failed_count:
             with self._lock:
                 self.items = [item for item in self.items if item.state != "failed"]
             self._log(f"Removed {failed_count} failed placeholders")
-        if not ids:
-            # No tracked instances: query the backend's actual list.
-            ids = backend_sandbox_ids(self.stack)
-        if not ids:
+        if not requested:
             if failed_count:
                 return f"Removed {failed_count} failed placeholders"
             return "No sandboxes to destroy on this backend"
-        if ids:
-            self._log(f"Destroying {len(ids)} sandboxes on this backend")
+        if requested:
+            self._log(f"Destroying {len(requested)} sandboxes on this backend")
             # Report one frame immediately so the page shows "destroying" without waiting.
             if on_progress is not None:
                 on_progress(self.snapshot())
@@ -765,8 +774,8 @@ class BenchmarkRun:
                 return False
 
         removed = 0
-        with ThreadPoolExecutor(max_workers=max(1, min(workers, max(1, len(ids))))) as pool:
-            futures = {pool.submit(delete_one, sandbox_id): sandbox_id for sandbox_id in ids}
+        with ThreadPoolExecutor(max_workers=max(1, min(workers, max(1, len(requested))))) as pool:
+            futures = {pool.submit(delete_one, sandbox_id): sandbox_id for sandbox_id in requested}
             for future in as_completed(futures):
                 sandbox_id = futures[future]
                 try:
@@ -790,7 +799,7 @@ class BenchmarkRun:
         if self._pool:
             self._pool.shutdown(wait=False, cancel_futures=True)
         self._destroying = False
-        if ids:
-            self._log(f"Destroy finished: {removed}/{len(ids)}")
-            return f"Destroyed {removed}/{len(ids)} sandboxes"
+        if requested:
+            self._log(f"Destroy finished: {removed}/{len(requested)}")
+            return f"Destroyed {removed}/{len(requested)} sandboxes"
         return f"Removed {failed_count} failed placeholders"
