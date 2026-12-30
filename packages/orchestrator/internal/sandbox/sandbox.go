@@ -21,6 +21,7 @@ import (
 
 	"github.com/e2b-dev/infra/packages/clickhouse/pkg/hoststats"
 	"github.com/e2b-dev/infra/packages/orchestrator/internal/cfg"
+	"github.com/e2b-dev/infra/packages/orchestrator/internal/resumelog"
 	"github.com/e2b-dev/infra/packages/orchestrator/internal/sandbox/block"
 	"github.com/e2b-dev/infra/packages/orchestrator/internal/sandbox/build"
 	"github.com/e2b-dev/infra/packages/orchestrator/internal/sandbox/cgroup"
@@ -612,10 +613,10 @@ func (f *Factory) ResumeSandbox(
 
 	startTime := time.Now()
 	traceID := span.SpanContext().TraceID().String()
-	zap.L().Sugar().Infof("[ResumeSandbox] enter, traceID=%s", traceID)
-	defer func() {
-		zap.L().Sugar().Infof("[ResumeSandbox] total cost: %d ms, traceID=%s", time.Since(startTime).Milliseconds(), traceID)
-	}()
+	ctx, finishLog := resumelog.Begin(ctx, traceID, runtime.SandboxID)
+	defer finishLog()
+
+	defer resumelog.Record(ctx, "total_ms", startTime)
 
 	execCtx, execSpan := startExecutionSpan(ctx)
 
@@ -634,7 +635,7 @@ func (f *Factory) ResumeSandbox(
 	tFiles := time.Now()
 	sandboxFiles := t.Files().NewSandboxFiles(runtime.SandboxID)
 	cleanup.Add(ctx, cleanupFiles(f.config, sandboxFiles))
-	zap.L().Sugar().Infof("[ResumeSandbox] new sandbox files cost: %.3f ms, traceID=%s", time.Since(tFiles).Seconds()*1000, traceID)
+	resumelog.Record(ctx, "new_sandbox_files_ms", tFiles)
 
 	telemetry.ReportEvent(ctx, "created sandbox files")
 
@@ -646,7 +647,7 @@ func (f *Factory) ResumeSandbox(
 		if err != nil {
 			return nil, fmt.Errorf("failed to get memfile: %w", err)
 		}
-		zap.L().Sugar().Infof("[ResumeSandbox] t.Memfile cost: %.3f ms, traceID=%s", time.Since(tMemfile).Seconds()*1000, traceID)
+		resumelog.Record(ctx, "t_memfile_ms", tMemfile)
 
 		telemetry.ReportEvent(ctx, "got template memfile")
 
@@ -734,7 +735,7 @@ func (f *Factory) ResumeSandbox(
 		if err != nil {
 			return nil, fmt.Errorf("failed to get template disks: %w", err)
 		}
-		zap.L().Sugar().Infof("[ResumeSandbox] t.Disks cost: %.3f ms, traceID=%s", time.Since(tDisks).Seconds()*1000, traceID)
+		resumelog.Record(ctx, "t_disks_ms", tDisks)
 
 		tNBD := time.Now()
 		rootfsProviders := make([]rootfs.Provider, 0, len(disks))
@@ -757,7 +758,7 @@ func (f *Factory) ResumeSandbox(
 				}
 			}(disk.Name, provider)
 		}
-		zap.L().Sugar().Infof("[ResumeSandbox] create NBD providers cost: %.3f ms, traceID=%s", time.Since(tNBD).Seconds()*1000, traceID)
+		resumelog.Record(ctx, "create_nbd_providers_ms", tNBD)
 
 		telemetry.ReportEvent(ctx, "created disk overlays")
 
@@ -781,7 +782,7 @@ func (f *Factory) ResumeSandbox(
 		if err != nil {
 			return struct{}{}, fmt.Errorf("failed to serve memory: %w", err)
 		}
-		zap.L().Sugar().Infof("[ResumeSandbox] serveMemory (uffd start) cost: %.3f ms, traceID=%s", time.Since(tServe).Seconds()*1000, traceID)
+		resumelog.Record(ctx, "servememory_uffd_start_ms", tServe)
 
 		telemetry.ReportEvent(ctx, "started serving memory")
 
@@ -794,7 +795,7 @@ func (f *Factory) ResumeSandbox(
 	if err != nil {
 		return nil, fmt.Errorf("failed to get network slot: %w", err)
 	}
-	zap.L().Sugar().Infof("[ResumeSandbox] wait network slot cost: %.3f ms, traceID=%s", time.Since(t2).Seconds()*1000, traceID)
+	resumelog.Record(ctx, "wait_network_slot_ms", t2)
 
 	telemetry.ReportEvent(ctx, "got network slot")
 
@@ -812,14 +813,14 @@ func (f *Factory) ResumeSandbox(
 	if err != nil {
 		return nil, err
 	}
-	zap.L().Sugar().Infof("[ResumeSandbox] wait rootfs overlay cost: %.3f ms, traceID=%s", time.Since(tOverlay).Seconds()*1000, traceID)
+	resumelog.Record(ctx, "wait_rootfs_overlay_ms", tOverlay)
 
 	tMemory := time.Now()
 	_, err = memoryPromise.Wait(ctx)
 	if err != nil {
 		return nil, err
 	}
-	zap.L().Sugar().Infof("[ResumeSandbox] wait memory init cost: %.3f ms, traceID=%s", time.Since(tMemory).Seconds()*1000, traceID)
+	resumelog.Record(ctx, "wait_memory_init_ms", tMemory)
 	// ==== END of resources initialization ====
 
 	tRootfs := time.Now()
@@ -827,19 +828,19 @@ func (f *Factory) ResumeSandbox(
 	if err != nil {
 		return nil, fmt.Errorf("failed to get rootfs overlay: %w", err)
 	}
-	zap.L().Sugar().Infof("[ResumeSandbox] t.Rootfs cost: %.3f ms, traceID=%s", time.Since(tRootfs).Seconds()*1000, traceID)
+	resumelog.Record(ctx, "t_rootfs_ms", tRootfs)
 
 	t3 := time.Now()
 	meta, err := t.Metadata()
 	if err != nil {
 		return nil, fmt.Errorf("failed to get metadata: %w", err)
 	}
-	zap.L().Sugar().Infof("[ResumeSandbox] get template metadata cost: %.3f ms, traceID=%s", time.Since(t3).Seconds()*1000, traceID)
+	resumelog.Record(ctx, "get_template_metadata_ms", t3)
 
 	tCgroup := time.Now()
 	// Create cgroup for sandbox resource accounting
 	cgroupHandle, cgroupFD := createCgroup(ctx, f.cgroupManager, runtime.SandboxID, cleanup)
-	zap.L().Sugar().Infof("[ResumeSandbox] create cgroup cost: %.3f ms, traceID=%s", time.Since(tCgroup).Seconds()*1000, traceID)
+	resumelog.Record(ctx, "create_cgroup_ms", tCgroup)
 
 	tParse := time.Now()
 	metadataVMM := vmm.BackendType(meta.Template.VMMType).OrDefault()
@@ -880,7 +881,7 @@ func (f *Factory) ResumeSandbox(
 		}
 	}
 
-	zap.L().Sugar().Infof("[ResumeSandbox] parse vmm metadata cost: %.3f ms, traceID=%s", time.Since(tParse).Seconds()*1000, traceID)
+	resumelog.Record(ctx, "parse_vmm_metadata_ms", tParse)
 
 	t4 := time.Now()
 	vmmHandle, vmmErr := vmmFactory.NewProcess(
@@ -902,7 +903,7 @@ func (f *Factory) ResumeSandbox(
 		return nil, fmt.Errorf("failed to create VMM: %w", vmmErr)
 	}
 
-	zap.L().Sugar().Infof("[ResumeSandbox] vmmFactory.NewProcess cost: %.3f ms, traceID=%s", time.Since(t4).Seconds()*1000, traceID)
+	resumelog.Record(ctx, "vmmfactory_newprocess_ms", t4)
 	var androidServices *hostservice.AndroidServices
 	if metadata.OSType(meta.Template.OsType) == metadata.OSTypeAndroid {
 		androidServices, err = hostservice.StartAndroidServices(ctx, hostservice.AndroidServicesParams{
@@ -944,8 +945,7 @@ func (f *Factory) ResumeSandbox(
 	if err != nil {
 		return nil, fmt.Errorf("failed to get snapfile: %w", err)
 	}
-	zap.L().Sugar().Infof("[ResumeSandbox] t.Snapfile cost: %.3f ms, snapfile=%s, traceID=%s",
-		time.Since(tSnapfile).Seconds()*1000, snapfile.Path(), traceID)
+	resumelog.Record(ctx, "t_snapfile_ms", tSnapfile)
 
 	telemetry.ReportEvent(ctx, "got snapfile")
 
@@ -954,7 +954,7 @@ func (f *Factory) ResumeSandbox(
 	if err != nil {
 		return nil, fmt.Errorf("failed to get uffd: %w", err)
 	}
-	zap.L().Sugar().Infof("[ResumeSandbox] wait uffd promise cost: %.3f ms, traceID=%s", time.Since(tUffd).Seconds()*1000, traceID)
+	resumelog.Record(ctx, "wait_uffd_promise_ms", tUffd)
 
 	uffdStartCtx, cancelUffdStartCtx := context.WithCancelCause(ctx)
 	defer cancelUffdStartCtx(fmt.Errorf("uffd finished starting"))
@@ -1040,7 +1040,7 @@ func (f *Factory) ResumeSandbox(
 		return nil, errors.Join(fmt.Errorf("failed to start VMM: %w", vmmStartErr), vmmExitErr)
 	}
 
-	zap.L().Sugar().Infof("[ResumeSandbox] resume VM cost: %d ms, traceID=%s", time.Since(phaseStart).Milliseconds(), traceID)
+	resumelog.Record(ctx, "resume_vm_ms", phaseStart)
 	telemetry.ReportEvent(ctx, "initialized VMM")
 
 	resources := &Resources{
@@ -1108,7 +1108,7 @@ func (f *Factory) ResumeSandbox(
 
 		return nil, fmt.Errorf("failed to wait for sandbox start: %w", err)
 	}
-	zap.L().Sugar().Infof("[ResumeSandbox] wait envd ready cost: %.3f ms, traceID=%s", time.Since(tEnvd).Seconds()*1000, traceID)
+	resumelog.Record(ctx, "wait_envd_ready_ms", tEnvd)
 
 	telemetry.ReportEvent(execCtx, "envd initialized")
 
