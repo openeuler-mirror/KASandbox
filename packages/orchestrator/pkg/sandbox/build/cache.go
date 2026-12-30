@@ -8,6 +8,7 @@ import (
 	"math"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jellydator/ttlcache/v3"
@@ -58,6 +59,10 @@ type DiffStore struct {
 	pdMu    sync.RWMutex
 	pdDelay time.Duration
 
+	// gen advances when a File must ask again for the diffs it has open: one was
+	// replaced, scheduled for deletion or evicted.
+	gen atomic.Uint64
+
 	insertionTimes sync.Map // map[DiffStoreKey]time.Time — tracks when each diff was cached
 
 	// pinned entries are skipped by disk-pressure eviction (TTL eviction still
@@ -93,6 +98,9 @@ func NewDiffStore(
 	}
 
 	cache.OnEviction(func(ctx context.Context, _ ttlcache.EvictionReason, item *ttlcache.Item[DiffStoreKey, Diff]) {
+		// Before the Close below: a File that finds its diff closed asks for it again right away.
+		ds.gen.Add(1)
+
 		if insertedAt, ok := ds.insertionTimes.LoadAndDelete(item.Key()); ok {
 			duration := time.Since(insertedAt.(time.Time))
 			residenceDurationMetric.Record(ctx, int64(duration.Seconds()))
@@ -182,7 +190,7 @@ func (s *DiffStore) GetOrCreate(ctx context.Context, key DiffStoreKey, create fu
 			return nil, err
 		}
 
-		s.cache.Set(key, diff, ttlcache.DefaultTTL)
+		s.publish(key, diff)
 		s.insertionTimes.Store(diff.CacheKey(), insertTime)
 
 		return diff, nil
@@ -194,9 +202,15 @@ func (s *DiffStore) GetOrCreate(ctx context.Context, key DiffStoreKey, create fu
 	return v.(Diff), nil
 }
 
+// publish stores d. It may replace another diff, which ttlcache does not report as an eviction.
+func (s *DiffStore) publish(key DiffStoreKey, d Diff) {
+	s.cache.Set(key, d, ttlcache.DefaultTTL)
+	s.gen.Add(1)
+}
+
 func (s *DiffStore) Add(d Diff) {
 	s.resetDelete(d.CacheKey())
-	s.cache.Set(d.CacheKey(), d, ttlcache.DefaultTTL)
+	s.publish(d.CacheKey(), d)
 	s.insertionTimes.LoadOrStore(d.CacheKey(), time.Now())
 }
 
@@ -451,6 +465,8 @@ func (s *DiffStore) scheduleDelete(ctx context.Context, key DiffStoreKey, dSize 
 		size:   dSize,
 		cancel: cancelCh,
 	}
+	// A File that still uses the diff asks for it again, which cancels the deletion.
+	s.gen.Add(1)
 
 	// Delay cache (file close/removal) deletion,
 	// this is to prevent race conditions with exposed slices,

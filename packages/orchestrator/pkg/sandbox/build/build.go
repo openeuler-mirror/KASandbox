@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -51,6 +52,19 @@ var (
 		"Bytes read"))
 )
 
+// openDiffRecheck is how long a File uses a diff before it asks the DiffStore
+// for it again, which also refreshes its TTL there.
+const openDiffRecheck = time.Second
+
+// openDiff is a diff a File got from the DiffStore. Until openDiffRecheck is
+// over the File uses it without asking again, unless the store moved on to
+// another generation.
+type openDiff struct {
+	diff      Diff
+	gen       uint64
+	checkedAt time.Time
+}
+
 type File struct {
 	header atomic.Pointer[header.Header]
 	// durable, when set, is the future for the header this file will eventually
@@ -62,6 +76,8 @@ type File struct {
 	fileType    DiffType
 	persistence storage.StorageProvider
 	metrics     blockmetrics.Metrics
+
+	open sync.Map // map[uuid.UUID]*openDiff
 
 	okAttrs metric.MeasurementOption
 }
@@ -186,11 +202,13 @@ func (b *File) ReadAt(ctx context.Context, p []byte, off int64) (n int, err erro
 // readAt fills p from the mapped build segments, optionally in parallel.
 // Cache eviction or a peer transition re-resolves and retries.
 func (b *File) readAt(ctx context.Context, p []byte, off int64) (int, error) {
-	maxParallel := b.store.flags.IntFlag(ctx, featureflags.MaxParallelBuildReadSegments)
-
 	for {
 		segments, n, distinctBuilds, err := b.planRead(ctx, p, off)
 		if err == nil {
+			maxParallel := 1
+			if len(segments) > 1 {
+				maxParallel = b.store.flags.IntFlag(ctx, featureflags.MaxParallelBuildReadSegments)
+			}
 			err = b.readSegments(ctx, p, segments, maxParallel)
 		}
 		if err == nil {
@@ -441,10 +459,35 @@ func waitTransitionBackoff(ctx context.Context, transErr *storage.PeerTransition
 	return nil
 }
 
+// lookupBuild returns the diff for buildID if the DiffStore holds one; it never
+// creates it.
+func (b *File) lookupBuild(buildID uuid.UUID) (Diff, bool) {
+	gen, now := b.store.gen.Load(), time.Now()
+	if v, ok := b.open.Load(buildID); ok {
+		if o := v.(*openDiff); o.gen == gen && now.Sub(o.checkedAt) < openDiffRecheck {
+			return o.diff, true
+		}
+	}
+
+	diff, ok := b.store.Get(GetDiffStoreKey(buildID.String(), b.fileType))
+	if !ok {
+		b.open.Delete(buildID)
+
+		return nil, false
+	}
+	b.open.Store(buildID, &openDiff{diff: diff, gen: gen, checkedAt: now})
+
+	return diff, true
+}
+
 // getBuild returns the cached StorageDiff for buildID, constructing one via
 // createDiff on miss. The singleflight inside GetOrCreate ensures createDiff
 // runs at most once per key across concurrent callers.
 func (b *File) getBuild(ctx context.Context, buildID uuid.UUID) (Diff, error) {
+	if diff, ok := b.lookupBuild(buildID); ok {
+		return diff, nil
+	}
+
 	key := GetDiffStoreKey(buildID.String(), b.fileType)
 
 	return b.store.GetOrCreate(ctx, key, func(ctx context.Context) (Diff, error) {
