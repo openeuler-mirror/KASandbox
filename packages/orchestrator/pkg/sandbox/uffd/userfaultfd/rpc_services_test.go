@@ -155,6 +155,13 @@ func (l *Lifecycle) Bootstrap(args *testharness.BootstrapArgs, _ *testharness.Bo
 		uffd.defaultCopyMode = UFFDIO_COPY_MODE_WP
 	}
 
+	if args.CopySize > 0 {
+		if args.CopySize%args.Pagesize != 0 {
+			return fmt.Errorf("copy size %d is not a multiple of page size %d", args.CopySize, args.Pagesize)
+		}
+		uffd.copySize = uintptr(args.CopySize)
+	}
+
 	var br *testharness.Registry
 	if args.Barriers {
 		br = testharness.NewRegistry()

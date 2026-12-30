@@ -79,13 +79,25 @@ func (u *Userfaultfd) Prefault(ctx context.Context, offset int64, data []byte) (
 		return false, fmt.Errorf("failed to get host virtual address: %w", err)
 	}
 
-	if len(data) != int(u.pageSize) {
+	// A prefault installs one copy unit (u.copySize, a whole host page), the
+	// same as a demand fault. Prefault bypasses Serve's address alignment,
+	// so the caller must pass a copy-unit-aligned offset; otherwise
+	// UFFDIO_COPY would place the data at a different address than it was
+	// read for.
+	if len(data) != int(u.copySize) {
 		result = faultResultError
 
-		return false, fmt.Errorf("data length (%d) does not match pagesize (%d)", len(data), u.pageSize)
+		return false, fmt.Errorf("data length (%d) does not match copy size (%d)", len(data), u.copySize)
+	}
+
+	if addr&(u.copySize-1) != 0 {
+		result = faultResultError
+
+		return false, fmt.Errorf("prefault address %#x is not aligned to copy size %d", addr, u.copySize)
 	}
 
 	idx := uint32(header.BlockIdx(offset, int64(u.pageSize)))
+	n := u.blocksPerCopy()
 	state := u.pageTracker.Get(idx)
 	if state != block.NotPresent {
 		// Dirty/Zero: the page is already resident (or zero-installed) — a
@@ -103,7 +115,6 @@ func (u *Userfaultfd) Prefault(ctx context.Context, offset int64, data []byte) (
 		ctx,
 		addr,
 		offset,
-		uffdCopySize(u.pageSize),
 		block.Read,
 		directDataSource{data: data},
 		nil,
@@ -126,12 +137,12 @@ func (u *Userfaultfd) Prefault(ctx context.Context, offset int64, data []byte) (
 			// already promoted. On a lost install race (EEXIST) the winning
 			// demand serve counted the bytes and records the state.
 			installed = true
-			installedBytes = int64(u.pageSize)
-			u.pageTracker.MarkInstalled(idx, idx+1, block.Clean)
+			installedBytes = int64(u.copySize)
+			u.pageTracker.MarkInstalled(idx, idx+n, block.Clean)
 		} else {
 			result = faultResultPresent
 		}
-		u.prefetchTracker.Add(offset, block.Prefetch)
+		u.addPrefetchRange(offset, block.Prefetch)
 	case faultDeferred:
 		// The prefetcher does not retry: this page will not be prefaulted.
 		result = faultResultDeferred

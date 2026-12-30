@@ -12,6 +12,9 @@ type BootstrapArgs struct {
 	Pagesize  int64
 	TotalSize int64
 	AlwaysWP  bool
+	// CopySize, when non-zero, overrides the handler's copy unit (normally
+	// the host page) so a 4 KiB-page host can exercise the 64 KiB-host path.
+	CopySize int64
 	// Barriers gates the test-only worker hooks (off by default).
 	Barriers bool
 	Content  []byte
