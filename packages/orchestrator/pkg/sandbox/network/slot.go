@@ -15,6 +15,7 @@ import (
 
 	"github.com/containernetworking/plugins/pkg/ns"
 	"github.com/coreos/go-iptables/iptables"
+	"github.com/vishvananda/netns"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
@@ -54,6 +55,15 @@ var (
 // to non-TCP only, letting TCP reach the denied ranges directly.
 var errExternalNetNSEgressProxy = errors.New("egress proxy is not supported in an external network namespace")
 
+// externalNetwork is what an external netns slot holds between create and remove.
+type externalNetwork struct {
+	// ns pins the pod netns. By the time of the removal its path may name another one: a sandbox is stopped in the
+	// background, and the CRI shim gives a pod whose sandbox it creates again a new netns under the same path.
+	ns netns.NsHandle
+	// tapIndex is 0 until the slot has a tap; nothing else is set up in the netns before.
+	tapIndex int
+}
+
 // Slot network allocation
 //
 // For each slot, we allocate three IP addresses:
@@ -76,6 +86,7 @@ type Slot struct {
 	NetNSPath     string
 	PodIP         net.IP
 	IfName        string
+	external      *externalNetwork
 
 	Firewall *Firewall
 
