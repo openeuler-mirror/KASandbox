@@ -365,6 +365,17 @@ class CriMultiplexCleaner:
             reverted = flow.revert_kubelet_endpoint()
             if reverted:
                 notes.append(reverted)
+            # Keep a second guard here so an older implementation cannot clear
+            # the consumers and remove the unit without a verified switch.
+            if "cri-multiplex.sock" in flow._kubelet_cri_endpoint():
+                raise CliError(
+                    tr(
+                        "kubelet 仍指向 cri-multiplex，已保留 cri-multiplex.service；"
+                        "请检查 kubelet 配置后重试",
+                        "kubelet still points at cri-multiplex; "
+                        "cri-multiplex.service was kept. Check the kubelet config and retry.",
+                    )
+                )
             consumers = []
         if CRI_MULTIPLEX_UNIT.is_file():
             if consumers:
@@ -498,6 +509,8 @@ class CriMultiplexCleaner:
             candidates = [
                 Path("/var/lib/kubelet/kubeadm-flags.env"),
                 Path("/var/lib/kubelet/config.yaml"),
+                Path("/etc/sysconfig/kubelet"),
+                Path("/etc/default/kubelet"),
                 *sorted(Path("/etc/systemd/system/kubelet.service.d").glob("*.conf")),
             ]
         changed: list[str] = []
@@ -513,10 +526,50 @@ class CriMultiplexCleaner:
             path.write_text(text.replace(marker, target), encoding="utf-8")
             changed.append(str(path))
         if not changed:
+            # No candidate was edited. Only report success when the running
+            # kubelet already uses a non-mux endpoint.
+            if "cri-multiplex.sock" in self.kubelet_cri_endpoint():
+                raise CliError(
+                    tr(
+                        "kubelet 仍指向 cri-multiplex，但未找到可回退的配置文件；"
+                        "已保留 cri-multiplex，请检查 /etc/sysconfig/kubelet、"
+                        "/etc/default/kubelet、/var/lib/kubelet 下的配置",
+                        "kubelet still points at cri-multiplex but no reversible config file was found; "
+                        "cri-multiplex was kept. Check /etc/sysconfig/kubelet, "
+                        "/etc/default/kubelet and /var/lib/kubelet.",
+                    )
+                )
             return None
         flow.command(["systemctl", "daemon-reload"], check=False)
-        flow.command(["systemctl", "restart", "kubelet"], check=False)
+        restart = flow.command(["systemctl", "restart", "kubelet"], check=False)
+        if getattr(restart, "returncode", 0) not in (0, None):
+            raise CliError(
+                tr(
+                    "kubelet 重启失败，已保留 cri-multiplex；请检查 kubelet 状态后重试",
+                    "Failed to restart kubelet; cri-multiplex was kept. "
+                    "Check the kubelet status and retry.",
+                )
+            )
         ready = flow.wait_node_ready()
+        actual = self.kubelet_cri_endpoint()
+        if "cri-multiplex.sock" in actual:
+            raise CliError(
+                tr(
+                    f"kubelet 重启后仍指向 cri-multiplex（{actual}），"
+                    "已保留 cri-multiplex；请检查其余 kubelet 配置后重试",
+                    f"kubelet still points at cri-multiplex after restart ({actual}); "
+                    "cri-multiplex was kept. Check the remaining kubelet config and retry.",
+                )
+            )
+        if not actual and not ready:
+            raise CliError(
+                tr(
+                    "kubelet 重启后无法确认其 CRI endpoint，已保留 cri-multiplex；"
+                    "请检查 kubelet 状态后重试",
+                    "Could not read kubelet's CRI endpoint after restart; "
+                    "cri-multiplex was kept. Check the kubelet status and retry.",
+                )
+            )
         suffix = tr("，节点已就绪", ", node is ready") if ready else tr("，节点未在 120 秒内回到就绪", ", node did not return to ready within 120s")
         return (
             tr("kubelet 端点", "kubelet endpoint"),
