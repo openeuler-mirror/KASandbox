@@ -29,7 +29,7 @@ from ..core.k8s import local_k8s_node
 from ..core.paths import E2B_DIR, E2B_ENV, E2B_IMAGE_ARCHIVE, backup_root, log_dir
 from ..translations import tr
 from ..engine.progress import StepProgress
-from ..engine.runner import Step, StepRunner
+from ..engine.runner import Step, StepOutputTee, StepRunner
 from ..style import accent, kv_line, section_rule, warning
 
 if TYPE_CHECKING:
@@ -541,8 +541,8 @@ class InstallRunBase:
         old_default = self._backup_default_env()
         if old_default is None:
             print(warning(tr(
-                "未找到旧 RPM 默认 .env，无法区分用户修改；未迁移旧配置",
-                "The old RPM default .env was not found; cannot tell user edits apart; old settings were not migrated",
+                "未找到上次安装的默认 .env，无法区分用户修改；未迁移配置",
+                "The previous default .env was not found; cannot tell user edits apart; settings were not migrated",
             )))
             return None
         try:
@@ -551,8 +551,8 @@ class InstallRunBase:
             current = ""
         if not current.strip():
             print(warning(tr(
-                "新版 .env 不存在或为空，未迁移旧配置",
-                "The new .env is missing or empty; old settings were not migrated",
+                "新版 .env 不存在或为空，未迁移配置",
+                "The new .env is missing or empty; settings were not migrated",
             )))
             return None
         merged, changed, removed = self._merge_env_text(
@@ -574,25 +574,26 @@ class InstallRunBase:
         """Let the operator decide whether to migrate user-modified old .env keys."""
 
         backup = self._backup_file(E2B_ENV)
+        label = tr("配置迁移", "Config migration")
         if backup is None:
-            return [("旧 .env", tr("没有可迁移的旧配置", "No old .env to migrate"))]
+            return [(label, tr("没有可迁移的配置", "Nothing to migrate"))]
         old_default = self._backup_default_env()
         if old_default is None:
             print(warning(tr(
-                "未找到旧 RPM 默认 .env，无法区分用户修改；未迁移旧配置",
-                "The old RPM default .env was not found; cannot tell user edits apart; old settings were not migrated",
+                "未找到上次安装的默认 .env，无法区分用户修改；未迁移配置",
+                "The previous default .env was not found; cannot tell user edits apart; settings were not migrated",
             )))
-            return [("旧 .env", tr("未迁移：缺少旧版本默认配置", "Not migrated: missing old default .env"))]
+            return [(label, tr("未迁移：缺少上次安装的默认配置", "Not migrated: missing previous default .env"))]
         try:
             current = E2B_ENV.read_text(encoding="utf-8")
         except OSError:
             current = ""
         if not current.strip():
             print(warning(tr(
-                "新版 .env 不存在或为空，未迁移旧配置",
-                "The new .env is missing or empty; old settings were not migrated",
+                "新版 .env 不存在或为空，未迁移配置",
+                "The new .env is missing or empty; settings were not migrated",
             )))
-            return [("旧 .env", tr("未迁移：新版 .env 不可用", "Not migrated: new .env unavailable"))]
+            return [(label, tr("未迁移：新版 .env 不可用", "Not migrated: new .env unavailable"))]
         merged, changed, removed = self._merge_env_text(
             current,
             backup.read_text(encoding="utf-8"),
@@ -604,30 +605,33 @@ class InstallRunBase:
                 "The new .env removed these old keys; they were not restored: " + ", ".join(removed),
             )))
         if not changed:
-            return [("旧 .env", tr("没有需要迁移的用户修改", "No user-modified .env keys to migrate"))]
+            return [(label, tr("没有需要迁移的用户配置", "No user-modified settings to migrate"))]
         choice = getattr(self.request, "env_migration", "ask")
         if choice == "ask":
             if sys.stdin.isatty():
                 print(tr(
-                    f"检测到 {len(changed)} 项用户修改过的旧 .env 配置，可迁移到新版 .env。",
-                    f"Found {len(changed)} user-modified old .env keys that can be migrated to the new .env.",
+                    f"检测到 {len(changed)} 项用户修改过的配置，可迁移到新版 .env。",
+                    f"Found {len(changed)} user-modified settings that can be migrated to the new .env.",
                 ))
                 shown = ", ".join(changed[:20])
                 if len(changed) > 20:
                     shown += f" ... (+{len(changed) - 20})"
                 print(tr(f"可迁移键: {shown}", f"Keys to migrate: {shown}"))
-                print(tr("是否迁移这些配置？[Y/n] ", "Migrate these settings? [Y/n] "))
+                prompt = tr("是否迁移这些配置？[Y/n] ", "Migrate these settings? [Y/n] ")
                 try:
-                    answer = input().strip().lower()
+                    if isinstance(sys.stdout, StepOutputTee):
+                        answer = sys.stdout.prompt(prompt).strip().lower()
+                    else:
+                        answer = input(prompt).strip().lower()
                 except EOFError:
                     answer = "n"
                 choice = "migrate" if answer not in ("n", "no") else "new"
             else:
                 choice = "migrate"
         if choice != "migrate":
-            return [("旧 .env", tr("未迁移，使用新版默认配置", "Not migrated; using the new default .env"))]
+            return [(label, tr("未迁移，使用新版默认配置", "Not migrated; using the new default .env"))]
         atomic_write(E2B_ENV, merged, 0o600)
-        return [("旧 .env", tr(f"已迁移 {len(changed)} 项用户配置", f"Migrated {len(changed)} user settings"))]
+        return [(label, tr(f"已迁移 {len(changed)} 项用户配置", f"Migrated {len(changed)} user settings"))]
 
     # -- success checks shared by all product installers -----------------------
 

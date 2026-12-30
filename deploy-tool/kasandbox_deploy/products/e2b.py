@@ -114,7 +114,7 @@ OPTIONAL_IMAGE_ARCHIVES: dict[str, str] = {
 # Step names carry no number; the display layer adds S1, S2, ... in order.
 PRODUCT_STEPS: tuple[tuple[str, str], ...] = (
     ("e2b_rpm", "安装 E2B Runtime RPM"),
-    ("env_migrate", "迁移旧 .env 配置"),
+    ("env_migrate", "迁移已有配置"),
     # Write .env first so SERVER_IP can come from the Harbor cert SAN, then confirm Harbor and project.
     ("e2b_config", "配置 .env"),
     ("harbor_start", "启动 Harbor"),
@@ -496,12 +496,10 @@ class E2BInstallRun(InstallRunBase):
     def install_e2b_runtime(self) -> list[tuple[str, str]]:
         """Install e2b-infra with rpm, then verify its Runtime files (shared /opt/e2b-infra/bin)."""
         current = rpm_query("e2b-infra")
-        current_label = "未安装" if current == "missing" else current
-        print(
-            warning(
-                f"安装 E2B Runtime 时会覆盖 KASandbox 的共享文件；当前版本：{current_label}",
-            )
-        )
+        message = "安装 E2B Runtime 时会覆盖 KASandbox 的共享文件"
+        if current != "missing":
+            message += f"；当前版本：{current}"
+        print(warning(message))
         rpms = repo_rpms(self.repo, "e2b-infra")
         if not rpms:
             raise CliError("离线仓库缺少 e2b-infra RPM")

@@ -42,7 +42,7 @@ INSTALL_STEPS: tuple[tuple[str, str], ...] = (
     ("bundle", "校验 KASandbox 离线包"),
     ("backup", "备份旧安装"),
     ("rpms", "安装 KASandbox RPM"),
-    ("env_migrate", "迁移旧 .env 配置"),
+    ("env_migrate", "迁移已有配置"),
     ("env", "配置 .env"),
     # Write .env first for SERVER_IP, then install and start Harbor for E2B to reuse.
     ("harbor_install", "安装 Harbor"),
