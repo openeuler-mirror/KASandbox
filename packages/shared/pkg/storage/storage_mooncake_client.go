@@ -158,9 +158,11 @@ func (c *mooncakeClient) Put(key string, value []byte) error {
 	cValue := C.CBytes(value)
 	defer C.free(cValue)
 
-	return putUntilStored(key, int64(len(value)),
-		func() error { return c.store.Put(key, unsafe.Slice((*byte)(cValue), len(value)), nil) },
-		func() (int64, error) { return c.GetSize(key) })
+	if err := c.store.Put(key, unsafe.Slice((*byte)(cValue), len(value)), nil); err != nil {
+		return fmt.Errorf("mooncake put %s: %w", key, err)
+	}
+
+	return nil
 }
 
 func (c *mooncakeClient) GetInto(ctx context.Context, key string, dst []byte) (int, error) {

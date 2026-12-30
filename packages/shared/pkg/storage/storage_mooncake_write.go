@@ -111,26 +111,34 @@ const (
 	mooncakePutTimeout       = 5 * time.Second
 )
 
-// putUntilStored puts a value and checks that it is there. The Mooncake master
-// drops a removed key in the background, within about 50 ms; until then the key
-// does not exist, yet a put of it returns success and stores nothing. A key
-// that holds another value is left alone as well, also with success.
-func putUntilStored(key string, size int64, put func() error, getSize func() (int64, error)) error {
+// put stores data under a key that holds nothing and checks that it is there:
+// Mooncake reports success for a put that stored nothing. It leaves a key that
+// holds a value alone, and for about 50 ms after a removal, while the master
+// drops the key in the background, it loses a put of that key.
+func (o *mooncakeObject) put(key string, data []byte) error {
+	exists, err := o.kv.Exists(key)
+	if err != nil {
+		return fmt.Errorf("failed to check key %s: %w", key, err)
+	}
+	if exists {
+		return fmt.Errorf("key %s already holds a value", key)
+	}
+
 	deadline := time.Now().Add(mooncakePutTimeout)
 	for delay := mooncakePutRetryDelay; ; delay = min(2*delay, mooncakePutMaxRetryDelay) {
-		if err := put(); err != nil {
-			return fmt.Errorf("mooncake put %s: %w", key, err)
+		if err := o.kv.Put(key, data); err != nil {
+			return err
 		}
 
-		stored, err := getSize()
-		if err == nil && stored == size {
+		stored, err := o.kv.GetSize(key)
+		if err == nil && stored == int64(len(data)) {
 			return nil
 		}
 		if err == nil {
-			return fmt.Errorf("mooncake put %s: the key already holds a value of %d bytes", key, stored)
+			return fmt.Errorf("key %s holds another value of %d bytes", key, stored)
 		}
 		if time.Now().Add(delay).After(deadline) {
-			return fmt.Errorf("mooncake put %s: not stored after %s: %w", key, mooncakePutTimeout, err)
+			return fmt.Errorf("key %s is not stored after %s: %w", key, mooncakePutTimeout, err)
 		}
 		time.Sleep(delay)
 	}
@@ -141,7 +149,7 @@ func (o *mooncakeObject) writeMeta(meta *mooncakeObjectMeta) error {
 	if err != nil {
 		return fmt.Errorf("failed to marshal metadata: %w", err)
 	}
-	if err := o.kv.Put(o.key, data); err != nil {
+	if err := o.put(o.key, data); err != nil {
 		return fmt.Errorf("failed to write metadata %s: %w", o.key, err)
 	}
 	mooncakeMetaCache.Store(o.key, *meta)
@@ -200,7 +208,7 @@ func (o *mooncakeObject) putChunk(offset int64, data []byte) error {
 	key := o.chunkKey(offset)
 	defer o.chunks.invalidate(key)
 
-	err := o.kv.Put(key, data)
+	err := o.put(key, data)
 	if err == nil {
 		return nil
 	}
@@ -212,7 +220,7 @@ func (o *mooncakeObject) putChunk(offset int64, data []byte) error {
 	if err := o.kv.Remove(key); err != nil {
 		return fmt.Errorf("failed to replace chunk %s: %w", key, err)
 	}
-	if err := o.kv.Put(key, data); err != nil {
+	if err := o.put(key, data); err != nil {
 		return fmt.Errorf("failed to put chunk %s: %w", key, err)
 	}
 
@@ -314,7 +322,7 @@ func (o *mooncakeObject) Put(ctx context.Context, data []byte, _ ...PutOption) e
 		return err
 	}
 
-	return o.kv.Put(o.key, data)
+	return o.put(o.key, data)
 }
 
 // StoreReader stores an object of unknown size without buffering it whole;
