@@ -6,7 +6,9 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netns"
@@ -112,5 +114,123 @@ func TestNetNSFileWithoutMount(t *testing.T) {
 	}
 	if _, err := m.Add(context.Background(), id, netnsTestPod); err != nil {
 		t.Errorf("Add() after the file is gone: %v", err)
+	}
+}
+
+func waitForFile(t *testing.T, path string) {
+	t.Helper()
+	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		if _, err := os.Stat(path); err == nil {
+			return
+		}
+	}
+	t.Fatalf("timed out waiting for %s", path)
+}
+
+// With a hung shell plugin that spawns a child (no exec), cancelling the rollback parent aborts ADD or rollback DEL
+// promptly instead of blocking on grandchild pipes or CNIDelTimeout, and leaves the netns for next startup cleanup.
+func TestAddWithRollbackContextStopsPromptlyOnHungPlugin(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		script   func(marker, cmdLog string) string
+		wantCmds string
+		wantErr  error
+	}{
+		{
+			name: "hung-add",
+			script: func(marker, cmdLog string) string {
+				return "#!/bin/sh\necho \"$CNI_COMMAND\" >> " + cmdLog + "\n: > " + marker + "\nsleep 60\n"
+			},
+			wantCmds: "ADD",
+			wantErr:  context.Canceled,
+		},
+		{
+			name: "hung-rollback-del",
+			script: func(marker, cmdLog string) string {
+				return "#!/bin/sh\necho \"$CNI_COMMAND\" >> " + cmdLog + "\n[ \"$CNI_COMMAND\" = ADD ] && exit 1\n: > " + marker + "\nsleep 60\n"
+			},
+			wantCmds: "ADD\nDEL",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, id := newNetNSTestManager(t)
+			tmp := t.TempDir()
+			marker, cmdLog := filepath.Join(tmp, "started"), filepath.Join(tmp, "cmds.log")
+			if err := os.WriteFile(filepath.Join(m.binDir, "fake-bridge"), []byte(tc.script(marker, cmdLog)), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			poolCtx, poolCancel := context.WithCancel(context.Background())
+			defer poolCancel()
+			addCtx, addCancel := context.WithTimeout(WithRollbackContext(poolCtx), 10*time.Second)
+			defer addCancel()
+
+			done := make(chan error, 1)
+			go func() { _, err := m.Add(addCtx, id, netnsTestPod); done <- err }()
+			waitForFile(t, marker)
+			cancelAt := time.Now()
+			poolCancel()
+
+			select {
+			case err := <-done:
+				if elapsed := time.Since(cancelAt); elapsed > 2*time.Second {
+					t.Fatalf("Add() took %v after cancel, want prompt exit", elapsed)
+				}
+				if err == nil || (tc.wantErr != nil && !errors.Is(err, tc.wantErr)) {
+					t.Fatalf("Add() = %v, want %v", err, tc.wantErr)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("Add() did not return after cancel")
+			}
+			if got, err := os.ReadFile(cmdLog); err != nil || strings.TrimSpace(string(got)) != tc.wantCmds {
+				t.Errorf("plugin commands = %q (err=%v), want %q", strings.TrimSpace(string(got)), err, tc.wantCmds)
+			}
+			if _, err := os.Stat(filepath.Join(netnsDir, m.NetNSName(id))); err != nil {
+				t.Errorf("netns file should remain for next startup cleanup: %v", err)
+			}
+		})
+	}
+}
+
+// When ADD hits its own deadline while the rollback parent is still alive, Add returns DeadlineExceeded and runs DEL.
+func TestAddTimesOutHungPluginAndRollsBack(t *testing.T) {
+	m, id := newNetNSTestManager(t)
+	cmdLog := filepath.Join(t.TempDir(), "cmds.log")
+	plugin := "#!/bin/sh\necho \"$CNI_COMMAND\" >> " + cmdLog + "\n[ \"$CNI_COMMAND\" = ADD ] && sleep 60\nexit 0\n"
+	if err := os.WriteFile(filepath.Join(m.binDir, "fake-bridge"), []byte(plugin), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	poolCtx, poolCancel := context.WithCancel(context.Background())
+	defer poolCancel()
+	addCtx, addCancel := context.WithTimeout(WithRollbackContext(poolCtx), 400*time.Millisecond)
+	defer addCancel()
+
+	start := time.Now()
+	_, err := m.Add(addCtx, id, netnsTestPod)
+	if time.Since(start) > 2*time.Second || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Add() = %v in %v, want DeadlineExceeded near 400ms", err, time.Since(start))
+	}
+	if got, err := os.ReadFile(cmdLog); err != nil || strings.TrimSpace(string(got)) != "ADD\nDEL" {
+		t.Errorf("plugin commands = %q (err=%v), want ADD then DEL", strings.TrimSpace(string(got)), err)
+	}
+	if _, err := os.Stat(filepath.Join(netnsDir, m.NetNSName(id))); !os.IsNotExist(err) {
+		t.Errorf("netns file still exists after rollback DEL: %v", err)
+	}
+}
+
+// Del must kill a hung shell plugin's process group on timeout and preserve context.DeadlineExceeded
+// even if the plugin emitted a "not found" message before hanging.
+func TestDelTimesOutHungShellPlugin(t *testing.T) {
+	m, id := newNetNSTestManager(t)
+	plugin := "#!/bin/sh\necho 'not found' >&2\nsleep 60\n"
+	if err := os.WriteFile(filepath.Join(m.binDir, "fake-bridge"), []byte(plugin), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	delCtx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	err := m.Del(delCtx, &CNIRecord{SandboxID: id, NetNSName: m.NetNSName(id)}, netnsTestPod)
+	if time.Since(start) > 2*time.Second || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Del() = %v in %v, want DeadlineExceeded near 200ms", err, time.Since(start))
 	}
 }

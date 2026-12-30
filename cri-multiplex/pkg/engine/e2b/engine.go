@@ -156,10 +156,13 @@ type Engine struct {
 	repairPodNeighbor func(context.Context, string, string, string) (bool, error)
 
 	// CNI 预热池（实现见 cni_pool.go）：PoolEnabled && PoolSize>0 时启用
-	cniPoolReady chan *util.CNIRecord
-	cniPoolStop  chan struct{}
-	cniPoolWG    sync.WaitGroup
-	cniPoolSeq   int64
+	cniPoolReady    chan *util.CNIRecord
+	cniPoolCtx      context.Context
+	cniPoolCancel   context.CancelFunc
+	cniPoolStopOnce sync.Once
+	cniPoolWG       sync.WaitGroup
+	cniPoolSeq      int64
+	cniTimeout      time.Duration // 0 时默认 util.CNIDelTimeout
 
 	// 在途 RunPodSandbox 计数：>0 时 CNI 预热暂停，
 	// 避免与创建请求争抢 CNI 插件链的串行资源（IPAM 锁/netlink/udev）

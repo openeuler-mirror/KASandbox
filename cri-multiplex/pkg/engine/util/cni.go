@@ -112,7 +112,7 @@ func NewCNIManager(cfg CNIConfig) (*CNIManager, error) {
 		ifName:    cfg.IfName,
 		netNSDir:  cfg.NetNSDir,
 		prefix:    cfg.NetNSPrefix,
-		cniConfig: libcni.NewCNIConfig([]string{cfg.BinDir}, nil),
+		cniConfig: libcni.NewCNIConfig([]string{cfg.BinDir}, newCNIPluginExec()),
 		netConfig: netConfig,
 	}, nil
 }
@@ -152,6 +152,9 @@ func (m *CNIManager) Add(ctx context.Context, sandboxID string, podCfg *runtime.
 	if podCfg == nil || podCfg.GetMetadata() == nil {
 		return nil, fmt.Errorf("pod sandbox metadata is required for cni add")
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	netnsName := m.NetNSName(sandboxID)
 	netnsPath := filepath.Join(m.netNSDir, netnsName)
@@ -180,13 +183,21 @@ func (m *CNIManager) Add(ctx context.Context, sandboxID string, podCfg *runtime.
 		}
 		return nil, err
 	}
+	if err := ctx.Err(); err != nil {
+		_ = DeleteNamedNetNS(netnsName)
+		return nil, fmt.Errorf("cni add %s: %w", sandboxID, err)
+	}
 
 	rt := m.runtimeConf(sandboxID, netnsPath, podCfg)
 	pluginStart := time.Now()
 	res, err := m.cniConfig.AddNetworkList(ctx, m.netConfig, rt)
 	pluginMs := time.Since(pluginStart).Milliseconds()
 	if err != nil {
+		ctxErr := ctx.Err()
 		m.rollbackAdd(ctx, rt, netnsName)
+		if ctxErr != nil && !errors.Is(err, ctxErr) {
+			return nil, fmt.Errorf("cni add %s: %w: %w", sandboxID, ctxErr, err)
+		}
 		return nil, fmt.Errorf("cni add %s: %w", sandboxID, err)
 	}
 
@@ -227,13 +238,42 @@ func (m *CNIManager) Add(ctx context.Context, sandboxID string, podCfg *runtime.
 // what was allocated.
 const CNIDelTimeout = 30 * time.Second
 
+type rollbackContextKey struct{}
+
+// WithRollbackContext records ctx as the rollback parent so an outer WithTimeout does not cancel rollback DEL on a
+// single attempt timeout, while cancelling ctx (e.g. shutdown) skips or aborts rollback and leaves the netns on disk.
+func WithRollbackContext(ctx context.Context) context.Context {
+	if ctx == nil {
+		return nil
+	}
+	return context.WithValue(ctx, rollbackContextKey{}, ctx)
+}
+
 // rollbackAdd undoes a failed or unusable ADD. The CNI spec requires a DEL after a failed ADD: without it the
 // host-local lease written before the failure stays on disk and its address can never be allocated again.
 func (m *CNIManager) rollbackAdd(ctx context.Context, rt *libcni.RuntimeConf, netnsName string) {
-	delCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), CNIDelTimeout)
+	parent, hasParent := ctx.Value(rollbackContextKey{}).(context.Context)
+	if hasParent {
+		if parent.Err() != nil {
+			log.Printf("[CNIManager] skip cni del after interrupted add %s: %v", rt.ContainerID, parent.Err())
+			return
+		}
+	} else {
+		parent = context.WithoutCancel(ctx)
+	}
+	delCtx, cancel := context.WithTimeout(parent, CNIDelTimeout)
 	defer cancel()
-	if err := m.cniConfig.DelNetworkList(delCtx, m.netConfig, rt); err != nil && !isCleanupNotFound(err) {
+	err := m.cniConfig.DelNetworkList(delCtx, m.netConfig, rt)
+	delCtxErr := delCtx.Err()
+	if delCtxErr == nil && isCleanupNotFound(err) {
+		err = nil
+	}
+	if err != nil {
 		log.Printf("[CNIManager] WARNING: cni del after failed add %s: %v", rt.ContainerID, err)
+	}
+	if err != nil && hasParent && parent.Err() != nil {
+		// Rollback DEL was cancelled by shutdown; leave the netns so the next startup cleanup can run a full DEL.
+		return
 	}
 	_ = DeleteNamedNetNS(netnsName)
 }
@@ -245,8 +285,12 @@ func (m *CNIManager) Del(ctx context.Context, rec *CNIRecord, podCfg *runtime.Po
 
 	rt := m.runtimeConf(rec.SandboxID, rec.NetNSPath, podCfg)
 	err := m.cniConfig.DelNetworkList(ctx, m.netConfig, rt)
-	if isCleanupNotFound(err) {
+	delCtxErr := ctx.Err()
+	if delCtxErr == nil && isCleanupNotFound(err) {
 		err = nil
+	}
+	if err != nil && delCtxErr != nil && !errors.Is(err, delCtxErr) {
+		err = fmt.Errorf("%w: %w", delCtxErr, err)
 	}
 	netnsName := rec.NetNSName
 	if netnsName == "" {

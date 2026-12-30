@@ -44,7 +44,7 @@ func newLeaseTestManager(t *testing.T) (*CNIManager, string) {
 		ifName:    "eth0",
 		netNSDir:  netnsDir,
 		prefix:    "e2b-",
-		cniConfig: libcni.NewCNIConfigWithCacheDir([]string{binDir}, filepath.Join(root, "cache"), nil),
+		cniConfig: libcni.NewCNIConfigWithCacheDir([]string{binDir}, filepath.Join(root, "cache"), newCNIPluginExec()),
 		netConfig: netConfig,
 	}, leaseDir
 }
