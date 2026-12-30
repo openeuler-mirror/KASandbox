@@ -23,7 +23,11 @@ from ..core.env import (
     tcp_listener_rows,
 )
 from ..core.errors import CliError
-from ..core.cri import cri_consumers as shared_cri_consumers
+from ..core.cri import (
+    cri_consumers as shared_cri_consumers,
+    kubelet_config_path,
+    kubelet_cri_endpoint as shared_kubelet_cri_endpoint,
+)
 from ..core.exec import CommandRunner, run, run_json
 from ..core.k8s import foreign_e2b_webhook, k8s_json, local_k8s_node
 from ..translations import tr
@@ -435,17 +439,7 @@ class CriMultiplexCleaner:
         return notes
 
     def kubelet_cri_endpoint(self) -> str:
-        flow = self.flow
-        try:
-            args = Path(f"/proc/{flow._kubelet_pid()}/cmdline").read_bytes().split(b"\0")
-        except (OSError, ValueError):
-            return ""
-        # kubelet's argv uses --container-runtime-endpoint=... (double dash).
-        for arg in args:
-            text = arg.lstrip(b"-").decode(errors="replace")
-            if text.startswith("container-runtime-endpoint="):
-                return text[len("container-runtime-endpoint="):]
-        return ""
+        return shared_kubelet_cri_endpoint(self.flow._kubelet_pid())
 
     def has_live_sandboxes(self) -> bool:
         """Return whether AgentENV or Cube still has live sandboxes."""
@@ -513,6 +507,9 @@ class CriMultiplexCleaner:
                 Path("/etc/default/kubelet"),
                 *sorted(Path("/etc/systemd/system/kubelet.service.d").glob("*.conf")),
             ]
+            configured = kubelet_config_path(flow._kubelet_pid())
+            if configured not in candidates:
+                candidates.append(configured)
         changed: list[str] = []
         for path in candidates:
             if not path.is_file():
