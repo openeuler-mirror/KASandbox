@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -21,6 +22,7 @@ import (
 
 	"github.com/RoaringBitmap/roaring/v2"
 	"github.com/google/uuid"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/sys/unix"
@@ -1350,6 +1352,64 @@ func TestCacheCloseReservesTheRangeOfItsViews(t *testing.T) {
 	require.Contains(t, line, " ---p ", "the reservation cannot be accessed")
 	require.Eventually(t, func() bool { return mapsLine(t, addr) == "" || !strings.Contains(mapsLine(t, addr), " ---p ") },
 		5*time.Second, 10*time.Millisecond, "the reservation is unmapped after viewGrace")
+}
+
+// Slice and sliceDirect take no lock, so a Close can run in the middle of them: the reader gets a view or the closed error.
+func TestCacheSliceRacesWithClose(t *testing.T) {
+	t.Parallel()
+
+	for name, slice := range map[string]func(*Cache, int64, int64) ([]byte, error){
+		"Slice":       (*Cache).Slice,
+		"sliceDirect": (*Cache).sliceDirect,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			path := filepath.Join(t.TempDir(), "cache")
+			for range 100 {
+				c, err := NewCache(testBlockSize, testBlockSize, path, true)
+				require.NoError(t, err)
+
+				var readers, reading sync.WaitGroup
+				reading.Add(8)
+				for range 8 {
+					readers.Go(func() {
+						defer func() {
+							if r := recover(); r != nil {
+								t.Errorf("panic: %v", r)
+							}
+						}()
+						for i := 0; ; i++ {
+							view, err := slice(c, 0, testBlockSize)
+							if i == 0 {
+								reading.Done()
+							}
+							if err != nil {
+								assert.ErrorAs(t, err, new(*CacheClosedError))
+
+								return
+							}
+							if len(view) != testBlockSize {
+								t.Errorf("view of %d bytes", len(view))
+
+								return
+							}
+						}
+					})
+				}
+				reading.Wait()
+				require.NoError(t, c.Close())
+				readers.Wait()
+				if t.Failed() {
+					return
+				}
+
+				// What a reader does next whose check for a closed cache came right before the Close.
+				_, err = c.view(0, testBlockSize)
+				require.ErrorAs(t, err, new(*CacheClosedError))
+			}
+		})
+	}
 }
 
 func TestAllocateFile(t *testing.T) {
