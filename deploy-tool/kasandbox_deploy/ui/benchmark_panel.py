@@ -779,6 +779,8 @@ class BenchmarkSession:
         self.latency: LatencyState | None = None
         self.batches: dict[str, BatchInfo] = {}
         self.pending_destroy = 0
+        self.pending_destroy_ids: list[str] = []
+        self.pending_destroy_breakdown = (0, 0, 0)
         self.notice = ""
         self.exit_after_cleanup = False
         self.phase = "select"
@@ -819,10 +821,11 @@ class BenchmarkSession:
         return items[index % len(items)].kind != "latency"
 
     def _destroy_note(self) -> str:
-        count = self.pending_destroy
+        owned, existing, failed = self.pending_destroy_breakdown
         return tr(
-            f"将删除 {count} 个沙箱，按 Y 确认，其他键取消",
-            f"Destroy {count} sandbox(es)? Press Y to confirm, any other key cancels",
+            f"将删除：本次创建 {owned} / 预先存在 {existing} / 失败占位 {failed}，按 Y 确认，其他键取消",
+            f"Destroy: created {owned} / pre-existing {existing} / failed placeholders {failed}. "
+            "Press Y to confirm, any other key cancels",
         )
 
     def draw(self, note: str = "") -> None:
@@ -1099,29 +1102,36 @@ class BenchmarkSession:
         return True
 
     # -- destroy confirmation ----------------------------------------------
-    def _destroy_count(self) -> int:
+    def _destroy_targets(self) -> tuple[list[str], int, int, int]:
+        """Return confirmed IDs and counts for created, existing and failed items."""
+
         snap = self.snap
-        if snap is not None:
-            tracked = [
-                item for item in snap.items if item.sandbox_id or item.state == "failed"
-            ]
-            if tracked:
-                return len(tracked)
-        # The engine falls back to the backend's live list when nothing is tracked.
-        try:
-            return len(live_sandbox_ids(self.stack))
-        except (CliError, OSError) as exc:
-            self.notice = str(exc)
-            return 0
+        if snap is None:
+            return [], 0, 0, 0
+        ids: list[str] = []
+        owned = existing = failed = 0
+        for item in snap.items:
+            if item.sandbox_id:
+                ids.append(item.sandbox_id)
+                if item.owned:
+                    owned += 1
+                else:
+                    existing += 1
+            elif item.state == "failed":
+                failed += 1
+        return ids, owned, existing, failed
 
     def _ask_destroy(self) -> bool:
         self._refresh_run()
-        count = self._destroy_count()
+        ids, owned, existing, failed = self._destroy_targets()
+        count = owned + existing + failed
         if count <= 0:
             self.notice = tr("没有可删除的沙箱", "No sandboxes to destroy")
             return True
         # Even a single sandbox requires an explicit confirmation.
         self.pending_destroy = count
+        self.pending_destroy_ids = ids
+        self.pending_destroy_breakdown = (owned, existing, failed)
         self.notice = ""
         return True
 
@@ -1132,16 +1142,21 @@ class BenchmarkSession:
         if key in (None, "timeout", "resize", "ignore"):
             return
         self.pending_destroy = 0
+        self.pending_destroy_ids = []
+        self.pending_destroy_breakdown = (0, 0, 0)
         self.notice = tr("已取消删除", "Delete cancelled")
 
     def _confirm_destroy(self) -> None:
         count = self.pending_destroy
+        ids = list(self.pending_destroy_ids)
         self.pending_destroy = 0
+        self.pending_destroy_ids = []
+        self.pending_destroy_breakdown = (0, 0, 0)
         run_obj = self.run_obj
         if run_obj is None:
             return
         try:
-            started = run_obj.destroy_async()
+            started = run_obj.destroy_async(ids)
         except (CliError, OSError) as exc:
             message = tr(f"清理失败：{exc}", f"Destroy failed: {exc}")
             self.log(message)
