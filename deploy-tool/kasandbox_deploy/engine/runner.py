@@ -44,6 +44,36 @@ class StepOutputTee:
             self._emit(self._buffer)
             self._buffer = ""
 
+    def prompt(self, text: str) -> str:
+        """Ask for terminal input while keeping prompt and answer on one line."""
+
+        self.flush()
+        self._log.write(text)
+        if self._panel is not None and hasattr(self._panel, "prompt"):
+            self._panel.prompt(text)
+        else:
+            self._out.write(text)
+            self._out.flush()
+        try:
+            answer = sys.stdin.readline()
+        except KeyboardInterrupt:
+            self._end_prompt()
+            raise
+        if answer == "":
+            self._end_prompt()
+            self._log.write("\n")
+            raise EOFError
+        answer = answer.rstrip("\r\n")
+        self._log.write(answer + "\n")
+        return answer
+
+    def _end_prompt(self) -> None:
+        if self._panel is not None and hasattr(self._panel, "end_prompt"):
+            self._panel.end_prompt()
+        else:
+            self._out.write("\n")
+            self._out.flush()
+
     def _emit(self, line: str) -> None:
         if self._panel is None:
             print(line, file=self._out, flush=True)

@@ -149,7 +149,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--env-migration",
         choices=("ask", "migrate", "new"),
         default="ask",
-        help="旧 .env 处理：ask=交互询问（--yes 时默认 migrate），migrate=迁移用户修改项，new=使用新版默认 .env",
+        help="已有 .env 配置处理：ask=交互询问（--yes 时默认 migrate），migrate=迁移用户修改项，new=使用新版默认 .env",
     )
     install.add_argument("--yes", "-y", action="store_true", help="跳过交互确认")
     install.add_argument("--strict-disk", action="store_true")

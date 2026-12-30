@@ -45,7 +45,7 @@ _STEP_TITLES_EN = {
     "备份旧安装": "Back up previous installation",
     "安装 KASandbox RPM": "Install KASandbox RPM",
     "配置 .env": "Configure .env",
-    "迁移旧 .env 配置": "Migrate old .env settings",
+    "迁移已有配置": "Migrate existing settings",
     "安装 Harbor": "Install Harbor",
     "启动 Harbor": "Start Harbor",
     "验证安装": "Verify installation",

@@ -77,6 +77,20 @@ class ConsoleTaskPanel:
         for chunk in chunks[1:]:
             self._write(continuation + chunk)
 
+    def prompt(self, text: str) -> None:
+        """Write an interactive prompt without a trailing newline."""
+
+        with self._output_lock:
+            self._out.write(self._detail_indent + text)
+            self._out.flush()
+
+    def end_prompt(self) -> None:
+        """Finish an interactive prompt line that was not terminated by input echo."""
+
+        with self._output_lock:
+            self._out.write("\n")
+            self._out.flush()
+
     # Protocol
 
     def begin(self, step_id: str) -> None:
