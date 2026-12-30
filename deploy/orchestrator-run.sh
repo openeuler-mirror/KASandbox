@@ -94,4 +94,27 @@ if [ -z "${SSL_CERT_FILE:-}" ] && [ -f /etc/harbor/certs/harbor.crt ]; then
     export SSL_CERT_FILE=/etc/harbor/certs/harbor.crt
 fi
 
-exec "$E2B_DIR/bin/orchestrator" --port "${TEMPLATE_MANAGER_PORT:-5008}"
+# 独立挂载命名空间隔离（对齐 K8s DaemonSet HostToContainer）：
+# 1. 禁用内置 isolateNetNSDir，避免对 /run/netns 执行 MS_PRIVATE 切断宿主机 -> slave 的 e2b-* 传播；
+# 2. unshare 之前先让 /run/netns 成为 shared 挂载点。否则 orchestrator 启动后，宿主机首次执行 ip netns add 时
+#    iproute2 会把 /run/netns 绑定挂载到自身，新挂载传播进来盖住已建好的 ns-*，这些网络槽全部失效。
+#    做法与 iproute2 一致：--rbind 会带上已有的 cni-* 等挂载，不会遮盖；/run 先设为 shared，宿主机删除这些
+#    netns 时上下两层才会一起卸载。已经是挂载点时不再绑定，避免每次重启多叠一层；
+# 3. 绑定前卸载旧版本 orchestrator 异常退出后残留在宿主机上的 ns-*，否则绑定后同一文件有两层挂载，启动回收
+#    无法删除。仍有实例在运行时跳过（Nomad raw_exec 的进程名为 template-manager），避免卸掉正在使用的网络槽；
+# 4. 通过 unshare --mount --propagation slave 阻断 orchestrator -> 宿主机的挂载传播，防止模板构建临时
+#    loop/ext4 挂载被并发容器继承而损坏超级块，同时保持宿主机 cri-multiplex e2b-* 单向传播进进程。
+export ORCHESTRATOR_ISOLATE_NETNS_DIR="${ORCHESTRATOR_ISOLATE_NETNS_DIR:-false}"
+NETNS_DIR="${E2B_NETNS_DIR:-/run/netns}"
+mkdir -p "$NETNS_DIR"
+if mountpoint -q "$NETNS_DIR"; then
+    mount --make-shared "$NETNS_DIR"
+else
+    mount --make-shared "$(dirname "$NETNS_DIR")"
+    pgrep -f '/(orchestrator|template-manager) --port' >/dev/null || \
+        find "$NETNS_DIR" -maxdepth 1 -regex '.*/ns-[0-9][0-9]*' -exec umount -l {} + 2>/dev/null || true
+    mount --rbind "$NETNS_DIR" "$NETNS_DIR"
+    mount --make-rshared "$NETNS_DIR"
+fi
+
+exec unshare --mount --propagation slave -- "$E2B_DIR/bin/orchestrator" --port "${TEMPLATE_MANAGER_PORT:-5008}"

@@ -64,6 +64,7 @@ job "template-manager" {
         E2B_VMM_SLIM_MOUNT_NS            = "${E2B_VMM_SLIM_MOUNT_NS}"
         E2B_VMM_SPAWNER                  = "${E2B_VMM_SPAWNER}"
         E2B_FC_SETPGID                   = "${E2B_FC_SETPGID}"
+        E2B_FC_NO_SECCOMP                = "${E2B_FC_NO_SECCOMP}"
         E2B_VMM_EXIT_NETPOLL             = "${E2B_VMM_EXIT_NETPOLL}"
         E2B_SLOT_DISABLE_IPV6            = "${E2B_SLOT_DISABLE_IPV6}"
         E2B_FW_KEEPER_CLOSE              = "${E2B_FW_KEEPER_CLOSE}"

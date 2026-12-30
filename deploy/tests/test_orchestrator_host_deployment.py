@@ -335,7 +335,7 @@ class HostOrchestratorDeploymentTests(unittest.TestCase):
 
     def test_empty_static_nodes_rejected_before_api_deploy(self):
         self.stub_handlers("deploy.sh", '\nmain "$@"', (
-            "set_container_runtime", "build_and_push_dockerfiles", "push_prebuilt_images",
+            "set_container_runtime", "check_k8s_helm", "build_and_push_dockerfiles", "push_prebuilt_images",
             "deploy_webhook", "init_database", "deploy_k8s", "deploy_nomad",
         ))
         for mode, setting, nodes, enable_api in (
@@ -369,7 +369,7 @@ class HostOrchestratorDeploymentTests(unittest.TestCase):
 
     def test_empty_static_nodes_allowed_without_api_deployment(self):
         self.stub_handlers("deploy.sh", '\nmain "$@"', (
-            "set_container_runtime", "build_and_push_dockerfiles", "push_prebuilt_images",
+            "set_container_runtime", "check_k8s_helm", "build_and_push_dockerfiles", "push_prebuilt_images",
             "deploy_webhook", "init_database", "deploy_k8s", "deploy_nomad",
         ))
         for mode in ("k8s", "nomad"):
@@ -395,7 +395,7 @@ class HostOrchestratorDeploymentTests(unittest.TestCase):
 
     def test_empty_static_nodes_allowed_for_worker_install_and_external_api_start(self):
         self.stub_handlers("build.sh", "# ===================== 执行逻辑阶段", (
-            "set_container_runtime", "install_client", "start",
+            "require_k8s_tools", "set_container_runtime", "install_client", "start",
         ))
         for args, enable_api, handler in (
             (("--install-client",), True, "install_client"),

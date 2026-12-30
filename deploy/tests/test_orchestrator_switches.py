@@ -33,7 +33,7 @@ def listed_switches():
 class OrchestratorSwitchDeploymentTests(unittest.TestCase):
     def test_env_turns_on_only_the_switches_on_before(self):
         names = listed_switches()
-        self.assertEqual(31, len(names))
+        self.assertEqual(32, len(names))
         self.assertEqual(len(names), len(set(names)))
         text = (ROOT / "deploy/.env").read_text()
         for name in names:
