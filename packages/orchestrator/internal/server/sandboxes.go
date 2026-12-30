@@ -20,6 +20,7 @@ import (
 	"google.golang.org/protobuf/types/known/emptypb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"github.com/e2b-dev/infra/packages/orchestrator/internal/resumelog"
 	"github.com/e2b-dev/infra/packages/orchestrator/internal/sandbox"
 	"github.com/e2b-dev/infra/packages/orchestrator/internal/sandbox/block"
 	sandbox_network_internal "github.com/e2b-dev/infra/packages/orchestrator/internal/sandbox/network"
@@ -65,6 +66,8 @@ func (s *Server) Create(ctx context.Context, req *orchestrator.SandboxCreateRequ
 		attribute.String("envd.version", req.GetSandbox().GetEnvdVersion()),
 	)
 	traceID := childSpan.SpanContext().TraceID().String()
+	ctx, finishLog := resumelog.Begin(ctx, traceID, req.GetSandbox().GetSandboxId())
+	defer finishLog()
 
 	// setup launch darkly
 	ctx = featureflags.AddToContext(
@@ -106,7 +109,7 @@ func (s *Server) Create(ctx context.Context, req *orchestrator.SandboxCreateRequ
 			return nil, status.Errorf(codes.ResourceExhausted, "too many sandboxes starting on this node, please retry")
 		}
 	}
-	zap.L().Sugar().Infof("[ResumeSandbox] acquire starting slot cost: %.3f ms, traceID=%s", time.Since(tAcquire).Seconds()*1000, traceID)
+	resumelog.Record(ctx, "acquire_starting_slot_ms", tAcquire)
 	defer s.startingSandboxes.Release(1)
 
 	tGetTemplate := time.Now()
@@ -119,7 +122,7 @@ func (s *Server) Create(ctx context.Context, req *orchestrator.SandboxCreateRequ
 	if err != nil {
 		return nil, fmt.Errorf("failed to get template snapshot data: %w", err)
 	}
-	zap.L().Sugar().Infof("[ResumeSandbox] templateCache.GetTemplate cost: %.3f ms, traceID=%s", time.Since(tGetTemplate).Seconds()*1000, traceID)
+	resumelog.Record(ctx, "templatecache_gettemplate_ms", tGetTemplate)
 
 	tMeta := time.Now()
 	sandboxConfig := proto.CloneOf(req.GetSandbox())
@@ -144,7 +147,7 @@ func (s *Server) Create(ctx context.Context, req *orchestrator.SandboxCreateRequ
 		sandboxConfig.HugePages = false
 	}
 	req.Sandbox = sandboxConfig
-	zap.L().Sugar().Infof("[ResumeSandbox] server parse template metadata cost: %.3f ms, traceID=%s", time.Since(tMeta).Seconds()*1000, traceID)
+	resumelog.Record(ctx, "server_parse_template_metadata_ms", tMeta)
 
 	if len(req.GetSandbox().GetVolumeMounts()) > 0 && templateOS != vmm.OsLinux {
 		return nil, status.Errorf(codes.FailedPrecondition, "volume mounts are not supported on %s sandboxes", templateOS)
@@ -265,7 +268,7 @@ func (s *Server) Create(ctx context.Context, req *orchestrator.SandboxCreateRequ
 			SandboxTeamID:      teamID,
 		},
 	)
-	zap.L().Sugar().Infof("[ResumeSandbox] post-resume lifecycle setup cost: %.3f ms, traceID=%s", time.Since(tPost).Seconds()*1000, traceID)
+	resumelog.Record(ctx, "post_resume_lifecycle_setup_ms", tPost)
 
 	return &orchestrator.SandboxCreateResponse{
 		ClientId: s.info.ClientId,

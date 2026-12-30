@@ -14,6 +14,7 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/e2b-dev/infra/packages/orchestrator/internal/cfg"
+	"github.com/e2b-dev/infra/packages/orchestrator/internal/resumelog"
 	"github.com/e2b-dev/infra/packages/orchestrator/internal/sandbox/block"
 	blockmetrics "github.com/e2b-dev/infra/packages/orchestrator/internal/sandbox/block/metrics"
 	"github.com/e2b-dev/infra/packages/orchestrator/internal/sandbox/build"
@@ -86,8 +87,7 @@ func (t *storageTemplate) Fetch(ctx context.Context, buildStore *build.DiffStore
 
 	fetchStart := time.Now()
 	defer func() {
-		zap.L().Sugar().Infof("[ResumeSandbox] storageTemplate.Fetch total cost: %.3f ms, buildID=%s",
-			time.Since(fetchStart).Seconds()*1000, t.files.BuildID)
+		resumelog.Record(ctx, "storagetemplate_fetch_total_ms", fetchStart)
 	}()
 
 	var wg errgroup.Group
@@ -98,8 +98,7 @@ func (t *storageTemplate) Fetch(ctx context.Context, buildStore *build.DiffStore
 			if err := t.snapfile.SetValue(t.localSnapfile); err != nil {
 				return fmt.Errorf("failed to set local snapfile: %w", err)
 			}
-			zap.L().Sugar().Infof("[ResumeSandbox] storageTemplate.Fetch set local snapfile cost: %.3f ms, buildID=%s",
-				time.Since(t1).Seconds()*1000, t.files.BuildID)
+			resumelog.Record(ctx, "storagetemplate_fetch_set_local_snapfile_ms", t1)
 
 			return nil
 		}
@@ -121,8 +120,7 @@ func (t *storageTemplate) Fetch(ctx context.Context, buildStore *build.DiffStore
 
 			return nil
 		}
-		zap.L().Sugar().Infof("[ResumeSandbox] storageTemplate.Fetch newStorageFile(snapfile) cost: %.3f ms, buildID=%s, cache=%s",
-			time.Since(tSnap).Seconds()*1000, t.files.BuildID, t.files.CacheSnapfilePath())
+		resumelog.Record(ctx, "storagetemplate_fetch_newstoragefile_snapfile_ms", tSnap)
 
 		if err := t.snapfile.SetValue(snapfile); err != nil {
 			return fmt.Errorf("failed to set snapfile: %w", err)
@@ -137,8 +135,7 @@ func (t *storageTemplate) Fetch(ctx context.Context, buildStore *build.DiffStore
 			if err := t.metafile.SetValue(t.localMetafile); err != nil {
 				return fmt.Errorf("failed to set local metafile: %w", err)
 			}
-			zap.L().Sugar().Infof("[ResumeSandbox] storageTemplate.Fetch set local metafile cost: %.3f ms, buildID=%s",
-				time.Since(t1).Seconds()*1000, t.files.BuildID)
+			resumelog.Record(ctx, "storagetemplate_fetch_set_local_metafile_ms", t1)
 
 			return nil
 		}
@@ -178,8 +175,7 @@ func (t *storageTemplate) Fetch(ctx context.Context, buildStore *build.DiffStore
 
 				return nil
 			}
-			zap.L().Sugar().Infof("[ResumeSandbox] storageTemplate.Fetch write v1 metafile cost: %.3f ms, buildID=%s",
-				time.Since(t1).Seconds()*1000, t.files.BuildID)
+			resumelog.Record(ctx, "storagetemplate_fetch_write_v1_metafile_ms", t1)
 
 			if err := t.metafile.SetValue(&storageFile{
 				path: t.files.CacheMetadataPath(),
@@ -189,8 +185,7 @@ func (t *storageTemplate) Fetch(ctx context.Context, buildStore *build.DiffStore
 
 			return nil
 		}
-		zap.L().Sugar().Infof("[ResumeSandbox] storageTemplate.Fetch newStorageFile(metafile) cost: %.3f ms, buildID=%s",
-			time.Since(tMeta).Seconds()*1000, t.files.BuildID)
+		resumelog.Record(ctx, "storagetemplate_fetch_newstoragefile_metafile_ms", tMeta)
 
 		if err := t.metafile.SetValue(meta); err != nil {
 			return fmt.Errorf("failed to set metafile value: %w", err)
@@ -219,8 +214,7 @@ func (t *storageTemplate) Fetch(ctx context.Context, buildStore *build.DiffStore
 
 			return nil
 		}
-		zap.L().Sugar().Infof("[ResumeSandbox] storageTemplate.Fetch NewStorage(memfile) cost: %.3f ms, buildID=%s",
-			time.Since(tMem).Seconds()*1000, t.files.BuildID)
+		resumelog.Record(ctx, "storagetemplate_fetch_newstorage_memfile_ms", tMem)
 
 		if err := t.memfile.SetValue(memfileStorage); err != nil {
 			return fmt.Errorf("failed to set memfile value: %w", err)
@@ -249,8 +243,7 @@ func (t *storageTemplate) Fetch(ctx context.Context, buildStore *build.DiffStore
 
 			return nil
 		}
-		zap.L().Sugar().Infof("[ResumeSandbox] storageTemplate.Fetch NewStorage(rootfs) cost: %.3f ms, buildID=%s",
-			time.Since(tRootfs).Seconds()*1000, t.files.BuildID)
+		resumelog.Record(ctx, "storagetemplate_fetch_newstorage_rootfs_ms", tRootfs)
 
 		if err := t.rootfs.SetValue(rootfsStorage); err != nil {
 			return fmt.Errorf("failed to set rootfs value: %w", err)
@@ -272,8 +265,7 @@ func (t *storageTemplate) Fetch(ctx context.Context, buildStore *build.DiffStore
 
 		return
 	}
-	zap.L().Sugar().Infof("[ResumeSandbox] storageTemplate.Fetch wg.Wait (all 4 goroutines) total cost: %.3f ms, buildID=%s",
-		time.Since(tWait).Seconds()*1000, t.files.BuildID)
+	resumelog.Record(ctx, "template_fetch_wait_ms", tWait)
 }
 
 func (t *storageTemplate) Close(ctx context.Context) error {

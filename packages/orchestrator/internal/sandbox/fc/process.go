@@ -20,6 +20,7 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/e2b-dev/infra/packages/orchestrator/internal/cfg"
+	"github.com/e2b-dev/infra/packages/orchestrator/internal/resumelog"
 	"github.com/e2b-dev/infra/packages/orchestrator/internal/sandbox/cgroup"
 	"github.com/e2b-dev/infra/packages/orchestrator/internal/sandbox/network"
 	"github.com/e2b-dev/infra/packages/orchestrator/internal/sandbox/rootfs"
@@ -86,8 +87,7 @@ func NewProcess(
 	if err != nil {
 		return nil, err
 	}
-	zap.L().Sugar().Infof("[ResumeSandbox] fc.NewProcess build start-script cost: %.3f ms, kernel=%s, rootfs=%s",
-		time.Since(tScript).Seconds()*1000, startScript.KernelPath, startScript.RootfsPath)
+	resumelog.Record(ctx, "fc_newprocess_build_start_script_ms", tScript)
 
 	telemetry.SetAttributes(ctx,
 		attribute.String("sandbox.cmd", startScript.Value),
@@ -98,16 +98,14 @@ func NewProcess(
 	if err != nil {
 		return nil, fmt.Errorf("error stating firecracker binary: %w", err)
 	}
-	zap.L().Sugar().Infof("[ResumeSandbox] fc.NewProcess stat firecracker binary cost: %.3f ms, path=%s",
-		time.Since(tStatFc).Seconds()*1000, versions.FirecrackerPath(config))
+	resumelog.Record(ctx, "fc_newprocess_stat_firecracker_binary_ms", tStatFc)
 
 	tStatKernel := time.Now()
 	_, err = os.Stat(versions.HostKernelPath(config))
 	if err != nil {
 		return nil, fmt.Errorf("error stating kernel file: %w", err)
 	}
-	zap.L().Sugar().Infof("[ResumeSandbox] fc.NewProcess stat kernel file cost: %.3f ms, path=%s",
-		time.Since(tStatKernel).Seconds()*1000, versions.HostKernelPath(config))
+	resumelog.Record(ctx, "fc_newprocess_stat_kernel_file_ms", tStatKernel)
 
 	tCmd := time.Now()
 	restoredSandbox := rootfsPaths.TemplateID != "" && rootfsPaths.BuildID != ""
@@ -125,8 +123,7 @@ func NewProcess(
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		Setsid: true, // Create a new session
 	}
-	zap.L().Sugar().Infof("[ResumeSandbox] fc.NewProcess build exec.Cmd cost: %.3f ms",
-		time.Since(tCmd).Seconds()*1000)
+	resumelog.Record(ctx, "fc_newprocess_build_exec_cmd_ms", tCmd)
 
 	return &Process{
 		Versions:              versions,
@@ -169,8 +166,7 @@ func (p *Process) configure(
 		stderrWriters = append(stderrWriters, stderrExternal)
 	}
 	p.cmd.Stderr = io.MultiWriter(stderrWriters...)
-	zap.L().Sugar().Infof("[ResumeSandbox] fc.configure setup io-writers cost: %.3f ms",
-		time.Since(tIoWriter).Seconds()*1000)
+	resumelog.Record(ctx, "fc_configure_setup_io_writers_ms", tIoWriter)
 
 	//// Set up cgroup FD for atomic placement via CLONE_INTO_CGROUP.
 	//// The cgroup is created and owned by the caller (Sandbox); Process only
@@ -188,8 +184,7 @@ func (p *Process) configure(
 		return fmt.Errorf("error starting fc process: %w", err)
 	}
 	p.pid.Store(int64(p.cmd.Process.Pid))
-	zap.L().Sugar().Infof("[ResumeSandbox] fc.configure cmd.Start cost: %.3f ms, pid=%d",
-		time.Since(tStart).Seconds()*1000, p.cmd.Process.Pid)
+	resumelog.Record(ctx, "fc_configure_cmd_start_ms", tStart)
 
 	startCtx, cancelStart := context.WithCancelCause(ctx)
 	defer cancelStart(fmt.Errorf("fc finished starting"))
@@ -233,8 +228,7 @@ func (p *Process) configure(
 
 		return errors.Join(errMsg, fcStopErr)
 	}
-	zap.L().Sugar().Infof("[ResumeSandbox] fc.configure wait fc-socket cost: %.3f ms, socket=%s",
-		time.Since(tSocket).Seconds()*1000, p.firecrackerSocketPath)
+	resumelog.Record(ctx, "fc_configure_wait_fc_socket_ms", tSocket)
 
 	return nil
 }
@@ -405,8 +399,7 @@ func (p *Process) Resume(
 	if err != nil {
 		return fmt.Errorf("error symlinking rootfs: %w", err)
 	}
-	zap.L().Sugar().Infof("[ResumeSandbox] fc.Resume symlink /dev/null cost: %.3f ms, link=%s, traceID=%s",
-		time.Since(tSymlink).Seconds()*1000, rootfsLinkPath, traceID)
+	resumelog.Record(ctx, "fc_resume_symlink_dev_null_ms", tSymlink)
 
 	// create errgroup with context that handled socket wait + rootfs symlink
 	eg, egCtx := errgroup.WithContext(ctx)
@@ -423,7 +416,7 @@ func (p *Process) Resume(
 		if err != nil {
 			return fmt.Errorf("error starting fc process: %w", err)
 		}
-		zap.L().Sugar().Infof("[ResumeSandbox] configured fc cost: %.3f ms, traceID=%s", time.Since(phaseStart).Seconds()*1000, traceID)
+		resumelog.Record(ctx, "configured_fc_ms", phaseStart)
 
 		telemetry.ReportEvent(egCtx, "configured fc")
 
@@ -438,8 +431,7 @@ func (p *Process) Resume(
 		}
 
 		telemetry.ReportEvent(egCtx, "uffd socket ready")
-		zap.L().Sugar().Infof("[ResumeSandbox] wait uffd-socket-ready cost: %.3f ms, uffd=%s, traceID=%s",
-			time.Since(phaseStart).Seconds()*1000, uffdSocketPath, traceID)
+		resumelog.Record(ctx, "wait_uffd_socket_ready_ms", phaseStart)
 
 		return nil
 	})
@@ -450,8 +442,7 @@ func (p *Process) Resume(
 		if err != nil {
 			return fmt.Errorf("error getting rootfs path: %w", err)
 		}
-		zap.L().Sugar().Infof("[ResumeSandbox] get rootfs-provider path cost: %.3f ms, path=%s, traceID=%s",
-			time.Since(phaseStart).Seconds()*1000, rootfsPath, traceID)
+		resumelog.Record(ctx, "get_rootfs_provider_path_ms", phaseStart)
 
 		tSymlink2 := time.Now()
 		err = utils.SymlinkForce(rootfsPath, rootfsLinkPath)
@@ -460,8 +451,7 @@ func (p *Process) Resume(
 		}
 
 		telemetry.ReportEvent(egCtx, "symlinked rootfs")
-		zap.L().Sugar().Infof("[ResumeSandbox] symlink real-rootfs cost: %.3f ms, src=%s, dst=%s, traceID=%s",
-			time.Since(tSymlink2).Seconds()*1000, rootfsPath, rootfsLinkPath, traceID)
+		resumelog.Record(ctx, "symlink_real_rootfs_ms", tSymlink2)
 
 		return nil
 	})
@@ -473,8 +463,7 @@ func (p *Process) Resume(
 
 		return errors.Join(fmt.Errorf("error waiting for uffd socket or symlinking rootfs: %w", err), fcStopErr)
 	}
-	zap.L().Sugar().Infof("[ResumeSandbox] eg.Wait (configure+uffd-socket+rootfs-symlink) total cost: %.3f ms, traceID=%s",
-		time.Since(tEgWait).Seconds()*1000, traceID)
+	resumelog.Record(ctx, "configure_group_ms", tEgWait)
 
 	phase5Start := time.Now()
 	err = p.client.loadSnapshot(
@@ -488,8 +477,7 @@ func (p *Process) Resume(
 
 		return errors.Join(fmt.Errorf("error loading snapshot: %w", err), fcStopErr)
 	}
-	zap.L().Sugar().Infof("[ResumeSandbox] load snapshot cost: %.3f ms, snapfile=%s, traceID=%s",
-		time.Since(phase5Start).Seconds()*1000, snapfile.Path(), traceID)
+	resumelog.Record(ctx, "load_snapshot_ms", phase5Start)
 
 	phase6Start := time.Now()
 	err = p.client.resumeVM(ctx)
@@ -498,8 +486,7 @@ func (p *Process) Resume(
 
 		return errors.Join(fmt.Errorf("error resuming vm: %w", err), fcStopErr)
 	}
-	zap.L().Sugar().Infof("[ResumeSandbox] resumeVM (FC API) cost: %.3f ms, traceID=%s",
-		time.Since(phase6Start).Seconds()*1000, traceID)
+	resumelog.Record(ctx, "resumevm_fc_api_ms", phase6Start)
 
 	phase7Start := time.Now()
 	// Always advertise the hyperloop /logs endpoint: envd's log exporter
@@ -521,8 +508,7 @@ func (p *Process) Resume(
 	} else {
 		meta.AccessTokenHash = keys.HashAccessToken("")
 	}
-	zap.L().Sugar().Infof("[ResumeSandbox] hash access token cost: %.3f ms, traceID=%s",
-		time.Since(tHash).Seconds()*1000, traceID)
+	resumelog.Record(ctx, "hash_access_token_ms", tHash)
 
 	err = p.client.setMmds(ctx, meta)
 	if err != nil {
@@ -530,8 +516,7 @@ func (p *Process) Resume(
 
 		return errors.Join(fmt.Errorf("error setting mmds: %w", err), fcStopErr)
 	}
-	zap.L().Sugar().Infof("[ResumeSandbox] setMmds (FC API) cost: %.3f ms, traceID=%s",
-		time.Since(phase7Start).Seconds()*1000, traceID)
+	resumelog.Record(ctx, "setmmds_fc_api_ms", phase7Start)
 
 	telemetry.SetAttributes(
 		ctx,

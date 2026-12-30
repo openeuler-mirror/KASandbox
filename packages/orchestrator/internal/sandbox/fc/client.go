@@ -8,8 +8,8 @@ import (
 	"github.com/bits-and-blooms/bitset"
 	"github.com/firecracker-microvm/firecracker-go-sdk"
 	"github.com/go-openapi/strfmt"
-	"go.uber.org/zap"
 
+	"github.com/e2b-dev/infra/packages/orchestrator/internal/resumelog"
 	"github.com/e2b-dev/infra/packages/orchestrator/internal/sandbox/template"
 	"github.com/e2b-dev/infra/packages/orchestrator/internal/sandbox/uffd/memory"
 	"github.com/e2b-dev/infra/packages/shared/pkg/fc/client"
@@ -52,8 +52,7 @@ func (c *apiClient) loadSnapshot(
 
 	tSnap := time.Now()
 	snapfilePath := snapfile.Path()
-	zap.L().Sugar().Infof("[ResumeSandbox] fc.loadSnapshot get snapfile-path cost: %.3f ms, snapfile=%s",
-		time.Since(tSnap).Seconds()*1000, snapfilePath)
+	resumelog.Record(ctx, "fc_loadsnapshot_get_snapfile_path_ms", tSnap)
 
 	snapshotConfig := operations.LoadSnapshotParams{
 		Context: ctx,
@@ -70,8 +69,7 @@ func (c *apiClient) loadSnapshot(
 	if err != nil {
 		return fmt.Errorf("error loading snapshot: %w", err)
 	}
-	zap.L().Sugar().Infof("[ResumeSandbox] fc.loadSnapshot FC API LoadSnapshot cost: %.3f ms",
-		time.Since(tFcApi).Seconds()*1000)
+	resumelog.Record(ctx, "fc_api_load_snapshot_ms", tFcApi)
 
 	telemetry.ReportEvent(ctx, "loaded snapshot")
 
@@ -82,8 +80,7 @@ func (c *apiClient) loadSnapshot(
 	case <-uffdReady:
 		// Wait for the uffd to be ready to serve requests
 	}
-	zap.L().Sugar().Infof("[ResumeSandbox] fc.loadSnapshot wait uffd-ready cost: %.3f ms",
-		time.Since(tUffd).Seconds()*1000)
+	resumelog.Record(ctx, "fc_loadsnapshot_wait_uffd_ready_ms", tUffd)
 
 	telemetry.ReportEvent(ctx, "uffd ready")
 
