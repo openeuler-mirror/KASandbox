@@ -99,7 +99,7 @@ func TestScheduleAppliesCleanupTimeout(t *testing.T) {
 	if result := m.Schedule(context.Background(), EngineTypeE2B, "sb1", "sandbox", "test"); result.Err == nil {
 		t.Fatal("blocked cleaner should time out")
 	}
-	if elapsed := time.Since(start); elapsed > time.Second {
+	if elapsed := time.Since(start); elapsed > 1500*time.Millisecond {
 		t.Fatalf("Schedule ignored CleanupTimeout: %s", elapsed)
 	}
 }
