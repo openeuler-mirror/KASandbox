@@ -30,7 +30,7 @@ def listed_switches():
 
 
 class OrchestratorSwitchDeploymentTests(unittest.TestCase):
-    def test_env_leaves_every_switch_at_its_default(self):
+    def test_env_turns_the_recommended_switches_on_and_leaves_the_others_at_their_default(self):
         names = listed_switches()
         self.assertEqual(9, len(names))
         self.assertEqual(len(names), len(set(names)))
@@ -38,7 +38,10 @@ class OrchestratorSwitchDeploymentTests(unittest.TestCase):
         names.remove("E2B_FF_OVERRIDES")
         for name in names:
             value = re.search(rf"(?m)^export {name}=(\S*)", text).group(1)
-            self.assertIn(value, ("false", "", "''"), f"{name} is not at its default")
+            if name in ("E2B_SLOT_DISABLE_IPV6", "E2B_CACHE_META_SKIP_FSYNC", "E2B_FS_STORE_LINK"):
+                self.assertEqual("true", value, name)
+            else:
+                self.assertIn(value, ("false", "", "''"), f"{name} is not at its default")
 
     def test_env_turns_the_recommended_flags_on(self):
         out = subprocess.run(["bash", "-c", f"set -eu; . {ROOT}/deploy/.env > /dev/null; printf %s \"$E2B_FF_OVERRIDES\""],
