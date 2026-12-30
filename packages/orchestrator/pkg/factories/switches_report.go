@@ -41,6 +41,7 @@ var switchSpecs = map[string]switchSpec{
 	// Start chain
 	"E2B_VMM_NETNS_EXEC_HELPER":   {kind: kindAny},
 	"E2B_VMM_SPAWNER":             {kind: kindInt},
+	"E2B_FC_NO_SECCOMP":           {kind: kindBool},
 	"SOCKET_WAIT_TIMEOUT_SECONDS": {kind: kindInt},
 	// Network slots and firewall (the pool sizes are checked with the rest of the configuration)
 	"E2B_SLOT_DISABLE_IPV6":         {kind: kindBool},

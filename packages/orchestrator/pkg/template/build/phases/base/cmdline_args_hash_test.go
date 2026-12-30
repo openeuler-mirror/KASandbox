@@ -7,6 +7,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/fc"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/buildcontext"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/config"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/storage/cache"
@@ -89,5 +90,17 @@ func TestCmdlineArgsCacheKey(t *testing.T) {
 		for range 20 {
 			assert.Equal(t, want, testLayerKey(cmdlineContext(map[string]string{"a": "b", "nokaslr": "", "psi": "1"})))
 		}
+	})
+
+	t.Run("linux 4.19 effective args separate shared build cache from newer kernels", func(t *testing.T) {
+		t.Parallel()
+
+		key66 := testLayerKey(cmdlineContext(fc.MergeLinux419CmdlineArgs(nil, false)))
+		key419 := testLayerKey(cmdlineContext(fc.MergeLinux419CmdlineArgs(nil, true)))
+		key419Override := testLayerKey(cmdlineContext(fc.MergeLinux419CmdlineArgs(map[string]string{"virtio_net.csum": "1"}, true)))
+
+		assert.Equal(t, legacyLayerKey(), key66)
+		assert.NotEqual(t, key66, key419)
+		assert.NotEqual(t, key419, key419Override)
 	})
 }
