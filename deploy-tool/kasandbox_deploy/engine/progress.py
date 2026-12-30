@@ -9,8 +9,9 @@ from typing import Protocol, Sequence
 from ..translations import step_title, tr
 from ..style import paint, terminal_width, visible_width, wrap_text
 
-#: Label column width for aligned step notes.
-NOTE_LABEL_WIDTH = 18
+#: Label column width for aligned step notes; must fit the longest label,
+#: including ``/run/cri-multiplex.sock`` (23 columns).
+NOTE_LABEL_WIDTH = 24
 
 
 class StepProgress(Protocol):

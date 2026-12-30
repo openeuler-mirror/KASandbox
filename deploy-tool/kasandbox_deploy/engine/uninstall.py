@@ -1170,7 +1170,7 @@ class UninstallFlow:
                     )
                 )
             if not waiting:
-                print(tr("  等待 E2B 端口释放", "  Waiting for E2B ports to be released"))
+                print(tr("等待 E2B 端口释放", "Waiting for E2B ports to be released"))
                 waiting = True
             time.sleep(min(2, remaining))
 
