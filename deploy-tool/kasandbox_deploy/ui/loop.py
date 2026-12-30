@@ -344,7 +344,9 @@ def home_loop(
     manage_defs = manage_product_defs()
     manage_actions = [f"manage:{item['id']}" for item in manage_defs]
     if manage_actions:
-        manage_actions.extend(("monitor:all", "benchmark:cube"))
+        manage_actions.extend(
+            ("monitor:all", f"benchmark:{_default_benchmark_stack(service)}")
+        )
     selected_product = selected_manage = selected_action = selected_node = 0
     detail_offset = 0
 
@@ -644,6 +646,20 @@ def _run_benchmark_subpage(product: str) -> None:
     from .benchmark_panel import run_benchmark_panel
 
     run_benchmark_panel(product or "cube")
+
+
+def _default_benchmark_stack(service) -> str:
+    """Choose an installed benchmark backend, keeping Cube as the fallback."""
+
+    installed = getattr(service, "installed", None)
+    if callable(installed):
+        for stack in ("cube", "e2b", "agentenv"):
+            try:
+                if installed(stack):
+                    return stack
+            except (CliError, OSError):
+                continue
+    return "cube"
 
 
 def _run_monitor_subpage(_product: str) -> None:

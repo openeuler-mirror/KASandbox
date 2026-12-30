@@ -848,7 +848,15 @@ class BenchmarkSession:
 
     # -- setup page ---------------------------------------------------------
     def _load_setup(self, stack: str, *, index: int = 0) -> None:
-        leftovers = live_sandbox_ids(stack)
+        self.notice = ""
+        try:
+            leftovers = live_sandbox_ids(stack)
+        except (CliError, OSError) as exc:
+            leftovers = []
+            self.notice = tr(
+                f"无法连接 {stack.upper()} 后端：{exc}；按 Tab 切换后端",
+                f"Cannot reach the {stack.upper()} backend: {exc}; press Tab to switch backend",
+            )
         self.stack = stack
         self.items = _items_for(stack, leftovers)
         self.index = index % len(self.items) if self.items else 0
