@@ -18,7 +18,7 @@
 - `PUT /snapshot/save-dirty-bitmap`：`{"path":"/path/live.fcdb"}`，保存当前 dirty epoch，要求 VM 已暂停。
 - `PUT /snapshot/rollback`：`snapshot_path`、`mem_file_path`、可选 `revert_bitmap_path`、`resume_vm`（默认 false），返回恢复页数、字节数和分阶段耗时。
 - `GET /`：`dirty_tracking` 返回 `hdbss`、`kvm-wp` 或 `off`。
-- `GET /memory/dirty`：恢复原有 OC direct-mem 快照所需的 `{"bitmap":[u64,...]}` 响应，仅允许暂停后查询。按配置的 guest page size（含 2 MiB 大页）聚合宿主页位图，并按 `/memory/mappings` 顺序紧密排列。返回相对本次 boot/load 模板的累计集合，查询不消费 checkpoint 的本轮位图；成功的 Full/Diff 捕获及原地回滚清本轮位图前，将变化保存在独立的运行时累计位图中。关闭跟踪时保守返回所有已插入页，确保完整导出，不依赖 openEuler 不支持的 pagemap WP_ASYNC。无论是否开启跟踪、使用匿名内存还是 memfd，都不返回从未装入的页：它们的内容与加载时的快照一致，不需要导出。匿名内存关闭跟踪时，返回这些页会让每次导出都写出整个内存；memfd 则直接读不会触发缺页，读出为全 0，导出的快照会损坏。开启跟踪时也可能遇到，网卡收包缓冲在写入之前就会被标脏。
+- `GET /memory/dirty`：恢复原有 OC direct-mem 快照所需的 `{"bitmap":[u64,...]}` 响应，仅允许暂停后查询。按配置的 guest page size（含 2 MiB 大页）聚合宿主页位图，并按 `/memory/mappings` 顺序紧密排列。返回相对本次 boot/load 模板的累计集合，查询不消费 checkpoint 的本轮位图；成功的 Full/Diff 捕获及原地回滚清本轮位图前，将变化保存在独立的运行时累计位图中。关闭跟踪时保守返回所有已插入页，确保完整导出，不依赖 openEuler 不支持的 pagemap WP_ASYNC。无论是否开启跟踪、使用匿名内存还是 memfd，都不返回没有实际内存的页。从未装入的页，内容与加载时的快照一致，不需要导出；加载后又被丢弃的页（balloon、内存热插拔），内容为全 0，由缺页处理程序根据 `UFFD_EVENT_REMOVE` 记录，编排器导出时记为全零页。匿名内存关闭跟踪时，返回这些页会让每次导出都写出整个内存；memfd 则直接读不会触发缺页，读出为全 0，导出的快照会损坏。开启跟踪时也可能遇到，网卡收包缓冲在写入之前就会被标脏。
 
 VM state 继续使用 **8.0.0**，不改变 1.14.4 的序列化字段顺序；保留 6.0.0/4.0.0 转换读取路径。已经完整反序列化当前部署模板的 8.0.0 状态文件。
 

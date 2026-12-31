@@ -590,6 +590,9 @@ impl Vm {
     /// not it counts as dirty: network receive buffers are marked before anything is written.
     /// Without dirty tracking every page counts as dirty, so the never installed pages of
     /// anonymous memory would be loaded only to be exported again.
+    ///
+    /// A page that was discarded since (balloon, memory hotplug) is not installed either and reads
+    /// as zeros. The page fault handler learns of it from UFFD_EVENT_REMOVE and has to export it.
     fn installed_pages(
         &self,
         slot: &GuestMemorySlot<'_>,
