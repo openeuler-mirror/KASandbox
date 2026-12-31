@@ -1,4 +1,4 @@
-"""bench 子命令路由：create / kill-all / scale / density / snapshot-* / rollback / clone / pause-resume / all."""
+"""bench 子命令路由：create / kill-all / scale / density / snapshot-* / checkpoint / rollback / clone / pause-resume / all."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import argparse
 from ..e2b_common import print_json
 from ..e2b_config import add_config_arguments, require_api_key
 from . import (
+    checkpoint,
     clean_host,
     clone,
     create,
@@ -55,6 +56,7 @@ def register_subcommand(subparsers) -> None:
     density.register(bench_subparsers)
     snapshot_concurrency.register(bench_subparsers)
     snapshot_dirty.register(bench_subparsers)
+    checkpoint.register(bench_subparsers)
     create_from_snapshot.register(bench_subparsers)
     rollback.register(bench_subparsers)
     clone.register(bench_subparsers)

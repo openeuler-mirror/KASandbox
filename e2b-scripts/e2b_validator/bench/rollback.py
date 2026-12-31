@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import time
+from typing import Any
 
 from ..e2b_common import positive_int, print_json
 from . import config as bench_config
@@ -28,7 +30,7 @@ from .common import (
     run_concurrent,
 )
 from .snapshot_concurrency import _snapshot_id
-from .stats import wall_stats
+from .stats import timing_stats, wall_stats
 
 
 def register(subparsers) -> None:
@@ -74,37 +76,57 @@ def run(
         server_spans: list[float] = []
         total_ops = 0
         failed_ops = 0
+        checkpoint_times: list[float] = []
+        restore_times: list[float] = []
 
         def _rollback(index: int):
-            """一次 rollback = 自身 create_snapshot 打点 + 基于该 checkpoint 恢复。"""
+            """一次 rollback = 自身 create_snapshot 打点 + 基于该 checkpoint 恢复；清理在本轮计时之后进行。"""
+            started = time.perf_counter()
             checkpoint = sdk_engine.snapshot_one(source_instances[index])
+            checkpoint.extra["started"] = started
+            checkpoint.extra["finished"] = started + checkpoint.latency_ms / 1000
             if not checkpoint.ok:
                 return checkpoint
             snapshot_id = _snapshot_id(checkpoint.data)
+            restore_started = time.perf_counter()
             restored = ctx.client.create_timed(
                 snapshot_id,
                 timeout=ctx.sandbox_timeout,
                 metadata=ctx.metadata,
             )
+            # 恢复返回之后 create_timed 还会回读 startedAt，不计入
+            restored.extra["started"] = started
+            restored.extra["finished"] = restore_started + restored.latency_ms / 1000
+            restored.extra["snapshot_id"] = snapshot_id
             combined = checkpoint.latency_ms + restored.latency_ms
             restored.extra["checkpoint_ms"] = checkpoint.latency_ms
             restored.extra["restore_ms"] = restored.latency_ms
             restored.latency_ms = combined
-            if restored.ok and restored.sandbox_id:
-                ctx.track(restored.sandbox_id)
-                kill_ids(ctx.client, [restored.sandbox_id])
-                with ctx._lock:
-                    if restored.sandbox_id in ctx.created_ids:
-                        ctx.created_ids.remove(restored.sandbox_id)
-            if snapshot_id and not delete_snapshot(ctx.client, snapshot_id):
-                ctx.note(f"checkpoint {snapshot_id} 删除失败")
+            ctx.track(restored.sandbox_id if restored.ok else None)
             return restored
+
+        def _clean_round(results: list[Any]) -> None:
+            restored_ids = [item.sandbox_id for item in results if item.ok and item.sandbox_id]
+            kill_ids(ctx.client, restored_ids)
+            with ctx._lock:
+                ctx.created_ids = [sid for sid in ctx.created_ids if sid not in set(restored_ids)]
+            for item in results:
+                snapshot_id = item.extra.get("snapshot_id")
+                if snapshot_id and not delete_snapshot(ctx.client, snapshot_id):
+                    ctx.note(f"checkpoint {snapshot_id} 删除失败")
 
         for round_index in range(max(0, warmup) + rounds):
             measured = round_index >= max(0, warmup)
-            results, wall_ms = run_concurrent(_rollback, len(source_ids), concurrency)
+            results, _ = run_concurrent(_rollback, len(source_ids), concurrency)
+            _clean_round(results)
             if measured:
-                walls.append(wall_ms)
+                # 整批耗时：最早一个开始打 checkpoint → 最晚一个恢复返回
+                walls.append(
+                    (max(item.extra["finished"] for item in results) - min(item.extra["started"] for item in results))
+                    * 1000
+                )
+                checkpoint_times.extend(item.extra["checkpoint_ms"] for item in results if item.ok)
+                restore_times.extend(item.extra["restore_ms"] for item in results if item.ok)
                 server_times.extend(server_ms_samples(results))
                 span = server_batch_span_ms(results)
                 if span is not None:
@@ -124,6 +146,8 @@ def run(
         result["tiers"] = [{
             "concurrency": concurrency,
             "metrics": metrics,
+            "checkpoint": timing_stats(checkpoint_times),
+            "restore": timing_stats(restore_times),
             "success_rate": success_rate,
         }]
         if failed_ops:

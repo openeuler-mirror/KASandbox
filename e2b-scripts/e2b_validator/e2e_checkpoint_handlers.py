@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 
+from . import e2e_checkpoint_state_handlers
 from .e2b_sdk_compat import create_snapshot, delete_snapshot
 from .e2e_api_client import E2BApiClient, snapshot_ids_from
 from .e2e_models import CaseStatus
@@ -217,5 +218,8 @@ def handle(case, context: dict[str, object], owner):
             f"deleted={deleted}, rejected={sorted(rejected)}, unexpected={unexpected}",
             [evidence({"rejected": rejected, "unexpected": unexpected})],
         )
+
+    if mode in e2e_checkpoint_state_handlers.MODES:
+        return e2e_checkpoint_state_handlers.handle(case, context, owner)
 
     raise ValueError(f"unknown checkpoint/restore mode: {mode}")
