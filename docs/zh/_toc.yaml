@@ -1,8 +1,14 @@
-label: E2B用户指南
+label: KASandbox用户指南
 isManual: true
-description: 基于Firecracker微虚拟机的沙箱执行平台，在隔离环境中安全运行用户代码
+description: 基于 Firecracker / StratoVirt / Cloud Hypervisor 等虚拟化后端的沙箱执行平台，通过 cri-multiplex 接入 CRI，在隔离环境中安全运行用户代码
 sections:
   - label: E2B用户指南
     href: ./e2b_user_guide.md
   - label: E2B对接StratoVirt支持Android沙箱用户指南
     href: ./e2b_android_user_guide.md
+  - label: E2B对接StratoVirt支持Windows沙箱用户指南
+    href: ./e2b_windows_user_guide.md
+  - label: Cube用户指南
+    href: ./cube_user_guide.md
+  - label: AgentENV使用与部署指南
+    href: ./agentenv_user_guide.md

@@ -57,6 +57,7 @@ job "template-manager" {
         E2B_VMM_NETNS_EXEC_HELPER     = "${E2B_VMM_NETNS_EXEC_HELPER}"
         E2B_USE_FC_NETNS_EXEC_HELPER  = "${E2B_USE_FC_NETNS_EXEC_HELPER}"
         # Orchestrator performance switches, from .env (empty: the program default)
+        E2B_FC_NO_SECCOMP                = "${E2B_FC_NO_SECCOMP}"
         E2B_SLOT_DISABLE_IPV6            = "${E2B_SLOT_DISABLE_IPV6}"
         E2B_UFFD_PREFETCH_COPIERS        = "${E2B_UFFD_PREFETCH_COPIERS}"
         E2B_SKIP_UNCHANGED_MAX_BLOCKS    = "${E2B_SKIP_UNCHANGED_MAX_BLOCKS}"

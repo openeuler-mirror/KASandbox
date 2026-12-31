@@ -4,7 +4,6 @@
 WORK_DIR=$(cd "$(dirname "$0")" && pwd)  # 转为绝对路径，避免相对路径问题
 DEP_DIR="$WORK_DIR/dep"
 E2B_DIR="/opt/e2b-infra"
-mkdir -p "$DEP_DIR"
 # 定义默认端口（可通过参数覆盖，后续扩展）
 NOMAD_PORT=4646
 # 用绝对路径加载 .env：从任意 CWD 调用脚本都能命中；此处 error() 尚未定义（common.sh 在下方加载），内联 echo+exit
@@ -745,9 +744,22 @@ uninstall_fc_directories() {
     success "Firecracker 运行时目录清理完成"
 }
 
+require_k8s_tools() {
+    if [ "$DEPLOY_MODE" != "k8s" ]; then
+        return 0
+    fi
+    if ! command -v kubectl >/dev/null 2>&1; then
+        error "K8S 模式需要 kubectl，请先安装并确认能访问集群"
+    fi
+    if ! command -v helm >/dev/null 2>&1; then
+        error "K8S 模式需要 helm（3.2 以上）安装 chart，请先安装（见 docs/zh/e2b_user_guide.md）"
+    fi
+}
+
 # ===================== 主函数 =====================
 install() {
     info "===== 开始批量安装组件（本机IP：$HOST_IP）====="
+    require_k8s_tools
     install_base_packages
     command -v setenforce >/dev/null 2>&1 && setenforce 0
     install_e2b
@@ -1572,6 +1584,8 @@ start() {
     # 检查关键目录/文件（init-client.sh / deploy_harbor 均依赖 E2B_DIR，须最先检查）
     [ ! -d "$E2B_DIR" ] && error "e2b-infra 目录不存在：$E2B_DIR"
 
+    require_k8s_tools
+
     bash "$E2B_DIR/init-client.sh" || error "初始化客户端失败"
 
     deploy_harbor
@@ -1582,11 +1596,6 @@ start() {
         # 重启 K8S 应用大页
         info "重启 K8S 应用大页..."
         systemctl restart kubelet || error "重启 K8S 应用大页失败"
-
-        # 检查 kubectl 是否安装
-        if ! command -v kubectl &> /dev/null; then
-            error "kubectl 未安装，请先安装 Kubernetes 命令行工具"
-        fi
 
         # 检查 K8S 集群状态
         info "检查 K8S 集群状态..."
@@ -2214,6 +2223,16 @@ if [ "$ACTION_START" = true ] || [ "$DEPLOY_COMPONENT" = "services" ] || \
      [[ "${NOMAD_JOB_ARGS[0]:-}" = deploy || "${NOMAD_JOB_ARGS[0]:-}" = start ]] && \
      [[ "${NOMAD_JOB_ARGS[1]:-all}" = api || "${NOMAD_JOB_ARGS[1]:-all}" = all ]]; }; then
     validate_orchestrator_static_nodes "$DEPLOY_MODE"
+fi
+
+# K8S 模式启动或安装（含 --stop --start、--install --start 等组合命令）统一在前置阶段
+# 校验 kubectl 与 helm，缺工具时直接失败，不触发停服、删 Secret、apt-get 或创建 dep 目录。
+if [ "$DEPLOY_MODE" = "k8s" ] && { [ "$ACTION_INSTALL" = true ] || [ "$ACTION_START" = true ] || [ "$DEPLOY_COMPONENT" = "services" ]; }; then
+    require_k8s_tools
+fi
+
+if [ "$ACTION_DOWNLOAD" = true ] || [ "$ACTION_INSTALL" = true ] || [ "$ACTION_INSTALL_CLIENT" = true ] || [ -n "$DEPLOY_COMPONENT" ]; then
+    mkdir -p "$DEP_DIR"
 fi
 
 # 仅在需要容器运行时的操作前初始化

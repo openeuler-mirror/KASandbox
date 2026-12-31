@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/cri-multiplex/pkg/engine"
 	"github.com/cri-multiplex/pkg/engine/util"
 )
 
@@ -77,5 +78,65 @@ func TestReleaseStaleCNILeasesBeforeFirstSandbox(t *testing.T) {
 	}
 	if e.currentCNIManager() == nil {
 		t.Fatal("CNI manager was not created")
+	}
+}
+
+// scanHookStore runs during once, right after the records have been read.
+type scanHookStore struct {
+	engine.StateStore
+	during func()
+}
+
+func (s *scanHookStore) LoadBackendState(path string, dst any) (bool, error) {
+	ok, err := s.StateStore.LoadBackendState(path, dst)
+	if during := s.during; during != nil {
+		s.during = nil
+		during()
+	}
+	return ok, err
+}
+
+// The orphan scan keeps the netns of a sandbox that is created during the scan, also when an earlier sandbox of the
+// same pod, whose netns had the same name, is removed first, and of a sandbox that only the process has a record of.
+func TestOrphanNetNSScanKeepsLiveSandboxes(t *testing.T) {
+	const id, name = "uid-a", "android-uid-a"
+	record := func(e *Engine) {
+		e.mu.Lock()
+		e.pods[id] = &AndroidSandboxRecord{CRISandboxID: id, CNIRecord: &util.CNIRecord{SandboxID: id, NetNSName: name}}
+		e.persistPodLocked(id)
+		e.mu.Unlock()
+	}
+	for _, tc := range []struct {
+		name           string
+		before, during func(*Engine)
+	}{
+		{"creation ends", func(e *Engine) { e.markPendingSandbox(id) }, func(e *Engine) { record(e); e.unmarkPendingSandbox(id) }},
+		{"created again", func(*Engine) {}, func(e *Engine) { e.markPendingSandbox(id) }},
+		{"only in memory", func(e *Engine) { e.stateStore = nil; record(e) }, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &scanHookStore{StateStore: newCleanupTestStore(t)}
+			e := newCleanupTestEngine(t, Config{
+				Deps: engine.Deps{Store: store},
+				CNI:  util.CNIConfig{Enabled: true, NetNSDir: t.TempDir()},
+			})
+			if err := os.WriteFile(filepath.Join(e.cfg.CNI.NetNSDir, name), nil, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			e.hostOps.DeleteNamedNetNS = func(name string) error {
+				t.Errorf("deleted netns %s of a live sandbox", name)
+				return nil
+			}
+			tc.before(e)
+			if tc.during != nil {
+				store.during = func() { tc.during(e) }
+			}
+			if err := e.reconcileOrphanNetNS(engine.ReconcileOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			if store.during != nil {
+				t.Error("the records were not read")
+			}
+		})
 	}
 }

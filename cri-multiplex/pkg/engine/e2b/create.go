@@ -88,10 +88,7 @@ func (e *Engine) createE2BSandbox(ctx context.Context, p e2bCreateParams) (*orch
 		}
 		removed, repairErr := repair(ctx, cniRecord.NetNSPath, cniRecord.IfName, cniRecord.PodIP)
 		if repairErr != nil {
-			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-			delErr := e.cniManager.Del(cleanupCtx, cniRecord, p.cniConfig)
-			cancel()
-			if delErr != nil {
+			if delErr := e.delCNI(cniRecord, p.cniConfig); delErr != nil {
 				log.Printf("[GrpcE2BEngine] WARNING: CNI DEL after neighbor repair failure for %s: %v", sandboxID, delErr)
 			}
 			return nil, status.Errorf(codes.Unavailable, "cni neighbor repair failed: %v", repairErr)
@@ -131,7 +128,7 @@ func (e *Engine) createE2BSandbox(ctx context.Context, p e2bCreateParams) (*orch
 	if err != nil {
 		log.Printf("[GrpcE2BEngine] createE2BSandbox: orchestrator.Create FAILED: %v", err)
 		if cniRecord != nil {
-			if delErr := e.cniManager.Del(context.Background(), cniRecord, p.cniConfig); delErr != nil {
+			if delErr := e.delCNI(cniRecord, p.cniConfig); delErr != nil {
 				log.Printf("[GrpcE2BEngine] WARNING: CNI DEL rollback failed for %s: %v", sandboxID, delErr)
 			}
 		}

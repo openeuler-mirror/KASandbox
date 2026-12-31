@@ -32,7 +32,7 @@ def listed_switches():
 class OrchestratorSwitchDeploymentTests(unittest.TestCase):
     def test_env_turns_the_recommended_switches_on_and_leaves_the_others_at_their_default(self):
         names = listed_switches()
-        self.assertEqual(9, len(names))
+        self.assertEqual(10, len(names))
         self.assertEqual(len(names), len(set(names)))
         text = (ROOT / "deploy/.env").read_text()
         names.remove("E2B_FF_OVERRIDES")

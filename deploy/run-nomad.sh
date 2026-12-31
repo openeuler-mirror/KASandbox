@@ -211,6 +211,17 @@ function generate_systemd_config {
 
   [[ "$use_sudo" == "true" ]] && exec_user="root" || exec_user="$user"
 
+  # On Linux 4.19 hosts fs.nr_open is commonly raised to about 2^30, and with
+  # LimitNOFILE=infinity every process Nomad starts inherits that as its NOFILE
+  # limit. A Firecracker build that preallocates its fd table up to the soft
+  # limit at startup then makes the kernel vmalloc and zero an 8 GiB fd table
+  # per microVM (about 200 GiB at 25 concurrent sandboxes), which dominates
+  # sandbox start time. Cap the limit on 4.19; other kernels keep infinity.
+  local nofile_limit="infinity"
+  case "$(uname -r)" in
+  4.19|4.19.*) nofile_limit="1048576" ;;
+  esac
+
   log_info "Creating systemd unit file in $SYSTEMD_CONFIG_PATH"
   sudo tee "$SYSTEMD_CONFIG_PATH" >/dev/null <<EOF
 [Unit]
@@ -230,7 +241,7 @@ ExecReload=/bin/kill -HUP $MAINPID
 ExecStart=$bin_dir/nomad agent -config $config_dir -data-dir $data_dir
 KillMode=process
 KillSignal=SIGINT
-LimitNOFILE=infinity
+LimitNOFILE=$nofile_limit
 LimitNPROC=infinity
 Restart=on-failure
 RestartSec=2

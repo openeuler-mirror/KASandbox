@@ -3,6 +3,10 @@
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")"  # 切到脚本所在目录，使 source .env 与 ./bin/* 不受调用方 cwd 影响
 source .env
+case "${E2B_USE_HUGE_PAGES:-}" in
+    ""|true|false) ;;
+    *) echo "E2B_USE_HUGE_PAGES 只能留空或设为 true/false，当前为 ${E2B_USE_HUGE_PAGES}" >&2; exit 2 ;;
+esac
 # Set timestamp format
 PS4='[\D{%Y-%m-%d %H:%M:%S}] '
 # Enable command tracing
@@ -91,6 +95,28 @@ sysctl -w net.ipv4.tcp_max_syn_backlog=65535
 # Increase the maximum number of memory map areas
 sysctl -w vm.max_map_count=1048576
 
+# Sandbox traffic is forwarded by the host (veth -> uplink with MASQUERADE),
+# and new sandbox network namespaces copy the host's IPv4 forwarding value
+# when they are created, so host forwarding must stay on. Docker or KubeKey
+# usually turn it on, but a baseline /etc/sysctl.conf setting
+# net.ipv4.ip_forward=0 is reapplied on reboot and by `sysctl -p` or
+# `sysctl --system` (e.g. run by package scriptlets). Set the runtime value
+# and warn about such a baseline; this does not survive a later replay, and
+# the file belongs to the host's security baseline, so it is not edited.
+sysctl -w net.ipv4.ip_forward=1
+if grep -sE '^\s*net\.ipv4\.ip_forward\s*=' /etc/sysctl.conf | tail -n 1 | grep -qE '=\s*0'; then
+    cat >&2 <<'EOW'
+==================================================================
+[E2B WARNING] /etc/sysctl.conf sets net.ipv4.ip_forward = 0
+  Forwarding has been turned on for now, but a reboot, 'sysctl -p'
+  or 'sysctl --system' turns it off again. Running sandboxes then
+  lose outbound network, and sandboxes on network slots created
+  after that fail to start (envd init timeout).
+  Change that line to net.ipv4.ip_forward = 1, or accept this risk.
+==================================================================
+EOW
+fi
+
 echo "Disabling inotify for NBD devices"
 # https://lore.kernel.org/lkml/20220422054224.19527-1-matthew.ruffell@canonical.com/
 cat <<EOH >/etc/udev/rules.d/97-nbd-device.rules
@@ -107,6 +133,71 @@ EOH
 
 sudo udevadm control --reload-rules
 sudo udevadm trigger
+
+# ---- Linux 4.19 hosts (e.g. openEuler 20.03, Kylin V10) ----
+case "$(uname -r)" in
+4.19|4.19.*)
+    # Neighbor (ARP/NDP) table limits. The table is shared by every network
+    # namespace on the host and the kernel default gc_thresh3 is 1024; a
+    # 1000-sandbox test hit "neighbor table overflow" at about 500 sandboxes,
+    # seen as random network failures. These values leave headroom for that
+    # scale; they are not derived from an exact per-sandbox entry count.
+    cat <<'EOF' >/etc/sysctl.d/99-e2b-neigh.conf
+# e2b: raise neighbor-table limits for thousands of sandbox veth/tap devices
+net.ipv4.neigh.default.gc_thresh1 = 8192
+net.ipv4.neigh.default.gc_thresh2 = 16384
+net.ipv4.neigh.default.gc_thresh3 = 32768
+net.ipv6.neigh.default.gc_thresh1 = 8192
+net.ipv6.neigh.default.gc_thresh2 = 16384
+net.ipv6.neigh.default.gc_thresh3 = 32768
+EOF
+    # -e: hosts booted with ipv6.disable=1 have no ipv6 keys.
+    sysctl -e -p /etc/sysctl.d/99-e2b-neigh.conf
+    # /etc/sysctl.conf is applied after /etc/sysctl.d both at boot and by
+    # `sysctl --system`, so limits set there (KubeKey writes 512/2048/4096)
+    # win again after a reboot. Warn when the last value set there for any of
+    # them is lower than ours, instead of editing the host's baseline.
+    if awk -F= '
+        /^[ \t]*net\.ipv[46]\.neigh\.default\.gc_thresh[123][ \t]*=/ {
+            key = $1; val = $2; gsub(/[ \t]/, "", key); gsub(/[ \t]/, "", val); last[key] = val
+        }
+        END {
+            want[1] = 8192; want[2] = 16384; want[3] = 32768
+            for (k in last) if (last[k] + 0 < want[substr(k, length(k))]) exit 0
+            exit 1
+        }' /etc/sysctl.conf 2>/dev/null; then
+        cat >&2 <<'EOW'
+[E2B WARNING] /etc/sysctl.conf sets neighbor-table gc_thresh values below
+  8192/16384/32768. It is applied after /etc/sysctl.d, so after a reboot or
+  'sysctl --system' its values replace /etc/sysctl.d/99-e2b-neigh.conf.
+  Raise them in /etc/sysctl.conf, or accept the lower limits.
+EOW
+    fi
+
+    # Keep NetworkManager away from the orchestrator's veth/tap devices.
+    # NetworkManager (observed with 1.26.2) took over a veth the moment it was
+    # moved into the host namespace, before it had an address, and flushed the
+    # address and prefix route the orchestrator added next; at 1000 sandboxes
+    # more than 85% of slot creations failed. "+=" appends to unmanaged-devices
+    # set by other configuration files instead of replacing it. The file is
+    # written whenever NetworkManager is installed, so it also applies when
+    # NetworkManager is started after this script ran. Only a running
+    # NetworkManager reloads its configuration; it is not restarted.
+    if [ -d /etc/NetworkManager ]; then
+        mkdir -p /etc/NetworkManager/conf.d
+        cat <<'EOF' >/etc/NetworkManager/conf.d/99-e2b-unmanaged.conf
+[keyfile]
+unmanaged-devices+=interface-name:veth-*;interface-name:tap*
+EOF
+        if systemctl is-active --quiet NetworkManager 2>/dev/null; then
+            nmcli general reload conf \
+                || echo "WARN: nmcli reload failed; the configuration applies on the next NetworkManager reload"
+        fi
+    else
+        echo "NetworkManager not installed, skip unmanaged-devices config"
+    fi
+    ;;
+esac
 
 # Load the nbd module with 4096 devices
 sudo modprobe nbd nbds_max=4096 pre_defined_connections=4
@@ -205,6 +296,17 @@ if [ -f /usr/bin/stratovirt ]; then
 else
     echo "未找到 /usr/bin/stratovirt，跳过 StratoVirt 二进制安装"
 fi
+
+# E2B_USE_HUGE_PAGES=false 时沙箱不用大页，跳过下面整段大页配置。段内有 heredoc
+# 结束标记必须顶格，所以没有缩进。
+if [ "${E2B_USE_HUGE_PAGES:-}" = "false" ]; then
+    echo "[hugepages] E2B_USE_HUGE_PAGES=false，跳过大页预留"
+    if { [ -r /proc/sys/vm/nr_hugepages ] && [ "$(cat /proc/sys/vm/nr_hugepages)" != "0" ]; } || systemctl is-enabled --quiet e2b-hugepages.service 2>/dev/null; then
+        echo "[hugepages] 本机还保留着之前的大页配置，脚本不会清理。确认没有其他程序使用大页后，可手动执行：" >&2
+        echo "  systemctl disable e2b-hugepages.service; umount /mnt/hugepages; 删除 /etc/fstab 中的 hugetlbfs 行;" >&2
+        echo "  echo 0 > /proc/sys/vm/nr_overcommit_hugepages; echo 0 > /proc/sys/vm/nr_hugepages" >&2
+    fi
+else
 
 # Set up huge pages
 # We are not enabling Transparent Huge Pages for now, as they are not swappable and may result in slowdowns + we are not using swap right now.
@@ -356,6 +458,7 @@ WantedBy=multi-user.target
 SERVICE_EOF
 systemctl daemon-reload
 systemctl enable e2b-hugepages.service 2>/dev/null || true
+fi
 
 # dnsmasq配置
 mkdir -p /etc/dnsmasq.d

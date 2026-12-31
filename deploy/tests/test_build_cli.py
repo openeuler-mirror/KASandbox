@@ -69,8 +69,9 @@ make_images() { printf 'make\\n' >> "$CLI_ACTIONS"; }
     def test_install_without_container_runtime(self):
         # Hide docker and nerdctl from the real set_container_runtime. Nomad
         # installs docker itself; K8s and the other actions still need one.
+        # kubectl and helm, which K8s checks for first, are there.
         stubs = '''
-command() { case "${2:-}" in docker|nerdctl) return 1 ;; esac; builtin command "$@"; }
+command() { case "${2:-}" in docker|nerdctl) return 1 ;; kubectl|helm) return 0 ;; esac; builtin command "$@"; }
 install() { printf 'install %s\\n' "$DOCKER_CMD" >> "$CLI_ACTIONS"; }
 start() { printf 'start\\n' >> "$CLI_ACTIONS"; }
 '''

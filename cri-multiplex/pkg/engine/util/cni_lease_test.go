@@ -44,7 +44,7 @@ func newLeaseTestManager(t *testing.T) (*CNIManager, string) {
 		ifName:    "eth0",
 		netNSDir:  netnsDir,
 		prefix:    "e2b-",
-		cniConfig: libcni.NewCNIConfigWithCacheDir([]string{binDir}, filepath.Join(root, "cache"), nil),
+		cniConfig: libcni.NewCNIConfigWithCacheDir([]string{binDir}, filepath.Join(root, "cache"), newCNIPluginExec()),
 		netConfig: netConfig,
 	}, leaseDir
 }
@@ -104,6 +104,19 @@ func TestReleaseStaleLeasesChecksPendingFirst(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(leaseDir, "10.0.0.7")); err != nil {
 		t.Fatalf("lease of a pending owner was removed: %v", err)
+	}
+}
+
+// A sandbox can be created again under the same container ID after its old lease was found.
+func TestReleaseStaleLeasesChecksPendingAgainBeforeDEL(t *testing.T) {
+	m, leaseDir := newLeaseTestManager(t)
+	writeLeases(t, leaseDir, map[string]string{"192.0.2.7": "again\r\neth0"})
+	creating := false
+	inUse := func() (map[string]bool, error) { creating = true; return nil, nil }
+
+	released, err := m.ReleaseStaleLeases(context.Background(), func(string) bool { return creating }, inUse, false)
+	if err != nil || released != 0 {
+		t.Fatalf("ReleaseStaleLeases() = %d, %v; want 0, nil", released, err)
 	}
 }
 

@@ -225,11 +225,6 @@ build_and_push_dockerfiles() {
     local filter="${2:-}"
     cd "$BIN_DIR"
     local dockerfile name version tag
-    # nerdctl 2.0 之前没有 --pull；基础镜像已在本地，不带它也不会拉取（buildkit 须使用 containerd 存储）
-    local -a pull_option=()
-    if $DOCKER_CMD build --help 2>&1 | grep -q -- '--pull'; then
-        pull_option=(--pull=false)
-    fi
     for dockerfile in *.Dockerfile; do
         # 无 Dockerfile 时 glob 返回字面量，跳过
         [ -e "$dockerfile" ] || continue
@@ -259,7 +254,12 @@ build_and_push_dockerfiles() {
                 step "镜像 $tag 已存在，跳过构建"
             else
                 step "构建镜像 $tag"
-                $DOCKER_CMD build "${pull_option[@]}" -t "$tag" -f "$dockerfile" .
+                if [ "$DOCKER_CMD" = "docker" ]; then
+                    $DOCKER_CMD build --pull=false -t "$tag" -f "$dockerfile" .
+                else
+                    # nerdctl（尤其老版本）不认 --pull=false；BuildKit 默认本地有基础镜像就不去拉
+                    $DOCKER_CMD build -t "$tag" -f "$dockerfile" .
+                fi
             fi
         fi
         use_image_tag "$name" "$version"
@@ -466,6 +466,14 @@ wait_for_pods() {
     kubectl get pods -n e2b || true
 }
 
+# K8S 模式（含 deploy-webhook）依赖 helm（3.2+），脚本不负责安装；缺了会在推完镜像之后才报错，提前检查
+check_k8s_helm() {
+    if ! command -v helm >/dev/null 2>&1; then
+        echo "==> ERROR: K8S 模式需要 helm（3.2 以上），当前未安装；请先安装 helm 再运行（见 docs/zh/e2b_user_guide.md）"
+        exit 1
+    fi
+}
+
 deploy_k8s() (
     prepare_k8s_deployment
     render_helm_values
@@ -484,6 +492,7 @@ deploy_webhook() (
         warn "ENABLE_WEBHOOK=false，跳过 e2b-webhook 部署（请在 .env 中设置 ENABLE_WEBHOOK=true）"
         exit 1
     fi
+    check_k8s_helm
 
     info "deploy-webhook mode: 仅部署 e2b-webhook（不通过 helm，避免影响其它 Pod）"
 
@@ -541,7 +550,7 @@ $E2B_USE_HUGE_PAGES $E2B_VMM_NETNS_EXEC_HELPER $E2B_USE_FC_NETNS_EXEC_HELPER
 $API_RESOURCES_CPU_COUNT $API_RESOURCES_MEMORY_MB $API_LIMITS_CPU_COUNT $API_LIMITS_MEMORY_MB $API_GOGC
 $TEMPLATE_MANAGER_RESOURCES_CPU_COUNT $TEMPLATE_MANAGER_RESOURCES_MEMORY_MB $TEMPLATE_MANAGER_LIMITS_CPU_COUNT $TEMPLATE_MANAGER_LIMITS_MEMORY_MB
 $COMPRESS_ENABLED $COMPRESS_TYPE $COMPRESS_LEVEL
-$E2B_SLOT_DISABLE_IPV6 $E2B_UFFD_PREFETCH_COPIERS $E2B_SKIP_UNCHANGED_MAX_BLOCKS $E2B_CACHE_META_SKIP_FSYNC $E2B_FS_STORE_LINK $FC_PREGROW_STACK_KB $E2B_INPLACE_CHECKPOINT $E2B_BUILD_KERNEL_CMDLINE_ARGS $E2B_FF_OVERRIDES_HCL'
+$E2B_FC_NO_SECCOMP $E2B_SLOT_DISABLE_IPV6 $E2B_UFFD_PREFETCH_COPIERS $E2B_SKIP_UNCHANGED_MAX_BLOCKS $E2B_CACHE_META_SKIP_FSYNC $E2B_FS_STORE_LINK $FC_PREGROW_STACK_KB $E2B_INPLACE_CHECKPOINT $E2B_BUILD_KERNEL_CMDLINE_ARGS $E2B_FF_OVERRIDES_HCL'
 
     # E2B_FF_OVERRIDES is a JSON object: escape its backslashes and quotes for the HCL string it lands in.
     local ff=${E2B_FF_OVERRIDES:-}
@@ -895,6 +904,9 @@ main() {
         info "createapikey mode: skipping build/push/deploy"
         init_database
     else
+        if [ "$DEPLOY_TYPE" = "k8s" ]; then
+            check_k8s_helm
+        fi
         build_and_push_dockerfiles true "$BUILD_IMAGES"
         push_prebuilt_images true "$BUILD_IMAGES"
 
