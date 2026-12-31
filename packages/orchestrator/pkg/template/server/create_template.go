@@ -1,17 +1,12 @@
 //go:build linux
+
 package server
+
 import (
 	"context"
 	"fmt"
-	"go.opentelemetry.io/otel"
-	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/metric"
-	"go.opentelemetry.io/otel/trace"
-	"go.uber.org/zap"
-	"go.uber.org/zap/zapcore"
-	"google.golang.org/protobuf/types/known/emptypb"
-	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/vmm"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/fc"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/vmm"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/builderrors"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/buildlogger"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/config"
@@ -20,12 +15,21 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/fcversion"
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
 	templatemanager "github.com/e2b-dev/infra/packages/shared/pkg/grpc/template-manager"
+	"github.com/e2b-dev/infra/packages/shared/pkg/hostkernel"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
 	"github.com/e2b-dev/infra/packages/shared/pkg/templates"
 	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/metric"
+	"go.opentelemetry.io/otel/trace"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"google.golang.org/protobuf/types/known/emptypb"
 )
+
 var (
 	meter = otel.Meter("github.com/e2b-dev/infra/packages/orchestrator/pkg/template/server")
 	// buildCmdlineArgs is the engagement signal for the per-team cmdline flag: it counts
@@ -34,6 +38,7 @@ var (
 	// than as silence.
 	buildCmdlineArgs = utils.Must(telemetry.GetCounter(meter, telemetry.TemplateBuildCmdlineArgs))
 )
+
 func (s *ServerStore) TemplateCreate(ctx context.Context, templateRequest *templatemanager.TemplateCreateRequest) (*emptypb.Empty, error) {
 	done := s.info.TrackWork()
 	defer done()
@@ -117,6 +122,9 @@ func (s *ServerStore) TemplateCreate(ctx context.Context, templateRequest *templ
 			logger.WithBuildID(cfg.GetBuildID()),
 		)
 		cmdlineArgs = nil
+	}
+	if vmmType.OrDefault() == vmm.BackendFirecracker {
+		cmdlineArgs = fc.MergeLinux419CmdlineArgs(cmdlineArgs, hostkernel.IsLinux419())
 	}
 	fcInfo, err := fcversion.New(firecrackerVersion)
 	if err != nil {

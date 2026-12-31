@@ -81,6 +81,28 @@ func hasEvent(revents, event int16) bool {
 	return revents&event != 0
 }
 
+// errWPLargerHostPage reports a write-protect operation on a handler whose
+// host page is larger than its region page size. The WP paths arm and resolve
+// one region page at a time, which the kernel rejects for a sub-host-page
+// range; they are only reached with sync-WP or in-place-checkpoint Firecracker
+// builds, which are not paired with 64 KiB hosts.
+var errWPLargerHostPage = errors.New("uffd write-protect is not supported when the host page is larger than the region page size")
+
+// blocksPerCopy is the number of tracker blocks (pageSize units) one install
+// covers.
+func (u *Userfaultfd) blocksPerCopy() uint32 {
+	return uint32(u.copySize / u.pageSize)
+}
+
+// addPrefetchRange records every block of the copy unit starting at offset,
+// so the prefetch mapping built from this run covers the whole host page the
+// guest needed.
+func (u *Userfaultfd) addPrefetchRange(offset int64, accessType block.AccessType) {
+	for i := range int64(u.blocksPerCopy()) {
+		u.prefetchTracker.Add(offset+i*int64(u.pageSize), accessType)
+	}
+}
+
 // PageReader is the data source UFFD pulls page contents from on a fault.
 type PageReader interface {
 	ReadAt(ctx context.Context, p []byte, off int64) (int, error)
@@ -103,9 +125,15 @@ var pagePool = sync.Pool{
 type Userfaultfd struct {
 	fd Fd
 
-	src         PageReader
-	ma          *memory.Mapping
-	pageSize    uintptr
+	src      PageReader
+	ma       *memory.Mapping
+	pageSize uintptr
+	// copySize is the unit of one UFFDIO_COPY/ZEROPAGE/WAKE: the region page
+	// size, or the host base page when that is larger (4 KiB regions on a
+	// 64 KiB host). The kernel only installs whole host pages, so a fault on
+	// any block of a host page installs all copySize/pageSize blocks of it.
+	// Tracker indices stay in pageSize units.
+	copySize    uintptr
 	pageTracker *block.Tracker
 
 	// base: with a shared baseline, faultPage publishes the page into it and
@@ -240,6 +268,7 @@ func (u *Userfaultfd) SetBaseline(base *BaseLease) { u.base = base }
 func NewStateOnly(tracker *block.Tracker, pageSize uintptr, lg logger.Logger) *Userfaultfd {
 	return &Userfaultfd{
 		pageSize:    pageSize,
+		copySize:    uffdCopySize(pageSize),
 		pageTracker: tracker,
 		logger:      lg,
 	}
@@ -301,6 +330,7 @@ func NewUserfaultfdFromFd(fd uintptr, src PageReader, m *memory.Mapping, generat
 		fd:              Fd(fd),
 		src:             src,
 		pageSize:        pageSize,
+		copySize:        uffdCopySize(pageSize),
 		pageTracker:     block.NewTracker(),
 		prefetchTracker: block.NewPrefetchTracker(int64(pageSize)),
 		ma:              m,
@@ -432,7 +462,7 @@ func (u *Userfaultfd) Serve(
 		_ = u.wgWP.Wait()
 		for _, pf := range deferred.drain() {
 			addr := getPagefaultAddress(pf)
-			_ = u.fd.wake(addr&^(u.pageSize-1), u.pageSize)
+			_ = u.fd.wake(addr&^(u.copySize-1), u.copySize)
 		}
 	}()
 
@@ -537,9 +567,10 @@ func (u *Userfaultfd) Serve(
 				u.settleRequests.Lock()
 				for _, rm := range removes {
 					// rm.start (inclusive) and rm.end (exclusive) are page-aligned
-					// to u.pageSize for the registered VMA (UFFD invariant), so
-					// startOff is a multiple of pageSize and length is an integer
-					// number of pages — both divisions below are exact, and
+					// to u.copySize — the host page, or the region page when that
+					// is larger (UFFD invariant) — and u.copySize is a multiple of
+					// u.pageSize, so startOff is a multiple of pageSize and length
+					// is an integer number of pages — both divisions below are exact, and
 					// SetRange's half-open [startIdx, endIdx) lines up with the
 					// half-open [rm.start, rm.end).
 					startOff, err := u.ma.GetOffset(uintptr(rm.start))
@@ -606,24 +637,14 @@ func (u *Userfaultfd) Serve(
 				return fmt.Errorf("failed to map: %w", err)
 			}
 
-			// The kernel requires UFFDIO_COPY to operate on a full host page. Page
-			// fault addresses are usually already host-page aligned, but align
-			// defensively (e.g. if UFFD_FEATURE_EXACT_ADDRESS is negotiated) and
-			// recompute the memfile offset for the aligned address.
-			copySize := uffdCopySize(u.pageSize)
-			if aligned := addr &^ (copySize - 1); aligned != addr {
-				alignedOffset, mapErr := u.ma.GetOffset(aligned)
-				if mapErr != nil {
-					u.logger.Error(ctx, "UFFD serve get mapping error", zap.Error(mapErr))
+			if pf.flags&UFFD_PAGEFAULT_FLAG_WP != 0 {
+				if u.copySize != u.pageSize {
+					u.logger.Error(ctx, "UFFD serve: write-protect fault on a host page larger than the region page",
+						zap.Uintptr("addr", addr), zap.Uintptr("page_size", u.pageSize), zap.Uintptr("copy_size", u.copySize))
 
-					return fmt.Errorf("failed to map: %w", mapErr)
+					return errWPLargerHostPage
 				}
 
-				addr = aligned
-				offset = alignedOffset
-			}
-
-			if pf.flags&UFFD_PAGEFAULT_FLAG_WP != 0 {
 				// Synchronous WP fault: the guest wrote a write-protected present
 				// page (the paired sync-WP Firecracker build registers guest RAM
 				// without WP_ASYNC). Clear the protection so the write proceeds;
@@ -662,6 +683,22 @@ func (u *Userfaultfd) Serve(
 				continue
 			}
 
+			// MISSING faults are installed one copy unit (host page) at a
+			// time. The kernel reports the faulting address aligned to the
+			// host page unless UFFD_FEATURE_EXACT_ADDRESS is negotiated; align
+			// defensively and recompute the memfile offset for that address.
+			if aligned := addr &^ (u.copySize - 1); aligned != addr {
+				alignedOffset, mapErr := u.ma.GetOffset(aligned)
+				if mapErr != nil {
+					u.logger.Error(ctx, "UFFD serve got mapping error", zap.Error(mapErr))
+
+					return fmt.Errorf("failed to map: %w", mapErr)
+				}
+
+				addr = aligned
+				offset = alignedOffset
+			}
+
 			u.wg.Go(func() error {
 				// Record serve latency / installed bytes / fault count once
 				// per serve attempt, tagged by page class and outcome. Begun
@@ -691,7 +728,11 @@ func (u *Userfaultfd) Serve(
 
 				var source PageReader
 
+				// The copy unit covers blocks [idx, idx+n). Installs, REMOVEs
+				// and their bookkeeping always span whole host pages, so the
+				// first block's state stands for the unit.
 				idx := uint32(header.BlockIdx(offset, int64(u.pageSize)))
+				n := u.blocksPerCopy()
 
 				state := u.pageTracker.Get(idx)
 				switch state {
@@ -706,7 +747,7 @@ func (u *Userfaultfd) Serve(
 						// The page went into the baseline's mapping, not
 						// the faulting one, so a MISSING queued after the
 						// first WAKE is never cleared by the kernel's PTE recheck.
-						if wakeErr := u.fd.wake(addr, copySize); wakeErr != nil {
+						if wakeErr := u.fd.wake(addr, u.copySize); wakeErr != nil {
 							if errors.Is(wakeErr, unix.ESRCH) {
 								u.logger.Debug(ctx, "UFFD serve wake resident shared page: process no longer exists", zap.Error(wakeErr))
 							} else {
@@ -748,7 +789,6 @@ func (u *Userfaultfd) Serve(
 					ctx,
 					addr,
 					offset,
-					copySize,
 					accessType,
 					source,
 					fdExit.SignalExit,
@@ -767,7 +807,7 @@ func (u *Userfaultfd) Serve(
 						// faultAlreadyPresent a concurrent worker or prefault
 						// copied the page — record it as "present" with no
 						// bytes so the bytes counter stays attributable.
-						servedBytes = int64(u.pageSize)
+						servedBytes = int64(u.copySize)
 					} else {
 						result = faultResultPresent
 					}
@@ -787,13 +827,13 @@ func (u *Userfaultfd) Serve(
 					// instead.
 					switch {
 					case accessType == block.Write:
-						u.pageTracker.SetRange(idx, idx+1, block.Dirty)
+						u.pageTracker.SetRange(idx, idx+n, block.Dirty)
 					case source != nil:
-						u.pageTracker.MarkInstalled(idx, idx+1, block.Clean)
+						u.pageTracker.MarkInstalled(idx, idx+n, block.Clean)
 					default:
-						u.pageTracker.MarkInstalled(idx, idx+1, block.Zero)
+						u.pageTracker.MarkInstalled(idx, idx+n, block.Zero)
 					}
-					u.prefetchTracker.Add(offset, accessType)
+					u.addPrefetchRange(offset, accessType)
 				case faultDeferred:
 					result = faultResultDeferred
 					deferred.push(pf)
@@ -1041,7 +1081,6 @@ func (u *Userfaultfd) faultPage(
 	ctx context.Context,
 	addr uintptr,
 	offset int64,
-	copySize uintptr,
 	accessType block.AccessType,
 	source PageReader,
 	onFailure func() error,
@@ -1053,7 +1092,7 @@ func (u *Userfaultfd) faultPage(
 	// (faultInstalled) and a deterministic panic would loop forever.
 	defer func() {
 		if r := recover(); r != nil {
-			u.logger.Error(ctx, "UFFD serve panic", zap.Any("pagesize", u.pageSize), zap.Any("panic", r))
+			u.logger.Error(ctx, "UFFD serve panic", zap.Any("pagesize", u.pageSize), zap.Any("copy_size", u.copySize), zap.Any("panic", r))
 			outcome = faultDiscarded
 			err = fmt.Errorf("uffd serve panic: %v", r)
 		}
@@ -1066,11 +1105,11 @@ func (u *Userfaultfd) faultPage(
 		// MADV_DONTNEED.
 		zero, fillErr := u.base.EnsurePage(ctx, offset, u.src)
 		if fillErr == nil {
-			addr &= ^(copySize - 1)
+			addr &= ^(u.copySize - 1)
 			if zero {
-				fillErr = u.fd.zeropage(addr, copySize)
+				fillErr = u.fd.zeropage(addr, u.copySize)
 			} else {
-				fillErr = u.fd.wake(addr, copySize)
+				fillErr = u.fd.wake(addr, u.copySize)
 			}
 		}
 		if fillErr == nil {
@@ -1107,13 +1146,16 @@ func (u *Userfaultfd) faultPage(
 	// 	mode = UFFDIO_COPY_MODE_WP
 	// }
 
+	// addr is aligned to u.copySize and every install below covers exactly
+	// one copy unit (u.copySize bytes, one or more u.pageSize blocks).
+	//
 	// nil source = zero-fill.
 	switch {
 	case source == nil && u.pageSize == header.PageSize && accessType == block.Write:
 		// Write fault on a hole: plain zero-install, unprotected — the
 		// write that faulted lands immediately and the page is recorded
 		// Dirty.
-		writeErr = u.fd.zero(addr, copySize, 0)
+		writeErr = u.fd.zero(addr, u.copySize, 0)
 	case source == nil:
 		// Zero-fill via COPY of a zero buffer instead of UFFDIO_ZEROPAGE,
 		// so read faults get install+write-protect in ONE atomic ioctl
@@ -1123,24 +1165,24 @@ func (u *Userfaultfd) faultPage(
 		// install and arm raises no UFFD event (the page is present and
 		// unprotected), and an EAGAIN'd arm after a successful install was
 		// never retried because the deferred re-serve hits EEXIST.
-		writeErr = u.fd.copy(addr, copySize, header.EmptyHugePage[:copySize], mode)
+		writeErr = u.fd.copy(addr, u.copySize, header.EmptyHugePage[:u.copySize], mode)
 	default:
 		// Install straight from the source's view; a short view, or EFAULT from a mapping gone, falls back to ReadAt.
 		if slicer, ok := source.(pageSlicer); ok {
-			if view, sErr := slicer.Slice(ctx, offset, int64(copySize)); sErr == nil && len(view) == int(copySize) {
-				writeErr = u.fd.copy(addr, copySize, view, mode)
+			if view, sErr := slicer.Slice(ctx, offset, int64(u.copySize)); sErr == nil && len(view) == int(u.copySize) {
+				writeErr = u.fd.copy(addr, u.copySize, view, mode)
 				if !errors.Is(writeErr, unix.EFAULT) {
 					break
 				}
 			}
 		}
 		var b []byte
-		if u.pageSize == header.HugepageSize {
+		if u.copySize == header.HugepageSize {
 			bufPtr := pagePool.Get().(*[]byte)
 			defer pagePool.Put(bufPtr)
-			b = (*bufPtr)[:copySize]
+			b = (*bufPtr)[:u.copySize]
 		} else {
-			b = make([]byte, copySize)
+			b = make([]byte, u.copySize)
 		}
 
 		// ReadAt retry holds settleRequests.RLock for up to ~2s of
@@ -1156,8 +1198,8 @@ func (u *Userfaultfd) faultPage(
 		for attempt = range sliceMaxRetries + 1 {
 			var n int
 			n, dataErr = source.ReadAt(ctx, b, offset)
-			if dataErr == nil && int64(n) != int64(copySize) {
-				dataErr = fmt.Errorf("short read at %d: got %d, want %d", offset, n, copySize)
+			if dataErr == nil && int64(n) != int64(u.copySize) {
+				dataErr = fmt.Errorf("short read at %d: got %d, want %d", offset, n, u.copySize)
 			}
 			if dataErr == nil {
 				break
@@ -1207,14 +1249,14 @@ func (u *Userfaultfd) faultPage(
 
 			return faultDiscarded, fmt.Errorf("failed to read from source after %d attempts: %w", attempt+1, joinedErr)
 		}
-		writeErr = u.fd.copy(addr, copySize, b, mode)
+		writeErr = u.fd.copy(addr, u.copySize, b, mode)
 	}
 
 	// EEXIST: page already mapped. Wake in case the install used DONTWAKE.
 	if errors.Is(writeErr, unix.EEXIST) {
 		span.SetAttributes(attribute.Bool("uffd.already_mapped", true))
 
-		u.fd.wake(addr, u.pageSize) //nolint:errcheck // best-effort; thread may already be awake
+		u.fd.wake(addr, u.copySize) //nolint:errcheck // best-effort; thread may already be awake
 
 		return faultAlreadyPresent, nil
 	}

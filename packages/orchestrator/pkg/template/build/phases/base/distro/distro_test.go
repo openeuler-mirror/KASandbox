@@ -252,7 +252,7 @@ func TestFingerprintStableAndVersioned(t *testing.T) {
 func TestRHELFamilyAliases(t *testing.T) {
 	t.Parallel()
 	rhel := profileByKey(t, "rhel")
-	for _, want := range []string{"fedora", "centos", "rocky", "almalinux"} {
+	for _, want := range []string{"fedora", "centos", "rocky", "almalinux", "openeuler", "openEuler", "kylin"} {
 		found := false
 		for _, id := range rhel.IDs {
 			if id == want {
@@ -320,5 +320,16 @@ func TestRejectedIDsAreNotReachableViaIDLike(t *testing.T) {
 	// The guard has to come first, or ID_LIKE=fedora would match them.
 	if strings.Index(sel, guard) > strings.Index(sel, "E2B_ID_LIKE") {
 		t.Error("the rejected-id guard must precede the ID_LIKE fallback")
+	}
+}
+
+// Kylin V10 (and openEuler derivatives) ship shadow instead of shadow-utils, with
+// Provides: shadow-utils in RPM metadata. Falling back to rpm -q --whatprovides
+// avoids unnecessary dnf runs on offline template builds.
+func TestRHELQueriesVirtualProvides(t *testing.T) {
+	t.Parallel()
+	rhel := profileByKey(t, "rhel")
+	if !strings.Contains(rhel.PkgQueryBody, "rpm -q --whatprovides") {
+		t.Errorf("rhel query must fall back to --whatprovides for virtual RPM capabilities: %s", rhel.PkgQueryBody)
 	}
 }

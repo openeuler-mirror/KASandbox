@@ -261,19 +261,19 @@ func TestFaultPageSharedBaselineESRCH(t *testing.T) {
 	}
 
 	// Zero page: hits u.fd.zeropage on exited child mm -> kernel returns ESRCH.
-	outcome, err := u.faultPage(t.Context(), addr+pageSize, int64(pageSize), pageSize, block.Read, src, onFailure)
+	outcome, err := u.faultPage(t.Context(), addr+pageSize, int64(pageSize), block.Read, src, onFailure)
 	require.NoError(t, err)
 	assert.Equal(t, faultDiscarded, outcome)
 	assert.Zero(t, onFailureCalled.Load())
 
 	// Data page: hits u.fd.wake on exited child mm (no-op returning 0 on Linux, or ESRCH).
-	outcome, err = u.faultPage(t.Context(), addr, 0, pageSize, block.Read, src, onFailure)
+	outcome, err = u.faultPage(t.Context(), addr, 0, block.Read, src, onFailure)
 	require.NoError(t, err)
 	assert.Contains(t, []faultOutcome{faultInstalled, faultDiscarded}, outcome)
 	assert.Zero(t, onFailureCalled.Load())
 
 	// Non-ESRCH read failure: must still invoke onFailure and return error.
-	outcome, err = u.faultPage(t.Context(), addr+2*pageSize, 2*int64(pageSize), pageSize, block.Read, src, onFailure)
+	outcome, err = u.faultPage(t.Context(), addr+2*pageSize, 2*int64(pageSize), block.Read, src, onFailure)
 	assert.Equal(t, faultDiscarded, outcome)
 	require.ErrorIs(t, err, readErr)
 	assert.ErrorContains(t, err, "shared baseline fill")

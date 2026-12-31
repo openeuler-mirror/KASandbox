@@ -24,6 +24,7 @@ import (
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/envd"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/metadata"
 	"github.com/e2b-dev/infra/packages/shared/pkg/consts"
+	"github.com/e2b-dev/infra/packages/shared/pkg/hostkernel"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
 	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
@@ -80,6 +81,22 @@ func (s *Sandbox) doRequestWithInfiniteRetries(
 	method,
 	address string,
 ) (*http.Response, int64, error) {
+	var redialHook func()
+	if hostkernel.IsLinux419() {
+		redialHook = s.envdRedialHook(ctx)
+	}
+
+	return s.doRequestWithRedialHook(ctx, method, address, redialHook)
+}
+
+// doRequestWithRedialHook is the retry loop of doRequestWithInfiniteRetries.
+// A non-nil redialHook runs before the retry of a request that timed out.
+func (s *Sandbox) doRequestWithRedialHook(
+	ctx context.Context,
+	method,
+	address string,
+	redialHook func(),
+) (*http.Response, int64, error) {
 	requestCount := int64(0)
 
 	jsonBody := &envd.PostInitJSONBody{
@@ -127,6 +144,47 @@ func (s *Sandbox) doRequestWithInfiniteRetries(
 		case <-ctx.Done():
 			return nil, requestCount, fmt.Errorf("%w with cause: %w", ctx.Err(), context.Cause(ctx))
 		case <-time.After(loopDelay):
+		}
+
+		if redialHook != nil && errors.Is(err, context.DeadlineExceeded) {
+			redialHook()
+		}
+	}
+}
+
+// envdRedialHook returns the Linux 4.19 redial hook for envd /init requests,
+// or nil when the sandbox has no slot.
+//
+// On Linux 4.19 hosts a guest that misses the host's first ARP request after
+// resume leaves the tap's neighbor entry for it INCOMPLETE, and the SYNs of
+// the following requests queue behind that entry. 4.19 does not send the
+// next ARP request before 500ms whatever retrans_time_ms says (the timer is
+// clamped to HZ/2; later kernels clamp to HZ/100), so retrying alone still
+// waits ~500ms. Deleting the entry makes the next SYN start a fresh
+// resolution with an immediate ARP request, so a missed ARP request costs
+// one EnvdInitRequestTimeout instead.
+//
+// The hook must be taken once, before the first request:
+// FlushGuestNeighborForLease binds the flush to the lease generation read
+// here, so slot return waits for any in-flight flush and ignores stale hooks
+// after reuse.
+func (s *Sandbox) envdRedialHook(ctx context.Context) func() {
+	if s == nil || s.Resources == nil || s.Slot == nil {
+		return nil
+	}
+
+	slot := s.Slot
+	leaseGen := slot.LeaseGeneration()
+	var sandboxID string
+	if s.Metadata != nil {
+		sandboxID = s.Runtime.SandboxID
+	}
+
+	return func() {
+		if err := slot.FlushGuestNeighborForLease(leaseGen); err != nil {
+			logger.L().Debug(ctx, "failed to flush guest neighbor entry before envd redial",
+				logger.WithSandboxID(sandboxID),
+				zap.Error(err))
 		}
 	}
 }

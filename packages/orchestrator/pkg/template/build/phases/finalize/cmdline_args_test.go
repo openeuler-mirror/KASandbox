@@ -8,6 +8,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/fc"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/buildcontext"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/config"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/phases"
@@ -52,6 +53,15 @@ func TestLayerStampsThisBuildsCmdlineArgs(t *testing.T) {
 			inherit: nil,
 			build:   nil,
 			want:    nil,
+		},
+		{
+			name:    "linux 4.19 merged args are stamped into metadata for cross-host cold boot",
+			inherit: nil,
+			build:   fc.MergeLinux419CmdlineArgs(map[string]string{"virtio_net.csum": "1"}, true),
+			want: map[string]string{
+				"virtio_net.csum": "1",
+				"virtio_net.gso":  "0",
+			},
 		},
 	}
 

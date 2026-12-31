@@ -120,11 +120,7 @@ func (c *Chunker) Slice(ctx context.Context, off, length int64, upstream storage
 
 	// Fetch every chunk the range spans (one fetch session per chunk).
 	var src storage.Source
-	// A mapping can point past an object an upload left truncated (a full disk); past its end no chunk makes progress.
-	if off < 0 || off >= c.size {
-		return nil, fmt.Errorf("offset %d is outside the object of %d bytes: %w", off, c.size, io.ErrUnexpectedEOF)
-	}
-	end := min(off+length, c.size)
+	end := min(off+length, c.size) // no chunk goes further, so cur would never get past it
 	for cur := off; cur < end; {
 		chunkOff, chunkLen, lerr := c.locateChunk(cur, ft)
 		if lerr != nil {

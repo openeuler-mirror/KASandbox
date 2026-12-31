@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -20,6 +21,7 @@ import (
 	"go.uber.org/zap"
 	"golang.org/x/sys/unix"
 
+	"github.com/e2b-dev/infra/packages/shared/pkg/hostkernel"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 
 	"github.com/e2b-dev/infra/packages/shared/pkg/env"
@@ -332,6 +334,21 @@ func (s *Slot) CreateNetwork(ctx context.Context) (retErr error) {
 		return fmt.Errorf("error initializing slot firewall: %w", err)
 	}
 
+	// The slot netns copies the host's IPv4 forwarding value when it is
+	// created, and nothing on this path enables forwarding in it. Once the host
+	// value went back to 0 (e.g. `sysctl --system` replaying an
+	// /etc/sysctl.conf that pins net.ipv4.ip_forward=0), every slot created
+	// afterwards dropped vpeer->tap traffic and every sandbox create failed on
+	// envd init (observed on a Kylin V10 Linux 4.19.90-89.11 host). Enable it
+	// explicitly and read it back. Scoped to Linux 4.19, where this was
+	// observed.
+	if hostkernel.IsLinux419() {
+		err = enableNamespaceIPv4Forwarding()
+		if err != nil {
+			return fmt.Errorf("error enabling ip_forward in namespace: %w", err)
+		}
+	}
+
 	// Go back to original namespace
 	err = netns.Set(hostNS)
 	if err != nil {
@@ -511,6 +528,72 @@ func (s *Slot) removeNetwork(deleteHostRules bool) error {
 	return errors.Join(errs...)
 }
 
+// enableNamespaceIPv4Forwarding turns on IPv4 forwarding in the network
+// namespace of the calling thread when it is off and reads the value back, so
+// a write that did not take effect fails slot creation instead of producing
+// sandboxes whose traffic is dropped. Nothing is written when forwarding is
+// already on.
+func enableNamespaceIPv4Forwarding() error {
+	const path = "/proc/sys/net/ipv4/ip_forward"
+
+	value, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("error reading %s: %w", path, err)
+	}
+
+	if strings.TrimSpace(string(value)) == "1" {
+		return nil
+	}
+
+	if err := os.WriteFile(path, []byte("1"), 0o644); err != nil {
+		return fmt.Errorf("error writing %s: %w", path, err)
+	}
+
+	value, err = os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("error reading back %s: %w", path, err)
+	}
+
+	if strings.TrimSpace(string(value)) != "1" {
+		return fmt.Errorf("%s reads back %q after writing 1", path, value)
+	}
+
+	return nil
+}
+
+// deleteIncompleteNeighbor deletes the IPv4 neighbor entry for ip on the named
+// link in the network namespace of the calling thread if it is INCOMPLETE. A
+// resolved entry is kept: deleting it while the guest is stalled would drop the
+// SYNs other connections then queue behind the new resolution.
+func deleteIncompleteNeighbor(linkName string, ip net.IP) error {
+	link, err := netlink.LinkByName(linkName)
+	if err != nil {
+		return fmt.Errorf("error finding %s: %w", linkName, err)
+	}
+
+	neighs, err := netlink.NeighList(link.Attrs().Index, netlink.FAMILY_V4)
+	if err != nil {
+		return fmt.Errorf("error listing neighbor entries on %s: %w", linkName, err)
+	}
+
+	if !slices.ContainsFunc(neighs, func(n netlink.Neigh) bool {
+		return n.State == netlink.NUD_INCOMPLETE && n.IP.Equal(ip)
+	}) {
+		return nil
+	}
+
+	err = netlink.NeighDel(&netlink.Neigh{
+		LinkIndex: link.Attrs().Index,
+		Family:    netlink.FAMILY_V4,
+		IP:        ip,
+	})
+	if err != nil && !errors.Is(err, unix.ENOENT) && !errors.Is(err, unix.ESRCH) {
+		return fmt.Errorf("error deleting neighbor entry for %s on %s: %w", ip, linkName, err)
+	}
+
+	return nil
+}
+
 // CreateExternalNetNSNetwork wires an external netns slot inside the netns
 // prepared by the CRI shim: the tap device for Firecracker, NAT between the
 // pod IP and the guest, forwarding between the pod interface and the tap, and
@@ -524,14 +607,12 @@ func (s *Slot) CreateExternalNetNSNetwork(ctx context.Context) (retErr error) {
 	if err != nil {
 		return fmt.Errorf("cannot get current (host) namespace: %w", err)
 	}
-	// Set once the tap is created here: a tap that already exists belongs to another sandbox of the pod.
-	cleanupNeeded := false
 	defer func() {
 		setErr := netns.Set(hostNS)
 		if setErr != nil {
 			logger.L().Error(ctx, "error resetting network namespace back to the host namespace", zap.Error(setErr))
 		}
-		if retErr != nil && cleanupNeeded {
+		if retErr != nil {
 			if setErr != nil {
 				retErr = errors.Join(retErr, fmt.Errorf("error resetting network namespace back to the host namespace before cleanup: %w", setErr))
 			} else if cleanupErr := s.RemoveExternalNetNSNetwork(); cleanupErr != nil {
@@ -547,7 +628,7 @@ func (s *Slot) CreateExternalNetNSNetwork(ctx context.Context) (retErr error) {
 	if err != nil {
 		return fmt.Errorf("cannot open external network namespace %q: %w", s.NetNSPath, err)
 	}
-	defer targetNS.Close()
+	s.external = &externalNetwork{ns: targetNS}
 
 	if err = netns.Set(targetNS); err != nil {
 		return fmt.Errorf("error setting external network namespace %q: %w", s.NetNSPath, err)
@@ -571,12 +652,12 @@ func (s *Slot) CreateExternalNetNSNetwork(ctx context.Context) (retErr error) {
 	if err = netlink.LinkAdd(tap); err != nil {
 		return fmt.Errorf("error creating external netns tap device: %w", err)
 	}
-	cleanupNeeded = true
 
 	tapLink, err := netlink.LinkByName(s.TapName())
 	if err != nil {
 		return fmt.Errorf("error finding external netns tap device: %w", err)
 	}
+	s.external.tapIndex = tapLink.Attrs().Index
 
 	if err = netlink.AddrAdd(tapLink, &netlink.Addr{
 		IPNet: &net.IPNet{
@@ -590,6 +671,8 @@ func (s *Slot) CreateExternalNetNSNetwork(ctx context.Context) (retErr error) {
 	if err = netlink.LinkSetUp(tapLink); err != nil {
 		return fmt.Errorf("error setting external netns tap device up: %w", err)
 	}
+
+	s.tuneTapNeighbor(ctx)
 
 	if err = s.createExtraTapExternal(); err != nil {
 		logger.L().Warn(ctx, "external netns cvd-mtap setup failed; continuing without the Android config_server tap", zap.Error(err))
@@ -675,14 +758,19 @@ func (s *Slot) appendExternalNetNSRules(tables *iptables.IPTables) error {
 	return nil
 }
 
-// RemoveExternalNetNSNetwork undoes CreateExternalNetNSNetwork. The netns
-// itself belongs to the CRI shim and stays. Missing rules and tap are not errors, so it also undoes a partial setup.
+// RemoveExternalNetNSNetwork undoes CreateExternalNetNSNetwork, also a partial one, in the netns the slot was created
+// in, and does nothing the second time. The netns itself belongs to the CRI shim and stays.
 func (s *Slot) RemoveExternalNetNSNetwork() error {
-	var errs []error
-
-	err := s.CloseFirewall()
-	if err != nil {
-		errs = append(errs, fmt.Errorf("error closing external netns firewall: %w", err))
+	if s.external == nil {
+		return nil
+	}
+	defer func() {
+		_ = s.external.ns.Close()
+		s.external = nil
+	}()
+	// Without a tap of its own, the slot has set up nothing, and what is there is not its to remove.
+	if s.external.tapIndex == 0 {
+		return nil
 	}
 
 	runtime.LockOSThread()
@@ -690,25 +778,25 @@ func (s *Slot) RemoveExternalNetNSNetwork() error {
 
 	hostNS, err := netns.Get()
 	if err != nil {
-		return errors.Join(append(errs, fmt.Errorf("cannot get current (host) namespace: %w", err))...)
+		return fmt.Errorf("cannot get current (host) namespace: %w", err)
 	}
 	defer func() {
 		_ = netns.Set(hostNS)
 		_ = hostNS.Close()
 	}()
 
-	targetNS, err := netns.GetFromPath(s.NetNSPath)
-	if err != nil {
-		errs = append(errs, fmt.Errorf("cannot open external network namespace %q: %w", s.NetNSPath, err))
-
-		return errors.Join(errs...)
+	if err = netns.Set(s.external.ns); err != nil {
+		return fmt.Errorf("error setting external network namespace %q: %w", s.NetNSPath, err)
 	}
-	defer targetNS.Close()
 
-	if err = netns.Set(targetNS); err != nil {
-		errs = append(errs, fmt.Errorf("error setting external network namespace %q: %w", s.NetNSPath, err))
+	var errs []error
 
-		return errors.Join(errs...)
+	// Not CloseFirewall, which opens the netns by its path.
+	if s.Firewall != nil {
+		if err = s.Firewall.Close(); err != nil {
+			errs = append(errs, fmt.Errorf("error closing external netns firewall: %w", err))
+		}
+		s.Firewall = nil
 	}
 
 	tables, err := iptablesHandle()
@@ -725,13 +813,8 @@ func (s *Slot) RemoveExternalNetNSNetwork() error {
 		appendUnlessExpectedAbsentf(&errs, err, isIPTablesNotExist, "error deleting external netns forward rule from tap: %w")
 	}
 
-	tap, err := netlink.LinkByName(s.TapName())
-	if err != nil {
-		appendUnlessExpectedAbsentf(&errs, err, isLinkNotExist, "error finding external netns tap device: %w")
-	} else {
-		err = netlink.LinkDel(tap)
-		appendUnlessExpectedAbsentf(&errs, err, isLinkNotExist, "error deleting external netns tap device: %w")
-	}
+	err = netlink.LinkDel(&netlink.Device{LinkAttrs: netlink.LinkAttrs{Index: s.external.tapIndex}})
+	appendUnlessExpectedAbsentf(&errs, err, isLinkNotExist, "error deleting external netns tap device: %w")
 
 	return errors.Join(errs...)
 }

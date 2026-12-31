@@ -78,6 +78,7 @@ orchestrator may use (`GOMAXPROCS`), at most 512 and never less than the startin
 |---|---|---|---|---|
 | `E2B_VMM_NETNS_EXEC_HELPER` (packaged) | `/opt/e2b-infra/bin/vmm-netns-exec` | path | The `vmm-netns-exec` binary. Each feature of the helper is probed at start; when a probe fails, the start chain keeps the older steps for that feature: `nsenter` and `unshare` in front of a helper that cannot enter the pinned mount namespace itself, the bash script for one that cannot make the mounts, down to `ip netns exec` when the helper is missing. `disabled` turns the helper off, and with it all of the shortened start chain. Use the helper built from the same tree as the orchestrator. | |
 | `SOCKET_WAIT_TIMEOUT_SECONDS` (packaged) | 300 | positive integer | Upper bound of each socket wait, independent of the caller's deadline; an explicit cancellation still ends the wait. A value that does not parse, or is 0 or less, is read as 300 and logged once as a warning. | |
+| `E2B_FC_NO_SECCOMP` | off | `true` | Passes `--no-seccomp` to Firecracker across all launch paths (`vmm-netns-exec`, `ip netns exec`, and `--prepare-vm`), for older kernels such as Linux 4.19 whose seccomp filter installation fails. | |
 
 ## Network slots and firewall
 

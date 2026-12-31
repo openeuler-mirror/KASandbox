@@ -96,3 +96,30 @@ func (ka KernelArgs) String() string {
 
 	return strings.Join(args, " ")
 }
+
+// linux419GuestArgs make the guest's virtio_net driver boot with TX checksum
+// and segmentation offloads turned off. Guest networking did not work on
+// Linux 4.19 hosts until they were; receive offloads stay negotiated.
+var linux419GuestArgs = KernelArgs{
+	"virtio_net.csum": "0",
+	"virtio_net.gso":  "0",
+}
+
+// MergeLinux419CmdlineArgs fills in missing linux419GuestArgs when running on
+// a Linux 4.19 host, preserving any explicit operator overrides. On non-4.19
+// hosts it returns explicit unchanged.
+func MergeLinux419CmdlineArgs(explicit map[string]string, linux419 bool) map[string]string {
+	if !linux419 {
+		return explicit
+	}
+
+	merged := make(map[string]string, len(explicit)+len(linux419GuestArgs))
+	maps.Copy(merged, explicit)
+	for name, value := range linux419GuestArgs {
+		if _, ok := merged[name]; !ok {
+			merged[name] = value
+		}
+	}
+
+	return merged
+}

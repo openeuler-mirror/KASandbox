@@ -41,16 +41,17 @@ struct uffdio_writeprotect {
 #define UFFDIO_WRITEPROTECT_MODE_DONTWAKE ((__u64)1<<1)
 #endif
 #ifndef UFFDIO_WRITEPROTECT
-#define UFFDIO_WRITEPROTECT _IOWR(UFFDIO, 5, struct uffdio_writeprotect)
-#endif
-#ifndef UFFD_PAGEFAULT_FLAG_MINOR
-#define UFFD_PAGEFAULT_FLAG_MINOR (1<<1)
+#define _UFFDIO_WRITEPROTECT (0x06)
+#define UFFDIO_WRITEPROTECT _IOWR(UFFDIO, _UFFDIO_WRITEPROTECT, struct uffdio_writeprotect)
 #endif
 #ifndef UFFD_PAGEFAULT_FLAG_WP
-#define UFFD_PAGEFAULT_FLAG_WP (1<<2)
+#define UFFD_PAGEFAULT_FLAG_WP (1<<1)
+#endif
+#ifndef UFFD_PAGEFAULT_FLAG_MINOR
+#define UFFD_PAGEFAULT_FLAG_MINOR (1<<2)
 #endif
 #ifndef UFFD_FEATURE_EVENT_REMOVE
-#define UFFD_FEATURE_EVENT_REMOVE (1<<9)
+#define UFFD_FEATURE_EVENT_REMOVE (1<<3)
 #endif
 
 struct uffd_remove {

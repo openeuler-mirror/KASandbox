@@ -61,9 +61,10 @@ type prefetchData struct {
 // extent is a run of contiguous block indices fetched from the source in a
 // single source.Slice call. Coalescing contiguous indices into one extent
 // turns many small sequential reads into fewer, larger ones. The copy phase
-// always stays per-block (split out of the fetched extent) because
-// Userfaultfd.Prefault installs one page per call (UFFDIO_COPY itself accepts
-// a page-multiple length, so batching the copy is possible but not done here).
+// stays per host page (split out of the fetched extent; one block unless the
+// block is smaller than the host page) because Userfaultfd.Prefault installs
+// one host page per call (UFFDIO_COPY itself accepts a page-multiple length,
+// so batching the copy is possible but not done here).
 type extent struct {
 	startIdx uint64
 	blocks   int
@@ -89,6 +90,60 @@ func coalesceIndices(indices []uint64, maxBlocks int) []extent {
 	}
 
 	return out
+}
+
+// copyUnitBlocks is the number of blocks Userfaultfd.Prefault installs per
+// call: one host page. It is 1 unless the block size is smaller than the host
+// page (4 KiB memfile blocks on a 64 KiB host).
+func copyUnitBlocks(blockSize int64) int {
+	if blockSize <= 0 || blockSize >= int64(block.PAGE_SIZE) {
+		return 1
+	}
+
+	return int(int64(block.PAGE_SIZE) / blockSize)
+}
+
+// expandToUnits widens block indices to whole copy units of unitBlocks
+// blocks: every unit that contains a recorded index is listed in full, once,
+// at the position of its first recorded index. The template prefetch mapping
+// is in first-access order, not offset order, so units are deduplicated with
+// a set rather than against the previous one. The guest needs the whole host
+// page anyway, and a prefault can only install whole host pages. With
+// unitBlocks<=1 it returns indices unchanged.
+func expandToUnits(indices []uint64, unitBlocks int) []uint64 {
+	if unitBlocks <= 1 {
+		return indices
+	}
+
+	n := uint64(unitBlocks)
+	seen := make(map[uint64]struct{}, len(indices))
+	out := make([]uint64, 0, len(indices))
+	for _, idx := range indices {
+		start := idx - idx%n
+		if _, ok := seen[start]; ok {
+			continue
+		}
+		seen[start] = struct{}{}
+		for b := range n {
+			out = append(out, start+b)
+		}
+	}
+
+	return out
+}
+
+// planExtents widens the recorded indices to whole copy units (see
+// expandToUnits) and coalesces them into extents of at most maxBlk blocks,
+// rounded up to a whole number of units so a capped extent still ends on a
+// host-page boundary. A prefault installs a whole host page, so the copy
+// phase can then hand each unit over in one piece. With unitBlocks==1 (block
+// size >= host page) this is coalesceIndices(indices, maxBlk).
+func planExtents(indices []uint64, maxBlk, unitBlocks int) ([]uint64, []extent) {
+	unitBlocks = max(unitBlocks, 1)
+	indices = expandToUnits(indices, unitBlocks)
+	maxBlk = (max(maxBlk, 1) + unitBlocks - 1) / unitBlocks * unitBlocks
+
+	return indices, coalesceIndices(indices, maxBlk)
 }
 
 // Prefetcher handles background prefetching of memory pages.
@@ -205,8 +260,12 @@ func (p *Prefetcher) Start(ctx context.Context) error {
 	if coalesceMaxMB > 0 && blockSize > 0 {
 		maxBlk = max(1, int(units.MBToBytes(int64(coalesceMaxMB))/blockSize))
 	}
-	extents := coalesceIndices(indices, maxBlk)
-	span.SetAttributes(attribute.Int("prefetch.extents", len(extents)))
+	unitBlocks := copyUnitBlocks(blockSize)
+	indices, extents := planExtents(indices, maxBlk, unitBlocks)
+	span.SetAttributes(
+		attribute.Int("prefetch.extents", len(extents)),
+		attribute.Int("prefetch.unit_blocks", unitBlocks),
+	)
 
 	baseline := p.sharedBaseline()
 	span.SetAttributes(attribute.Bool("prefetch.shared_baseline", baseline != nil))
@@ -219,7 +278,7 @@ func (p *Prefetcher) Start(ctx context.Context) error {
 	// so fetched bytes are dropped after warming the cache (no in-memory pile-up).
 	var copyCh chan prefetchData
 	if p.Prefault && baseline == nil {
-		copyCh = make(chan prefetchData, totalPages)
+		copyCh = make(chan prefetchData, len(indices)/unitBlocks)
 	}
 
 	// Counters for statistics
@@ -247,7 +306,7 @@ func (p *Prefetcher) Start(ctx context.Context) error {
 	// Start fetch workers - they populate the cache and queue offsets for copy
 	for range maxFetchWorkers {
 		fetchWg.Go(func() {
-			p.fetchWorker(ctx, fetchCh, copyCh, blockSize, baseline, &fetchedCount, &fetchSkippedCount)
+			p.fetchWorker(ctx, fetchCh, copyCh, blockSize, unitBlocks, baseline, &fetchedCount, &fetchSkippedCount)
 		})
 	}
 
@@ -331,18 +390,23 @@ func (p *Prefetcher) startCopyWorkers(
 // extent is one contiguous run of blocks fetched in a single source.Slice
 // call; with coalescing off (the default) every extent is a single block,
 // reproducing the plain per-block fetch. The copy phase always stays
-// per-block: an extent is split into page-sized sub-slices because
-// Userfaultfd.Prefault installs one page per call. With a shared baseline the
-// extent is published whole, read from the source by the baseline itself.
+// per-unit: an extent is split into sub-slices of unitBlocks blocks (one host
+// page, normally one block) because Userfaultfd.Prefault installs one host
+// page per call. Extents are a whole number of units (see Start). With a
+// shared baseline the extent is published whole, read from the source by the
+// baseline itself.
 func (p *Prefetcher) fetchWorker(
 	ctx context.Context,
 	fetchCh <-chan extent,
 	copyCh chan<- prefetchData,
 	blockSize int64,
+	unitBlocks int,
 	baseline uffd.SharedBaseline,
 	fetchedCount *atomic.Uint64,
 	skippedCount *atomic.Uint64,
 ) {
+	unitSize := blockSize * int64(unitBlocks)
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -403,15 +467,15 @@ func (p *Prefetcher) fetchWorker(
 
 			fetchedCount.Add(uint64(e.blocks))
 
-			// Queue each page for copy (non-blocking - channel has enough
+			// Queue each copy unit for copy (non-blocking - channel has enough
 			// capacity). Fetch-only runs pass a nil copyCh: warming the cache is
 			// the whole job, so the fetched bytes are dropped here.
 			if copyCh == nil {
 				continue
 			}
-			for b := range e.blocks {
-				off := baseOffset + int64(b)*blockSize
-				sub := data[int64(b)*blockSize : int64(b+1)*blockSize]
+			for u := range e.blocks / unitBlocks {
+				off := baseOffset + int64(u)*unitSize
+				sub := data[int64(u)*unitSize : int64(u+1)*unitSize]
 				select {
 				case copyCh <- prefetchData{offset: off, data: sub, fetchedAt: fetchedAt}:
 				case <-ctx.Done():

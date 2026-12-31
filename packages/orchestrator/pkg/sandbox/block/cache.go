@@ -461,7 +461,7 @@ func (c *Cache) Close() (e error) {
 		return NewErrCacheClosed(c.filePath)
 	}
 
-	err := unmapAfterViews(*c.mmap)
+	err := unmapAfterViews(c.mmap)
 	if err != nil {
 		e = errors.Join(e, fmt.Errorf("error unmapping mmap: %w", err))
 	}
@@ -480,9 +480,10 @@ func ViewMaxAge() time.Duration {
 	return viewGrace / 2
 }
 
-// unmapAfterViews replaces b with a PROT_NONE reservation for viewGrace, so a late read through a view faults. The cache
-// keeps b: Slice reads it without the lock, and one that already found the cache open would panic on a nil slice.
-func unmapAfterViews(b []byte) error {
+// unmapAfterViews replaces m with a PROT_NONE reservation for viewGrace, so a late read through a view faults.
+// It leaves m itself alone: Slice reads it without a lock.
+func unmapAfterViews(m *mmap.MMap) error {
+	b := []byte(*m)
 	if len(b) == 0 {
 		return nil
 	}
@@ -524,10 +525,15 @@ func (c *Cache) Slice(off, length int64) ([]byte, error) {
 		return nil, nil
 	}
 
+	// isCached holds for a range past the end: it covers no block.
+	if off < 0 || off >= c.size {
+		return nil, BytesNotAvailableError{}
+	}
+
 	if c.dirtyFile || c.isCached(off, length) {
 		end := min(off+length, c.size)
 
-		return (*c.mmap)[off:end], nil
+		return c.view(off, end)
 	}
 
 	return nil, BytesNotAvailableError{}
@@ -550,7 +556,18 @@ func (c *Cache) sliceDirect(off, length int64) ([]byte, error) {
 
 	end := min(off+length, c.size)
 
-	return (*c.mmap)[off:end], nil
+	return c.view(off, end)
+}
+
+// view returns [off, end) of the mmap. The callers hold no lock, so a Close may have run since they checked for it.
+// Close sets closed before it takes the memory away: a view of a cache still open here was good when it was taken.
+func (c *Cache) view(off, end int64) ([]byte, error) {
+	b := (*c.mmap)[off:end]
+	if c.isClosed() {
+		return nil, NewErrCacheClosed(c.filePath)
+	}
+
+	return b, nil
 }
 
 // Zero blocks are treated as cached: the mmap region reads back as zero (punched).
@@ -985,7 +1002,7 @@ func (c *Cache) CloseKeepFile() error {
 		return NewErrCacheClosed(c.filePath)
 	}
 
-	return unmapAfterViews(*c.mmap)
+	return unmapAfterViews(c.mmap)
 }
 
 // MoveFile moves the cache's backing file to newPath. Within one filesystem

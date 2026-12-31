@@ -338,6 +338,11 @@ func (p *V2Pool) ReturnAsync(ctx context.Context, slot *network.Slot, releasedFn
 // before making the slot reusable to let inflight requests on the previous
 // sandbox drain.
 func (p *V2Pool) returnSlot(ctx context.Context, slot *network.Slot, releasedFn network.ReleaseNotify, returnDelay time.Duration) error {
+	// Stop accepting stale redial neighbor flushes for the departing sandbox
+	// and wait for any already-entered flush to finish before the slot can be
+	// recycled (even when returnDelay is 0 under E2B_THROWAWAY_SLOT_RETURN_NOW).
+	slot.AdvanceLeaseGeneration()
+
 	notifyNetworkRelease := sync.OnceFunc(func() {
 		releasedFn(ctx, slot.HostIPString())
 	})

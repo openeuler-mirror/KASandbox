@@ -11,6 +11,7 @@ import (
 
 	"go.uber.org/zap"
 
+	"github.com/e2b-dev/infra/packages/shared/pkg/hostkernel"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 )
 
@@ -33,10 +34,23 @@ import (
 // 3 x 1 s, keeping the tolerance for a stalled guest. Only the tap device's own
 // settings inside the slot netns are written, never the global defaults (the
 // kernel copies the defaults to existing host devices, physical NICs included).
+//
+// Linux 4.19 differs from newer kernels in its retransmission floor:
+// neigh_timer_handler defers by at least HZ/2 (500 ms; upstream lowered it to
+// HZ/100 in v5.7), so 10 ms runs as 500 ms. With 190 probes an unanswered guest
+// would be declared FAILED after about 95 s, so the probe count is recomputed
+// for 500 ms to keep the window. Other kernels before v5.7 share the floor, but
+// only 4.19 is handled here. When a guest misses the first ARP request, envd
+// /init flushes the INCOMPLETE neighbour entry before it retries a timed-out
+// request (Sandbox.envdRedialHook) instead of waiting out the 500 ms floor.
 
 // Paths under procSysNetIPv4Neigh resolve in the netns of the calling thread;
 // the caller must have locked the OS thread and switched to the target netns.
 const procSysNetIPv4Neigh = "/proc/sys/net/ipv4/neigh"
+
+// linux419MinRetransTimeMs is the shortest ARP retransmission interval that
+// Linux 4.19 actually uses.
+const linux419MinRetransTimeMs = 500
 
 type neighSysctl struct {
 	name  string
@@ -44,12 +58,17 @@ type neighSysctl struct {
 }
 
 // tapNeighSysctls returns the neighbour settings to write; a non-positive
-// value for either setting keeps the kernel defaults. The probe counts are
-// raised before the interval is shortened, so there is never a short interval
-// with only 3 probes in between.
-func tapNeighSysctls(retransTimeMs, probes int) []neighSysctl {
+// value for either setting disables tuning and keeps the kernel defaults. The
+// probe counts are raised before the interval is shortened, so there is never
+// a short interval with only 3 probes in between. linux419 applies the Linux
+// 4.19 adjustments described at the top of this file.
+func tapNeighSysctls(retransTimeMs, probes int, linux419 bool) []neighSysctl {
 	if retransTimeMs <= 0 || probes <= 0 {
 		return nil
+	}
+
+	if linux419 {
+		probes = linux419Probes(retransTimeMs, probes)
 	}
 
 	return []neighSysctl{
@@ -57,6 +76,20 @@ func tapNeighSysctls(retransTimeMs, probes int) []neighSysctl {
 		{name: "ucast_solicit", value: strconv.Itoa(probes)},
 		{name: "retrans_time_ms", value: strconv.Itoa(retransTimeMs)},
 	}
+}
+
+// linux419Probes recomputes the probe count for the 4.19 retransmission floor,
+// rounding up, so that probes x the real interval is not shorter than the
+// configured retransTimeMs x probes. An interval at or above the floor is
+// returned unchanged.
+func linux419Probes(retransTimeMs, probes int) int {
+	if retransTimeMs >= linux419MinRetransTimeMs {
+		return probes
+	}
+
+	window := retransTimeMs * probes
+
+	return max(1, (window+linux419MinRetransTimeMs-1)/linux419MinRetransTimeMs)
 }
 
 // applyNeighSysctls writes sysctls into dir. If any step fails, the settings
@@ -97,7 +130,7 @@ func applyNeighSysctls(dir string, sysctls []neighSysctl, write func(path, value
 // in the current netns. A failure is only logged: the kernel defaults still
 // work, at the cost of the occasional one-second start delay.
 func (s *Slot) tuneTapNeighbor(ctx context.Context) {
-	sysctls := tapNeighSysctls(s.config.TapNeighRetransTimeMs, s.config.TapNeighProbes)
+	sysctls := tapNeighSysctls(s.config.TapNeighRetransTimeMs, s.config.TapNeighProbes, hostkernel.IsLinux419())
 	if len(sysctls) == 0 {
 		return
 	}

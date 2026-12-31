@@ -149,6 +149,37 @@ func TestStartScriptBuilder_Build(t *testing.T) {
 	}
 }
 
+func TestStartScriptBuilder_NoSeccomp(t *testing.T) {
+	config, err := cfg.ParseBuilder()
+	require.NoError(t, err)
+	helper := filepath.Join(t.TempDir(), "vmm-netns-exec")
+	require.NoError(t, os.WriteFile(helper, []byte("#!/bin/sh\nexit 2\n"), 0o755))
+	config.VMMNetnsExecHelper = helper
+
+	versions := Config{KernelVersion: "6.1.0", FirecrackerVersion: "1.4.0"}
+	files := createTestSandboxFiles("test-sandbox", "static-id")
+	restoredRootfs := RootfsPaths{TemplateVersion: 2, TemplateID: "template-123", BuildID: "build-456"}
+	buildRootfs := RootfsPaths{TemplateVersion: 2}
+	builder := NewStartScriptBuilder(config)
+
+	for _, tc := range []struct {
+		envVal string
+		wantNo bool
+	}{
+		{envVal: "", wantNo: false},
+		{envVal: "true", wantNo: true},
+	} {
+		t.Setenv("E2B_FC_NO_SECCOMP", tc.envVal)
+		for _, rootfsPaths := range []RootfsPaths{restoredRootfs, buildRootfs} {
+			result, err := builder.Build(versions, files, rootfsPaths, "ns-789")
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantNo, strings.HasSuffix(result.Value, "fc-test-sandbox-static-id.sock --no-seccomp"), result.Value)
+		}
+		argv := builder.PrepareVMArgv(versions, files, restoredRootfs, "ns-789")
+		assert.Equal(t, tc.wantNo, argv[len(argv)-1] == "--no-seccomp", argv)
+	}
+}
+
 // createTestSandboxFiles creates a SandboxFiles instance for testing
 func createTestSandboxFiles(sandboxID, staticID string) *storage.SandboxFiles {
 	paths := storage.Paths{
