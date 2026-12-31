@@ -1,10 +1,13 @@
 package vmm
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -121,4 +124,30 @@ func TestBuildStartCommandFallsBackWhenNotRestored(t *testing.T) {
 	defer done()
 	require.Equal(t, []string{"unshare", "-m", "--", "bash", "-c", "echo hi"}, cmd.Args)
 	require.ErrorIs(t, tapQueue.Close(), os.ErrClosed)
+}
+
+//nolint:paralleltest // sets PATH, replaces the package's pinned mount namespace
+func TestPinnedMountNSOutlivesTheStartThatMakesIt(t *testing.T) {
+	bin := t.TempDir()
+	for name, script := range map[string]string{
+		"unshare": "echo; read _", // like the pin script: its namespace is there, wait until it is open
+		"nsenter": "exit 0",
+		"helper":  "exit 0",
+	} {
+		require.NoError(t, os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\n"+script+"\n"), 0o755))
+	}
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	pinnedMountNS.once = sync.Once{}
+	t.Cleanup(func() {
+		if pinnedMountNS.ns != nil {
+			pinnedMountNS.ns.Close()
+		}
+		pinnedMountNS.once, pinnedMountNS.path, pinnedMountNS.err, pinnedMountNS.ns = sync.Once{}, "", nil, nil
+		pinnedMountNS.prepareVMOK, pinnedMountNS.directOK = false, false
+	})
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	path, err := pinnedMountNSPath(ctx, filepath.Join(bin, "helper"))
+	require.NoError(t, err, "the canceled start left the node without the pinned mount namespace")
+	require.NotEmpty(t, path)
 }

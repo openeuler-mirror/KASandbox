@@ -71,7 +71,10 @@ var (
 	probeNetnsExecHelperMu sync.Mutex
 )
 
-const netnsExecHelperProbeTimeout = 5 * time.Second
+const (
+	netnsExecHelperProbeTimeout = 5 * time.Second
+	pinnedMountNSSetupTimeout   = 30 * time.Second
+)
 
 // NetnsExecHelperUsable reports whether the helper runs; if not, every start would fail, so ip netns exec is used.
 func NetnsExecHelperUsable(path string) bool {
@@ -339,6 +342,9 @@ func WarmupPinnedMountNS(ctx context.Context, builderConfig cfg.BuilderConfig) {
 // namespace, or an error if it is unavailable.
 func pinnedMountNSPath(ctx context.Context, helper string) (string, error) {
 	pinnedMountNS.once.Do(func() {
+		// Without a warmup (NETWORK_VERSION=2) this is a sandbox start: its end must not fail the setup for all later ones.
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), pinnedMountNSSetupTimeout)
+		defer cancel()
 		pinnedMountNS.path, pinnedMountNS.err = setupPinnedMountNS(ctx, helper)
 	})
 

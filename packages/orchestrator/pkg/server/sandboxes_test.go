@@ -281,35 +281,26 @@ func TestRecordExecutionDuration(t *testing.T) {
 	assert.Equal(t, time.Minute.Milliseconds(), sum[string(sandbox.StopReasonKilled)])
 }
 
-//nolint:paralleltest // replaces package switches
+//nolint:paralleltest // replaces the checkpoint waits
 func TestSlotsAreConserved(t *testing.T) {
-	savedScope := snapshotSlotScopeVM
 	savedAdmission, savedResumeWait := checkpointAdmissionWait, checkpointResumeSlotWait
-	t.Cleanup(func() {
-		snapshotSlotScopeVM = savedScope
-		checkpointAdmissionWait, checkpointResumeSlotWait = savedAdmission, savedResumeWait
-	})
+	t.Cleanup(func() { checkpointAdmissionWait, checkpointResumeSlotWait = savedAdmission, savedResumeWait })
 	checkpointAdmissionWait, checkpointResumeSlotWait = 20*time.Millisecond, 20*time.Millisecond
-	for _, scope := range []string{startingScopeCreate, startingScopeVM} {
-		for _, scopeVM := range []bool{false, true} {
-			snapshotSlotScopeVM = scopeVM
-			starting := utils.Must(utils.NewFIFOAdjustableSemaphore(3))
-			inflight := utils.Must(utils.NewFIFOAdjustableSemaphore(4))
-			s := &Server{info: &service.ServiceInfo{}, startingSandboxes: starting, inflightCreates: inflight, startingScope: scope}
-			var wg sync.WaitGroup
-			for g := range 16 {
-				wg.Go(func() {
-					r := rand.New(rand.NewPCG(uint64(g), 7))
-					for range 40 {
-						runRandomStart(s, r)
-					}
-				})
+	starting := utils.Must(utils.NewFIFOAdjustableSemaphore(3))
+	inflight := utils.Must(utils.NewFIFOAdjustableSemaphore(4))
+	s := &Server{info: &service.ServiceInfo{}, startingSandboxes: starting, inflightCreates: inflight}
+	var wg sync.WaitGroup
+	for g := range 16 {
+		wg.Go(func() {
+			r := rand.New(rand.NewPCG(uint64(g), 7))
+			for range 160 {
+				runRandomStart(s, r)
 			}
-			wg.Wait()
-			require.True(t, starting.TryAcquire(3), "starting slots, scope %s, snapshot scope vm %v", scope, scopeVM)
-			require.True(t, inflight.TryAcquire(4), "in-flight slots, scope %s, snapshot scope vm %v", scope, scopeVM)
-		}
+		})
 	}
+	wg.Wait()
+	require.True(t, starting.TryAcquire(3), "starting slots")
+	require.True(t, inflight.TryAcquire(4), "in-flight slots")
 }
 
 func runRandomStart(s *Server, r *rand.Rand) {
@@ -325,11 +316,11 @@ func runRandomStart(s *Server, r *rand.Rand) {
 		resumeLikeFirecracker(ctx, r, work)
 		release()
 	case 2: // a checkpoint: admission, then the resume of the new VM
-		ctx, inPlace, release, err := s.checkpointStartSlot(ctx, r.IntN(4) == 0)
+		inPlace, release, err := s.checkpointStartSlot(ctx, r.IntN(4) == 0)
 		if err != nil {
 			return
 		}
-		if !inPlace && s.checkpointSlotAtResume() {
+		if !inPlace {
 			var resumeRelease func()
 			ctx, resumeRelease, err = s.checkpointResumeSlot(ctx, &orchestrator.SandboxCheckpointRequest{SandboxId: "sbx"})
 			if err == nil {

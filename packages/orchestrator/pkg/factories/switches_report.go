@@ -22,41 +22,29 @@ const (
 	kindBool   switchKind = iota // true or false (1/0, yes/no, on/off also taken, see env.SwitchValues); unset or empty is off
 	kindInt                      // an integer; the meaning of 0 and less depends on the switch
 	kindTruthy                   // 1/true/yes/on, 0/false/no/off
-	kindEnum                     // one of values
 	kindAny                      // any value
 )
 
 type switchSpec struct {
-	kind   switchKind
-	values []string // kindEnum
-	// needs are the switches without which this one has no effect.
-	needs []string
+	kind switchKind
 }
 
 var switchSpecs = map[string]switchSpec{
 	// Start limits
 	"MAX_STARTING_INSTANCES_PER_NODE": {kind: kindInt},
-	"MAX_STARTING_INSTANCES_SCOPE":    {kind: kindEnum, values: []string{"create", "vm"}},
-	"E2B_SNAPSHOT_SLOT_SCOPE_VM":      {kind: kindBool},
 	// Start chain
 	"E2B_VMM_NETNS_EXEC_HELPER":   {kind: kindAny},
-	"E2B_VMM_SPAWNER":             {kind: kindInt},
 	"E2B_FC_NO_SECCOMP":           {kind: kindBool},
 	"SOCKET_WAIT_TIMEOUT_SECONDS": {kind: kindInt},
 	// Network slots and firewall (the pool sizes are checked with the rest of the configuration)
-	"E2B_SLOT_DISABLE_IPV6":         {kind: kindBool},
-	"E2B_FW_KEEPER_CLOSE":           {kind: kindBool, needs: []string{"E2B_PAUSE_DEFER_VMM_EXIT"}},
-	"E2B_THROWAWAY_SLOT_RETURN_NOW": {kind: kindBool},
+	"E2B_SLOT_DISABLE_IPV6": {kind: kindBool},
 	// Guest memory and the memfd export
 	"E2B_UFFD_PREFETCH_COPIERS":     {kind: kindInt},
-	"E2B_NUMA_SPREAD_WORKERS":       {kind: kindBool},
 	"E2B_SKIP_UNCHANGED_MAX_BLOCKS": {kind: kindInt},
 	"E2B_CACHE_META_SKIP_FSYNC":     {kind: kindBool},
 	"E2B_FS_STORE_LINK":             {kind: kindBool},
 	// Pause, checkpoint and resume
-	"E2B_PAUSE_DEFER_VMM_EXIT":       {kind: kindBool},
-	"E2B_INPLACE_CHECKPOINT":         {kind: kindBool},
-	"E2B_CHECKPOINT_EXPEDITE_EXPORT": {kind: kindBool, needs: []string{"E2B_SKIP_UNCHANGED_MAX_BLOCKS"}},
+	"E2B_INPLACE_CHECKPOINT": {kind: kindBool},
 	// Read by Firecracker
 	"FC_PREGROW_STACK_KB": {kind: kindInt},
 	// Feature flags without LaunchDarkly
@@ -88,6 +76,12 @@ var removedSwitches = []string{
 	"E2B_MEMFD_COPY_PWRITE",
 	"E2B_INHERIT_PREFETCH",
 	"E2B_HARVEST_FAULT_ONLY",
+	"E2B_PAUSE_DEFER_VMM_EXIT", "E2B_PAUSE_DEFER_FC_EXIT", "E2B_FW_KEEPER_CLOSE",
+	"E2B_NUMA_SPREAD_WORKERS",
+	"E2B_THROWAWAY_SLOT_RETURN_NOW",
+	"E2B_CHECKPOINT_EXPEDITE_EXPORT",
+	"MAX_STARTING_INSTANCES_SCOPE", "E2B_SNAPSHOT_SLOT_SCOPE_VM",
+	"E2B_VMM_SPAWNER", "E2B_FC_SPAWNER",
 }
 
 // otherE2BVariables are the E2B_ variables that are no orchestrator switch: set by it for its helpers, or read by
@@ -100,24 +94,6 @@ var otherE2BVariables = []string{
 }
 
 var truthyOn, truthyOff = []string{"1", "true", "yes", "on"}, []string{"0", "false", "no", "off"}
-
-// switchOn reports whether value turns the switch on, as the code reading it takes it.
-func switchOn(name, value string) bool {
-	spec := switchSpecs[name]
-	v := strings.ToLower(strings.TrimSpace(value))
-	switch spec.kind {
-	case kindBool:
-		return env.SwitchValueOn(value)
-	case kindInt:
-		n, err := strconv.Atoi(v)
-
-		return err == nil && n > 0
-	case kindTruthy:
-		return slices.Contains(truthyOn, v)
-	default:
-		return v != ""
-	}
-}
 
 // valueProblem says what is wrong with value for a switch of spec, or "".
 func valueProblem(name, value string, spec switchSpec) string {
@@ -135,10 +111,6 @@ func valueProblem(name, value string, spec switchSpec) string {
 		if !slices.Contains(truthyOn, v) && !slices.Contains(truthyOff, v) {
 			return fmt.Sprintf("%s=%q is none of 1/true/yes/on or 0/false/no/off", name, value)
 		}
-	case kindEnum:
-		if !slices.Contains(spec.values, v) {
-			return fmt.Sprintf("%s=%q is none of %s: the switch keeps its default", name, value, strings.Join(spec.values, ", "))
-		}
 	case kindAny:
 	}
 
@@ -146,26 +118,12 @@ func valueProblem(name, value string, spec switchSpec) string {
 }
 
 // checkSwitches returns the switches set in environ as NAME=VALUE in name order, the problems (a value a switch does not
-// take, a switch on without one it needs), the names of the E2B_ variables that are no switch, and a note for each
-// switch set under its former name (env.LegacySwitchNames), which is read as the switch unless the new name is set, and
-// for each removed one.
-func checkSwitches(environ []string) (set, problems, unknown, renamed []string) {
+// take), the names of the E2B_ variables that are no switch, and a note for each removed switch still set.
+func checkSwitches(environ []string) (set, problems, unknown, removed []string) {
 	values := map[string]string{}
-	formerOf := map[string]string{}
-	for name, former := range env.LegacySwitchNames {
-		formerOf[former] = name
-	}
-	legacy := map[string]string{}
 	for _, kv := range environ {
 		k, v, ok := strings.Cut(kv, "=")
 		if !ok {
-			continue
-		}
-		if name, isFormer := formerOf[k]; isFormer {
-			if strings.TrimSpace(v) != "" {
-				legacy[name] = v
-			}
-
 			continue
 		}
 		if _, known := switchSpecs[k]; known {
@@ -178,7 +136,7 @@ func checkSwitches(environ []string) (set, problems, unknown, renamed []string) 
 		}
 		if slices.Contains(removedSwitches, k) {
 			if strings.TrimSpace(v) != "" {
-				renamed = append(renamed, fmt.Sprintf("%s=%s is ignored: the switch was removed, see docs/SWITCHES.md", k, v))
+				removed = append(removed, fmt.Sprintf("%s=%s is ignored: the switch was removed, see docs/SWITCHES.md", k, v))
 			}
 
 			continue
@@ -187,17 +145,7 @@ func checkSwitches(environ []string) (set, problems, unknown, renamed []string) 
 			unknown = append(unknown, k)
 		}
 	}
-	for name, v := range legacy {
-		former := env.LegacySwitchNames[name]
-		if _, set := values[name]; set {
-			renamed = append(renamed, fmt.Sprintf("%s is ignored: %s is set", former, name))
-
-			continue
-		}
-		values[name] = v
-		renamed = append(renamed, fmt.Sprintf("%s is read as %s; rename it", former, name))
-	}
-	slices.Sort(renamed)
+	slices.Sort(removed)
 	names := make([]string, 0, len(values))
 	for k := range values {
 		names = append(names, k)
@@ -208,28 +156,18 @@ func checkSwitches(environ []string) (set, problems, unknown, renamed []string) 
 		set = append(set, name+"="+value)
 		if p := valueProblem(name, value, spec); p != "" {
 			problems = append(problems, p)
-
-			continue
-		}
-		if !switchOn(name, value) {
-			continue
-		}
-		for _, need := range spec.needs {
-			if !switchOn(need, values[need]) {
-				problems = append(problems, fmt.Sprintf("%s is on but has no effect without %s", name, need))
-			}
 		}
 	}
 	slices.Sort(unknown)
 
-	return set, problems, unknown, renamed
+	return set, problems, unknown, removed
 }
 
 // ReportSwitches checks and reports the switches of the process environment.
 func ReportSwitches(ctx context.Context) {
-	set, problems, unknown, renamed := checkSwitches(os.Environ())
-	if len(renamed) > 0 {
-		logger.L().Warn(ctx, "switches renamed or removed", zap.Strings("renamed", renamed))
+	set, problems, unknown, removed := checkSwitches(os.Environ())
+	if len(removed) > 0 {
+		logger.L().Warn(ctx, "switches removed", zap.Strings("removed", removed))
 	}
 	for _, p := range problems {
 		logger.L().Error(ctx, "switch misconfigured", zap.String("problem", p))

@@ -12,7 +12,6 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -25,20 +24,14 @@ import (
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/childlog"
 	"github.com/e2b-dev/infra/packages/shared/pkg/fallback"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
-
-	"github.com/e2b-dev/infra/packages/shared/pkg/env"
 )
 
-// vmmSpawners (E2B_VMM_SPAWNER) spawners fork VMM processes with CLONE_PARENT, as a fork of the orchestrator copies its fd table.
-var vmmSpawners = spawnerCount(env.SwitchValue("E2B_VMM_SPAWNER"))
+// vmmSpawners spawners fork VMM processes with CLONE_PARENT, as a fork of the orchestrator copies its fd table.
+var vmmSpawners = spawnerCount(runtime.NumCPU())
 
-func spawnerCount(v string) int {
-	n, err := strconv.Atoi(strings.TrimSpace(v))
-	if err != nil || n < 1 {
-		return 0
-	}
-
-	return min(n, 16)
+// spawnerCount is one spawner for every 32 CPUs, from 1 to 4: each takes about 50 MB of memory.
+func spawnerCount(cpus int) int {
+	return max(1, min(cpus/32, 4))
 }
 
 const (
@@ -755,10 +748,12 @@ func dedupEnv(env []string) []string {
 	return out
 }
 
-// StartCmd starts cmd through the shared spawner pool when configured,
+// StartCmd starts cmd through the shared spawner pool,
 // falling back to cmd.Start if the spawner is unavailable before the request is sent.
 func StartCmd(ctx, execCtx context.Context, cmd *exec.Cmd) (*SpawnedCmd, error) {
-	if vmmSpawners > 0 {
+	// A spawner cannot put the child in a cgroup: the kernel refuses CLONE_INTO_CGROUP together with CLONE_PARENT.
+	intoCgroup := cmd.SysProcAttr != nil && cmd.SysProcAttr.UseCgroupFD
+	if vmmSpawners > 0 && !intoCgroup {
 		s, err := getSpawner()
 		if err == nil {
 			var sp *SpawnedCmd

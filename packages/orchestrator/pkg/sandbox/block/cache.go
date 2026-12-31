@@ -744,19 +744,22 @@ func (c *Cache) FillMissingFrom(older *Cache) error {
 	present := meta.Dirty.Clone()
 	present.Or(meta.Empty)
 
-	buf := make([]byte, c.blockSize)
-	for r := range BitsetRanges(present, c.blockSize) {
-		for off := r.Start; off < r.End(); off += c.blockSize {
-			if _, err := older.ReadAt(buf, off); err != nil {
-				return fmt.Errorf("reading older block at %d: %w", off, err)
-			}
-			if err := c.writeAtIfAbsent(buf, off); err != nil {
-				return fmt.Errorf("filling block at %d: %w", off, err)
+	// The fold runs in the background, where a store that finds the disk full (SIGBUS) would end the process.
+	return RunFaultSafe(context.Background(), func() error {
+		buf := make([]byte, c.blockSize)
+		for r := range BitsetRanges(present, c.blockSize) {
+			for off := r.Start; off < r.End(); off += c.blockSize {
+				if _, err := older.ReadAt(buf, off); err != nil {
+					return fmt.Errorf("reading older block at %d: %w", off, err)
+				}
+				if err := c.writeAtIfAbsent(buf, off); err != nil {
+					return fmt.Errorf("filling block at %d: %w", off, err)
+				}
 			}
 		}
-	}
 
-	return nil
+		return nil
+	})
 }
 
 // FileSize returns the size of the cache on disk.

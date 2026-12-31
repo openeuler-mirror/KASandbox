@@ -266,14 +266,10 @@ func (o *NBDProvider) Close(ctx context.Context) error {
 	var errs []error
 
 	var err error
-	if nbd.SkipFlushBuf() {
-		// Wait for Open first, as o.sync does through Path: the teardown reads the device fields Open writes, so a
-		// close alongside Open could tear the device down twice, or leave the one Open connects in use.
-		if _, err = o.Path(); err == nil {
-			err = o.mnt.SyncDevice(ctx)
-		}
-	} else {
-		err = o.sync(ctx)
+	// Wait for Open first, as o.sync does through Path: the teardown reads the device fields Open writes, so a
+	// close alongside Open could tear the device down twice, or leave the one Open connects in use.
+	if _, err = o.Path(); err == nil {
+		err = o.mnt.SyncDevice(ctx)
 	}
 	flushErr := err
 	if err != nil {

@@ -5,6 +5,7 @@ package server
 import (
 	"context"
 	"fmt"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -76,8 +77,7 @@ type Server struct {
 	featureFlags             *featureflags.Client
 	sbxEventsService         *events.EventsService
 	startingSandboxes        *utils.AdjustableSemaphore
-	startingScope            string                     // MAX_STARTING_INSTANCES_SCOPE: see restoreSlot
-	inflightCreates          *utils.AdjustableSemaphore // maxInflightCreates in the vm scope, nil: no cap
+	inflightCreates          *utils.AdjustableSemaphore // see inflightCreatesLimit
 	peerRegistry             peerclient.Registry
 	uploadedBuilds           *ttlcache.Cache[string, struct{}]
 	uploads                  *sandbox.Uploads
@@ -138,8 +138,7 @@ func New(ctx context.Context, cfg ServiceConfig) (*Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to create starting sandboxes semaphore: %w", err)
 	}
-	startingScope := env.GetEnv("MAX_STARTING_INSTANCES_SCOPE", startingScopeCreate)
-	inflightCreates, err := newInflightCreates(startingScope)
+	inflightCreates, err := utils.NewFIFOAdjustableSemaphore(inflightCreatesLimit(startingLimit, runtime.GOMAXPROCS(0)))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create in-flight creates semaphore: %w", err)
 	}
@@ -156,7 +155,6 @@ func New(ctx context.Context, cfg ServiceConfig) (*Server, error) {
 		featureFlags:      cfg.FeatureFlags,
 		sbxEventsService:  cfg.SbxEventsService,
 		startingSandboxes: startingSandboxes,
-		startingScope:     startingScope,
 		inflightCreates:   inflightCreates,
 		peerRegistry:      cfg.PeerRegistry,
 		uploadedBuilds:    uploadedBuilds,
@@ -441,6 +439,9 @@ func (s *Server) refreshStartingSandboxesLimit(ctx context.Context) {
 			if err := s.startingSandboxes.SetLimit(int64(limit)); err != nil {
 				logger.L().Error(ctx, "failed to adjust starting sandboxes semaphore",
 					zap.Int("limit", limit), zap.Error(err))
+			}
+			if err := s.inflightCreates.SetLimit(inflightCreatesLimit(limit, runtime.GOMAXPROCS(0))); err != nil {
+				logger.L().Error(ctx, "failed to adjust in-flight creates semaphore", zap.Error(err))
 			}
 		}
 	}

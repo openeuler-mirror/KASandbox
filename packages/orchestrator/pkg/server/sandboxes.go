@@ -306,6 +306,8 @@ func (s *Server) Create(ctx context.Context, req *orchestrator.SandboxCreateRequ
 
 	meta, err := template.Metadata()
 	if err != nil {
+		s.templateCache.DropFailed(ctx, runtime.BuildID, template, err)
+
 		return nil, fmt.Errorf("failed to read template metadata: %w", err)
 	}
 
@@ -350,6 +352,7 @@ func (s *Server) Create(ctx context.Context, req *orchestrator.SandboxCreateRequ
 		)
 	}
 	if err != nil {
+		s.templateCache.DropFailed(ctx, runtime.BuildID, template, err)
 		if errors.Is(err, storage.ErrObjectNotExist) {
 			// Snapshot data not found, let the API know the data aren't probably upload yet
 			telemetry.ReportError(ctx, "sandbox files not found", err, telemetry.WithSandboxID(req.GetSandbox().GetSandboxId()))
@@ -1130,8 +1133,7 @@ func (s *Server) Checkpoint(ctx context.Context, in *orchestrator.SandboxCheckpo
 	inPlace := sbx.UseSyncWP() &&
 		s.featureFlags.BoolFlag(ctx, featureflags.InPlaceCheckpointFlag) &&
 		firecrackerSupports(ctx, sbx, "in-place checkpoint", (*fcversion.Info).HasInPlaceCheckpoint)
-	// Acquire the starting semaphore before resuming, same as Create/Pause.
-	ctx, inPlace, releaseSlot, slotErr := s.checkpointStartSlot(ctx, inPlace)
+	inPlace, releaseSlot, slotErr := s.checkpointStartSlot(ctx, inPlace)
 	if slotErr != nil {
 		return nil, slotErr
 	}
@@ -1373,8 +1375,9 @@ func (s *Server) checkpointResumeFresh(ctx context.Context, sbx *sandbox.Sandbox
 		return nil, status.Errorf(codes.Internal, "error snapshotting sandbox '%s': %s", in.GetSandboxId(), err)
 	}
 
-	// The resume below waits for the memory export of this snapshot; see checkpointExpediteExport.
-	if checkpointExpediteExport && res.expediteMemoryExport != nil {
+	// The resume below waits for the diff header of this snapshot's memory export, so the export leaves the shared
+	// E2B_SKIP_UNCHANGED_MAX_BLOCKS bound, which would queue it behind every other comparison.
+	if res.expediteMemoryExport != nil {
 		res.expediteMemoryExport()
 	}
 	inheritedPrefetch := s.inheritParentPrefetch(ctx, sbx, in.GetBuildId())
@@ -2334,7 +2337,7 @@ func envdUpgradeDeclineReason(sentUser string, workdirWithheld, envdPreserves bo
 }
 
 // acquireCreateSlots takes an in-flight slot first, so no request holds a starting slot while waiting for one, then a
-// starting slot scoped by MAX_STARTING_INSTANCES_SCOPE and E2B_SNAPSHOT_SLOT_SCOPE_VM; both waits share acquireTimeout.
+// starting slot, which Process.Resume gives back when the VM runs; both waits share acquireTimeout.
 func (s *Server) acquireCreateSlots(ctx context.Context, snapshot bool) (context.Context, func(), error) {
 	waitCtx, cancelWait := context.WithTimeout(ctx, acquireTimeout)
 	defer cancelWait()
@@ -2342,74 +2345,48 @@ func (s *Server) acquireCreateSlots(ctx context.Context, snapshot bool) (context
 	if err != nil {
 		return ctx, nil, err
 	}
-	scoped := func(ctx context.Context, leave func()) (context.Context, func(), error) {
-		return ctx, func() { leave(); releaseInflight() }, nil
-	}
-	whole := func() (context.Context, func(), error) {
-		return scoped(ctx, func() { s.startingSandboxes.Release(1) })
-	}
 	if snapshot {
 		if err := s.waitForAcquire(waitCtx); err != nil {
 			releaseInflight()
 
 			return ctx, nil, err
 		}
-		if snapshotSlotScopeVM {
-			return scoped(heldRestoreSlot(ctx, s.startingSandboxes))
-		}
-
-		return whole()
-	}
-	if err := s.startingSandboxes.Acquire(waitCtx, 1); err != nil {
+	} else if err := s.startingSandboxes.Acquire(waitCtx, 1); err != nil {
 		releaseInflight()
 		telemetry.ReportEvent(ctx, "too many starting sandboxes on node")
 
 		return ctx, nil, status.Errorf(codes.ResourceExhausted, "too many sandboxes starting on this node, please retry")
 	}
-	if s.startingScope == startingScopeVM {
-		return scoped(heldRestoreSlot(ctx, s.startingSandboxes))
-	}
+	ctx, leave := heldRestoreSlot(ctx, s.startingSandboxes)
 
-	return whole()
+	return ctx, func() { leave(); releaseInflight() }, nil
 }
 
 // checkpointStartSlot decides whether a checkpoint runs in place and takes its starting slot: none when forced in
-// place (no VM starts), an admission check only in the vm scope (checkpointSlotAtResume), else as for a create.
-func (s *Server) checkpointStartSlot(ctx context.Context, inPlace bool) (context.Context, bool, func(), error) {
+// place (no VM starts), a whole one in place otherwise, and only an admission check for a resume-fresh checkpoint, which
+// takes its slot at the resume (checkpointResumeSlot).
+func (s *Server) checkpointStartSlot(ctx context.Context, inPlace bool) (bool, func(), error) {
 	forced := !inPlace && inPlaceCheckpointForced &&
 		!s.featureFlags.BoolFlag(ctx, featureflags.DeferMemoryExportFlag)
 	if forced {
-		return ctx, true, func() {}, nil
+		return true, func() {}, nil
 	}
-	if !inPlace && s.checkpointSlotAtResume() {
+	if !inPlace {
 		// A full node refuses with ResourceExhausted before the sandbox is touched; the resume takes the slot again.
 		admissionCtx, cancel := context.WithTimeout(ctx, checkpointAdmissionWait)
 		defer cancel()
 		if err := s.waitForAcquire(admissionCtx); err != nil {
-			return ctx, inPlace, nil, err
+			return inPlace, nil, err
 		}
 		s.startingSandboxes.Release(1)
 
-		return ctx, inPlace, func() {}, nil
-	}
-	releaseInflight := func() {}
-	if !inPlace && snapshotSlotScopeVM {
-		var err error
-		if releaseInflight, err = s.acquireInflightCreate(ctx); err != nil {
-			return ctx, inPlace, nil, err
-		}
+		return inPlace, func() {}, nil
 	}
 	if err := s.waitForAcquire(ctx); err != nil {
-		releaseInflight()
-
-		return ctx, inPlace, nil, err
-	}
-	release := func() { s.startingSandboxes.Release(1) }
-	if snapshotSlotScopeVM {
-		ctx, release = heldRestoreSlot(ctx, s.startingSandboxes)
+		return inPlace, nil, err
 	}
 
-	return ctx, inPlace, func() { release(); releaseInflight() }, nil
+	return inPlace, func() { s.startingSandboxes.Release(1) }, nil
 }
 
 // checkpointAdmissionWait is short, leaving the caller's time to the checkpoint itself; a variable for the tests.
@@ -2434,12 +2411,9 @@ func checkpointTimeLeft(ctx context.Context) error {
 // checkpointResumeSlotWait leaves the rest of the budget (requestTimeout) to the resume itself; a variable for tests.
 var checkpointResumeSlotWait = 60 * time.Second
 
-// checkpointResumeSlot takes the slots of a resume-fresh checkpoint's resume in the vm scope (checkpointSlotAtResume).
+// checkpointResumeSlot takes the slots of a resume-fresh checkpoint's resume.
 // The old sandbox is already stopping, so a slot not free within the wait is skipped: better over the limit than lost.
 func (s *Server) checkpointResumeSlot(ctx context.Context, in *orchestrator.SandboxCheckpointRequest) (context.Context, func(), error) {
-	if !s.checkpointSlotAtResume() {
-		return ctx, func() {}, nil
-	}
 	waitCtx, cancel := context.WithTimeout(ctx, checkpointResumeSlotWait)
 	defer cancel()
 	releaseInflight, err := s.acquireInflightCreate(waitCtx)
@@ -2454,13 +2428,9 @@ func (s *Server) checkpointResumeSlot(ctx context.Context, in *orchestrator.Sand
 
 		return ctx, releaseInflight, nil
 	}
-	if snapshotSlotScopeVM {
-		ctx, leave := heldRestoreSlot(ctx, s.startingSandboxes)
+	ctx, leave := heldRestoreSlot(ctx, s.startingSandboxes)
 
-		return ctx, func() { leave(); releaseInflight() }, nil
-	}
-
-	return ctx, func() { s.startingSandboxes.Release(1); releaseInflight() }, nil
+	return ctx, func() { leave(); releaseInflight() }, nil
 }
 
 // nodeLeaving reports a node that drains or shuts down: its next start empties the local cache, often the only copy
@@ -2473,10 +2443,6 @@ func (s *Server) nodeLeaving() bool {
 		return false
 	}
 }
-
-// E2B_CHECKPOINT_EXPEDITE_EXPORT=1 expedites the export of a resume-fresh checkpoint's snapshot: the resume waits for
-// its diff header, so the shared E2B_SKIP_UNCHANGED_MAX_BLOCKS bound would queue it behind every other comparison.
-var checkpointExpediteExport = env.SwitchOn("E2B_CHECKPOINT_EXPEDITE_EXPORT")
 
 // pausedExports maps a paused build to its ExpediteExport until its upload ends: a resume of it here waits for the
 // memfile header holding a starting slot. The harvest's throwaway resume, after every pause, would undo the bound.

@@ -1,9 +1,9 @@
 package storage
 
 import (
-	"bytes"
 	"context"
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -106,7 +106,7 @@ func (o *fsObject) WriteTo(ctx context.Context, dst io.Writer) (n int64, err err
 	start := time.Now()
 	defer func() { RecordReadBlob(ctx, time.Since(start), n, o.path, SourceFS, err) }()
 
-	handle, err := o.getHandle(true)
+	handle, err := o.getHandle()
 	if err != nil {
 		return 0, err
 	}
@@ -119,15 +119,35 @@ func (o *fsObject) WriteTo(ctx context.Context, dst io.Writer) (n int64, err err
 }
 
 func (o *fsObject) Put(_ context.Context, data []byte, _ ...PutOption) error {
-	handle, err := o.getHandle(false)
+	return replaceFile(o.path, func(f *os.File) error {
+		_, err := f.Write(data)
+
+		return err
+	})
+}
+
+// replaceFile writes the file at path under another name and renames it. A reader, which may be another node that shares
+// the directory, finds the whole object or none, and a shorter object keeps nothing of the longer one it replaces.
+func replaceFile(path string, write func(*os.File) error) (e error) {
+	tmp := path + ".tmp-" + rand.Text()
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
 	if err != nil {
 		return err
 	}
-	defer handle.Close()
+	defer func() {
+		if e != nil {
+			_ = f.Close()
+			_ = os.Remove(tmp)
+		}
+	}()
+	if err := write(f); err != nil {
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
 
-	_, err = io.Copy(handle, bytes.NewReader(data))
-
-	return err
+	return os.Rename(tmp, path)
 }
 
 func (o *fsObject) StoreFile(ctx context.Context, path string, opts ...PutOption) (*FullFrameTable, [32]byte, error) {
@@ -159,15 +179,13 @@ func (o *fsObject) StoreFile(ctx context.Context, path string, opts ...PutOption
 	}
 	defer r.Close()
 
-	handle, err := o.getHandle(false)
-	if err != nil {
-		return nil, [32]byte{}, err
-	}
-	defer handle.Close()
+	var n int64
+	err = replaceFile(o.path, func(f *os.File) (err error) {
+		defer numaspread.Pin(ctx)() // on the home node of the sandbox, if ctx names one
+		n, err = io.Copy(f, r)
 
-	unpin := numaspread.Pin(ctx) // on the home node of the sandbox, if ctx names one
-	n, err := io.Copy(handle, r)
-	unpin()
+		return err
+	})
 	if err == nil {
 		logger.L().Debug(ctx, "Stored file to filesystem",
 			zap.String("object", o.path),
@@ -212,7 +230,7 @@ func (o *fsObject) storeFileCompressed(ctx context.Context, localPath string, cf
 }
 
 func (o *fsObject) openRangeReader(_ context.Context, off, length int64) (RangeReader, error) {
-	f, err := o.getHandle(true)
+	f, err := o.getHandle()
 	if err != nil {
 		return nil, err
 	}
@@ -233,7 +251,7 @@ func (o *fsObject) Size(ctx context.Context) (_ int64, err error) {
 	start := time.Now()
 	defer func() { RecordReadSize(ctx, time.Since(start), o.objType, SourceFS, err) }()
 
-	handle, err := o.getHandle(true)
+	handle, err := o.getHandle()
 	if err != nil {
 		return 0, err
 	}
@@ -280,24 +298,22 @@ func ValidateUploadToken(key []byte, path string, expires int64, token string) b
 	return hmac.Equal([]byte(expected), []byte(token))
 }
 
-func (o *fsObject) getHandle(checkExistence bool) (*os.File, error) {
-	if checkExistence {
-		info, err := os.Stat(o.path)
-		if err != nil {
-			if os.IsNotExist(err) {
-				return nil, ErrObjectNotExist
-			}
-
-			return nil, err
-		}
-
-		if info.IsDir() {
-			return nil, fmt.Errorf("path %s is a directory", o.path)
-		}
-	}
-
-	handle, err := os.OpenFile(o.path, os.O_RDWR|os.O_CREATE, 0o644)
+func (o *fsObject) getHandle() (*os.File, error) {
+	handle, err := os.Open(o.path)
 	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, ErrObjectNotExist
+		}
+
+		return nil, err
+	}
+	info, err := handle.Stat()
+	if err == nil && info.IsDir() {
+		err = fmt.Errorf("path %s is a directory", o.path)
+	}
+	if err != nil {
+		handle.Close()
+
 		return nil, err
 	}
 
@@ -318,7 +334,11 @@ func (u *fsPartUploader) Complete(_ context.Context) error {
 		return fmt.Errorf("failed to create directory: %w", err)
 	}
 
-	return os.WriteFile(u.fullPath, u.Assemble(), 0o644)
+	return replaceFile(u.fullPath, func(f *os.File) error {
+		_, err := f.Write(u.Assemble())
+
+		return err
+	})
 }
 
 func (o *fsObject) OpenRangeReader(ctx context.Context, offsetU int64, length int64, frameTable *FrameTable) (_ RangeReader, _ Source, err error) {

@@ -201,22 +201,30 @@ an absent field means unknown. The API caches this report and exposes it as opti
 `outstandingWork` in admin node list and detail responses, preserving explicit zero and omitting
 unknown counts. This observational count does not authorize node deletion. It also counts the
 teardown that keeps running after a sandbox's cleanup has returned (`pkg/bgwork`, reported as
-`orchestrator.background.inflight{kind}`): the NBD disconnect and device release, and with
-`E2B_PAUSE_DEFER_VMM_EXIT=1` the wait for the VMM exit, the uffd stop and the release of
-the cgroup and the network slot. The shutdown drain does not wait for that teardown; a node
-stopped meanwhile leaves its NBD devices and network namespaces to the reclaim of its next start.
+`orchestrator.background.inflight{kind}`): the NBD disconnect and device release, the wait
+for the VMM exit, the uffd stop and the release of the cgroup and the network slot (a slot in an
+external network namespace is torn down at the stop). The shutdown drain does not wait for that
+teardown; a node stopped meanwhile leaves its NBD devices and network namespaces to the reclaim
+of its next start.
 
 Key mechanisms (all under `pkg/sandbox/`):
 
 - **Firecracker** (`fc/`): each sandbox is one Firecracker process in its own cgroup and network
   namespace. The FC HTTP API (unix socket) configures machine, drives, network, and snapshots.
   Guest metadata (sandbox ID, envd access token hash) is passed via MMDS.
+  VMMs are forked by small spawner processes, the orchestrator binary run again with only its
+  control socket (`vmm/spawner.go`; one for every 32 CPUs, 1 to 4), so that a fork does not copy
+  the orchestrator's descriptor table; the VMM is still a child of the orchestrator. A start that
+  cannot reach a spawner, or that has to join a cgroup (`CGROUP_ENABLED=true`), is a plain fork.
 - **Lazy memory / UFFD** (`uffd/`): on resume, Firecracker restores the VM without loading
   memory; a userfaultfd handler serves page faults directly from the template's memfile, so only
   touched pages are read. An optional prefetcher warms known-hot pages. With the `use-memfd`
   flag (off by default), huge page guest memory is backed by a memfd, which a pause exports
   without reading the Firecracker process. The Firecracker build and the kernel the flag needs,
-  and the switches that tune it, are in [SWITCHES.md](SWITCHES.md).
+  and the switches that tune it, are in [SWITCHES.md](SWITCHES.md). On a machine with several NUMA
+  nodes each sandbox has a home node (`packages/shared/pkg/numaspread`): the prefetch takes the
+  pages it installs from there, and while other nodes copy too, the copies a request waits for run
+  on the CPUs of that node.
 - **Copy-on-write rootfs** (`rootfs/`, `nbd/`, `block/`): the template rootfs stays read-only;
   writes go to a per-sandbox COW cache exposed to Firecracker as an NBD block device served by
   an in-process userspace NBD server. On pause, the dirty blocks are exported as a diff.
@@ -227,9 +235,10 @@ Key mechanisms (all under `pkg/sandbox/`):
   and a tap device, unique host-side IP (from a /16), NAT, and per-slot nftables egress firewall
   (with SNI/Host-inspecting TCP firewall for domain allow/deny lists). Slots are pooled and
   reused; slot indexes are allocated locally against the node's netns state (leftover
-  namespaces from a previous run are torn down by startup reclaim). With
-  `E2B_PAUSE_DEFER_VMM_EXIT=1` a tap keeper process holds the tap queues of the pooled slots (see
-  [SWITCHES.md](SWITCHES.md)).
+  namespaces from a previous run are torn down by startup reclaim). A tap
+  keeper process (`vmm-netns-exec --tap-keeper`) holds the tap queues of the pooled slots,
+  outside the orchestrator's descriptor table; a VMM restored from a snapshot gets a copy of its
+  slot's queue instead of opening the tap by name.
 - **Sandbox proxy** (:5007, `pkg/proxy/`): reverse-proxies incoming traffic from client-proxy to
   the sandbox's slot IP and requested port over HTTP or configured HTTPS, enforcing per-sandbox
   traffic access tokens. HTTPS backends may use self-signed certificates.

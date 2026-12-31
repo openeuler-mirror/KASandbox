@@ -313,6 +313,15 @@ func Run(opts Options) bool {
 	return success
 }
 
+// passStackPregrowToFirecracker sets the default of FC_PREGROW_STACK_KB, which Firecracker reads from the environment it
+// inherits, so it has to run before the first Firecracker starts. 0 turns the growth off.
+func passStackPregrowToFirecracker() {
+	const name, kib = "FC_PREGROW_STACK_KB", "512"
+	if _, err := strconv.Atoi(strings.TrimSpace(os.Getenv(name))); err != nil {
+		_ = os.Setenv(name, kib)
+	}
+}
+
 func ensureDirs(c cfg.Config) error {
 	for _, dir := range []string{
 		c.DefaultCacheDir,
@@ -505,6 +514,7 @@ func run(config cfg.Config, opts Options) (success bool) {
 	logger.ReplaceGlobals(ctx, globalLogger)
 	ReportSwitches(ctx)
 	metadata.PassSkipFsyncToFirecracker()
+	passStackPregrowToFirecracker()
 
 	sbxLoggerInternal := sbxlogger.NewLogger(
 		ctx,
@@ -819,7 +829,7 @@ func run(config cfg.Config, opts Options) (success bool) {
 		reclaimClean = !summary.HasFailures()
 	}
 
-	// The spawners (E2B_VMM_SPAWNER) start with the first sandbox; they are stopped near the end of the shutdown.
+	// The spawners start with the first sandbox; they are stopped near the end of the shutdown.
 	closers = append(closers, closer{"vmm spawners", vmm.CloseSpawners})
 
 	// NBD devices are node-global. Two shapes:
@@ -942,7 +952,7 @@ func run(config cfg.Config, opts Options) (success bool) {
 		// mount table is minimal and references no netns. A failure only logs,
 		// and sandboxes start with plain unshare -m as before.
 		vmm.WarmupPinnedMountNS(ctx, config.BuilderConfig)
-		// The tap keeper (E2B_PAUSE_DEFER_VMM_EXIT) likewise has to start before the network pool fills. Closers run in
+		// The tap keeper likewise has to start before the network pool fills. Closers run in
 		// reverse, so it stops after the network pool released its slots.
 		network.StartTapKeeper(ctx, config.BuilderConfig.VMMNetnsExecHelper)
 		closers = append(closers, closer{"tap keeper", network.StopTapKeeper})

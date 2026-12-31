@@ -20,12 +20,16 @@ import (
 const skipUnchangedWorkers = 8
 
 // skipBlockSlots bounds the blocks compared at once by all background comparisons; nil is no bound.
-var skipBlockSlots = EnvSlots("E2B_SKIP_UNCHANGED_MAX_BLOCKS")
+var skipBlockSlots = EnvSlots("E2B_SKIP_UNCHANGED_MAX_BLOCKS", 16)
 
-// EnvSlots returns a channel with as many slots as the variable name sets, or nil (no bound) if not a positive number.
-func EnvSlots(name string) chan struct{} {
-	n, err := strconv.Atoi(os.Getenv(name))
-	if err != nil || n <= 0 {
+// EnvSlots returns a channel with as many slots as the variable name sets, def if it is unset or not a number, and nil
+// (no bound) for 0 or less.
+func EnvSlots(name string, def int) chan struct{} {
+	n, err := strconv.Atoi(strings.TrimSpace(os.Getenv(name)))
+	if err != nil {
+		n = def
+	}
+	if n <= 0 {
 		return nil
 	}
 

@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -124,4 +125,34 @@ func TestWriteToNonExistentObject(t *testing.T) {
 
 	_, err = GetBlob(t.Context(), obj)
 	require.ErrorIs(t, err, ErrObjectNotExist)
+}
+
+// TestFSReplaceObject: an object is visible only as a whole, and a shorter one keeps nothing of the one it replaces.
+func TestFSReplaceObject(t *testing.T) {
+	t.Parallel()
+	base := t.TempDir()
+	p := newFileSystemStorage(base, "", nil)
+	blob, err := p.OpenBlob(t.Context(), "b/metadata.json")
+	require.NoError(t, err)
+	require.NoError(t, blob.Put(t.Context(), []byte("a longer object")))
+	require.NoError(t, blob.Put(t.Context(), []byte("short")))
+	got, err := os.ReadFile(filepath.Join(base, "b", "metadata.json"))
+	require.NoError(t, err)
+	require.Equal(t, "short", string(got))
+
+	path := filepath.Join(base, "b", "memfile")
+	err = replaceFile(path, func(f *os.File) error {
+		_, err := f.WriteString("half")
+		require.NoError(t, err)
+		seekable, err := p.OpenSeekable(t.Context(), "b/memfile")
+		require.NoError(t, err)
+		_, err = seekable.Size(t.Context())
+		require.ErrorIs(t, err, ErrObjectNotExist, "an object that is still being written is not there yet")
+
+		return errors.New("disk full")
+	})
+	require.ErrorContains(t, err, "disk full")
+	entries, err := os.ReadDir(filepath.Join(base, "b"))
+	require.NoError(t, err)
+	require.Len(t, entries, 1, "a failed write leaves no file")
 }

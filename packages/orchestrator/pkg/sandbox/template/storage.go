@@ -25,6 +25,8 @@ const (
 
 type Storage struct {
 	source *build.File
+	// headerless is set when storage had no header and the object was taken for one of a v1 template.
+	headerless bool
 }
 
 func NewStorage(
@@ -59,7 +61,8 @@ func NewStorage(
 	}
 
 	// If we can't find the diff header in storage, we try to find the "old" style template without a header as a fallback.
-	if h == nil {
+	headerless := h == nil
+	if headerless {
 		var dataPath string
 		switch fileType {
 		case build.Memfile:
@@ -123,7 +126,8 @@ func NewStorage(
 	b := build.NewFile(h, store, fileType, persistence, metrics)
 
 	return &Storage{
-		source: b,
+		source:     b,
+		headerless: headerless,
 	}, nil
 }
 

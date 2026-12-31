@@ -25,16 +25,13 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/fallback"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	sandbox_network "github.com/e2b-dev/infra/packages/shared/pkg/sandbox-network"
-
-	"github.com/e2b-dev/infra/packages/shared/pkg/env"
 )
 
 const tableName = "slot-firewall"
 
-// fwKeeperClose has the tap keeper close lasting sockets, so a Firecracker forked meanwhile never runs their release.
-var fwKeeperClose = env.SwitchOn("E2B_FW_KEEPER_CLOSE")
-
-func keeperCloseActive() bool { return fwKeeperClose && activeKeeper() != nil }
+// keeperCloseActive reports whether the tap keeper closes the lasting sockets, so that a Firecracker forked meanwhile
+// never runs their release.
+func keeperCloseActive() bool { return activeKeeper() != nil }
 
 // ipctnlMsgCtDelete is IPCTNL_MSG_CT_DELETE of linux/netfilter/nfnetlink_conntrack.h.
 const ipctnlMsgCtDelete = 2

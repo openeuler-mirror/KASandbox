@@ -65,28 +65,9 @@ func SwitchValueOn(value string) bool {
 	return false
 }
 
-// LegacySwitchNames maps the switches renamed when the start chain was shared with StratoVirt to their former
-// E2B_FC_ names, which existing configurations still set.
-var LegacySwitchNames = map[string]string{
-	"E2B_VMM_SPAWNER":          "E2B_FC_SPAWNER",
-	"E2B_PAUSE_DEFER_VMM_EXIT": "E2B_PAUSE_DEFER_FC_EXIT",
-}
-
-// SwitchValue returns the value of the switch key, or, when key is unset or empty, the value of its former name.
-func SwitchValue(key string) string {
-	if v := os.Getenv(key); strings.TrimSpace(v) != "" {
-		return v
-	}
-	if old, ok := LegacySwitchNames[key]; ok {
-		return os.Getenv(old)
-	}
-
-	return ""
-}
-
-// SwitchOn reports whether the on/off switch key (or its former name, see SwitchValue) is on, see SwitchValueOn.
+// SwitchOn reports whether the on/off switch key is on, see SwitchValueOn.
 func SwitchOn(key string) bool {
-	return SwitchValueOn(SwitchValue(key))
+	return SwitchValueOn(os.Getenv(key))
 }
 
 func GetNodeID() string {

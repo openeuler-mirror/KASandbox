@@ -80,11 +80,12 @@ func NewCache(
 		peers.Purge(item.Key())
 
 		template := item.Value()
-
-		err := template.Close(ctx)
-		if err != nil {
-			logger.L().Warn(ctx, "failed to cleanup template data", zap.String("item_key", item.Key()), zap.Error(err))
+		if st, ok := template.(*storageTemplate); ok && st.dropped.Load() {
+			// DropFailed closes it later.
+			return
 		}
+
+		closeCachedTemplate(ctx, item.Key(), template)
 	})
 
 	// Delete the old build cache directory content.
@@ -166,6 +167,38 @@ func (c *Cache) LookupDiff(buildID string, diffType build.DiffType) (build.Diff,
 // Invalidate removes a template from the cache, forcing a refetch on next access.
 func (c *Cache) Invalidate(buildID string) {
 	c.cache.Delete(buildID)
+}
+
+func closeCachedTemplate(ctx context.Context, key string, t Template) {
+	if err := t.Close(ctx); err != nil {
+		logger.L().Warn(ctx, "failed to cleanup template data", zap.String("item_key", key), zap.Error(err))
+	}
+}
+
+// DropFailed removes t, from which a sandbox of buildID failed to start with startErr, if the start failed because t was
+// not loaded completely: an object that could not be read, or was not uploaded yet, would fail every start here until the
+// entry expires.
+func (c *Cache) DropFailed(ctx context.Context, buildID string, t Template, startErr error) {
+	st, ok := t.(*storageTemplate)
+	if !ok || !st.failedToLoad(ctx, startErr) {
+		return
+	}
+	key := st.Files().CacheKey()
+
+	c.extendMu.Lock()
+	defer c.extendMu.Unlock()
+	item := c.cache.Get(key, ttlcache.WithDisableTouchOnHit[string, Template]())
+	if item == nil || item.Value() != t {
+		return
+	}
+	logger.L().Warn(ctx, "dropping a template that was not loaded completely, the next start loads it again", logger.WithBuildID(buildID))
+	// Other sandboxes may run from t, and their pause reads its files: close it when its entry would have expired, which
+	// is after the last of them has ended.
+	st.dropped.Store(true)
+	c.cache.Delete(key)
+	time.AfterFunc(time.Until(item.ExpiresAt()), func() {
+		closeCachedTemplate(context.WithoutCancel(ctx), key, t)
+	})
 }
 
 // InvalidateAll clears all cached templates and build diffs.
