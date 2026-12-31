@@ -5,6 +5,8 @@ metadata:
   namespace: e2b   # 请改成 edge-api 所在命名空间
   annotations:
     kubernetes.io/ingress.class: "nginx"
+    # ingress-nginx 默认只收 1 MB 的请求体，经 *.e2b.app 上传更大的文件会返回 413
+    nginx.ingress.kubernetes.io/proxy-body-size: "0"
 spec:
   ingressClassName: nginx
   rules:
