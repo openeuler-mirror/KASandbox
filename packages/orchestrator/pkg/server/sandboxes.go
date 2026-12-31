@@ -306,7 +306,7 @@ func (s *Server) Create(ctx context.Context, req *orchestrator.SandboxCreateRequ
 
 	meta, err := template.Metadata()
 	if err != nil {
-		s.templateCache.DropFailed(ctx, runtime.BuildID, template)
+		s.templateCache.DropFailed(ctx, runtime.BuildID, template, err)
 
 		return nil, fmt.Errorf("failed to read template metadata: %w", err)
 	}
@@ -352,7 +352,7 @@ func (s *Server) Create(ctx context.Context, req *orchestrator.SandboxCreateRequ
 		)
 	}
 	if err != nil {
-		s.templateCache.DropFailed(ctx, runtime.BuildID, template)
+		s.templateCache.DropFailed(ctx, runtime.BuildID, template, err)
 		if errors.Is(err, storage.ErrObjectNotExist) {
 			// Snapshot data not found, let the API know the data aren't probably upload yet
 			telemetry.ReportError(ctx, "sandbox files not found", err, telemetry.WithSandboxID(req.GetSandbox().GetSandboxId()))

@@ -54,8 +54,10 @@ type storageTemplate struct {
 	// it over the on-disk metafile; UpdateMetadata clears it once durable.
 	prefetchOverlay atomic.Pointer[metadata.Prefetch]
 
-	// assumedV1 is set when a header or the metadata was missing in storage and Fetch took the build for a v1 template.
-	assumedV1 atomic.Bool
+	// metadataMissing is set, before metafile resolves, when storage had no metadata and the build was taken for a v1 template.
+	metadataMissing atomic.Bool
+	// dropped is set when Cache.DropFailed took the template out of the cache, to close it later.
+	dropped atomic.Bool
 }
 
 func newTemplateFromStorage(
@@ -108,15 +110,13 @@ func (t *storageTemplate) Fetch(ctx context.Context, buildStore *build.DiffStore
 
 	var wg errgroup.Group
 
-	// metadataMissing is set before metafile resolves.
-	var metadataMissing atomic.Bool
 	// refuseUnfinished returns an error for a build without the header missing that has metadata or its other header: it
 	// is no v1 template but one whose upload did not finish, and the object is a diff, which would be read as the whole.
 	refuseUnfinished := func(missing, other string) error {
 		if _, err := t.metafile.WaitWithContext(ctx); err != nil {
 			return err
 		}
-		if metadataMissing.Load() {
+		if t.metadataMissing.Load() {
 			_, _, err := header.LoadHeader(ctx, t.persistence, other)
 			if errors.Is(err, storage.ErrObjectNotExist) {
 				return nil
@@ -192,8 +192,7 @@ func (t *storageTemplate) Fetch(ctx context.Context, buildStore *build.DiffStore
 				logger.WithBuildID(t.paths.BuildID),
 				zap.Error(err),
 			)
-			t.assumedV1.Store(true)
-			metadataMissing.Store(true)
+			t.metadataMissing.Store(true)
 			oldTemplateMetadata := metadata.V1TemplateVersion()
 			err := oldTemplateMetadata.ToFile(t.paths.CacheMetadata())
 			if err != nil {
@@ -242,7 +241,6 @@ func (t *storageTemplate) Fetch(ctx context.Context, buildStore *build.DiffStore
 			t.metrics,
 		)
 		if memfileErr == nil && memfileStorage.headerless {
-			t.assumedV1.Store(true)
 			memfileErr = refuseUnfinished(t.paths.MemfileHeader(), t.paths.RootfsHeader())
 		}
 
@@ -298,7 +296,6 @@ func (t *storageTemplate) Fetch(ctx context.Context, buildStore *build.DiffStore
 			t.metrics,
 		)
 		if rootfsErr == nil && rootfsStorage.headerless {
-			t.assumedV1.Store(true)
 			rootfsErr = refuseUnfinished(t.paths.RootfsHeader(), t.paths.MemfileHeader())
 		}
 		if rootfsErr != nil {
@@ -338,9 +335,10 @@ func (t *storageTemplate) Fetch(ctx context.Context, buildStore *build.DiffStore
 	}
 }
 
-// loadedIncompletely reports whether loading t again from storage may turn out better. A template of a snapshot taken on
-// this node has its files here, and nothing better in storage.
-func (t *storageTemplate) loadedIncompletely() bool {
+// failedToLoad reports whether startErr, with which a start from t failed, comes from an object that Fetch could not load,
+// so that loading t again may turn out better. Errors of objects the start did not need do not count: a filesystem-only
+// snapshot has no snapfile. A template of a snapshot taken on this node has its files here, and nothing better in storage.
+func (t *storageTemplate) failedToLoad(ctx context.Context, startErr error) bool {
 	if t.localSnapfile != nil || t.localMetafile != nil {
 		return false
 	}
@@ -349,12 +347,21 @@ func (t *storageTemplate) loadedIncompletely() bool {
 	_, snapfileErr := t.snapfile.Result()
 	_, metafileErr := t.metafile.Result()
 	for _, err := range []error{memfileErr, rootfsErr, snapfileErr, metafileErr} {
-		if err != nil && !errors.Is(err, utils.NotSetError{}) {
+		if err != nil && errors.Is(startErr, err) {
 			return true
 		}
 	}
+	if !t.metadataMissing.Load() {
+		return false
+	}
+	// A v1 template never has metadata. If there is some now, t was loaded before its upload had finished.
+	blob, err := t.persistence.OpenBlob(ctx, t.paths.Metadata())
+	if err != nil {
+		return false
+	}
+	uploaded, err := blob.Exists(ctx)
 
-	return t.assumedV1.Load()
+	return err == nil && uploaded
 }
 
 func (t *storageTemplate) Close(ctx context.Context) error {

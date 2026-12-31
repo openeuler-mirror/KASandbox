@@ -3,7 +3,9 @@
 package template
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -152,16 +154,62 @@ func TestDropFailedLoadsAgain(t *testing.T) {
 			require.ErrorIs(t, loadErr(failed), storage.ErrObjectNotExist, "the object is not made up for")
 			require.NoError(t, os.Rename(path+".away", path))
 			assert.Same(t, failed, get(), "the failed template stays cached")
-			c.DropFailed(t.Context(), buildID, failed)
+			c.DropFailed(t.Context(), buildID, failed, fmt.Errorf("init envd: %w", context.Canceled))
+			assert.Same(t, failed, get(), "a start that failed for another reason keeps the template")
+			startErr := fmt.Errorf("failed to resume: %w", loadErr(failed))
+			c.DropFailed(t.Context(), buildID, failed, startErr)
 			loaded := get()
 			assert.NotSame(t, failed, loaded)
 			require.NoError(t, loadErr(loaded), "loading again finds the object")
-			c.DropFailed(t.Context(), buildID, loaded)
+			c.DropFailed(t.Context(), buildID, loaded, startErr)
 			assert.Same(t, loaded, get(), "a completely loaded template is kept")
-			c.DropFailed(t.Context(), buildID, failed)
+			c.DropFailed(t.Context(), buildID, failed, startErr)
 			assert.Same(t, loaded, get(), "a late failure of the dropped template leaves the new one")
 		})
 	}
+}
+
+// TestDropFailedKeepsTheFiles: sandboxes that run from a dropped template read its files when they are paused, so the files
+// stay for as long as the cache would have kept them.
+func TestDropFailedKeepsTheFiles(t *testing.T) {
+	t.Parallel()
+	c, _ := newDirsTestCache(t)
+	buildID, objects, get := storedBuild(t, c)
+	require.NoError(t, os.Remove(filepath.Join(objects, storage.SnapfileName)))
+	used := get()
+	_, startErr := used.Snapfile()
+	require.Error(t, startErr)
+	const left = 500 * time.Millisecond
+	c.cache.Set(used.Files().CacheKey(), used, left)
+	c.DropFailed(t.Context(), buildID, used, startErr)
+	assert.NotSame(t, used, get())
+	time.Sleep(left / 5) // the eviction handler runs in its own goroutine
+	_, err := used.Metadata()
+	require.NoError(t, err, "a sandbox that runs from the dropped template can no longer be paused")
+	assert.Eventually(t, func() bool {
+		_, err := os.Stat(used.Files().CacheMetadata())
+
+		return os.IsNotExist(err)
+	}, 10*time.Second, 10*time.Millisecond, "the files of the dropped template are left")
+	_, err = get().Metadata()
+	require.NoError(t, err, "closing the dropped template removed the files of the new one")
+}
+
+// TestDropFailedWithoutMetadata: a build without metadata is taken for a v1 template, which starts well. It is loaded again
+// only if the metadata has been uploaded since.
+func TestDropFailedWithoutMetadata(t *testing.T) {
+	t.Parallel()
+	c, _ := newDirsTestCache(t)
+	buildID, objects, get := storedBuild(t, c)
+	path := filepath.Join(objects, storage.MetadataName)
+	require.NoError(t, os.Rename(path, path+".away"))
+	tmpl := get()
+	startErr := errors.New("envd did not answer")
+	c.DropFailed(t.Context(), buildID, tmpl, startErr)
+	assert.Same(t, tmpl, get(), "a template that has no metadata is kept")
+	require.NoError(t, os.Rename(path+".away", path))
+	c.DropFailed(t.Context(), buildID, tmpl, startErr)
+	assert.NotSame(t, tmpl, get(), "the metadata uploaded since is not loaded")
 }
 
 // TestHeaderlessObjects: only a build with neither header and no metadata is a v1 template, whose objects are whole files.
