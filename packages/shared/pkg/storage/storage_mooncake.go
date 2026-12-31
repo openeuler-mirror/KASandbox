@@ -37,7 +37,8 @@ var errLegacyMooncakeBlobTooLarge = errors.New("single-value Mooncake blob excee
 // mooncakeKV is the part of the Mooncake client the provider uses. The real
 // client needs cgo and the mooncake build tag (storage_mooncake_client.go).
 type mooncakeKV interface {
-	// Put stores value under key; it fails if the key already exists.
+	// Put stores value under key. It can report success without storing it, see
+	// mooncakeObject.put, which the provider uses instead.
 	Put(key string, value []byte) error
 	// GetInto copies the value of key into dst and returns its length. dst
 	// must be at least as long as the value and at most 4 MiB.

@@ -593,3 +593,104 @@ func TestMooncakeStoreFileWaitsForUploadSlot(t *testing.T) {
 		release()
 	}
 }
+
+// lazyRemoveMooncake mimics the Mooncake master: a put of a key that holds a
+// value reports success and changes nothing, and so does one of a key whose
+// removal has not completed yet, although that key is gone already.
+type lazyRemoveMooncake struct {
+	*fakeMooncakeKV
+
+	mu       sync.Mutex
+	removing map[string]int // puts still lost per key
+	lost     int
+}
+
+func (l *lazyRemoveMooncake) Put(key string, value []byte) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if l.removing[key] > 0 {
+		l.removing[key]--
+		l.lost++
+
+		return nil
+	}
+	if exists, _ := l.Exists(key); exists {
+		return nil
+	}
+
+	return l.fakeMooncakeKV.Put(key, value)
+}
+
+func (l *lazyRemoveMooncake) Remove(key string) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if exists, _ := l.Exists(key); exists {
+		l.removing[key] = 3
+	}
+
+	return l.fakeMooncakeKV.Remove(key)
+}
+
+func TestMooncakeRewriteWhileKeyIsBeingRemoved(t *testing.T) {
+	t.Parallel()
+
+	kv := &lazyRemoveMooncake{fakeMooncakeKV: newFakeMooncakeKV(), removing: map[string]int{}}
+	s := newMooncakeStorageWithKV(kv, nil, "bucket", "", nil)
+
+	// metadata.json is written by the layer upload and again by the optimize
+	// phase; a chunked object is rewritten when an upload is retried.
+	for _, size := range []int{100, 2*mooncakeChunkSize + 1} {
+		blob, err := s.OpenBlob(t.Context(), fmt.Sprintf("build/%d", size))
+		require.NoError(t, err)
+
+		require.NoError(t, blob.Put(t.Context(), bytes.Repeat([]byte("a"), size)))
+		kv.lost = 0
+		second := bytes.Repeat([]byte("b"), size)
+		require.NoError(t, blob.Put(t.Context(), second))
+		assert.Positive(t, kv.lost)
+
+		var got bytes.Buffer
+		_, err = blob.WriteTo(t.Context(), &got)
+		require.NoError(t, err)
+		assert.True(t, bytes.Equal(second, got.Bytes()))
+	}
+}
+
+// A chunk that an interrupted upload left behind has the size of the new one.
+func TestMooncakeReplacesLeftoverChunkOfSameSize(t *testing.T) {
+	t.Parallel()
+
+	kv := &lazyRemoveMooncake{fakeMooncakeKV: newFakeMooncakeKV(), removing: map[string]int{}}
+	s := newMooncakeStorageWithKV(kv, nil, "bucket", "", nil)
+	leftover := (&mooncakeObject{key: "bucket/build/memfile"}).chunkKey(0)
+	require.NoError(t, kv.Put(leftover, bytes.Repeat([]byte("a"), mooncakeChunkSize)))
+
+	blob, err := s.OpenBlob(t.Context(), "build/memfile")
+	require.NoError(t, err)
+	data := bytes.Repeat([]byte("b"), 2*mooncakeChunkSize)
+	require.NoError(t, blob.Put(t.Context(), data))
+
+	var got bytes.Buffer
+	_, err = blob.WriteTo(t.Context(), &got)
+	require.NoError(t, err)
+	assert.True(t, bytes.Equal(data, got.Bytes()))
+}
+
+func TestMooncakePutFailures(t *testing.T) {
+	t.Parallel()
+
+	kv := &lazyRemoveMooncake{fakeMooncakeKV: newFakeMooncakeKV(), removing: map[string]int{"gone": 1 << 20}}
+	o := &mooncakeObject{kv: kv}
+
+	require.NoError(t, o.put("key", []byte("abc")))
+	require.ErrorContains(t, o.put("key", []byte("def")), "already holds a value")
+
+	start := time.Now()
+	require.ErrorIs(t, o.put("gone", []byte("abc")), ErrObjectNotExist)
+	assert.InDelta(t, mooncakePutTimeout, time.Since(start), float64(time.Second))
+
+	kv.failPut = func(string) bool { return true }
+	require.ErrorContains(t, o.put("full", []byte("abc")), "injected put failure")
+}
