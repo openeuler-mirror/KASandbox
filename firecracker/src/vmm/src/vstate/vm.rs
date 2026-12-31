@@ -593,10 +593,13 @@ impl Vm {
     ///
     /// A page that was discarded since (balloon, memory hotplug) is not installed either and reads
     /// as zeros. The page fault handler learns of it from UFFD_EVENT_REMOVE and has to export it.
+    ///
+    /// `pagemap` is opened by the first slot that needs it, for all slots of a query.
     fn installed_pages(
         &self,
         slot: &GuestMemorySlot<'_>,
         page_size: usize,
+        pagemap: &mut Option<PagemapReader>,
     ) -> Result<Option<Vec<u64>>, VmError> {
         let Some(region) = self.guest_memory().find_region(slot.guest_addr) else {
             return Ok(None);
@@ -612,8 +615,11 @@ impl Vm {
             return mincore_bitmap(addr, len, page_size).map(Some);
         }
         let Some(file) = file else {
-            let pages = PagemapReader::new(page_size)?.populated_pages(addr as usize, len)?;
-            return Ok(Some(pages));
+            let reader = match pagemap {
+                Some(reader) => reader,
+                None => pagemap.insert(PagemapReader::new(page_size)?),
+            };
+            return Ok(Some(reader.populated_pages(addr as usize, len)?));
         };
         // Unlike mincore, SEEK_DATA also finds the pages that were swapped out.
         let base = file.start() + (slot.guest_addr.0 - region.start_addr().0);
@@ -667,9 +673,10 @@ impl Vm {
         let pages: usize = slots.iter().map(|s| s.slice.len() / page_size).sum();
         let mut bitmap = vec![0u64; pages.div_ceil(64)];
         let mut offset = 0;
+        let mut pagemap = None;
         for slot in slots {
             let words = history.get(&slot.slot);
-            let installed = self.installed_pages(&slot, page_size)?;
+            let installed = self.installed_pages(&slot, page_size, &mut pagemap)?;
             for page in 0..slot.slice.len() / host_page {
                 let guest_page = page / (page_size / host_page);
                 if installed
