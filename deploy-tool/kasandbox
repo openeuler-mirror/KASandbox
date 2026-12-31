@@ -1,0 +1,23 @@
+#!/bin/sh
+# Entry point for KASandbox offline deployment and operations.
+set -eu
+
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+if [ -n "${PYTHONPATH:-}" ]; then
+    PYTHONPATH="$script_dir:$PYTHONPATH"
+else
+    PYTHONPATH="$script_dir"
+fi
+export PYTHONPATH
+
+if ! command -v python3 >/dev/null 2>&1; then
+    echo "错误: 未找到 python3；请先安装 Python 3.11 或更高版本。" >&2
+    exit 127
+fi
+
+if ! python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)' >/dev/null 2>&1; then
+    echo "错误: 需要 Python 3.11 或更高版本，当前: $(python3 --version 2>&1 || true)" >&2
+    exit 1
+fi
+
+exec python3 -m kasandbox_deploy.cli "$@"
