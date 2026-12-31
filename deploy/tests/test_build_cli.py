@@ -66,6 +66,33 @@ make_images() { printf 'make\\n' >> "$CLI_ACTIONS"; }
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.record.read_text().splitlines(), ["runtime", "start"])
 
+    def test_install_without_container_runtime(self):
+        # Hide docker and nerdctl from the real set_container_runtime. Nomad
+        # installs docker itself; K8s and the other actions still need one.
+        # kubectl and helm, which K8s checks for first, are there.
+        stubs = '''
+command() { case "${2:-}" in docker|nerdctl) return 1 ;; kubectl|helm) return 0 ;; esac; builtin command "$@"; }
+install() { printf 'install %s\\n' "$DOCKER_CMD" >> "$CLI_ACTIONS"; }
+start() { printf 'start\\n' >> "$CLI_ACTIONS"; }
+'''
+        script = (DEPLOY_DIR / "build.sh").read_text()
+        marker = "PARSED_ARGUMENTS=$(getopt"
+        self.script.write_text(script.replace(marker, stubs + marker, 1))
+        for mode, action, expected in (("nomad", "--install", "install docker\n"),
+                                       ("k8s", "--install", None),
+                                       ("nomad", "--start", None)):
+            with self.subTest(mode=mode, action=action):
+                self.record.unlink(missing_ok=True)
+                (self.install / ".env").write_text(f"SERVER_IPS=192.0.2.1\nDEPLOY_MODE={mode}\n")
+                result = self.run_cli(action)
+                if expected:
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertEqual(self.record.read_text(), expected)
+                else:
+                    self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertIn("未检测到可用的容器运行时", result.stdout + result.stderr)
+                    self.assertFalse(self.record.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

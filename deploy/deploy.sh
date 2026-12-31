@@ -193,12 +193,38 @@ set_container_runtime() {
 }
 
 # ===================== 镜像构建与推送 =====================
+# 镜像配方及其 COPY 的文件的内容哈希，用作镜像标签：内容变了标签才变
+image_source_hash() {
+    local dockerfile="$1"
+    {
+        cat "$dockerfile"
+        awk '$1 == "COPY" && $2 !~ /^--/ { for (i = 2; i < NF; i++) print $i }' "$dockerfile" |
+            xargs -r -I{} find {} -type f | LC_ALL=C sort | xargs -r sha256sum
+    } | sha256sum | cut -c1-12
+}
+
+# 让 Nomad job / Helm values 引用带标签的镜像：升级后标签变化，调度器才会更换容器。
+# .env 中自行写了标签的镜像保持不变。
+use_image_tag() {
+    local name="$1" tag="$2" var
+    case "$name" in
+        api) var=API_DOCKER_IMAGE ;;
+        client-proxy) var=CLIENT_PROXY_DOCKER_IMAGE ;;
+        db-migrator) var=DB_MIGRATOR_DOCKER_IMAGE ;;
+        e2b-webhook) var=WEBHOOK_DOCKER_IMAGE ;;
+        *) return 0 ;;
+    esac
+    if [ "${!var:-}" = "$name" ]; then
+        export "$var=$name:$tag"
+    fi
+}
+
 # 构建 bin 目录下的 *.Dockerfile 并推送到 Harbor
 build_and_push_dockerfiles() {
     local push_images="${1:-true}"
     local filter="${2:-}"
     cd "$BIN_DIR"
-    local dockerfile name tag
+    local dockerfile name version tag
     for dockerfile in *.Dockerfile; do
         # 无 Dockerfile 时 glob 返回字面量，跳过
         [ -e "$dockerfile" ] || continue
@@ -212,22 +238,31 @@ build_and_push_dockerfiles() {
             step "orchestrator 直接运行宿主机二进制，跳过镜像构建与推送"
             continue
         fi
-        tag="${REGISTRY_URL}/${name,,}"
-        step "检查镜像 $tag 是否存在"
         if $DOCKER_CMD image inspect "$name" >/dev/null 2>&1; then
+            # 本机预先构建好的同名镜像，以镜像 ID 作标签
+            version=$($DOCKER_CMD image inspect --format '{{.Id}}' "$name")
+            version="${version#sha256:}"
+            version="${version:0:12}"
+            tag="${REGISTRY_URL}/${name,,}:$version"
             $DOCKER_CMD tag "$name" "$tag"
             step "镜像 $name 已存在，跳过构建"
-        elif $DOCKER_CMD image inspect "$tag" >/dev/null 2>&1; then
-            step "镜像 $tag 已存在，跳过构建"
         else
-            step "构建镜像 $tag"
-            if [ "$DOCKER_CMD" = "docker" ]; then
-                $DOCKER_CMD build --pull=false -t "$tag" -f "$dockerfile" .
+            version=$(image_source_hash "$dockerfile")
+            tag="${REGISTRY_URL}/${name,,}:$version"
+            step "检查镜像 $tag 是否存在"
+            if $DOCKER_CMD image inspect "$tag" >/dev/null 2>&1; then
+                step "镜像 $tag 已存在，跳过构建"
             else
-                # nerdctl（尤其老版本）不认 --pull=false；BuildKit 默认本地有基础镜像就不去拉
-                $DOCKER_CMD build -t "$tag" -f "$dockerfile" .
+                step "构建镜像 $tag"
+                if [ "$DOCKER_CMD" = "docker" ]; then
+                    $DOCKER_CMD build --pull=false -t "$tag" -f "$dockerfile" .
+                else
+                    # nerdctl（尤其老版本）不认 --pull=false；BuildKit 默认本地有基础镜像就不去拉
+                    $DOCKER_CMD build -t "$tag" -f "$dockerfile" .
+                fi
             fi
         fi
+        use_image_tag "$name" "$version"
         if [ "$push_images" = true ]; then
             step "推送镜像 $tag"
             $DOCKER_CMD push "$tag"
@@ -462,9 +497,10 @@ deploy_webhook() (
     info "deploy-webhook mode: 仅部署 e2b-webhook（不通过 helm，避免影响其它 Pod）"
 
     prepare_k8s_deployment
+    # 镜像标签由构建步骤确定，须在渲染 values 之前
+    build_and_push_dockerfiles true "e2b-webhook"
     render_helm_values
 
-    build_and_push_dockerfiles true "e2b-webhook"
     kubectl create namespace e2b --dry-run=client -o yaml | kubectl apply -f - >/dev/null
     setup_webhook_certificates
 
@@ -514,7 +550,7 @@ $E2B_USE_HUGE_PAGES $E2B_VMM_NETNS_EXEC_HELPER $E2B_USE_FC_NETNS_EXEC_HELPER
 $API_RESOURCES_CPU_COUNT $API_RESOURCES_MEMORY_MB $API_LIMITS_CPU_COUNT $API_LIMITS_MEMORY_MB $API_GOGC
 $TEMPLATE_MANAGER_RESOURCES_CPU_COUNT $TEMPLATE_MANAGER_RESOURCES_MEMORY_MB $TEMPLATE_MANAGER_LIMITS_CPU_COUNT $TEMPLATE_MANAGER_LIMITS_MEMORY_MB
 $COMPRESS_ENABLED $COMPRESS_TYPE $COMPRESS_LEVEL
-$MAX_STARTING_INSTANCES_SCOPE $E2B_SNAPSHOT_SLOT_SCOPE_VM $E2B_VMM_PREPARE_VM $E2B_VMM_DIRECT_HELPER $E2B_VMM_SLIM_MOUNT_NS $E2B_VMM_SPAWNER $E2B_FC_SETPGID $E2B_FC_NO_SECCOMP $E2B_VMM_EXIT_NETPOLL $E2B_SLOT_DISABLE_IPV6 $E2B_FW_KEEPER_CLOSE $E2B_FW_STICKY_CONN $E2B_THROWAWAY_SLOT_RETURN_NOW $E2B_NBD_ASYNC_TEARDOWN $E2B_NBD_WRITE_BUF_POOL $E2B_NBD_FAIL_FAST $E2B_NBD_QUIET_DISCONNECT $E2B_UFFD_MINOR_MAX_STARTING $E2B_UFFD_PREFETCH_COPIERS $E2B_NUMA_SPREAD_WORKERS $E2B_MEMFD_COPY_PWRITE $E2B_SKIP_UNCHANGED_MAX_BLOCKS $E2B_CACHE_META_SKIP_FSYNC $E2B_FS_STORE_LINK $FC_PREGROW_STACK_KB $E2B_PAUSE_DEFER_FC_EXIT $E2B_INPLACE_CHECKPOINT $E2B_CHECKPOINT_EXPEDITE_EXPORT $E2B_INHERIT_PREFETCH $E2B_HARVEST_FAULT_ONLY $E2B_BUILD_KERNEL_CMDLINE_ARGS $E2B_FF_OVERRIDES_HCL'
+$E2B_FC_NO_SECCOMP $E2B_SLOT_DISABLE_IPV6 $E2B_UFFD_PREFETCH_COPIERS $E2B_SKIP_UNCHANGED_MAX_BLOCKS $E2B_CACHE_META_SKIP_FSYNC $E2B_FS_STORE_LINK $FC_PREGROW_STACK_KB $E2B_INPLACE_CHECKPOINT $E2B_BUILD_KERNEL_CMDLINE_ARGS $E2B_FF_OVERRIDES_HCL'
 
     # E2B_FF_OVERRIDES is a JSON object: escape its backslashes and quotes for the HCL string it lands in.
     local ff=${E2B_FF_OVERRIDES:-}
@@ -896,6 +932,8 @@ main() {
             kubectl -n e2b create secret generic e2b-api-key \
                 --from-literal=api-key="$api_key" >/dev/null
             kubectl -n e2b rollout restart deployment e2b-webhook >/dev/null
+            # 部署后的自检要求 e2b 命名空间的 Pod 全部就绪
+            kubectl -n e2b rollout status deployment e2b-webhook --timeout=120s >/dev/null || warn "e2b-webhook 重启后 120s 内未就绪"
             info "webhook restarted with new API key"
         fi
     fi

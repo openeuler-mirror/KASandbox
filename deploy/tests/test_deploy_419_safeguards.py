@@ -126,9 +126,12 @@ class Deploy419SafeguardsTests(unittest.TestCase):
             rendered = (self.deploy / "rendered/template-manager.hcl").read_text()
             self.assertRegex(rendered, r'(?m)^\s+E2B_FC_NO_SECCOMP\s+= "true"$')
 
-    def test_systemd_unit_uses_mixed_kill_mode(self):
+    def test_systemd_unit_drains_before_signalling_the_sandboxes(self):
         unit = (DEPLOY / "e2b-orchestrator.service").read_text()
-        self.assertRegex(unit, r"(?m)^KillMode=mixed$")
+        # Only the orchestrator gets the first SIGTERM and has 10 minutes to drain. The cgroup gets SIGTERM after that:
+        # KillMode=mixed would SIGKILL what is left, before the orchestrator can disconnect the NBD devices.
+        self.assertRegex(unit, r"(?m)^ExecStop=-/bin/sh -c 'kill -TERM \$MAINPID && exec timeout 600 tail --pid=\$MAINPID ")
+        self.assertNotRegex(unit, r"(?m)^KillMode=")
         self.assertRegex(unit, r"(?m)^KillSignal=SIGTERM$")
 
     def test_build_start_checks_kubectl_and_helm_before_mutating_host(self):

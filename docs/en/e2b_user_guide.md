@@ -132,13 +132,14 @@ After extracting the package on the target machine, prepare the build environmen
 ### 2.2 Quick Start with Nomad Mode
 
 ```bash
-# 1. Install the RPM packages (KASandbox first, then firecracker-1.14 and e2b-infra; or build from source as described in Chapter 1, "Building from Source").
+# 1. Install the RPM packages (see 4.1 for which packages to download and from where; KASandbox first, then firecracker-1.14 and e2b-infra; or build from source as described in Chapter 1, "Building from Source").
 #    KASandbox: deployment scripts, .env, helm, nomad, cri-multiplex, e2b-webhook
 #    e2b-infra: orchestration binaries such as api/orchestrator/envd/client-proxy, image recipes, DB migrations, /fc-kernels and /fc-busybox
-#    firecracker-1.14: Firecracker under /fc-versions, required by e2b-infra
+#    firecracker-1.14: Firecracker under /fc-versions, required by e2b-infra; e2b-infra before 2026.30-79 ships Firecracker itself and does not need it
+#    mooncake, spdiag: required by KASandbox; there is no spdiag for x86_64, leave it out there
 #    KASandbox and e2b-infra are installed to /opt/e2b-infra/. Run all the following commands in that directory.
-rpm -ivh KASandbox-*.aarch64.rpm        # On x86_64 machines, choose the matching x86_64 package.
-rpm -ivh firecracker-1.14-*.aarch64.rpm e2b-infra-*.aarch64.rpm  # For Android / StratoVirt scenarios, install e2b-infra-android-*.aarch64.rpm instead (see 2.4).
+dnf install ./KASandbox-*.aarch64.rpm ./mooncake-*.aarch64.rpm ./spdiag-*.aarch64.rpm   # On x86_64 machines, choose the matching x86_64 packages.
+dnf install ./firecracker-1.14-*.aarch64.rpm ./e2b-infra-*.aarch64.rpm   # For Android / StratoVirt scenarios, install e2b-infra-android-*.aarch64.rpm instead (see 2.4).
 
 # (Optional) To run Linux sandboxes with StratoVirt, install the matching e2b-infra-android variant (see 2.4) and install the latest stratovirt RPM from the openEuler 24.03-LTS-SP3 update repository before running the deployment scripts.
 ARCH=$(uname -m)
@@ -164,15 +165,18 @@ vi .env
 ./build.sh --start
 
 # 7. Manually prepare ubuntu:22.04-custom as described in 7.1, then upload it to Harbor (see 7.2 for details).
-docker login <SERVER_IP>:2900 -u admin
-docker tag ubuntu:22.04-custom <SERVER_IP>:2900/e2b-orchestration/ubuntu:22.04-custom
-docker push <SERVER_IP>:2900/e2b-orchestration/ubuntu:22.04-custom
+docker login <SERVER_IP>:30443 -u admin
+docker tag ubuntu:22.04-custom <SERVER_IP>:30443/e2b-orchestration/ubuntu:22.04-custom
+docker push <SERVER_IP>:30443/e2b-orchestration/ubuntu:22.04-custom
 
-# 8. Build a template (--server-ip / --harbor-ip must match SERVER_IP in .env;
+# 8. Install the Python SDK (the RPM packages do not include it; you can also install it from source as described in 4.4.5).
+python3 -m pip install e2b==2.50.0
+
+# 9. Build a template (--server-ip / --harbor-ip must match SERVER_IP in .env;
 #    the default base image is ubuntu:22.04-custom, and the resulting template alias is ubuntu-22-04-custom-1).
 python3 create_template.py --server-ip <SERVER_IP> --harbor-ip <SERVER_IP>
 
-# 9. Create a sandbox (the default template is ubuntu-22-04-custom-1 from the previous step; use --template to specify another alias).
+# 10. Create a sandbox (the default template is ubuntu-22-04-custom-1 from the previous step; use --template to specify another alias).
 python3 create_sandbox.py --server-ip <SERVER_IP>
 ```
 
@@ -185,13 +189,14 @@ python3 create_sandbox.py --server-ip <SERVER_IP>
 **Prerequisites**: You must install and configure the Kubernetes cluster, containerd, and the cluster CNI yourself so that the target nodes are in the `Ready` state, and install `kubectl` and configure a working kubeconfig on the deployment machine. This document starts from the KASandbox deployment on an existing cluster. For cluster checks, see [6.2](#62-existing-cluster-checks).
 
 ```bash
-# 1. Install the RPM packages (KASandbox first, then firecracker-1.14 and e2b-infra; or build from source as described in Chapter 1, "Building from Source").
+# 1. Install the RPM packages (see 4.1 for which packages to download and from where; KASandbox first, then firecracker-1.14 and e2b-infra; or build from source as described in Chapter 1, "Building from Source").
 #    KASandbox: deployment scripts, .env, helm, nomad, cri-multiplex, e2b-webhook
 #    e2b-infra: orchestration binaries such as api/orchestrator/envd/client-proxy, image recipes, DB migrations, /fc-kernels and /fc-busybox
-#    firecracker-1.14: Firecracker under /fc-versions, required by e2b-infra
+#    firecracker-1.14: Firecracker under /fc-versions, required by e2b-infra; e2b-infra before 2026.30-79 ships Firecracker itself and does not need it
+#    mooncake, spdiag: required by KASandbox; there is no spdiag for x86_64, leave it out there
 #    KASandbox and e2b-infra are installed to /opt/e2b-infra/. Run all the following commands in that directory.
-rpm -ivh KASandbox-*.aarch64.rpm        # On x86_64 machines, choose the matching x86_64 package.
-rpm -ivh firecracker-1.14-*.aarch64.rpm e2b-infra-*.aarch64.rpm  # For Android / StratoVirt scenarios, install e2b-infra-android-*.aarch64.rpm instead (see 2.4).
+dnf install ./KASandbox-*.aarch64.rpm ./mooncake-*.aarch64.rpm ./spdiag-*.aarch64.rpm   # On x86_64 machines, choose the matching x86_64 packages.
+dnf install ./firecracker-1.14-*.aarch64.rpm ./e2b-infra-*.aarch64.rpm   # For Android / StratoVirt scenarios, install e2b-infra-android-*.aarch64.rpm instead (see 2.4).
 
 # (Optional) To run Linux sandboxes with StratoVirt, install the matching e2b-infra-android variant (see 2.4) and install the latest stratovirt RPM from the openEuler 24.03-LTS-SP3 update repository before running the deployment scripts.
 ARCH=$(uname -m)
@@ -220,11 +225,14 @@ docker login <SERVER_IP>:30443 -u admin
 docker tag ubuntu:22.04-custom <SERVER_IP>:30443/e2b-orchestration/ubuntu:22.04-custom
 docker push <SERVER_IP>:30443/e2b-orchestration/ubuntu:22.04-custom
 
-# 7. Build a template (--server-ip / --harbor-ip must match SERVER_IP in .env;
+# 7. Install the Python SDK (the RPM packages do not include it; you can also install it from source as described in 4.4.5).
+python3 -m pip install e2b==2.50.0
+
+# 8. Build a template (--server-ip / --harbor-ip must match SERVER_IP in .env;
 #    the default base image is ubuntu:22.04-custom, and the resulting template alias is ubuntu-22-04-custom-1).
 python3 create_template.py --server-ip <SERVER_IP> --harbor-ip <SERVER_IP>
 
-# 8. Create a sandbox (the default template is ubuntu-22-04-custom-1 from the previous step; use --template to specify another alias).
+# 9. Create a sandbox (the default template is ubuntu-22-04-custom-1 from the previous step; use --template to specify another alias).
 python3 create_sandbox.py --server-ip <SERVER_IP>
 ```
 
@@ -247,11 +255,11 @@ The KASandbox RPM provides the deployment scripts and cri-multiplex / e2b-webhoo
 
 ```bash
 # 1. Install KASandbox (provides deployment assets and cri-multiplex / e2b-webhook).
-rpm -ivh KASandbox-*.aarch64.rpm
+dnf install ./KASandbox-*.aarch64.rpm ./mooncake-*.aarch64.rpm ./spdiag-*.aarch64.rpm
 cd /opt/e2b-infra
 
 # 2. Install the e2b-infra-android variant (replaces the standard e2b-infra package; if the standard package is installed, run rpm -e e2b-infra first).
-rpm -Uvh --replacepkgs firecracker-1.14-*.aarch64.rpm e2b-infra-android-*.aarch64.rpm
+dnf install ./firecracker-1.14-*.aarch64.rpm ./e2b-infra-android-*.aarch64.rpm
 
 # 3. rsync bridge: deployment assets (deploy scripts, systemd units, helm, nomad) always reference /opt/e2b-infra,
 #    so the Android variant runtime stack must be synced to /opt/e2b-infra/bin/ to take effect.
@@ -311,7 +319,7 @@ See [Appendix B: Component Ports and Addresses](#appendix-b-component-ports-and-
 | Client Proxy (edge) | 3002 | Sandbox connection proxy, used with the `*.e2b.app` domain |
 | Template Manager / Orchestrator | 5008 | Template build and sandbox lifecycle management |
 | Nomad | 4646 | Scheduler (Nomad mode), Web UI |
-| Harbor | 2900 (HTTP) / 30443 (HTTPS) | Image registry. The protocol is controlled by `HARBOR_PROTOCOL` |
+| Harbor | 2900 (HTTP) / 30443 (HTTPS) | Image registry. docker login, push and pull use 30443 |
 | cri-multiplex | `/run/cri-multiplex.sock` | CRI gRPC multiplexing (optional in Kubernetes mode) |
 | envd | 49983 (in-sandbox) | In-sandbox daemon that allows the SDK to operate the sandbox |
 | Checkpoint API | 49984 (logical routing port) | Handled by the host orchestrator and accessed through the sandbox domain (see [8.5](#85-checkpoint-creation-and-restoration)) |
@@ -360,30 +368,62 @@ See [Appendix C: Directory Structure](#appendix-c-directory-structure) for the c
 
 **Installing the RPM Package (First Step)**
 
-Before deploying any component, you must install the following **three** RPM packages. The first two together populate `/opt/e2b-infra/`:
+Before deploying any component, you must install the following **three** RPM packages and their dependencies. The first two together populate `/opt/e2b-infra/`:
 
 | Package | Contents | Install order |
 |---|---|---|
 | `KASandbox-*.rpm` | Deployment scripts (`build.sh` / `deploy.sh` / `k8s-deploy.sh`, and so on), `.env` template, `helm/`, `nomad/`, `dep/`, `cri-multiplex`, `e2b-webhook` | First |
 | `e2b-infra-*.rpm` | Orchestration binaries such as `api` / `orchestrator` / `envd` / `client-proxy` / `migrator` / `seed-db` / `fc-netns-exec`, `bin/*.Dockerfile`, PostgreSQL and ClickHouse migrations, `/fc-kernels`, `/fc-busybox` | Second |
-| `firecracker-1.14-*.rpm` | `/fc-versions/v1.14.4/<arm64 or amd64>/firecracker`; 1.14.4-7 or later is required | In the same command as e2b-infra |
+| `firecracker-1.14-*.rpm` | `/fc-versions/v1.14.4/<arm64 or amd64>/firecracker`; 1.14.4-7 or later is required. The next table shows whether you need it | In the same command as e2b-infra |
+
+**Where to download**
+
+Download all packages from the same build directory. Do not mix packages from different directories. The address is `http://121.36.84.172/dailybuild/<system directory>/<date directory>/EPOL/main/<aarch64 or x86_64>/Packages/`; use the latest date directory:
+
+| System directory | e2b-infra version in it | Packages to download |
+|---|---|---|
+| `EBS-openEuler-24.03-LTS-Next` | 2026.30-79 or later | `KASandbox`, `e2b-infra`, `firecracker-1.14`, `mooncake`, `spdiag` (aarch64 only) |
+| `EBS-openEuler-24.03-LTS-SP5` | 2026.30-64 | `KASandbox`, `e2b-infra`, `mooncake`, `spdiag` (aarch64 only) |
+
+- **Whether you need `firecracker-1.14`** depends on the e2b-infra version. It is required from 2026.30-79 on. Earlier versions ship Firecracker themselves and do not need it.
+- **Pick the right name**: the same directory also has `firecracker` and `firecracker-1.15`. Only `firecracker-1.14` is used here.
+- **`umdk-urma-lib`**: on aarch64, e2b-infra also requires this package. It is in the everything repository of SP5 and is installed automatically on SP5 once that repository is configured. The Next repositories do not have it at present, so the SP5 everything repository has to be added for this one command, as shown below.
+
+**Installation**
 
 ```bash
-# Download KASandbox and e2b-infra from their release pages for your architecture, and firecracker-1.14 from the openEuler EPOL repository:
-#   https://atomgit.com/src-openeuler/KASandbox/releases
-#   https://atomgit.com/src-openeuler/e2b-infra/releases
-rpm -ivh KASandbox-*.rpm
-rpm -ivh firecracker-1.14-*.rpm e2b-infra-*.rpm
+rpm -K ./*.rpm      # Check the signatures. Every package should show digests signatures OK.
+dnf install ./KASandbox-*.rpm ./mooncake-*.rpm ./spdiag-*.rpm      # Leave out spdiag on x86_64.
+dnf install ./firecracker-1.14-*.rpm ./e2b-infra-*.rpm             # Leave out firecracker-1.14 if e2b-infra is earlier than 2026.30-79.
+
+# Next on aarch64 only: use this instead of the second command, to get umdk-urma-lib from the SP5 everything repository.
+dnf install --repofrompath=sp5,http://121.36.84.172/dailybuild/EBS-openEuler-24.03-LTS-SP5/<date directory>/everything/aarch64/ \
+    --setopt=sp5.gpgcheck=1 --setopt=sp5.gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-openEuler \
+    ./firecracker-1.14-*.rpm ./e2b-infra-*.rpm
 
 # Run all subsequent commands in /opt/e2b-infra/.
 cd /opt/e2b-infra
 ```
 
+Then check that Firecracker is in place:
+
+```bash
+rpm -q KASandbox e2b-infra firecracker-1.14
+/opt/e2b-infra/bin/firecracker --version      # Should print Firecracker v1.14.4.
+```
+
+If the `--version` command cannot find the file, the installed `firecracker-1.14` is too old. See [11.8](#118-firecracker-not-found-after-upgrading-e2b-infra).
+
 > **Why the order matters**: KASandbox provides only the scripts and `cri-multiplex` / `e2b-webhook`. The orchestration binaries in `bin/` are supplied by e2b-infra. In addition, the `%pre` script of e2b-infra first removes duplicate migrations left in `/opt/e2b-infra/bin/migrations` by older KASandbox versions (they conflict with the `volumes` and `env deleted_at` migrations bundled since 2026.30 and cause db-migrator to fail). If you install e2b-infra before KASandbox, this cleanup does not happen.
 >
 > **What happens if only KASandbox is installed**: `bin/` has no `orchestrator` / `api` / `envd`, so `./build.sh --install` fails when copying `/usr/bin/orchestrator`, and `deploy.sh` has no `bin/*.Dockerfile` to build. The cluster cannot start.
 >
-> **Firecracker is a package of its own**: Since 2026.30-79, e2b-infra no longer ships Firecracker and requires `firecracker-1.14` instead. `bin/firecracker` and `/fc-versions/v1.14.4_optimized` are only links to it. When upgrading from an earlier e2b-infra, put both packages in one `rpm -Uvh` command. Installing them separately fails with a file conflict or a missing dependency. `firecracker-1.14` must be 1.14.4-7 or later: an earlier package installs as well, but its binary is not under `/fc-versions`, and no sandbox starts. On nodes that used `v1.14.4_optimized` and whose CPU tracks dirty pages in hardware (such as Kunpeng 950), this package turns on dirty page tracking by default, which slows down sandbox creation and resume. If you do not need incremental checkpoints, set `FC_DIRTY_TRACKING` to `off` to keep the previous behavior. With `ORCHESTRATOR_TYPE=systemd`, add `export FC_DIRTY_TRACKING=off` to `.env`. With `ORCHESTRATOR_TYPE=nomad` (raw_exec), that line in `.env` does not reach the orchestrator: add `FC_DIRTY_TRACKING = "off"` to the `env` block of `nomad/template-manager.hcl` and redeploy template-manager.
+> **Firecracker is a package of its own**: Since 2026.30-79, e2b-infra no longer ships Firecracker and requires `firecracker-1.14` instead. `bin/firecracker` and `/fc-versions/v1.14.4_optimized` are only links to it. When upgrading from an earlier e2b-infra, put both packages in one command. Installing them separately fails with a file conflict or a missing dependency. See [10.9.5](#1095-upgrading-e2b-infra-effects-and-steps) for the steps and the effect on sandboxes.
+>
+> **Machines that track dirty pages in hardware, such as Kunpeng 950**: on nodes that used `v1.14.4_optimized`, `firecracker-1.14` turns on dirty page tracking by default, which slows down sandbox creation and resume. If you do not need incremental checkpoints, set `FC_DIRTY_TRACKING` to `off` to keep the previous behavior:
+>
+> - `ORCHESTRATOR_TYPE=systemd`: add `export FC_DIRTY_TRACKING=off` to `.env` and restart `e2b-orchestrator`.
+> - `ORCHESTRATOR_TYPE=nomad` (raw_exec): that line in `.env` does not reach the orchestrator. Add `FC_DIRTY_TRACKING = "off"` to the `env` block of `nomad/template-manager.hcl` and redeploy template-manager.
 >
 > In Android / StratoVirt scenarios, replace e2b-infra with `e2b-infra-android-*.rpm` and perform the rsync bridge as described in [2.4](#24-installing-the-e2b-infra-android-variant-android-and-stratovirt-scenarios).
 
@@ -402,6 +442,11 @@ export SERVER_IP="10.10.10.10"    # Change this to the local IP address.
 # Deployment mode
 export DEPLOY_MODE=nomad          # nomad or k8s
 ```
+
+By default `.env` runs the orchestrator under systemd (`ORCHESTRATOR_TYPE=systemd`), and the API finds the orchestrator nodes through `ORCHESTRATOR_STATIC_NODES`:
+
+- Single-node Nomad: it can be left empty. The deployment scripts then use "name of this host=SERVER_IP". KASandbox 1.1.6 and earlier do not do this, and `./build.sh --start` exits with an error if the list is empty. Set `export ORCHESTRATOR_STATIC_NODES="$(hostname -s)=$SERVER_IP"` there.
+- Multi-node Nomad and Kubernetes: the complete list is required, see [4.7](#47-orchestrator-hosting-modes-optional).
 
 > Resource quotas take effect in both Nomad and Kubernetes modes (as Nomad job resource limits and Kubernetes Deployment `resources` respectively).
 
@@ -504,9 +549,10 @@ This image is required only when the webhook is enabled in Kubernetes mode (`ENA
 
 | Package | Version | Installation command | Purpose |
 |-----|------|----------|------|
-| e2b | `py-sdk/` in this repository (source) | Install from source as described in [4.4.5](#445-installing-the-python-sdk-from-source) | Standard sandbox operations |
+| e2b | PyPI 2.50.0 (verified) | `python3 -m pip install e2b==2.50.0` | Standard operations such as creating, pausing and resuming sandboxes, and building templates |
+| e2b | `py-sdk/` in this repository (source) | Install from source as described in [4.4.5](#445-installing-the-python-sdk-from-source) | Standard operations plus the checkpoint interface in 8.5 |
 
-Install e2b from the source in this repository as described in [4.4.5](#445-installing-the-python-sdk-from-source).
+Install one of the two. The RPM packages do not include the SDK.
 
 **System dependencies**
 
@@ -697,7 +743,7 @@ export ORCHESTRATOR_TYPE=systemd
 export ORCHESTRATOR_STATIC_NODES="node1=10.0.0.11,node2=10.0.0.12"
 ```
 
-A node list is also required for single-node deployments, for example `export ORCHESTRATOR_STATIC_NODES="nomad-node1=$SERVER_IP"`. Set the actual `SERVER_IP` first, and replace `nomad-node1` with the `NODE_ID` of that node:
+On a single-node Nomad deployment the list can be left empty, and the deployment scripts use "name of this host=SERVER_IP" (`NODE_ID` is used as the name if it is set). In all other cases fill in the list, for example `export ORCHESTRATOR_STATIC_NODES="nomad-node1=$SERVER_IP"`. Set the actual `SERVER_IP` first, and replace `nomad-node1` with the `NODE_ID` of that node:
 
 - Nomad mode: If `NODE_ID` is not explicitly set, the wrapper queries `.config.NodeName` (not `.config.Name`) from the local Nomad agent's `/v1/agent/self` using the configured `NOMAD_ACL_TOKEN`. Use the following command to confirm the node name. If the query fails, the wrapper falls back to `hostname -s` and logs a warning in the service log. In that case the list key must also match the fallback value.
 - Kubernetes mode: Use the Kubernetes Node name. The wrapper uses `hostname` by default. If kubelet is configured with `--hostname-override` or similar so that the two differ, set `NODE_ID` explicitly in `.env` on that node.
@@ -712,8 +758,8 @@ Key points:
 
 - The repository `.env` presets `systemd`. If this variable is not set, Kubernetes defaults to `systemd` and Nomad defaults to `nomad` (raw_exec). The old value `k8s` has been removed and is rejected with an error during deployment startup validation.
 - The only supported `DEPLOY_MODE` and `ORCHESTRATOR_TYPE` combinations are `k8s:systemd`, `nomad:nomad`, and `nomad:systemd`.
-- In systemd mode, `build.sh` installs and starts `e2b-orchestrator.service` on the node (automatic restart on crash, sandbox draining within 10 minutes after SIGTERM, logs written to journald). Nomad does not submit a template-manager job. The Kubernetes chart no longer includes orchestrator workloads.
-- In systemd mode, `ORCHESTRATOR_STATIC_NODES` must be configured before deploying the API. An empty or whitespace-only value causes an error exit before building images, pushing images, or submitting deployment resources. Building images only, generating an API key, or deploying the webhook independently does not require the list. With `ENABLE_API=false` in Kubernetes, the built-in API is not deployed and the list is not required (the Nomad API is not controlled by this switch). The list is the source of truth for nodes. After adding or removing a node, update it manually and rerun `./build.sh --deploy`. StaticDiscovery performs periodic gRPC health checks by default: a node is removed after 2 consecutive failures and added back after 1 success. The interval is adjusted by `E2B_STATIC_DISCOVERY_INTERVAL` on the API side. When `E2B_STATIC_DISCOVERY_HEALTHCHECK=false`, it degrades to pure static mode without health checks.
+- In systemd mode, `build.sh` installs and starts `e2b-orchestrator.service` on the node (automatic restart on crash, logs written to journald). When this service is stopped or restarted, the node takes no new sandboxes and waits up to 10 minutes for the running ones to end. Those still running then are terminated, see [10.9.5](#1095-upgrading-e2b-infra-effects-and-steps). Nomad does not submit a template-manager job. The Kubernetes chart no longer includes orchestrator workloads.
+- In systemd mode, `ORCHESTRATOR_STATIC_NODES` must be configured before deploying the API in Kubernetes mode. An empty or whitespace-only value causes an error exit before building images, pushing images, or submitting deployment resources. Building images only, generating an API key, or deploying the webhook independently does not require the list. With `ENABLE_API=false` in Kubernetes, the built-in API is not deployed and the list is not required (the Nomad API is not controlled by this switch). The list is the source of truth for nodes. After adding or removing a node, update it manually and rerun `./build.sh --deploy`. StaticDiscovery performs periodic gRPC health checks by default: a node is removed after 2 consecutive failures and added back after 1 success. The interval is adjusted by `E2B_STATIC_DISCOVERY_INTERVAL` on the API side. When `E2B_STATIC_DISCOVERY_HEALTHCHECK=false`, it degrades to pure static mode without health checks.
 
 ### 4.8 Template Storage Compression Configuration (Optional)
 
@@ -907,6 +953,8 @@ The installation process includes:
 - Installing the Harbor image registry
 - Generating Harbor SSL certificates (/etc/harbor/certs/)
 
+If the machine has no docker, this step installs it. KASandbox 1.1.6 and earlier exit with an error saying that no container runtime was detected. Run `./build.sh --deploy docker` first there, then `./build.sh --install`.
+
 ### 5.3 Starting Services
 
 ```bash
@@ -928,29 +976,16 @@ The startup process includes:
 
 ### 5.4 Harbor Protocol Configuration
 
-Harbor supports HTTP, HTTPS, and both protocols simultaneously. Control this with the `HARBOR_PROTOCOL` environment variable:
+Harbor listens on two ports:
 
-| Value | HTTP (2900) | HTTPS (30443) | Description |
-|----|-------------|---------------|------|
-| `http` | Enabled | Disabled | HTTP only. Requires configuring Docker insecure-registries |
-| `https` | Disabled | Enabled | HTTPS only. Requires configuring containerd certificates in Kubernetes mode |
-| `both` | Enabled | Enabled | Both protocols (default) |
+| Port | Protocol | Purpose |
+|------|------|------|
+| `30443` | HTTPS | docker login, push and pull. `./build.sh --start` has already installed the certificate for docker |
+| `2900` | HTTP | Health checks and the web page |
 
-```bash
-# Use the default value both (HTTP and HTTPS both enabled).
-./build.sh --start
-
-# HTTP only.
-HARBOR_PROTOCOL=http ./build.sh --start
-
-# HTTPS only.
-HARBOR_PROTOCOL=https ./build.sh --start
-```
-
-In HTTP mode, Docker trust must be configured (the script does this automatically):
+docker accesses registries over HTTPS by default, so a push to port 2900 fails with `server gave HTTP response to HTTPS client`. The deployment scripts do not change the trust configuration of docker. If you do need to push through port 2900, add the following to `/etc/docker/daemon.json` and restart docker:
 
 ```json
-// /etc/docker/daemon.json
 {
     "insecure-registries": ["<SERVER_IP>:2900"]
 }
@@ -1046,7 +1081,7 @@ If no node name is specified, the first node is selected automatically:
 
 Additional steps in the startup process (compared with Nomad mode):
 
-- Harbor configures the protocol according to `HARBOR_PROTOCOL` (default both)
+- Harbor listens on both HTTP (2900) and HTTPS (30443)
 - When HTTPS is enabled, configure the containerd certificates and registry
 - Kubelet is restarted to apply the huge page configuration
 - Node scheduling labels are set for the API and the built-in PostgreSQL (`ENABLE_POSTGRES=false` leaves out the postgres label). Orchestrator nodes are discovered through the static list
@@ -1575,7 +1610,7 @@ A sandbox image must be pushed to the Harbor registry before it can be used for 
 
 **Prerequisites**
 
-- Harbor is running and reachable (port 2900/30443 in Nomad mode, port 30443 in Kubernetes mode)
+- Harbor is running and reachable (port 30443)
 - `docker login` has been executed, or containerd is configured with the Harbor certificates
 - A base image (such as `ubuntu:22.04`) is available locally or in the registry
 
@@ -1702,10 +1737,6 @@ Whether the image was created by yourself or is a test image used directly, it m
 **Log in to Harbor**
 
 ```bash
-# Nomad mode (HTTP port 2900).
-docker login <SERVER_IP>:2900 -u admin -p "${HARBOR_PASSWORD}"
-
-# Kubernetes mode (HTTPS port 30443).
 docker login <SERVER_IP>:30443 -u admin -p "${HARBOR_PASSWORD}"
 ```
 
@@ -1715,13 +1746,6 @@ docker login <SERVER_IP>:30443 -u admin -p "${HARBOR_PASSWORD}"
 # Using the created ubuntu:22.04-custom as an example.
 docker tag ubuntu:22.04-custom <SERVER_IP>:30443/e2b-orchestration/ubuntu:22.04-custom
 docker push <SERVER_IP>:30443/e2b-orchestration/ubuntu:22.04-custom
-```
-
-> Nomad mode uses HTTP port 2900:
-
-```bash
-docker tag ubuntu:22.04-custom <SERVER_IP>:2900/e2b-orchestration/ubuntu:22.04-custom
-docker push <SERVER_IP>:2900/e2b-orchestration/ubuntu:22.04-custom
 ```
 
 **Verify that the image was uploaded**
@@ -1789,7 +1813,7 @@ from e2b import Template, default_build_logger, wait_for_port
 
 Template.build(
     Template().from_dockerfile(
-        'FROM <SERVER_IP>:2900/e2b-orchestration/ubuntu:22.04-custom'
+        'FROM <SERVER_IP>:30443/e2b-orchestration/ubuntu:22.04-custom'
     ),
     alias="my-template",
     cpu_count=2,
@@ -1833,7 +1857,7 @@ Sandboxes can be created in two ways:
 #### 8.1.1 Prerequisites
 
 - The API service is running (see [5. Deployment: Nomad Mode (Single-Node)](#5-deployment-nomad-mode-single-node) / [6. Deployment: Kubernetes Mode (Production)](#6-deployment-kubernetes-mode-production))
-- The Python SDK is installed: install this repository's SDK from source as described in [4.4.5 Install from Source](#445-installing-the-python-sdk-from-source)
+- The Python SDK is installed: run `python3 -m pip install e2b==2.50.0`, or install the SDK of this repository as described in [4.4.5 Install from Source](#445-installing-the-python-sdk-from-source)
 - The authentication information has been written to `/root/.e2b/config.json` (generated automatically during deployment, see [8.4 Authentication Information](#84-authentication-information))
 
 #### 8.1.2 One-Click Script
@@ -1858,9 +1882,11 @@ python3 create_sandbox.py --server-ip <SERVER_IP> --template <template_alias>
 The script works as follows:
 
 1. Read the authentication information from `/root/.e2b/config.json`.
-2. Set environment variables (`E2B_API_URL`, `E2B_HTTP_SSL`, `E2B_DOMAIN`, `E2B_ACCESS_TOKEN`, `E2B_API_KEY`).
+2. Set environment variables (`E2B_API_URL`, `E2B_HTTP_SSL`, `E2B_SANDBOX_URL`, `E2B_DOMAIN`, `E2B_ACCESS_TOKEN`, `E2B_API_KEY`).
 3. Call `Sandbox.create(<template_alias>)` to create a sandbox.
 4. Print the sandbox ID and run `whoami` for verification.
+
+> The e2b package from PyPI always reaches sandboxes over https, while a local deployment serves http. `E2B_SANDBOX_URL` therefore has to name the edge address. Without it the sandbox is created, but running a command in it fails with `Connection refused`. `create_sandbox.py` in KASandbox 1.1.6 and earlier does not set this variable; run `export E2B_SANDBOX_URL=http://<SERVER_IP>:3002` before it.
 
 #### 8.1.3 Complete Python SDK Example
 
@@ -1871,6 +1897,7 @@ from e2b import Sandbox
 
 # 1. Set environment variables.
 os.environ["E2B_API_URL"] = "http://<SERVER_IP>:3000"
+os.environ["E2B_SANDBOX_URL"] = "http://<SERVER_IP>:3002"
 os.environ["E2B_HTTP_SSL"] = "false"
 os.environ["E2B_DOMAIN"] = "e2b.app"
 
@@ -1993,6 +2020,7 @@ kubectl get pod -l batch-sandbox.sandbox.opensandbox.io/pod-index \
 |------|------|------|
 | `E2B_API_URL` | E2B API address | `http://<IP>:3000` |
 | `E2B_HTTP_SSL` | Whether to enable SSL | `false` (local deployment) |
+| `E2B_SANDBOX_URL` | Address through which the SDK reaches sandboxes (edge) | `http://<SERVER_IP>:3002` |
 | `E2B_DOMAIN` | E2B domain | `e2b.app` |
 | `E2B_ACCESS_TOKEN` | Optional access token. Do not set when the deployment provides only an API Key | Obtained from a non-empty `accessToken` in `/root/.e2b/config.json` |
 | `E2B_API_KEY` | Team API key | Obtained from `/root/.e2b/config.json` |
@@ -2041,6 +2069,7 @@ TEMPLATE = "ubuntu-22-04-custom-1"
 CONFIG_PATH = "/root/.e2b/config.json"
 
 os.environ["E2B_API_URL"] = f"http://{SERVER_IP}:3000"
+os.environ["E2B_SANDBOX_URL"] = f"http://{SERVER_IP}:3002"
 os.environ["E2B_HTTP_SSL"] = "false"
 os.environ["E2B_DOMAIN"] = "e2b.app"
 with open(CONFIG_PATH, encoding="utf-8") as f:
@@ -2401,11 +2430,11 @@ cd /opt/e2b-infra
 ./build.sh --nomad-job deploy template-manager
 ./build.sh --nomad-job deploy redis
 
-# Update all jobs together (including image rebuild and token regeneration).
+# Update all jobs together.
 ./build.sh --deploy services
 ```
 
-> Note: `--nomad-job deploy` directly re-runs `rendered/<job>.hcl` without rebuilding images. To use a new image, first run `./build.sh -i <name>` to build it (or run `./build.sh --deploy services` to build and deploy in one go).
+> Note: `--nomad-job deploy` only re-runs `rendered/<job>.hcl` and builds no image. `--deploy services` tags images with a hash of their contents: a changed binary gets a new image and its container is replaced, an unchanged one is neither rebuilt nor restarted. An image variable in `.env` (such as `API_DOCKER_IMAGE`) that already carries a tag is used as it is.
 
 **Updating infrastructure (docker / nomad / consul / postgres / harbor)**
 
@@ -2462,7 +2491,7 @@ curl --unix-socket /run/cri-multiplex.sock http://localhost/version
 **Updating Orchestrator (systemd hosting mode only, `ORCHESTRATOR_TYPE=systemd`)**
 
 ```bash
-# Recommended: upgrade directly with the new package (e2b-infra provides bin/orchestrator).
+# Recommended: upgrade directly with the new package (e2b-infra provides bin/orchestrator). See 10.9.5 for what the restart does to running sandboxes.
 rpm -Uvh --replacepkgs firecracker-1.14-*.aarch64.rpm e2b-infra-*.aarch64.rpm
 systemctl daemon-reload
 systemctl restart e2b-orchestrator.service
@@ -2483,7 +2512,6 @@ Template and sandbox image updates are done through Harbor + create_template.py 
 
 ```bash
 # 1. Manually prepare a new sandbox image as described in 7.1, then upload it to Harbor as described in 7.2.
-#    The following is for Kubernetes mode; use port 2900 in Nomad mode.
 docker login <SERVER_IP>:30443 -u admin
 docker tag ubuntu:22.04-custom <SERVER_IP>:30443/e2b-orchestration/ubuntu:22.04-custom
 docker push <SERVER_IP>:30443/e2b-orchestration/ubuntu:22.04-custom
@@ -2502,13 +2530,52 @@ python3 create_sandbox.py --server-ip <SERVER_IP> --template <new_template_alias
 | api | `--nomad-job deploy api` | `--deploy services` (helm upgrade) | No (rolling) |
 | edge | `--nomad-job deploy edge` | Same as above | No (rolling) |
 | template-manager | `--nomad-job deploy template-manager` | In `systemd` mode, see 10.9.2. In Kubernetes mode, Helm manages it | No |
-| orchestrator (systemd) | Same as template-manager | `systemctl restart e2b-orchestrator.service` | Brief interruption |
+| orchestrator (systemd) | Same as template-manager | `systemctl restart e2b-orchestrator.service` | Brief interruption, see 10.9.5 for the effect on sandboxes |
 | e2b-webhook | Not supported | `./deploy.sh deploy-webhook` | No |
 | cri-multiplex | Not supported | `systemctl restart cri-multiplex` | Brief interruption |
 | postgres / harbor / consul / nomad | `--deploy <name>` | `kubectl rollout restart` or helm upgrade | Brief for postgres/harbor |
 | Sandbox images / templates | `create_template.py` | Same as the Nomad column | No |
 
 > **Recommendation**: Before upgrading in production, back up the postgres data first (`docker exec postgres pg_dump -U postgres mydatabase > backup.sql` or `kubectl exec -n e2b deploy/postgres -- pg_dump ...`), then upgrade components one by one in the order of the table above, verifying that sandbox creation and connection work after each upgrade.
+
+#### 10.9.5 Upgrading e2b-infra: Effects and Steps
+
+Upgrading e2b-infra requires a restart of the orchestrator. The effect on what already exists:
+
+| State before the restart | During and after the restart |
+|---|---|
+| Running sandbox | The restart waits up to 10 minutes. Until then the sandbox works as usual and can be paused. If it is still running after that, it is terminated and cannot be recovered |
+| Paused sandbox | Can be resumed after the restart. Memory and disk contents are unchanged and its processes go on |
+| Snapshots (checkpoints) and templates | Can still be used to create sandboxes after the restart |
+
+The node takes no new sandboxes during the restart and for about 30 seconds after it, so creating one may return 503 in that time. With no sandbox running, the restart takes a few seconds.
+
+This was measured on aarch64 in Nomad mode, upgrading from 2026.30-64 to 2026.30-80 together with `firecracker-1.14`. For larger version steps, try the upgrade in a test environment first. The steps are the same in Kubernetes mode but have not been tested there.
+
+Steps:
+
+```bash
+# 1. Pause the sandboxes you need to keep (pause() of the SDK).
+
+# 2. Upgrade both packages in one command (see 4.1 for where to download them).
+rpm -Uvh firecracker-1.14-*.rpm e2b-infra-*.rpm
+
+# 3. Update the unit file and restart the orchestrator. This waits up to 10 minutes if sandboxes are running.
+cd /opt/e2b-infra
+install -m 644 e2b-orchestrator.service /etc/systemd/system/
+systemctl daemon-reload
+systemctl restart e2b-orchestrator
+
+# 4. Update api and edge.
+./build.sh --deploy services
+```
+
+The upgrade does not change the API Key in `/root/.e2b/config.json`.
+
+> **KASandbox 1.1.6 and earlier** differ in two points. Upgrading KASandbox first is recommended (it overwrites `.env`, so back that up):
+>
+> - A restart of the orchestrator terminates running sandboxes at once, without waiting.
+> - `./build.sh --deploy services` skips the build when an image of the same name exists, which leaves api and edge on the old binaries. Run `docker rmi -f <SERVER_IP>:30443/e2b-orchestration/{api,client-proxy,db-migrator}` before step 4, and afterwards restart the jobs `api` and `edge` with `./build.sh --nomad-job stop` and `start` (the name to stop edge is `client-proxy`).
 
 ---
 
@@ -2604,22 +2671,19 @@ export API_NODE_POOL=api
 
 ### 11.6 Harbor Image Pull Failure
 
-Check the corresponding protocol according to the `HARBOR_PROTOCOL` setting.
+docker login, push and pull all use port 30443. The error `server gave HTTP response to HTTPS client` means that port 2900 was used. Use 30443 instead; see [5.4](#54-harbor-protocol-configuration) for the reason.
 
-**HTTP mode (default port 2900)**:
+**Nomad mode**:
 
 ```bash
-# Check the Docker trust configuration.
-cat /etc/docker/daemon.json | jq .
-
-# Check /etc/hosts.
-grep harbor /etc/hosts
+# Check that docker trusts the Harbor certificate.
+ls /etc/docker/certs.d/<SERVER_IP>:30443/
 
 # Log in manually.
-docker login <SERVER_IP>:2900 -u admin -p "${HARBOR_PASSWORD}"
+docker login <SERVER_IP>:30443 -u admin -p "${HARBOR_PASSWORD}"
 ```
 
-**HTTPS mode (default port 30443, Kubernetes mode)**:
+**Kubernetes mode**:
 
 ```bash
 # Check the containerd certificates.
@@ -2631,8 +2695,6 @@ grep -A5 "<IP>:30443" /etc/containerd/config.toml
 # Log in manually.
 nerdctl login <SERVER_IP>:30443 -u admin -p "${HARBOR_PASSWORD}"
 ```
-
-> Tip: `HARBOR_PROTOCOL=both` supports both protocols at the same time, which makes troubleshooting easier.
 
 ### 11.7 Kubernetes Domain Resolution Failure
 
@@ -2651,6 +2713,23 @@ kubectl describe ingress wildcard-e2b-app -n e2b
 kubectl get svc ingress-nginx-controller -n ingress-nginx
 ```
 
+### 11.8 Firecracker Not Found After Upgrading e2b-infra
+
+**Symptom**: Deployment reports that `/opt/e2b-infra/bin/firecracker` does not exist, or sandbox creation fails. Installing e2b-infra may also fail with `/fc-versions/v1.14.4/arm64/firecracker is needed by e2b-infra`.
+
+**Cause**: The `firecracker-1.14` on the machine is earlier than 1.14.4-7. It does not install its binary under `/fc-versions`, which leaves `bin/firecracker` as a dangling link.
+
+**Solution**: Download `firecracker-1.14` from the build directory that e2b-infra came from, upgrade it, and restart the orchestrator:
+
+```bash
+rpm -q firecracker-1.14
+rpm -Uvh firecracker-1.14-*.rpm
+/opt/e2b-infra/bin/firecracker --version      # Should print Firecracker v1.14.4.
+systemctl restart e2b-orchestrator
+```
+
+If the package version is right but the file is still missing, the files under `/fc-versions` have been deleted. Reinstall the package with `rpm -Uvh --replacepkgs firecracker-1.14-*.rpm`.
+
 ---
 
 ## 12. Command Reference
@@ -2662,7 +2741,7 @@ kubectl get svc ingress-nginx-controller -n ingress-nginx
 | Start | `./build.sh --start` | `./build.sh --k8s <node> --start` |
 | Stop | `./build.sh --stop` | `./build.sh --stop` |
 | Deploy worker nodes | - | `./deploy-worker.sh worker1` |
-| Upload the image to Harbor | `docker push <IP>:2900/...` | `docker push <IP>:30443/...` |
+| Upload the image to Harbor | `docker push <IP>:30443/...` | `docker push <IP>:30443/...` |
 | Build a template | `python3 create_template.py` | `python3 create_template.py` |
 | Create a sandbox (SDK) | `python3 create_sandbox.py --server-ip <IP>` | `python3 create_sandbox.py --server-ip <IP>` |
 | Create a sandbox (Kubernetes Pod) | - | `kubectl apply -f sandbox-demo.yaml` |
@@ -2693,7 +2772,6 @@ This appendix groups all the configuration items that appear in this document by
 
 | Variable | Description | Default |
 |------|------|--------|
-| `HARBOR_PROTOCOL` | Harbor protocol mode | `both` (`http` / `https` / `both`) |
 | `HARBOR_HTTP_PORT` | Harbor HTTP port | `2900` |
 | `HARBOR_HTTPS_PORT` | Harbor HTTPS port | `30443` |
 | `HARBOR_USERNAME` | Harbor login user name | `admin` |
@@ -2746,7 +2824,7 @@ This appendix groups all the configuration items that appear in this document by
 | Variable | Description | Default |
 |------|------|--------|
 | `ORCHESTRATOR_TYPE` | Management method of the host Orchestrator (`systemd` / `nomad` raw_exec). Kubernetes supports only `systemd` | `.env` presets `systemd`. When unset, Kubernetes uses `systemd` and Nomad uses `nomad` |
-| `ORCHESTRATOR_STATIC_NODES` | Static discovery list for systemd mode, in the format `node1=ip1,node2=ip2` | Empty (required in systemd mode) |
+| `ORCHESTRATOR_STATIC_NODES` | Static discovery list for systemd mode, in the format `node1=ip1,node2=ip2` | Empty (in systemd mode it can be left empty only on a single-node Nomad deployment) |
 
 **Mooncake (required only when `STORAGE_PROVIDER=MooncakeBucket`)**
 
@@ -2790,6 +2868,7 @@ This appendix groups all the configuration items that appear in this document by
 |------|------|------|
 | `E2B_API_URL` | E2B API address | `http://<IP>:3000` |
 | `E2B_HTTP_SSL` | Whether to enable SSL | `false` |
+| `E2B_SANDBOX_URL` | Address through which the SDK reaches sandboxes (edge) | `http://<SERVER_IP>:3002` |
 | `E2B_DOMAIN` | E2B domain | `e2b.app` |
 | `E2B_ACCESS_TOKEN` | Access token | From `/root/.e2b/config.json` |
 | `E2B_API_KEY` | Team API key | From `/root/.e2b/config.json` |
@@ -2810,8 +2889,8 @@ This appendix groups all the configuration items that appear in this document by
 | Nomad | `4646` | Nomad | Scheduler, Web UI (`NOMAD_PORT`) |
 | Consul HTTP | `8500` | Nomad | Consul service discovery (`CONSUL_HTTP_PORT`) |
 | Consul DNS | `8600` | Nomad | dnsmasq resolves the consul domain through `server=/consul/127.0.0.1#8600` |
-| Harbor HTTP | `2900` | Common | Enabled when `HARBOR_PROTOCOL=http` (`HARBOR_HTTP_PORT`) |
-| Harbor HTTPS | `30443` | Common | Enabled when `HARBOR_PROTOCOL=https` (`HARBOR_HTTPS_PORT`) |
+| Harbor HTTP | `2900` | Common | Health checks and the web page (`HARBOR_HTTP_PORT`) |
+| Harbor HTTPS | `30443` | Common | docker login, push and pull (`HARBOR_HTTPS_PORT`) |
 | PostgreSQL | `5432` | Common | Metadata store (`POSTGRES_PORT`) |
 | Redis | `6379` | Common | Cache / session store (`REDIS_PORT`) |
 | docker-reverse-proxy | `5000` | Common | Harbor image proxy (`DOCKER_REVERSE_PROXY_PORT`) |

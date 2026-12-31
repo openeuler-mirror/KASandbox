@@ -24,6 +24,8 @@ if __name__ == '__main__':
     # 设置 E2B 环境变量
     os.environ["E2B_API_URL"] = f"http://{SERVER_IP}:3000"
     os.environ["E2B_HTTP_SSL"] = "false"
+    # PyPI 上的 e2b 固定用 https 访问沙箱，本地部署是 http，因此直接指定 edge 的地址
+    os.environ.setdefault("E2B_SANDBOX_URL", f"http://{SERVER_IP}:3002")
     config_path = "/root/.e2b/config.json"
     os.environ["E2B_DOMAIN"] = "e2b.app"
     access_token = None

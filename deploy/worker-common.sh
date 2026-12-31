@@ -25,12 +25,13 @@ validate_worker_rpms() {
         return 1
     fi
     # Since 2026.30-79 e2b-infra requires this package instead of shipping Firecracker, and rpm -Uvh downloads nothing.
-    if rpm -qp --requires "$infra_file" | grep '^firecracker-1\.14' >/dev/null; then
+    if rpm -qp --requires "$infra_file" | grep -E '^(firecracker-1\.14|/fc-versions/)' >/dev/null; then
         if [ -z "$fc_file" ]; then
             echo "e2b-infra 不再自带 Firecracker，还须提供 firecracker-1.14 RPM: $directory" >&2
             return 1
         fi
-        # The dependency names no version; builds before 1.14.4-7 install elsewhere and no sandbox would start.
+        # Up to 2026.30-80 the dependency is the bare package name, later the file under /fc-versions.
+        # Builds before 1.14.4-7 install elsewhere and no sandbox would start.
         if ! rpm -qp --list "$fc_file" | grep '^/fc-versions/' >/dev/null; then
             echo "firecracker-1.14 版本过旧，未安装到 /fc-versions，须为 1.14.4-7 或更新: $fc_file" >&2
             return 1

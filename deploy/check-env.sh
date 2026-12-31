@@ -111,9 +111,13 @@ check_install() {
     local rt=""
     command -v docker >/dev/null 2>&1 && rt="docker"
     [ -z "$rt" ] && command -v nerdctl >/dev/null 2>&1 && rt="nerdctl"
-    check "容器运行时可用（当前: ${rt:-无}）" \
-        "$([ -n "$rt" ]; echo $?)" \
-        "build.sh 需要 docker 或 nerdctl。可先执行 ./build.sh --deploy docker 安装"
+    if [ -z "$rt" ] && [ "${DEPLOY_MODE:-nomad}" = "nomad" ]; then
+        info "未安装容器运行时，Nomad 模式的 --install 会自动安装 docker"
+    else
+        check "容器运行时可用（当前: ${rt:-无}）" \
+            "$([ -n "$rt" ]; echo $?)" \
+            "build.sh 需要 docker 或 nerdctl。可先执行 ./build.sh --deploy docker 安装"
+    fi
 
     # dep/ 目录
     check "依赖目录存在（$DEP_DIR）" \

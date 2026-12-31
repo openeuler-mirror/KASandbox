@@ -225,6 +225,58 @@ class HostOrchestratorDeploymentTests(unittest.TestCase):
         ''', "test", library, chart)
         return chart
 
+    def deployed_api_image(self, mode):
+        """Deploy with mocked docker/nomad and return the API image the scheduler would run."""
+        if mode == "nomad":
+            self.run_script(self.deploy / "deploy.sh", "--type", "nomad")
+            rendered = (self.deploy / "rendered/api.hcl").read_text()
+            return re.search(r'image +=\s*"192\.0\.2\.1:30443/\S+?/(api\S*)"', rendered).group(1)
+        library = self.deploy / "deploy-functions.sh"
+        library.write_text((self.deploy / "deploy.sh").read_text().rsplit('\nmain "$@"', 1)[0])
+        result = self.run_script("-c", '''
+            source "$1"
+            load_env
+            DOCKER_CMD=docker
+            build_and_push_dockerfiles true ""
+            prepare_k8s_deployment
+            render_helm_values
+            grep '^  api:' "$HELM_CHART_DIR/values.yaml"
+        ''', "test", library)
+        return re.findall(r'^  api: "(\S+)"$', result.stdout, re.M)[-1]
+
+    def test_a_changed_binary_gets_a_new_image(self):
+        # Nomad and Kubernetes replace a container only when its image reference
+        # changes, so an upgrade of e2b-infra has to show in the tag.
+        (self.bin / "api.Dockerfile").write_text("FROM unused\nCOPY api /api\nCOPY data ./data\n")
+        (self.bin / "data").mkdir()
+        (self.bin / "data/1.sql").write_text("one")
+        for mode in ("nomad", "k8s"):
+            with self.subTest(mode=mode):
+                self.configure_env("systemd")
+                config = self.deploy / ".env"
+                config.write_text(re.sub(r"^export SERVER_IP=.*$", "export SERVER_IP=192.0.2.1",
+                                         config.read_text(), flags=re.M))
+                images = []
+                for change in (lambda: (self.bin / "api").write_text("v1"),
+                               lambda: None,
+                               lambda: (self.bin / "api").write_text("v2"),
+                               lambda: (self.bin / "data/1.sql").write_text("two " + mode)):
+                    change()
+                    self.commands.write_text("")
+                    image = self.deployed_api_image(mode)
+                    self.assertRegex(image, r"^api:[0-9a-f]{12}$")
+                    log = self.commands.read_text()
+                    self.assertRegex(log, rf"docker build .*/{image} -f api\.Dockerfile")
+                    self.assertRegex(log, rf"docker push \S+/{image}\n")
+                    images.append(image)
+                self.assertEqual(images[0], images[1])
+                self.assertEqual(len(set(images)), 3, images)
+
+                # An image that .env names with a tag is the user's choice.
+                with config.open("a") as env:
+                    env.write("\nexport API_DOCKER_IMAGE=api:mine\n")
+                self.assertEqual(self.deployed_api_image(mode), "api:mine")
+
     def test_supported_host_modes_and_rejected_container_modes(self):
         for mode, setting, expected in (
             ("k8s", "", "systemd"), ("k8s", "systemd", "systemd"),

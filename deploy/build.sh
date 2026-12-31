@@ -80,6 +80,11 @@ set_container_runtime() {
         DOCKER_CMD="nerdctl"
         DOCKER_COMPOSE_CMD="nerdctl compose"
         CONTAINERD_SERVICE="containerd"
+    elif [ "$ACTION_INSTALL" = true ] && [ "$DEPLOY_MODE" = "nomad" ]; then
+        # 全新机器：Nomad 模式的 install() 会先装 docker，之后才用到容器运行时
+        DOCKER_CMD="docker"
+        DOCKER_COMPOSE_CMD="docker-compose"
+        CONTAINERD_SERVICE="docker"
     else
         error "未检测到可用的容器运行时（docker/nerdctl）"
         exit 1
@@ -533,6 +538,9 @@ start_orchestrator_systemd() {
     fi
     systemctl daemon-reload
     systemctl enable e2b-orchestrator || error "启用 e2b-orchestrator 服务失败"
+    if pgrep -x firecracker >/dev/null 2>&1; then
+        warn "本机有正在运行的沙箱，重启 e2b-orchestrator 最多等待 10 分钟，到时仍未结束的沙箱会被终止"
+    fi
     systemctl restart e2b-orchestrator || error "重启 e2b-orchestrator 服务失败"
 }
 
@@ -1431,7 +1439,8 @@ harbor_wait_healthy() {
             -o /tmp/harbor-health.json -w "%{http_code}" \
             "${harbor_url}/api/v2.0/health" 2>/dev/null)
         health_json=$(set +e; cat /tmp/harbor-health.json 2>/dev/null)
-        if echo "$health_json" | grep -q '"status":"healthy"'; then
+        # 连接失败时 curl 不改写文件，里面可能是上次部署留下的结果，须同时检查状态码
+        if [ "$http_code" = 200 ] && echo "$health_json" | grep -q '"status":"healthy"'; then
             info "Harbor 已就绪（${elapsed}s）"
             local comp
             for comp in core database jobservice portal redis registry registryctl; do
@@ -1856,7 +1865,7 @@ stop() {
 
     else
         helm uninstall e2b-api -n e2b 2>/dev/null || true
-        # 停止 orchestrator systemd 服务（SIGTERM 后等待沙箱排空，TimeoutStopSec=600）
+        # 停止 orchestrator systemd 服务（最多等待 10 分钟让沙箱结束，见 unit 的 ExecStop）
         systemctl stop e2b-orchestrator 2>/dev/null || true
         # 清理 e2b-webhook 手动创建的 Secret（helm uninstall 不管理这些）
         info "清理 e2b-webhook Secret 资源..."

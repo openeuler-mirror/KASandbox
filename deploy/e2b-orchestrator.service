@@ -14,12 +14,12 @@ ExecStart=/opt/e2b-infra/bin/orchestrator-run.sh
 Restart=always
 RestartSec=3
 
-# SIGTERM 后留 10 分钟排空在途构建与活跃沙箱
-# 必须设为 mixed：仅先向主进程 orchestrator 发 SIGTERM，避免默认 control-group 同步杀掉
-# 在途模板构建与活跃 Firecracker 子进程；超时后仍由 systemd 对整个 cgroup 发 SIGKILL 兜底
-KillMode=mixed
+# 停止分两步。第一步只通知 orchestrator，留 10 分钟排空沙箱；第二步由 systemd 向整个 cgroup
+# 发 SIGTERM，结束剩余沙箱的 Firecracker 进程，orchestrator 随后正常收尾。没有第一步时沙箱会
+# 立即退出，排空不起作用；直接 SIGKILL 则来不及断开 NBD 设备。
+ExecStop=-/bin/sh -c 'kill -TERM $MAINPID && exec timeout 600 tail --pid=$MAINPID -f /dev/null'
 KillSignal=SIGTERM
-TimeoutStopSec=600
+TimeoutStopSec=660
 
 # orchestrator 为每个沙箱创建 cgroup，必须委托子树（cgroup v2 单写者规则）
 Delegate=yes
