@@ -30,6 +30,7 @@ use crate::arch::{GSI_MSI_END, host_page_size};
 use crate::logger::{error, info};
 use crate::pci::{DeviceRelocation, DeviceRelocationError, PciDevice};
 use crate::persist::CreateSnapshotError;
+use crate::utils::pagemap::{PagemapError, PagemapReader};
 use crate::vmm_config::snapshot::SnapshotType;
 use crate::vstate::bus::Bus;
 use crate::vstate::interrupts::{InterruptError, MsixVector, MsixVectorConfig, MsixVectorGroup};
@@ -128,6 +129,8 @@ pub enum VmError {
     SeekMemfd(vmm_sys_util::errno::Error),
     /// Error calling mincore: {0}
     Mincore(vmm_sys_util::errno::Error),
+    /// Pagemap error: {0}
+    Pagemap(#[from] PagemapError),
     /// ResourceAllocator error: {0}
     ResourceAllocator(#[from] vm_allocator::Error),
     /// MemoryError error: {0}
@@ -579,30 +582,45 @@ impl Vm {
         self.guest_memory().reset_dirty();
     }
 
-    /// Which guest pages of a memfd-backed slot were ever installed, `None` for other memory.
+    /// Which guest pages of an anonymous or memfd-backed slot were ever installed, `None` for
+    /// other memory.
     ///
     /// The page fault handler reads a memfd directly, which does not fault: a page that was
     /// never installed reads as zeros there. It still matches the loaded snapshot, whether or
     /// not it counts as dirty: network receive buffers are marked before anything is written.
+    /// Without dirty tracking every page counts as dirty, so the never installed pages of
+    /// anonymous memory would be loaded only to be exported again.
+    ///
+    /// A page that was discarded since (balloon, memory hotplug) is not installed either and reads
+    /// as zeros. The page fault handler learns of it from UFFD_EVENT_REMOVE and has to export it.
+    ///
+    /// `pagemap` is opened by the first slot that needs it, for all slots of a query.
     fn installed_pages(
         &self,
         slot: &GuestMemorySlot<'_>,
         page_size: usize,
+        pagemap: &mut Option<PagemapReader>,
     ) -> Result<Option<Vec<u64>>, VmError> {
         let Some(region) = self.guest_memory().find_region(slot.guest_addr) else {
             return Ok(None);
         };
-        let Some(file) = region.file_offset() else {
-            return Ok(None);
-        };
-        if region.flags() & libc::MAP_SHARED == 0 {
+        let file = region.file_offset();
+        if file.is_some() && region.flags() & libc::MAP_SHARED == 0 {
             return Ok(None);
         }
         let len = slot.slice.len();
+        let addr = slot.slice.ptr_guard_mut().as_ptr();
         // Huge pages are not swapped out, and hugetlbfs does not implement SEEK_DATA.
         if page_size != host_page_size() {
-            return mincore_bitmap(slot.slice.ptr_guard_mut().as_ptr(), len, page_size).map(Some);
+            return mincore_bitmap(addr, len, page_size).map(Some);
         }
+        let Some(file) = file else {
+            let reader = match pagemap {
+                Some(reader) => reader,
+                None => pagemap.insert(PagemapReader::new(page_size)?),
+            };
+            return Ok(Some(reader.populated_pages(addr as usize, len)?));
+        };
         // Unlike mincore, SEEK_DATA also finds the pages that were swapped out.
         let base = file.start() + (slot.guest_addr.0 - region.start_addr().0);
         let end = base + len as u64;
@@ -655,9 +673,10 @@ impl Vm {
         let pages: usize = slots.iter().map(|s| s.slice.len() / page_size).sum();
         let mut bitmap = vec![0u64; pages.div_ceil(64)];
         let mut offset = 0;
+        let mut pagemap = None;
         for slot in slots {
             let words = history.get(&slot.slot);
-            let installed = self.installed_pages(&slot, page_size)?;
+            let installed = self.installed_pages(&slot, page_size, &mut pagemap)?;
             for page in 0..slot.slice.len() / host_page {
                 let guest_page = page / (page_size / host_page);
                 if installed
@@ -907,9 +926,8 @@ pub(crate) fn mincore_bitmap(
     // give us 512 4k markers with the lowest bit set).
     let host_page_size = host_page_size();
     let mut mincore_bitmap = vec![0u8; len / host_page_size];
-    // The bitmap we return though tracks pages in terms of the actually used page size. In
-    // the case of a hugetlbfs VMA, we just need to check if the first of the reported pages
-    // is present.
+    // The bitmap we return though tracks pages in terms of the actually used page size: a page
+    // is present if any of its host pages is. In a hugetlbfs VMA either all of them are or none.
     let mut bitmap = vec![0u64; (len / page_size).div_ceil(64)];
 
     // SAFETY: The safety invariants of GuestRegionMmap ensure that region.as_ptr() is a valid
@@ -925,8 +943,9 @@ pub(crate) fn mincore_bitmap(
     }
 
     let step = page_size / host_page_size;
-    for (page_idx, b) in mincore_bitmap.iter().step_by(step).enumerate() {
-        bitmap[page_idx / 64] |= (*b as u64 & 0x1) << (page_idx as u64 % 64);
+    for (page_idx, pages) in mincore_bitmap.chunks(step).enumerate() {
+        let present = pages.iter().any(|b| b & 0x1 != 0);
+        bitmap[page_idx / 64] |= u64::from(present) << (page_idx as u64 % 64);
     }
 
     Ok(bitmap)
@@ -1047,7 +1066,7 @@ pub(crate) mod tests {
     #[test]
     fn test_direct_mem_dirty_without_tracking() {
         use crate::vmm_config::machine_config::HugePageConfig;
-        use crate::vstate::memory::anonymous;
+        use crate::vstate::memory::{Bytes, GuestMemory, anonymous};
 
         let (_, mut vm) = setup_vm();
         let page = host_page_size();
@@ -1064,8 +1083,30 @@ pub(crate) mod tests {
             .unwrap(),
         )
         .unwrap();
-        // No KVM dirty log is enabled. Include every page, pack across slot
-        // boundaries and keep unused tail bits zero.
+        // No KVM dirty log is enabled. Include every page that was installed, pack across
+        // slot boundaries and keep unused tail bits zero.
+        assert_eq!(vm.get_dirty_memory(page).unwrap(), vec![0, 0]);
+        let mem = vm.guest_memory();
+        for addr in [page, 62 * page, 0x100000 + page] {
+            mem.write(&[42], GuestAddress(addr as u64)).unwrap();
+        }
+        assert_eq!(
+            vm.get_dirty_memory(page).unwrap(),
+            vec![1 << 1 | 1 << 62, 1]
+        );
+        // A discarded page is gone, one that was only read is installed.
+        let host = |addr| mem.get_host_address(GuestAddress(addr)).unwrap();
+        // SAFETY: the address belongs to a mapping of the guest memory.
+        let r = unsafe { libc::madvise(host(page as u64).cast(), page, libc::MADV_DONTNEED) };
+        assert_eq!(r, 0);
+        mem.read(&mut [0], GuestAddress(5 * page as u64)).unwrap();
+        assert_eq!(
+            vm.get_dirty_memory(page).unwrap(),
+            vec![1 << 5 | 1 << 62, 1]
+        );
+        for addr in (0..63 * page).step_by(page).chain([0x100000]) {
+            mem.write(&[42], GuestAddress(addr as u64)).unwrap();
+        }
         assert_eq!(vm.get_dirty_memory(page).unwrap(), vec![u64::MAX, 1]);
     }
 

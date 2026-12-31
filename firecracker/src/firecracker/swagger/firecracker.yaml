@@ -873,7 +873,7 @@ paths:
   /memory/dirty:
     get:
       summary: Gets cumulative dirty pages for direct-mem snapshot export.
-      description: Requires a paused VM. Bits use the configured guest page size (including 2 MiB hugepages) and the packed order of /memory/mappings. Queries and checkpoint epoch resets do not clear this bitmap. Without dirty tracking, all plugged pages are returned as a conservative full-export fallback.
+      description: Requires a paused VM. Bits use the configured guest page size (including 2 MiB hugepages) and the packed order of /memory/mappings. Queries and checkpoint epoch resets do not clear this bitmap. Without dirty tracking, all plugged pages that were ever installed are returned as a conservative full-export fallback. For anonymous and memfd-backed memory, pages with no memory behind them are left out. Those that were never installed still match the loaded snapshot. Those that were discarded since (balloon, memory hotplug) read as zeros, and the page fault handler learns of them from UFFD_EVENT_REMOVE.
       operationId: getDirtyMemory
       responses:
         200:

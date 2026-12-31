@@ -6,6 +6,7 @@
 #![allow(clippy::cast_possible_wrap)]
 
 use std::fs::File;
+use std::os::unix::fs::FileExt;
 use std::os::unix::io::AsRawFd;
 
 use crate::arch::host_page_size;
@@ -53,6 +54,11 @@ impl PagemapEntry {
     /// Check if page is write-protected via userfaultfd
     pub fn is_write_protected(&self) -> bool {
         (self.raw & (1u64 << 57)) != 0
+    }
+
+    /// Check if page is swapped out (bit 62)
+    pub fn is_swapped(&self) -> bool {
+        (self.raw & (1u64 << 62)) != 0
     }
 
     /// Check if page is present in RAM (bit 63)
@@ -114,5 +120,73 @@ impl PagemapReader {
 
         // Page must be present and the write_protected bit cleared (indicating it was written to)
         Ok(entry.is_present() && !entry.is_write_protected())
+    }
+
+    /// Which host pages of an anonymous mapping hold memory, in RAM or swapped out.
+    pub fn populated_pages(&self, virt_addr: usize, len: usize) -> Result<Vec<u64>, PagemapError> {
+        let host_page_size = host_page_size();
+        let nr_pages = len / host_page_size;
+        let mut entries = vec![0u8; nr_pages * PAGEMAP_ENTRY_SIZE];
+        let offset = (virt_addr / host_page_size * PAGEMAP_ENTRY_SIZE) as u64;
+        self.pagemap_fd
+            .read_exact_at(&mut entries, offset)
+            .map_err(PagemapError::ReadEntry)?;
+
+        let mut bitmap = vec![0u64; nr_pages.div_ceil(64)];
+        for (page, bytes) in entries.chunks_exact(PAGEMAP_ENTRY_SIZE).enumerate() {
+            let entry = PagemapEntry::from_bytes(bytes.try_into().unwrap());
+            if entry.is_present() || entry.is_swapped() {
+                bitmap[page / 64] |= 1u64 << (page % 64);
+            }
+        }
+        Ok(bitmap)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_populated_pages() {
+        let page = host_page_size();
+        let len = 70 * page;
+        // SAFETY: a new private mapping, checked below and unmapped at the end.
+        let addr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(addr, libc::MAP_FAILED);
+        let base = addr as usize;
+        let reader = PagemapReader::new(page).unwrap();
+        assert_eq!(reader.populated_pages(base, len).unwrap(), vec![0, 0]);
+        for i in [0, 1, 63, 64, 69] {
+            // SAFETY: the page is inside the mapping.
+            unsafe { std::ptr::write_volatile((base + i * page) as *mut u8, 1) };
+        }
+        // A page that was only read is populated as well, one that was discarded is not.
+        // SAFETY: the pages are inside the mapping.
+        unsafe {
+            std::ptr::read_volatile((base + 5 * page) as *const u8);
+            let r = libc::madvise((base + page) as *mut libc::c_void, page, libc::MADV_DONTNEED);
+            assert_eq!(r, 0);
+        }
+        assert_eq!(
+            reader.populated_pages(base, len).unwrap(),
+            vec![1 | 1 << 5 | 1 << 63, 1 | 1 << 5]
+        );
+        // Bit 0 is the page at the address given.
+        assert_eq!(
+            reader.populated_pages(base + 63 * page, 7 * page).unwrap(),
+            vec![0b1000011]
+        );
+        // SAFETY: nothing uses the mapping any more.
+        assert_eq!(unsafe { libc::munmap(addr, len) }, 0);
     }
 }
